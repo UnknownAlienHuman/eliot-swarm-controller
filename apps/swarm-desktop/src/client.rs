@@ -541,9 +541,7 @@ pub async fn seq_before(
 
 /// Input texts of retained commands, at most `MAX_CONCURRENT_READS` at once.
 /// A failed read is reported per command, never retried as a new action.
-/// An inline mail notice reads back redacted (`command.get`), so its mails
-/// come from `agent`'s own `deliveries` (read-only `mail.read`): those whose
-/// `presentation_command` is that notice.
+/// Both ordinary sends and mail wakes can carry unread deliveries.
 pub async fn input_texts(
     data_dir: &Path,
     agent: &str,
@@ -558,10 +556,10 @@ pub async fn input_texts(
         .buffer_unordered(MAX_CONCURRENT_READS)
         .collect()
         .await;
-    let redacted = reads
+    let has_send = reads
         .iter()
-        .any(|(_, read)| read.as_ref().is_ok_and(redacted_mail));
-    let mail: Vec<eliot_core::api::MailDelivery> = if redacted {
+        .any(|(_, read)| read.as_ref().is_ok_and(|cmd| cmd.verb == "send"));
+    let mail: Vec<eliot_core::api::MailDelivery> = if has_send {
         futures_util::stream::iter(deliveries)
             // One delivery of the mailbox (`mail.read`, read-only; the
             // Owner names the mailbox).
@@ -584,10 +582,7 @@ pub async fn input_texts(
         .into_iter()
         .map(|(command, read)| {
             let text = match read {
-                Ok(read) if redacted_mail(&read) => {
-                    InputText::Inserted(crate::chat::presented_mail(&mail, &read.id))
-                }
-                Ok(read) => input_text(&read),
+                Ok(read) => input_text(&read, &mail),
                 Err(error) => InputText::Unavailable(error.to_string()),
             };
             (command, text)
@@ -595,17 +590,7 @@ pub async fn input_texts(
         .collect()
 }
 
-/// A mail notice whose text the daemon redacts on read (`redacted: true`).
-fn redacted_mail(read: &Command) -> bool {
-    read.args.get("notice_kind").and_then(Value::as_str) == Some("mail")
-        && read.args.get("redacted").and_then(Value::as_bool) == Some(true)
-}
-
-/// What a retained command put in front of the model: a Swarm note
-/// (`inject`), Swarm's mail notice (`send` with `notice_kind = "mail"`) or
-/// background-process wake delivery, both split into Swarm notes and owner mail, else the
-/// owner's own text.
-fn input_text(read: &Command) -> InputText {
+fn input_text(read: &Command, mail: &[eliot_core::api::MailDelivery]) -> InputText {
     let Some(text) = read.args.get("text").and_then(Value::as_str) else {
         return InputText::Unavailable("the command carries no text".to_owned());
     };
@@ -617,16 +602,22 @@ fn input_text(read: &Command) -> InputText {
             turn: read.turn_id.clone(),
         };
     }
-    if read.args.get("notice_kind").and_then(Value::as_str) == Some("mail") {
-        return InputText::Inserted(crate::chat::mail_blocks(&text));
+    let wake = read.args["notice_kind"] == "mail";
+    let mut blocks = crate::chat::presented_mail(mail, &read.id, wake);
+    if wake {
+        return InputText::Inserted(blocks);
     }
     if read.principal == eliot_core::BACKGROUND_WAKE_PRINCIPAL
         && let Some((_, rest)) = text.split_once('\n')
         && crate::chat::unfence(rest) != rest
     {
-        return InputText::Inserted(vec![crate::chat::framed(&text)]);
+        blocks.insert(0, crate::chat::framed(&text));
+    } else if blocks.is_empty() {
+        return InputText::Loaded(text);
+    } else {
+        blocks.insert(0, crate::chat::Inserted { frame: None, text });
     }
-    InputText::Loaded(text)
+    InputText::Inserted(blocks)
 }
 
 pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSidebarResponse> {

@@ -402,9 +402,7 @@ sweep checks the remote again at removal and preserves the tip in
 `refs/eliot/archive/<branch>` before removing the checkout. An unavailable
 remote proof leaves the worktree subject to the ordinary age policy.
 Automatic apply starts after the first complete plan-only
-sweep of each daemon startup. Each completed paged
-sweep updates aggregate status and sends one Owner `notify` with plan and outcome
-totals and enablement. Intermediate pages do not send notices.
+sweep of each daemon startup. Each sweep updates status without sending a notification.
 The completed status sweep includes known planned, would-remove, removed and kept
 bytes by class, plus a count of unmeasured entries in each class.
 Eligible paths include managed worktrees, recorded per-generation plugin directories,
@@ -464,8 +462,7 @@ current checkout cleanliness, exact tip and local ancestry under the workspace
 gate before reserving non-force Git removal. The reservation rechecks the
 current manager binding, artifact ownership and retention holds.
 An archived child, an unexpired artifact, or a refused or uncertain removal
-is kept. Store retains the reason and sends one addressed notice to the matching
-manager generation when that binding still holds. Branches and native sessions
+is kept. Store retains the reason. Branches and native sessions
 continue to use their own cleanup policies.
 
 A folder assignment opts in with
@@ -703,7 +700,7 @@ presentation preferences stay in settings. The wire contract is
 
 A [Swarm context note](automation.md#inject-context-at-the-safe-point) for the
 next input is passive. The task card can wait while an Agent is idle and is
-claimed when real input dispatches. Pending notes do not count as work in the
+delivered with the next real input. Pending notes do not count as work in the
 sidebar or Owner attention. Background fact-note admission skips archived Agents.
 [Archive and Delete](api.md#agent-and-daemon-read-views) withdraw undispatched
 Swarm notes atomically.
@@ -714,181 +711,27 @@ Compaction, switch and handoff keep their card.
 
 ## Mailbox
 
-A stable Agent owns its mailbox. One row is one concrete recipient delivery:
-
-The [`MailDelivery`](../../crates/eliot-core/src/api/coordination.rs) DTO owns the
-mailbox delivery field catalog.
-
-Standalone recipient deliveries use `<write-id>/<recipient-agent>` identifiers.
-Retained [`mail.send` rule children](automation.md#actions-are-commands) admitted before the
-automation cutover use
-`rule:<ULID>/<recipient-agent>`: the ULID combines the child's persisted admission
-timestamp with deterministic child-identity entropy, outside the public write ID
-namespace. Both forms retain the timestamp needed to classify pruned deliveries
-for reads and idempotent acknowledgements. Each creates atomic concrete recipient
-rows from the frozen recipient list in one bounded transaction.
-The frozen list is not reevaluated later. One admission names 1–100
-concrete recipients. Same id with different identity, mode, body or wake policy rejects; unknown
-recipient never creates an Agent. Text is at most 32 KiB, known secrets rejected.
-Only `queue` mode is connected; `send`, `steer` and `inject` presentation
-return `unsupported`.
-
-`recipient_generation` records the addressee's incarnation at admission and binds any
-native presentation command. It does **not** make queued correspondence disappear when
-the same Agent resumes. A current authorized mailbox read may return older unread rows,
-visibly labelled with their original generation. Old presentation commands expire stale
-and are never replayed against the replacement. A new full-text presentation requires
-explicit fresh command admission and its normal authority checks.
-
-Replies reference the exact delivery and original participants, never an inferred latest
-conversation. Native turn success is separate from message delivery/read state.
+[Store](../../crates/eliot-store/src/coordination.rs) inserts one delivery per
+recipient in a transaction. A full mailbox rejects the fanout. Each row
+keeps its sender and recipient, generation, text, thread and optional exact
+reply link. Task peers share a Project and use their authorized Attempts.
 
 ### Modes and wake
 
-`queue` stores text only. `send`, `steer`, and `inject` use ordinary generation/turn-bound
-commands and report their actual application point. Presented is not read or understood.
-
-Senders can set `wake: false` on `mail.send` (`swarm msg send --no-wake`).
-Deferred deliveries stay unread until a SEND to their generation
-claims them for its native input or the recipient acknowledges them explicitly.
-They do not trigger a wake or qualify for the reply cooldown bypass. The next
-Swarm-supplied input, including a linked launch or resume SEND, an automation
-SEND, or an existing mail wake, can carry the oldest eligible deferred
-deliveries that fit. The remainder stays queued for later input or an inbox read.
-
-With `wake_on_mail=true` (read from the recipient's frozen profile snapshot,
-default true), a routed recipient may receive one coalesced notice per minute,
-with at most one open notice command. The count-only fallback is
-`N unread: mail.inbox, then mail.ack`. An unread reply whose
-`reply_to_delivery` names mail the recipient itself sent, admitted after the
-last presentation, skips the one-minute cooldown once. Open-notice, busy,
-pending-input, provider-hold and unknown gates still apply.
-The notice is an ordinary owner `send` bound to the recipient's
-current generation. At claim, Store selects eligible unread mail addressed to
-that generation, in admission order. Each inline entry carries its sender,
-thread topic (or an explicit no-topic marker), exact delivery ID, and body.
-Peer mail carries the sender's Agent identity and a [quoted data fence](#quoted-data).
-Swarm-generated mail carries the service sender `swarm`. Service notices quote their body. Owner mail uses plain text.
-An actionable attention report can be inlined on its one permitted wake.
-Older-generation mail and retained advisory copies remain in the inbox.
-If other wake-eligible unread rows
-remain, the text gives their count and points to `mail.inbox` and
-`mail.ack`.
-
-Store binds every inline delivery to the exact notice or ordinary send command
-in the same claim transaction. Committing `turn.started` for that send stamps
-`presented_at` and `read_at` on those rows in the same transaction.
-For a send merged into a harness-started turn, `turn.input_bound` is the exact
-receipt. Model output, a successful terminal, or an explicit mailbox
-acknowledgement confirms delivery. A failed, interrupted, unknown or lost turn
-with no such evidence returns its provisional acknowledgements to unread.
-Wake mail is eligible for one automatic re-offer under the usual cooldown.
-A rejected, failed or cancelled SEND without a start leaves its rows unread
-and eligible for a later claim. Unknown SENDs without a start keep their binding. If no
-current-generation delivery qualifies, or the serialized
-`send` request including the complete rendered content and any unread
-remainder line exceeds `MAX_EVENT_BYTES`, the notice falls back to the
-count-only text and binds no rows; overflow never partially presents a batch.
-A prior presentation binding can be claimed again when its command is missing
-or settled as `rejected`, `failed`, or `cancelled`, or its accepted turn ended
-and its acknowledgement was rolled back. The delivery must remain unread and
-unpresented. The active and unknown gates still apply. Command readback
-redacts inline notice text. Deferred mail text is attached only to the native
-input and stays out of retained send arguments. The Router strips internal
-notice metadata before plugin dispatch. Unknown
-notice is not blindly retried;
-provider hold, pending request, current unknown gate and drain suppress new wake.
-A busy, waiting or input-pending mail recipient suppresses a new mail wake:
-a current-generation `send` already accepted, queued, dispatched or unknown
-but not yet `turn.started` still reads idle in that gap, so the wake is
-deferred (skipped, not queued) rather than dispatched after the inbox was
-already read and acked. Ordinary user sends queue FIFO.
-The claimed `send` carries explicit `notice_kind: "mail"` metadata.
-A send naming the open notice with a missing,
-wrongly typed or other value is invalid, with no inferred default, while
-normal sends never inspect it. Mail revalidates the busy, pending and
-unknown gates at admission via its open-notice identity; the Store never
-parses notice text. Internal `notice_kind` remains Store admission metadata
-and is stripped at daemon dispatch, so vendor plugins receive only text arguments.
-Deferred mail re-offers on idle through the same atomic claim. An idle event
-caused by that recipient's own notice command cannot trigger a re-offer.
-Deferral leaves the cooldown timestamp unchanged. An ordinary claim preserves
-the prior `last_notice_at`, initially 0. A failed admission clears only the
-matching open claim and releases its inline bindings. Settlement of a notice
-`send` as `rejected`, `failed`, or `cancelled`
-stamps the shared cooldown and clears that exact open claim in the same
-transaction. Restart recovery clears only commandless open claims.
-Command retention clears the open reference of the exact completed notice it
-deletes. Native acceptance starts the wake-attempt cooldown
-(`turn.started` stamps `last_notice_at`).
-A daemon driver checks every two seconds. It re-pages due recipients from
-indexed unread wake-enabled mail after a candidate input changes or a
-cooldown boundary arrives. Between changes it reuses the existing recipient
-pages and reapplies the routing and atomic claim gates. Current `idle`,
-non-observer agents with eligible mail past cooldown are re-offered through
-the same atomic claim. Normal queued mail and older-generation unread rows can
-therefore surface as a fresh current-generation count notice.
-Only current-generation ordinary mail bodies are inlined; older-generation
-bodies remain in the inbox and are represented by the remainder count.
-A recipient with no live plugin owner for a dispatched generation stays
-queue-only.
-
-Without independent recipient identity, route only a generic notice to a live routed
-parent/manager, otherwise stay queue-only. Parent notifications follow the same policy.
-No routine acknowledgements/status chatter or broadcasts are generated by default.
-
-Automatic Agent-attention reports route a bounded mail pointer to the manager who can
-act: the parent manager receives an ordinary queued mail through the existing wake
-policy, with `children_unattended` routed to that manager itself. When no eligible
-manager exists, the owner receives the ordinary local notify event and bus report. No
-advisory self-copy is generated. Notices carry a short bounded diagnosis and point to
-the `x.user.agent.attention` event for details; they contain no native transcript or
-replay of the Agent's prompt or job.
-
-Scheduled retention removes expired unread legacy advisory-attention mail for
-terminal recipients using the [legacy advisory provenance](core.md#retention).
-
-### Quoted data
-
-Swarm uses the shared Core fence for text from Agents, processes and files when
-it inserts that text into a model input. The delimiter uses at least three
-backticks and exceeds the longest run in the body. Add sender, file digest,
-completeness and counts outside the fence. The complete frame counts against
-the delivery budget. Shortened data retains a complete fence and an explicit
-completeness mark where the delivery reports truncation.
+An Agent's next input takes complete unread messages in order, including
+mail queued before resume, up to its frame limit. Peer text is quoted data. Delivery marks those
+rows read, linking them to the input for Desktop. A refused send releases them.
+With `wake_on_mail`, an idle Agent can take a send now. A busy Agent
+queues it behind current work unless an input is already waiting.
+A running Task can receive a live steer. `--no-wake` skips both offers.
+There is no cooldown, retry worker or separate presentation receipt.
 
 ### Read and acknowledgement
 
-`mail.inbox` returns at most 100 unread rows within the encoded frame limit for the
-authenticated stable Agent, including older generations with their original metadata. The page may be
-narrowed by `thread` or by one exact `reply_to` delivery id, and `wait_ms`
-(clamped to 30,000) long-polls for the first matching delivery. Every delivery
-appends one bodyless `mail.delivered` event bound to the recipient generation
-(a rule child's delivery also carries that command's cause), so the long-poll
-wakes without reading any body.
-`mail.read` returns one exact row. Both
-are read-only. After CLI output completes:
-
-```text
-mail.ack { id: <write id>, deliveries: [<exact delivery id>, ...] }
-```
-
-The current valid principal may acknowledge only its own recipient rows; owner access
-is explicit. A stale token cannot read/ack after revocation. Ack is idempotent and cannot
-affect messages that arrived after the fetch. Lost output/ack may cause redisplay, never
-silent message loss.
-
-Do not prune unread correspondence solely because generation changed. Bound admission
-with `mail.max_unread_bytes_per_agent` (default 10 MiB of message text, from the
-config-file `[mail]` table); overflow returns `mailbox_full` without a partial
-fanout. `mail.max_unread_messages_per_agent` (default 10,000) also bounds
-metadata for empty/tiny messages. Acknowledged/history retention is bounded by
-`daemon.retention.mail_days` (unset disables pruning; unread mail is never
-pruned); reads of removed deliveries return `history_gap`, while a retried
-ack over them succeeds as already acked.
-
-The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
-`messages` schema and inbox/thread indexes.
+`mail.inbox` and `mail.read` do not change rows. An explicit `mail.ack`
+marks just the named deliveries read. A named Task thread includes both
+directions, including read messages. Owner waits are projected from state;
+they are not deliveries. See [API](api.md#mail-and-variables).
 
 ## Shared variables
 
@@ -905,10 +748,8 @@ requires it. The read returns at once when the version already differs, and
 otherwise long-polls for the matching version bump; an absent row reads as
 version 0.
 `var.list` reads one authorized scope under the same read rules as `var.get`.
-It returns key and version metadata. A cursor is bound to its scope and the
-scope revision, which advances in the same Store transaction as `var.changed`.
-Concurrent queued writes use bounded [Store commit grouping](core.md#storage);
-each request still has its own CAS result and retained idempotency binding.
+It returns key and version metadata, with a cursor after the last key.
+A write commits directly in Store.
 
 The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
 `vars` schema.
@@ -1085,11 +926,7 @@ a native recipient and a retained native source.
   stay project-owned.
   Pending child cleanup keeps its original Stop
   provenance and follows that child. An admitted cleanup apply blocks transfer
-  until it settles. A committed cleanup notice still unread
-  in A's mailbox is copied into B's mailbox, consumes A's unread slot and
-  triggers B's normal mail wake. Original delivery receipts and already-read
-  mail remain retained. A full destination mailbox blocks commit and leaves
-  the source mail unread.
+  until it settles.
   The handoff queues the saved context, then selected source SENDs in order
   under their original principals. Read delivery through the child commands.
 - **Cancel** removes the intent and lifts its drain fence once any staged

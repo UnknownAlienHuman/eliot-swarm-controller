@@ -885,33 +885,7 @@ cause. Agent deletion also fences the writer if rollback cannot be verified. The
 is a compact view of current table shapes, not a migration script or a requirement to
 create unused subsystems. Exact schema evolution lives in numbered migrations.
 
-[Store coordination](../../crates/eliot-store/src/coordination.rs) reserves a
-new `var.set` ID, principal and resolved payload digest in `writes` under
-`var.set.pending`. The row carries the request and optional Owner audit.
-Retention skips pending rows. The worker reads them in insertion order, up
-to `MAX_VAR_WRITE_GROUP` per transaction, and rechecks generation, liveness,
-scope, authority and CAS. A domain rejection rolls back only the item's
-savepoint. Each intent becomes its ordinary `var.set` receipt or a retained
-`var.set.rejected` error in the same FULL-WAL commit as the audit and any
-variable change. Only then does the worker publish events and reply.
-
-The [daemon](../../crates/eliot-daemon/src/daemon.rs) publishes its endpoint
-before waking the [variable worker](../../crates/eliot-daemon/src/rpc_latency/variable_writes.rs)
-to settle unfinished groups. Status reads a committed snapshot and samples
-the writer fault at its last release. The `variable_writes` entry in
-`automation_tasks` reports worker health, with `stopped` for an idle worker.
-[Rule dispatch](../../crates/eliot-daemon/src/router/command.rs)
-waits for the pending FIFO prefix it observed before a direct variable write.
-Later admissions do not extend that wait. On SQLite lock contention with a
-healthy writer, the worker releases the writer, yields and reads the pending
-head again. Live callers keep their reply channels. An uncertain commit
-fences the writer until recovery, which also wakes the worker. Maintenance
-resumes unfinished groups after other drain errors. A failed commit leaves
-either pending work or a final receipt, so
-recovery can never apply the same row twice. An unexpected worker exit
-closes admission and reports undelivered outcomes as unknown. Shutdown
-closes admission and joins the worker. A retained exact retry may read its
-earlier outcome after a same-generation stop or writer fault.
+[Store coordination](../../crates/eliot-store/src/coordination.rs) applies variable writes directly. A successful compare-and-swap and its event commit together.
 
 Public numeric ids use `INTEGER PRIMARY KEY AUTOINCREMENT`. Ordinary `INTEGER PRIMARY
 KEY` can reuse a deleted high rowid and break replay cursors. Never reset sqlite_sequence
@@ -1225,10 +1199,7 @@ A deleted receipt advances the expiry fence in the same transaction. Cleanup
 must never make an accepted ID look new or replay an external effect.
 
 The sweep prunes acknowledged mail seven days after `read_at`, oldest first.
-Unread mail, inline acknowledgement evidence, and open owner waits stay
-available. A removed delivery admitted with a skew-bounded write ID
-reads `history_gap` on its mailbox. A repeated acknowledgement succeeds as
-already acknowledged.
+Unread mail stays available. Reading a pruned delivery returns `not_found`.
 
 The configured `mail_days` window applies to legacy unread attention
 advisories for terminal Agents (`stopped`, `failed`, or `lost`). It measures age

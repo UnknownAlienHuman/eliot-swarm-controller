@@ -37,14 +37,10 @@ impl Store {
         message: &str,
         now: i64,
     ) -> Result<Event> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = db!(self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate));
+        self.task_write(|tx| {
             if db!(tx.execute(
                 "UPDATE context_notes_cursor SET seq=?2 WHERE id=1 AND seq=?1 AND seq<?2",
-                params![after, through],
+                params![after, through]
             )) != 1
             {
                 return Err(Error::new(
@@ -52,20 +48,16 @@ impl Store {
                     "context-note cursor changed",
                 ));
             }
-            let event = insert_daemon_event(
-                &tx,
+            insert_daemon_event(
+                tx,
                 now,
                 "x.user.notify",
                 "daemon",
                 None,
                 None,
-                json!({"title":"Git notice unavailable", "message":message}),
-            )?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(event)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+                json!({"title":"Git notice unavailable","message":message}),
+            )
+        })
     }
 }
 
@@ -76,91 +68,43 @@ pub(super) fn new_note_paths(
     turn: &str,
     paths: &[ContextEditPath],
 ) -> Result<Vec<ContextEditPath>> {
-    let count: i64 = tx.query_row(
-        "SELECT COUNT(DISTINCT note_id) FROM context_noted_paths WHERE agent=?1 AND generation=?2 AND turn_id=?3",
-        params![agent, generation, turn], |row| row.get(0),
-    ).map_err(sql_error!())?;
-    if count >= MAX_EDIT_NOTES_PER_TURN {
-        return Ok(Vec::new());
-    }
+    let mut query=db!(tx.prepare_cached(
+        "SELECT json_extract(e.data,'$.paths') FROM events e JOIN commands c ON c.id=json_extract(e.data,'$.command_id')
+         WHERE e.agent=?1 AND e.generation=?2 AND e.kind='command.accepted'
+           AND json_extract(e.data,'$.note_kind')='outside_worktree' AND c.expected_turn_id=?3 LIMIT ?4"));
+    let rows = db!(query.query_map(
+        params![agent, generation, turn, MAX_EDIT_NOTES_PER_TURN],
+        |row| row.get::<_, String>(0)
+    ));
     let mut seen = std::collections::HashSet::new();
-    let mut new = Vec::new();
-    let mut lookup_turn = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM context_noted_paths
-                       WHERE agent=?1 AND generation=?2 AND kind=?3 AND turn_id=?4
-                         AND path_key IN (?5,?6,?7,?8))",
-        )
-        .map_err(sql_error!())?;
-    for path in paths {
-        let keys = stored_edit_path_keys(turn, path);
-        if keys.iter().any(|key| seen.contains(key)) {
-            continue;
-        }
-        seen.extend(keys);
-        let noted: bool = lookup_turn
-            .query_row(
-                params![
-                    agent,
-                    generation,
-                    OUTSIDE_WORKTREE_NOTE_KIND,
-                    turn,
-                    turn_scoped_path_key(turn, edit_path_key(path)),
-                    turn_scoped_path_key(turn, edit_path_legacy_key(path)),
-                    edit_path_key(path),
-                    edit_path_legacy_key(path)
-                ],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !noted {
-            new.push(path.clone());
-        }
-        if new.len() == MAX_PATHS_PER_NOTE {
-            break;
-        }
-    }
-    Ok(new)
-}
-
-pub(super) fn edit_path_key(path: &ContextEditPath) -> &str {
-    match path {
-        ContextEditPath::Relative { path } => path,
+    let mut remember = |path: &ContextEditPath| match path {
+        ContextEditPath::Relative { path } => seen.insert(path.clone()),
         ContextEditPath::OutsideOrUnverifiable {
             sha256,
             canonical_sha256,
             ..
-        } => canonical_sha256.as_deref().unwrap_or(sha256),
+        } => {
+            let fresh = seen.insert(sha256.clone());
+            canonical_sha256
+                .as_ref()
+                .is_none_or(|key| seen.insert(key.clone()))
+                && fresh
+        }
+    };
+    for (index, row) in rows.enumerate() {
+        if index + 1 >= MAX_EDIT_NOTES_PER_TURN as usize {
+            return Ok(vec![]);
+        }
+        for path in decode_typed_json::<Vec<ContextEditPath>>(&db!(row))? {
+            remember(&path);
+        }
     }
-}
-
-pub(super) fn edit_path_legacy_key(path: &ContextEditPath) -> &str {
-    match path {
-        ContextEditPath::Relative { path } => path,
-        ContextEditPath::OutsideOrUnverifiable { sha256, .. } => sha256,
-    }
-}
-
-/// Keep canonical and raw aliases so a later unverified observation of the
-/// same path still matches the turn's original note.
-pub(super) fn stored_edit_path_keys(turn: &str, path: &ContextEditPath) -> Vec<String> {
-    let primary = turn_scoped_path_key(turn, edit_path_key(path));
-    let legacy = turn_scoped_path_key(turn, edit_path_legacy_key(path));
-    if primary == legacy {
-        vec![primary]
-    } else {
-        vec![primary, legacy]
-    }
-}
-
-fn turn_scoped_path_key(turn: &str, path_key: &str) -> String {
-    // Length-framed inputs produce one fixed-width per-turn path identity.
-    let mut identity = Vec::with_capacity(16 + turn.len() + path_key.len());
-    identity.extend_from_slice(&(turn.len() as u64).to_be_bytes());
-    identity.extend_from_slice(turn.as_bytes());
-    identity.extend_from_slice(&(path_key.len() as u64).to_be_bytes());
-    identity.extend_from_slice(path_key.as_bytes());
-    eliot_core::api::sha256_hex(&identity)
+    Ok(paths
+        .iter()
+        .filter(|path| remember(path))
+        .take(MAX_PATHS_PER_NOTE)
+        .cloned()
+        .collect())
 }
 
 pub(super) fn edit_note_text(paths: &[ContextEditPath]) -> String {

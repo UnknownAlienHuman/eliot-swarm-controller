@@ -30,7 +30,7 @@
 
 For direct trigger admissions, Store records the original firing ID and the
 path of stable trigger IDs on the events emitted by the action, in the same
-transaction that commits the ordinary receipt and advances the pending
+transaction that commits the action and advances the pending
 cursor. A different trigger may react, but Store consumes a match without
 reserving a firing if its ID is already on that path (even after a revision
 edit), or the path has already reached the 256-ID configured fleet bound
@@ -92,14 +92,14 @@ Context-note cursor подтверждает обработку факта по�
 - `swarm store retention-preview` estimates retention effects from a read-only snapshot; `swarm store compact` rebuilds the Store offline with the daemon stopped (owner only).
 - Диск: доля свободного места ниже 5 % даёт предупреждение, а не универсальный запрет запуска на большом томе. Новые claim закрываются при свободном месте ниже настроенного `disk_reserve_mb` (стартово 256 МиБ) или невозможности принять обязательную запись/подготовить worktree. Настройка задаётся владельцем; ошибки фактической записи всегда обрабатываются по Store-контракту. Workspace сохраняет WIP после подтверждённой остановки поколения ([daemon.md](daemon.md), раздел 3) и при обнаружении несохранённых изменений перед уборкой terminal Task. Отката хода в целевой модели нет ([task-controller.md](task-controller.md), «Ход работы»).
 - Если запись Store не проходит из-за полного диска/IO error, dispatch закрывается; принятая Task не продолжает запуск новых side effects. Известные local Runtime можно best-effort физически остановить; если `task.stop` не получил durable Store commit, клиент получает `degraded/unavailable`, а не подтверждение принятого stop. После освобождения места Swarm сверяет SQLite, Runtime journal и Git, прежде чем открывать dispatch. Секреты, команды или состояние задач не удаляются автоматически ради продолжения работы.
-- A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. A permanent startup refusal retains its own evidence and identity until recovery.
+- After a panic, recovery imports a short reason and action from the private marker into the Owner inbox. The backtrace does not enter mail.
 
 The daemon checks the Store and destination volumes before new launches, turns,
 and build-capable checks. On Windows, a volume below the accepted reserve first
 gets a bounded reclamation pass over measured tagged caches in eligible Agent
 worktrees on that volume, largest first. The daemon rechecks free space before
 each removal and before it decides whether to hold. If the volume remains below
-reserve, it holds new effects and records one Owner Envelope per affected volume.
+reserve, it holds new effects and keeps one current wait per affected volume.
 Queued work checks the reserve again on retry. Stop, cancel, and readback can
 still reconcile custody.
 

@@ -146,8 +146,8 @@ impl Router {
         let (id, mut action) = match admission {
             OwnerDecisionAdmission::Action { id, action } => (id, action),
             OwnerDecisionAdmission::Snoozed => return decision_reply(true, None),
-            OwnerDecisionAdmission::Acknowledged { delivery_id } => {
-                return decision_reply(false, Some(json!({"acknowledged": delivery_id})));
+            OwnerDecisionAdmission::Acknowledged => {
+                return decision_reply(false, Some(json!({"acknowledged": true})));
             }
         };
         let method = action.method.as_str();
@@ -375,7 +375,7 @@ impl Router {
                 thread: Some(thread),
                 reply_to_delivery: None,
             };
-            let change = self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request)?;
+            let change = self.service_mail_locked(&mut store, &request)?;
             (request, change)
         };
         self.mail_send_finish(&request, change).await?;

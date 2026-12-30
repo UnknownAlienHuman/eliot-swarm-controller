@@ -44,7 +44,7 @@ impl Router {
         if let Some(error) = failure {
             return Err(error);
         }
-        // Include deferrals and pending notices written during this pass.
+        // Include deferrals written during this pass.
         self.inner.store.read(|store| {
             Ok(store
                 .child_cleanup_due(i64::MAX, None, 1)?
@@ -106,11 +106,6 @@ impl Router {
                         .await?;
                 }
             }
-        }
-        if let Err(error) = self.send_child_cleanup_notice(&job).await
-            && error.code != ErrorCode::StaleGeneration
-        {
-            self.defer_child_cleanup(&job, error.code.as_str()).await?;
         }
         Ok(())
     }
@@ -370,54 +365,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    async fn send_child_cleanup_notice(&self, job: &ChildCleanupJob) -> Result<()> {
-        // The sweep may have cached this row before a project transfer
-        // rebound it. Refresh immediately before binding the notice ID so the
-        // retained mail payload names the current manager.
-        let job = self
-            .inner
-            .store
-            .reserve_child_cleanup_ids(&job.child, job.child_generation)
-            .await?;
-        let request = MailSendRequest {
-            id: child_cleanup_id(&job.notice_id)?.to_owned(),
-            to: vec![job.parent.clone()],
-            text: format!(
-                "Swarm kept the worktree for child {} generation {} ({}). {}",
-                job.child,
-                job.child_generation,
-                job.reason,
-                job.detail.as_deref().unwrap_or("")
-            ),
-            mode: MailMode::Queue,
-            wake: true,
-            thread: None,
-            reply_to_delivery: None,
-        };
-        let change = {
-            let mut store = self.inner.store.admission().await;
-            let parent = store.get_agent(&job.parent)?;
-            let child = store.get_agent(&job.child)?;
-            let in_scope = parent.is_some_and(|agent| agent.generation == job.parent_generation)
-                && child.is_some_and(|agent| {
-                    agent.parent.as_deref() == Some(&job.parent)
-                        && agent.generation == job.child_generation
-                });
-            if !in_scope {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "child cleanup parent binding changed before notice submission",
-                ));
-            }
-            self.mail_send_locked(&mut store, SWARM_MAIL_SENDER, &request)?
-        };
-        self.mail_send_finish(&request, change).await?;
-        self.inner
-            .store
-            .mark_child_cleanup_notice_delivered(&job.child, job.child_generation)
-            .await
     }
 }
 

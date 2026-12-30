@@ -465,7 +465,7 @@ impl Store {
                 &steer.scope,
                 &steer.op_id,
                 params,
-                false,
+                false,now,
             )?;
             Ok(Change::without_events(Some(input)))
         })
@@ -527,12 +527,7 @@ fn settle_task_detector_steer_tx(
         return Ok(Vec::new());
     }
     let settled_turn = match outcome {
-        TaskDispatchState::Applied => {
-            if turn_id.is_some() {
-                coordination::settle_task_mail_tx(tx, &steer.scope, &steer.op_id, Some(now))?;
-            }
-            turn_id
-        }
+        TaskDispatchState::Applied => turn_id,
         TaskDispatchState::Refused | TaskDispatchState::Superseded => {
             corrections::release_unsent_task_corrections_tx(tx, &steer.scope, &steer.op_id)?;
             Some(steer.previous_turn_id.as_str())

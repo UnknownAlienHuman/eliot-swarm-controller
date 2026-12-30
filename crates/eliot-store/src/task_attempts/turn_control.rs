@@ -17,6 +17,8 @@ pub struct TaskTurnAdmission {
     dispatch_digest: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail_delivery: Option<String>,
     /// Sequence of this admission's Event, set in the admitting transaction.
     /// Correction order keeps it after event retention prunes that Event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +216,7 @@ fn prepare_turn_control(
         dispatch_digest,
         admission_seq: None,
         correction_text: None,
+        mail_delivery: None,
     })
 }
 
@@ -425,22 +428,21 @@ impl Store {
             {
                 return Ok(None);
             }
-            let Some((_, text)) = coordination::claim_task_mail_tx(
+            let Some((delivery, text)) = coordination::claim_task_mail_tx(
                 tx,
                 &scope,
-                &scope.op_id,
                 Some(delivery),
-                1,
                 core::limits::MAX_TEXT_BYTES,
             )?
             .pop() else {
                 return Ok(None);
             };
             let action = TaskTurnAction::Steer { text };
-            let admission = prepare_turn_control(tx, scope.clone(), action.clone())?;
+            let mut admission = prepare_turn_control(tx, scope.clone(), action.clone())?;
             if admission.receipt.state == TaskTurnControlState::Queued {
                 return Err(no_live_turn());
             }
+            admission.mail_delivery = Some(delivery);
             insert_task_admission_tx(
                 tx,
                 &scope.op_id,
@@ -453,11 +455,6 @@ impl Store {
             )?;
             Ok(Some((admission, action)))
         })
-    }
-
-    pub fn release_unsent_task_mail(&mut self, admission: &TaskTurnAdmission) -> Result<()> {
-        let scope = &admission.receipt.scope;
-        self.task_write(|tx| coordination::settle_task_mail_tx(tx, scope, &scope.op_id, None))
     }
 
     pub fn admit_task_steer(
@@ -739,14 +736,14 @@ pub(crate) fn validate_turn_control_fact(
     if admission.interrupt {
         return Ok(());
     }
+    if let Some(delivery) = &admission.mail_delivery {
+        if receipt.state == TaskTurnControlState::Applied {
+            coordination::mark_task_mail_read_tx(tx, delivery, &receipt.scope.op_id, now)?;
+        }
+        return Ok(());
+    }
     if admission.correction_text.is_none() {
-        // Peer mail falls back through the unread mailbox alone.
-        return coordination::settle_task_mail_tx(
-            tx,
-            &receipt.scope,
-            &receipt.scope.op_id,
-            (receipt.state == TaskTurnControlState::Applied).then_some(now),
-        );
+        return Ok(());
     }
     if current && receipt.state == TaskTurnControlState::Unsupported {
         let digest: Vec<u8> = db!(tx.query_row(

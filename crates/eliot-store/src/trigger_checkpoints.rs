@@ -2,8 +2,7 @@
 
 use super::*;
 use eliot_core::api::{
-    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerDefinition, TriggerFiringView,
-    TriggersDefinition,
+    MAX_TRIGGERS, TriggerCheckpointView, TriggerDefinition, TriggerFiringView, TriggersDefinition,
 };
 
 pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
@@ -68,12 +67,9 @@ pub(super) fn accept_revision_tx(
         .map(|checkpoint| (checkpoint.trigger_id.clone(), checkpoint))
         .collect();
     // A removed trigger keeps its pending firing for receipt readback.
-    for (id, checkpoint) in &checkpoints {
+    for id in checkpoints.keys() {
         if definition.triggers.iter().any(|trigger| &trigger.id == id) {
             continue;
-        }
-        if checkpoint.disabled_reason.is_some() {
-            coordination::sync_owner_wait_tx(tx, &wait_subject(id), None, now)?;
         }
         tx.execute(
             "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL WHERE trigger_id=?1",
@@ -92,12 +88,6 @@ pub(super) fn accept_revision_tx(
         }
         // A new definition starts at the edit boundary. An earlier firing
         // stays pending under its own revision until readback settles it.
-        if checkpoints
-            .get(&trigger.id)
-            .is_some_and(|checkpoint| checkpoint.disabled_reason.is_some())
-        {
-            coordination::sync_owner_wait_tx(tx, &wait_subject(&trigger.id), None, now)?;
-        }
         let cursor = if trigger.cron.is_some() {
             now
         } else {
@@ -487,39 +477,9 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
         if !cause.trigger_path.is_empty() {
             return Ok(cause.trigger_path);
         }
-        // Older inline notices had an ordinary command cause. A retained
-        // trigger delivery tied to that exact command rules out a fresh root.
-        if agent_native || source == "daemon" {
-            let missing: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages m JOIN writes w
-                    ON w.id=substr(m.delivery_id,1,instr(m.delivery_id,'/')-1)
-                 WHERE m.presentation_command=?1 AND w.principal='trigger' AND w.method='mail.send')",
-                [&cause.command_id], |r| r.get(0),
-            ).map_err(sql_error!())?;
-            if missing {
-                return Err(Error::new(
-                    ErrorCode::HistoryGap,
-                    "mail notice lacks its retained trigger ancestry",
-                ));
-            }
-        }
     }
     let kind: String = row.get(2).map_err(sql_error!())?;
     let family: Option<String> = row.get(3).map_err(sql_error!())?;
-    if source == "daemon" && kind == "mail.delivered" {
-        let encoded: String = row.get(5).map_err(sql_error!())?;
-        let delivery = serde_json::from_str::<Value>(&encoded)
-            .map_err(|_| Error::new(ErrorCode::HistoryGap, "unreadable mail delivery"))?;
-        if let Some(id) = delivery["delivery_id"].as_str()
-            && let Some((firing, _)) = id.split_once('/')
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM writes WHERE id=?1 AND principal='trigger' AND method='mail.send')",
-                [firing], |r| r.get::<_,bool>(0),
-            ).map_err(sql_error!())?
-        {
-            return Err(Error::new(ErrorCode::HistoryGap, "trigger delivery lacks its retained cause"));
-        }
-    }
     let data: Value;
     let task = if let Some(task) = scoped.as_deref() {
         task
@@ -593,9 +553,7 @@ impl Store {
             let admitted: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1
-                             AND principal='trigger' AND method IN ('task.create','triggers.folder_intake'))
-                         OR EXISTS(SELECT 1 FROM writes WHERE id=?1
-                             AND principal='trigger' AND method='mail.send')",
+                             AND principal='trigger' AND method IN ('task.create','triggers.folder_intake'))",
                     [&firing.id],
                     |row| row.get(0),
                 )
@@ -774,34 +732,11 @@ fn hold_tx(
     code: ErrorCode,
     now: i64,
 ) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE trigger_checkpoints SET disabled_reason=?3
+    db!(tx.execute(
+        "UPDATE trigger_checkpoints SET disabled_reason=?3, disabled_at=?4
          WHERE trigger_id=?1 AND revision=?2 AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
-        params![trigger_id, rev, code.as_str()],
-    ).map_err(sql_error!())?;
-    if changed == 1 {
-        coordination::sync_owner_wait_tx(
-            tx,
-            &wait_subject(trigger_id),
-            Some(&OwnerWait {
-                reason: format!(
-                    "Trigger {trigger_id} revision {rev} is held ({})",
-                    code.as_str()
-                ),
-                next_step: "Swarm will resume scheduling after a new definition is accepted".into(),
-                next_at_ms: None,
-                owner_action: Some(
-                    "Read triggers.get and use triggers.edit to accept a corrected revision".into(),
-                ),
-            }),
-            now,
-        )?;
-    }
+        params![trigger_id, rev, code.as_str(), now]));
     Ok(())
-}
-
-fn wait_subject(trigger_id: &str) -> String {
-    format!("trigger:{trigger_id}")
 }
 
 #[cfg(test)]

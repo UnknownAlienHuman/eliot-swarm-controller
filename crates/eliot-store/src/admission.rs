@@ -389,36 +389,16 @@ pub(super) fn admit_send_member(
             "args": request.args,
         }),
     )?;
-    // Open wake sends carry explicit mail metadata and recheck the input gate.
-    // Ordinary sends skip this check.
-    let open_notice: Option<String> = tx
-        .query_row(
-            "SELECT open_notice_command FROM mail_notices WHERE recipient = ?1",
-            params![agent_num],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    if open_notice.as_deref() == Some(request.id.as_str()) {
-        if request.args["notice_kind"].as_str() != Some("mail") {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "notice send requires notice_kind mail",
-            ));
-        }
-        if matches!(agent.state, AgentState::Busy | AgentState::Waiting)
-            || has_pending_send_input(tx, agent_num, agent.generation)?
-            || has_unknown_gate(tx, agent_num)?
-        {
-            return Err(Error::new(
-                ErrorCode::Suppressed,
-                "notice deferred while recipient input is pending",
-            ));
-        }
+    let pending = earliest_pending_send(tx, agent_num, agent.generation)?.is_some();
+    let ready = !pending && send_input_gate_open(tx, agent_num, agent.generation)?;
+    if request.args["notice_kind"] == "mail"
+        && (pending || !coordination::has_unread_mail(tx, agent_num)?)
+    {
+        return Err(Error::new(
+            ErrorCode::Suppressed,
+            "mail wake is no longer needed",
+        ));
     }
-    let ready = send_input_gate_open(tx, agent_num, agent.generation)?
-        && earliest_pending_send(tx, agent_num, agent.generation)?.is_none();
     let state = if ready {
         CommandState::Accepted
     } else {
@@ -1169,7 +1149,7 @@ fn prepare_implicit_resume_send_tx(
     };
     provider_holds::require_model_unheld(tx, &agent)?;
     if !matches!(agent.state, AgentState::Lost | AgentState::Stopped)
-        || request.args.get("notice_kind").is_some()
+        || request.args["notice_kind"] == "mail"
     {
         return Ok(false);
     }
@@ -1981,12 +1961,12 @@ pub(super) fn admit_control_tx(
                     "Agent event stream is unhealthy; turn cannot take a steer",
                 ));
             }
-            context::validate_turn_safe_point_steer_admission(
-                &agent,
-                principal,
-                &request.id,
-                text,
-            )?;
+            if !context::context_points(&agent)?.contains(&InjectPoint::TurnSafePoint) {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "no safe point for steer",
+                ));
+            }
         }
     }
     if request.verb == "answer" {
@@ -2184,7 +2164,6 @@ fn submit_tx_mode(
     let CommandSubmission {
         mut request,
         reserved_launch,
-        notice,
         event,
         continuation_text,
         launch_owner_rules,
@@ -2420,9 +2399,6 @@ fn submit_tx_mode(
         }
     };
 
-    if let Some(cause) = notice.filter(|cause| !cause.trigger_path.is_empty()) {
-        super::bind_notice_tx(tx, &request, &mut events, cause)?;
-    }
     let interactive_owner_launch = request.verb == "launch"
         && principal == "owner"
         && request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_none()

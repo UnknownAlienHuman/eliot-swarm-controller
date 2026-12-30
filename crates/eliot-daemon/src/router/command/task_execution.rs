@@ -2325,7 +2325,7 @@ impl Router {
                     let mut store = self.inner.store.admission().await;
                     let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
                     self.publish_locked(&events);
-                    if store.activate_task_manager_provider_wait(&task.task_id, now_ms())? {
+                    if store.task_manager_provider_held(&task.task_id)? {
                         return Ok(input);
                     }
                 }

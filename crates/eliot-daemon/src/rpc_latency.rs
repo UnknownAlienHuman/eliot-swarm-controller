@@ -127,7 +127,6 @@ pub(crate) type StoreHandle = Arc<StoreLock>;
 
 mod user_events;
 pub(crate) use user_events::UserEventDispatchContext;
-mod variable_writes;
 
 // Keep both the SQL capability and the Write trait private to the writer.
 // Even sibling queue workers cannot implement a callback for apply().
@@ -208,7 +207,11 @@ mod writer {
         impl Write for RetentionWait<'_> {
             type Output = ();
             fn commit(self, store: &mut Store, now: i64) -> Result<()> {
-                store.sync_runtime_retention_wait(self.0, self.1, now)
+                store.set_supervisor_wait(
+                    &format!("runtime-journal:retention:{}", self.0),
+                    self.1,
+                    now,
+                )
             }
         }
 
@@ -425,7 +428,6 @@ mod writer {
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
             owns_native_session(artifact: &ArtifactView) -> Result<bool>;
-            pending_var_write_tail(through: Option<i64>) -> Result<Option<i64>>;
             preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
             process_loss_resume_evidence(agent: &str, generation: i64, event_seq: i64) -> Result<bool>;
             process_loss_send_held(id: &str) -> Result<bool>;
@@ -762,7 +764,7 @@ mod writer {
             }
         }
         compound! {
-            activate_task_manager_provider_wait(task: &str, now: i64) -> Result<bool>;
+            task_manager_provider_held(task: &str) -> Result<bool>;
             activate_task_provider_wait(task: &str, now: i64) -> Result<Vec<Event>>;
             admit_enqueued_launch(principal: &str, original: &LaunchQueueRequest, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<(LaunchIntentView, Option<Admission>)>;
             admit_folder_intake(request: &TriggerFolderIntakeRequest, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
@@ -800,7 +802,7 @@ mod writer {
             claim_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
             claim_remote_project_manager(principal: &str, request: &ProjectAssignmentClaimRequest, now: i64) -> Result<Change<ProjectAssignmentResult>>;
             claim_timed_attention_step(agent: &str, generation: i64, reason: Option<&str>, reaction: &AttentionStep, after_question: Option<i64>, now: i64) -> Result<Option<Event>>;
-            claim_turn_safe_point_context(agent_id: &str, generation: i64, turn_id: &str, consumer_id: &str, callback: (&str, &Value), now: i64) -> Result<Change<Vec<ContextItem>>>;
+            hook_context(agent_id: &str, generation: i64, turn_id: &str, consumer_id: &str, now: i64) -> Result<Change<Vec<ContextItem>>>;
             clear_provider_hold(principal: &str, request: &ProviderClearHoldRequest, now: i64) -> Result<Change<ProviderClearHoldResponse>>;
             clear_retired_text_quota_holds(harness: &str, now: i64) -> Result<Vec<eliot_core::Event>>;
             close_native_sources(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
@@ -814,9 +816,7 @@ mod writer {
             dispatch(id: &str, now: i64) -> Result<Change<Command>>;
             dispatch_stop_interrupt(stop_id: &str, now: i64) -> Result<Change<Command>>;
             dispatch_with_native_store_binding(id: &str, now: i64, expected_agent: &Agent, binding: &eliot_core::ProfileStoreResult) -> Result<Change<Command>>;
-            drain_var_write_group(now: i64) -> Result<Vec<VarSetGroupOutcome>>;
             enqueue_launch(principal: &str, original: &SubmitCommand, request: SubmitCommand, project: &str, context: SubmissionContext<'_>, direct: bool, reason: LaunchWaitReason, now: i64) -> Result<LaunchIntentView>;
-            enqueue_var_set(write: &GroupedVarSet, now: i64) -> Result<VarSetAdmission>;
             ensure_git_source(agent: &str, generation: i64, workspace: &str, now: i64) -> Result<Vec<Event>>;
             ensure_process_source(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             expire_parked_restart(restart_id: &str, now: i64) -> Result<Change<Option<Error>>>;
@@ -829,6 +829,7 @@ mod writer {
             hold_task_provider_auth(scope: &CommandScope, now: i64) -> Result<Vec<Event>>;
             import_update_commit(attempt: &str, now: i64) -> Result<Option<Event>>;
             launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<(Change<ProjectAssignmentResult>, Option<String>)>;
+            var_set(principal: &str, request: &VarSetRequest, now: i64) -> Result<Change<VarSetResponse>>;
             mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
@@ -840,7 +841,6 @@ mod writer {
             note_harness_installed(harness: &str, version: Option<&str>, now: i64) -> Result<bool>;
             note_launch_wait(intent: &PendingLaunch, reason: LaunchWaitReason, route: Option<&str>, rejected: bool) -> Result<()>;
             note_task_turn_send_failure(input: &eliot_core::TaskAttemptInitialSendParams, turn_op_id: &str, not_dispatched: bool, now: i64) -> Result<bool>;
-            notice_claim(recipient: &str, notice_command: &str, now: i64) -> Result<Option<NoticeClaim>>;
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Result<Vec<Event>>;
             observe_workspace_processes(agent: &str, target_generation: i64, snapshot: &ProcessSnapshot, now: i64) -> Result<Vec<Event>>;
             pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
@@ -859,7 +859,7 @@ mod writer {
             plan_task_start_readback(start: &CommandScope, readback_op_id: &str, now: i64) -> Result<TaskRuntimeIntent>;
             prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
             edit_project_owner_decision(principal: &str, request: &eliot_core::api::ProjectOwnerDecisionEdit, policy: &eliot_core::SecretPolicy, now: i64) -> Result<eliot_core::api::ProjectOwnerDecisionRevision>;
-            project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, mail_limits: eliot_core::api::MailLimits, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
+            project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
             put_batch(batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
             put_native_child_batch(producer: &str, producer_generation: i64, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
             put_session_usage_sample(agent: &str, generation: i64, turn_id: Option<&str>, usage: eliot_core::SessionUsage, now: i64) -> Result<eliot_core::SessionUsage>;
@@ -897,14 +897,13 @@ mod writer {
             record_write(id: &str, principal: &str, method: &str, semantic_payload: &Value, result: &Value, now: i64) -> Result<WriteAdmission>;
             #[cfg(windows)]
             recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
-            record_daemon_restart_failure(incident: ulid::Ulid, wait: &OwnerWait, occurred_at: i64) -> Result<()>;
+            set_supervisor_wait(subject: &str, wait: Option<&OwnerWait>, now: i64) -> Result<()>;
             recover_writer(now: i64) -> Result<bool>;
             register_artifact(principal: &str, request: &ArtifactRegisterRequest, path: &str, identity: &str, now: i64) -> Result<ArtifactView>;
             register_native_child(producer: &str, producer_generation: i64, request: ChildRegistration, now: i64) -> Result<Change<ChildRegistrationAck>>;
             reject_workspace_resume(command_id: &str, error_outcome: &Value, now: i64) -> Result<Change<Command>>;
             release_expired_provider_holds(now: i64, limit: usize) -> Result<Vec<eliot_core::Event>>;
             release_restart_closed_generation(agent: &str, generation: i64, evidence: &str, orphan_possible: bool, now: i64) -> Result<Vec<Event>>;
-            release_unsent_task_mail(admission: &TaskTurnAdmission) -> Result<()>;
             replan_after_child_change(task_id: &str, now: i64) -> Result<Vec<Event>>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
             request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
@@ -951,7 +950,6 @@ mod writer {
             submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
             submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
             supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
-            sync_disk_reserve_wait(volume: u64, wait: Option<&eliot_core::api::OwnerWait>, now: i64) -> Result<()>;
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;
             tag_agents(principal: &str, request: &ChatTagRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             trigger_firing_needs_dispatch(trigger: TriggerAdmission<'_>) -> Result<bool>;
@@ -1107,10 +1105,8 @@ mod writer {
             inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
-            mark_child_cleanup_notice_delivered(child: &str, generation: i64) -> ();
             mark_integration_ref_pending(id: &str, pending: bool) -> ();
             mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind;) -> Vec<Event>;
-            notice_release(recipient: &str, notice_command: &str) -> ();
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
             open_task_source(runtime: &CommandScope) -> ();
             plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
@@ -1153,7 +1149,6 @@ mod writer {
             refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
-            release_unsent_task_mail(admission: &TaskTurnAdmission) -> ();
             reparent(principal: &str, request: &ReparentRequest;) -> Change<ReparentResponse>;
             report_harness_login(report: &AuthDesktopReportRequest;) -> (AuthDesktopReportResponse, bool, Vec<Event>);
             requalify_unpublished_integration(id: &str, reason: &str;) -> Vec<Event>;
@@ -1222,8 +1217,6 @@ mod writer {
         holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
         log_holds: bool,
         pub(super) user_events: user_events::UserEventQueue,
-        pub(super) var_writes: Mutex<variable_writes::VarWriteQueue>,
-        pub(super) var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
     // Both dimensions are fixed by the binary. Never key on request data.
@@ -1474,8 +1467,6 @@ mod writer {
                 holds: Mutex::default(),
                 log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
                 user_events: user_events::UserEventQueue::default(),
-                var_writes: Mutex::default(),
-                var_worker: AsyncMutex::default(),
             }
         }
 

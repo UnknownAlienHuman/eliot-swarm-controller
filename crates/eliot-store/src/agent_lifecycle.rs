@@ -884,9 +884,6 @@ impl Store {
                     )?);
                 }
                 db!(set_archived(&tx, archived, now, *num));
-                if archived {
-                    coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
-                }
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
@@ -1153,8 +1150,6 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<Vec
     ));
     delete_db!(attribution::delete_agent_tree_claims_tx(tx));
     delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
-    delete_db!(coordination::delete_agent_tree_notices(tx));
-    delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     cleanup::delete_agent_tree_artifacts_tx(tx, now)?;
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));

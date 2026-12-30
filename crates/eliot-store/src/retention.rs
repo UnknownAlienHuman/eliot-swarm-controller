@@ -26,8 +26,6 @@ pub(super) fn advance_rule_history_for_deleted_agents_tx(
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
 const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
-// A delivery's lookup may include both admission and readback clock skew.
-const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW_MS;
 /// Event retention amortizes commit overhead over one bounded sequence range.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 32;
 // Task readers use these immutable decision facts even after the general
@@ -167,7 +165,6 @@ enum RetentionOperation<'a> {
         delivery_cutoff: i64,
         mail_cutoff: Option<i64>,
         acknowledged: String,
-        orphan_wakes: String,
     },
     Processes {
         cutoff: i64,
@@ -231,19 +228,9 @@ impl Store {
         let acknowledged = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(delivery_id) FROM ({})",
-                coordination::prune_acknowledged_mail_select()
+                coordination::ACKNOWLEDGED_MAIL
             ),
             params![cutoffs.deliveries, limit],
-            |row| row.get(0),
-        ));
-        // Most wakes can still have live mail. LIMIT after NOT EXISTS alone
-        // would let the writer walk the whole wake table looking for one.
-        let orphan_wakes = db!(conn.query_row(
-            &format!(
-                "SELECT json_group_array(rowid) FROM ({} LIMIT ?1)",
-                coordination::orphan_attention_wake_select("messages")
-            ),
-            [limit],
             |row| row.get(0),
         ));
         let batches = [
@@ -252,7 +239,6 @@ impl Store {
                 delivery_cutoff: cutoffs.deliveries,
                 mail_cutoff: cutoffs.mail,
                 acknowledged,
-                orphan_wakes,
             }),
             Some(
                 cutoffs
@@ -341,15 +327,9 @@ impl RetentionBatch<'_> {
                     delivery_cutoff,
                     mail_cutoff,
                     acknowledged,
-                    orphan_wakes,
                 } => {
-                    report.mail_deleted = store.prune_mail(
-                        delivery_cutoff,
-                        mail_cutoff,
-                        &acknowledged,
-                        &orphan_wakes,
-                        limit,
-                    )?;
+                    report.mail_deleted =
+                        store.prune_mail(delivery_cutoff, mail_cutoff, &acknowledged, limit)?;
                 }
                 RetentionOperation::Processes { cutoff } => {
                     (
@@ -624,17 +604,7 @@ fn retention_cutoffs(
                     "retention windows must be positive days",
                 ));
             }
-            // Mail rows must outlive the retry window plus twice the
-            // allowed clock skew no matter how short the configured
-            // window is. Two skews chain here: an admitted write-id ULID
-            // may run one skew ahead of its row's commit-clock stamps,
-            // and the absent-delivery rule itself allows the retry window
-            // plus one more skew before it reads `history_gap`. Past this
-            // floor a pruned delivery admitted through `mail.send` lands
-            // on the gap side of that rule on its own mailbox's read
-            // paths, never `not_found`.
-            let retry_floor = RETRY_WINDOW_MS + 2 * RETRY_CLOCK_SKEW_MS + 1;
-            Some(now.saturating_sub(days.saturating_mul(MS_PER_DAY).max(retry_floor)))
+            Some(now.saturating_sub(days.saturating_mul(MS_PER_DAY)))
         }
         None => None,
     };
@@ -643,7 +613,7 @@ fn retention_cutoffs(
         processes: processes_seconds.map(seconds_cutoff),
         commands: commands_cutoff,
         mail: mail_cutoff,
-        deliveries: now.saturating_sub(DELIVERY_RETENTION_MS),
+        deliveries: now.saturating_sub(7 * MS_PER_DAY),
         writes: now.saturating_sub(EXTERNAL_CALL_RETENTION_MS),
     })
 }
@@ -1022,13 +992,12 @@ impl Store {
 
     /// Delete one bounded batch of terminal Delivery rows by their ack time,
     /// then apply the configured legacy mail window to unread advisory rows.
-    /// Ordinary unread mail and pending owner-wait deliveries remain retained.
+    /// Unread mail remains available.
     fn prune_mail(
         &mut self,
         delivery_cutoff: i64,
         legacy_mail_cutoff: Option<i64>,
         acknowledged: &str,
-        orphan_wakes: &str,
         limit: i64,
     ) -> Result<i64> {
         let tx = self
@@ -1075,11 +1044,6 @@ impl Store {
                 .filter(|_| candidates.len() == advisory_limit)
                 .map(|&(time, id, _)| (time, id));
         }
-        // Recheck older orphans too. Mail arriving since discovery keeps the wake.
-        db!(coordination::prune_orphan_attention_wakes_tx(
-            &tx,
-            orphan_wakes
-        ));
         commit_transaction(tx, &self.write_faulted)?;
         self.retention_attention_advisory_cursor = advisory_cursor;
         Ok((deleted + advisory_deleted) as i64)
@@ -1513,13 +1477,9 @@ pub(super) fn delete_commands_tx<'a>(
     tx: &Transaction<'_>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> rusqlite::Result<i64> {
-    let mut clear = coordination::MailNoticeCommandCleanup::prepare(tx)?;
-    let mut clear_messages = coordination::MessageCommandPresentationCleanup::prepare(tx)?;
     let mut delete = prepare_command_deleter(tx)?;
     let mut deleted = 0;
     for id in ids {
-        clear.clear(id)?;
-        clear_messages.clear(id)?;
         deleted += delete.delete(id)? as i64;
     }
     Ok(deleted)
@@ -1546,8 +1506,7 @@ fn prune_writes_tx(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<i
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
 const WRITE_INCLUDED: &str = "effect_id IS NOT NULL";
 
-/// Each effect owner exposes the IDs it still needs. A delivery group uses
-/// the admission prefix of every recipient's delivery, including trigger mail.
+/// Each effect owner exposes the IDs it still needs.
 /// An unfinished outer receipt also protects its nested operation.
 pub(super) fn prune_write_select(plans: &str) -> String {
     write_candidates(plans, false)
@@ -1568,14 +1527,6 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
                UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
-               -- Split arms stay sargable: the prefix arm seeks the
-               -- messages_unread_effect expression index and the exact arm
-               -- seeks the delivery_id index. The OR form scanned the whole
-               -- unread index once per writes row.
-               UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL
-                 AND substr(delivery_id,1,instr(delivery_id,'/')-1)=writes.effect_id
-               UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL
-                 AND delivery_id=writes.effect_id
                UNION ALL SELECT 1 FROM {plans} p WHERE p.apply_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
                UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id

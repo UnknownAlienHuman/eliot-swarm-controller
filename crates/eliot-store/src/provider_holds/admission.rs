@@ -7,28 +7,6 @@ pub(crate) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
     ProviderRestrictionKind::Outage,
 ];
 
-impl Store {
-    /// Atomically claim a notice if mail is pending and all gates allow a wake.
-    /// A qualifying reply skips only the presentation cooldown.
-    pub fn notice_claim(
-        &mut self,
-        recipient: &str,
-        notice_command: &str,
-        now: i64,
-    ) -> Result<Option<NoticeClaim>> {
-        self.ensure_writer_healthy()?;
-        let result = self.notice_claim_inner(recipient, notice_command, now, |tx, agent| {
-            match require_unheld_tx(tx, agent) {
-                Ok(()) => Ok(false),
-                Err(error) if error.code == ErrorCode::ProviderHeld => Ok(true),
-                Err(error) => Err(error),
-            }
-        });
-        self.fault_on_persistence_error(&result);
-        result
-    }
-}
-
 pub(super) fn route_binding(
     connection: &Connection,
     agent: &Agent,

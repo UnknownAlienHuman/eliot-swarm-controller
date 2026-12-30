@@ -14,7 +14,7 @@ impl Store {
                 super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
                 return Ok(Vec::new());
             }
-            provider_holds::activate_task_provider_wait_tx(tx, task, now)
+            Ok(Vec::new())
         })
     }
 }

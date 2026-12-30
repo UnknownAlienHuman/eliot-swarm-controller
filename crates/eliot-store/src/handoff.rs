@@ -152,17 +152,15 @@ impl Store {
         let digest = canonical::digest(&json!({"command_id":request.command_id}))?;
         self.task_write(|tx| {
             let method = "command.cancel";
-            if let Some(json) = coordination::retained_write_binding(
-                tx,
-                principal,
-                &request.id,
-                method,
-                &digest,
-                "cancel id already used",
-            )? {
-                return serde_json::from_str(&json)
-                    .map(Change::without_events)
-                    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cancel result"));
+            if let Some((caller, verb, payload, result)) = write_binding(tx, &request.id)? {
+                if caller != principal
+                    || verb != method
+                    || payload != digest
+                    || principal == "owner" && remote_receipt_on(tx, &request.id, method)?
+                {
+                    return Err(Error::new(ErrorCode::IdConflict, "cancel id already used"));
+                }
+                return decode_typed_json(&result).map(Change::without_events);
             }
             validate_id_age(&request.id, now)?;
             if command_binding(tx, &request.id)?.is_some() {

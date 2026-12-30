@@ -249,12 +249,7 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT EXISTS(
-                    SELECT 1 FROM writes w JOIN json_each(w.result,'$.deliveries') d
-                    JOIN messages m ON m.delivery_id=json_extract(d.value,'$.delivery_id')
-                    WHERE w.id=?1 AND w.principal='owner' AND w.method='mail.send'
-                      AND m.sender='swarm' AND m.thread=?2
-                      AND 'a'||m.recipient=json_extract(d.value,'$.recipient')
-                      AND m.recipient_generation=json_extract(d.value,'$.recipient_generation')
+                    SELECT 1 FROM messages WHERE delivery_id GLOB ?1||'/*' AND sender='swarm' AND thread=?2
                 )",
                 params![id, thread],
                 |row| row.get(0),

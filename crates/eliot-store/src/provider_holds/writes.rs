@@ -222,9 +222,6 @@ pub(crate) fn refresh_unknown_task_probes_tx(
         }
         if absent {
             release_unsent_task_probe_tx(tx, &hold, &op, now)?;
-            if let Some(retained) = get(tx, &hold)? {
-                sync_hold_wait_tx(tx, &retained, None, now)?;
-            }
             events.push(crate::insert_daemon_event(
                 tx,
                 now,
@@ -236,18 +233,8 @@ pub(crate) fn refresh_unknown_task_probes_tx(
             )?);
             continue;
         }
-        if uncertain
-            && tx
-                .execute(
-                    "UPDATE provider_holds SET probe_outcome_unknown=1
-             WHERE scope=?1 AND task_probe_op=?2 AND probe_outcome_unknown=0",
-                    params![hold, op],
-                )
-                .map_err(sql_error!())?
-                == 1
-            && let Some(retained) = get(tx, &hold)?
-        {
-            sync_hold_wait_tx(tx, &retained, None, now)?;
+        if uncertain {
+            db!(tx.execute("UPDATE provider_holds SET probe_outcome_unknown=1 WHERE scope=?1 AND task_probe_op=?2",params![hold,op]));
         }
     }
     Ok(Change {
@@ -405,9 +392,6 @@ pub(super) fn settle_task_provider_probe_tx(
             params![hold, binding],
         )
         .map_err(sql_error!())?;
-        if let Some(provider_hold) = get(tx, hold)? {
-            sync_hold_wait_tx(tx, &provider_hold, None, now)?;
-        }
         return Ok(Change {
             value: outcome
                 .cyber_policy_refusal()
@@ -430,7 +414,6 @@ pub(super) fn settle_task_provider_probe_tx(
             .map_err(sql_error!())?
             == 1;
     if lifted {
-        close_hold_wait_tx(tx, hold, now)?;
         tx.execute(CLEAR_ROUTE_STREAK, [hold])
             .map_err(sql_error!())?;
         events.push(crate::insert_daemon_event(
@@ -553,9 +536,6 @@ pub(super) fn reschedule_task_probe_tx(
             params![hold, &scope.op_id, next_automatic_probe_at(now, 0),],
         )
         .map_err(sql_error!())?;
-        if let Some(retained) = get(tx, hold)? {
-            sync_hold_wait_tx(tx, &retained, None, now)?;
-        }
         return crate::insert_daemon_event(
             tx,
             now,
@@ -588,7 +568,6 @@ pub(super) fn reschedule_task_probe_tx(
                 params![hold, &scope.op_id, attempts, now],
             )
             .map_err(sql_error!())?;
-            sync_breaker_stop_wait_tx(tx, hold, answer, now)?;
             return crate::insert_daemon_event(
                 tx,
                 now,
@@ -596,7 +575,7 @@ pub(super) fn reschedule_task_probe_tx(
                 "provider",
                 None,
                 None,
-                json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":null,"probe":scope,"answer":answer.code}),
+                json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":null,"probe":scope,"answer":answer.code,"refusal":answer.message}),
             );
         }
         fresh_code = Some(answer.code.clone());
@@ -613,11 +592,6 @@ pub(super) fn reschedule_task_probe_tx(
         params![hold, &scope.op_id, next, now, auth, attempts, fresh_code],
     )
     .map_err(sql_error!())?;
-    if let Some(provider_hold) = get(tx, hold)?
-        && crate::coordination::owner_wait_delivery_on(tx, &format!("hold:{hold}"))?.is_some()
-    {
-        sync_hold_wait_tx(tx, &provider_hold, None, now)?;
-    }
     crate::insert_daemon_event(
         tx,
         now,
@@ -627,26 +601,6 @@ pub(super) fn reschedule_task_probe_tx(
         None,
         json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":next,"probe":scope}),
     )
-}
-
-/// Refresh the Owner wait after a repeated definite refusal stopped the
-/// probes. The wait names the decoded provider message; the reissue fires
-/// because the stopped Breaker owner action differs from the probing one.
-fn sync_breaker_stop_wait_tx(
-    tx: &Transaction<'_>,
-    scope: &str,
-    answer: &NativeRefusal,
-    now: i64,
-) -> Result<()> {
-    if let Some(stopped) = get(tx, scope)? {
-        let mut wait = hold_owner_wait(&stopped);
-        if let Some(message) = answer.message.as_deref() {
-            let short: String = message.chars().take(500).collect();
-            wait.next_step = format!("Provider refused this route again: {short}");
-        }
-        crate::coordination::sync_owner_wait_tx(tx, &format!("hold:{scope}"), Some(&wait), now)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn record_task_provider_cursor_tx(tx: &Transaction<'_>, seq: i64) -> Result<()> {
@@ -759,11 +713,6 @@ fn provider_attention_candidates(conn: &Connection, limit: i64) -> Result<Vec<(S
         .prepare_cached(
             "SELECT scope, kind FROM provider_holds
          WHERE attention_notified = 0 AND state = 'held'
-           AND NOT EXISTS (
-             SELECT 1 FROM messages m WHERE m.recipient=0
-               AND m.thread='hold:' || provider_holds.scope
-               AND m.owner_wait_closed_at IS NULL
-           )
            AND probe_outcome_unknown = 1
          ORDER BY held_since, scope LIMIT ?1",
         )
@@ -868,7 +817,6 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 if changed == 1 {
-                    close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(crate::insert_daemon_event(
                         &tx,
                         now,
@@ -925,7 +873,6 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 if changed == 1 {
-                    close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(crate::insert_daemon_event(
                         &tx,
                         now,
@@ -980,17 +927,6 @@ impl Store {
             }
             for (scope, missing_target) in orphaned {
                 if let Some(hold) = get(tx, &scope)? {
-                    if missing_target {
-                        let mut wait = hold_owner_wait(&hold);
-                        wait.reason = "probe_target_unavailable".to_owned();
-                        wait.next_step = "No standalone probe targets this Hold. An eligible Task can still trial the exact route.".to_owned();
-                        wait.next_at_ms = None;
-                        crate::coordination::sync_owner_wait_tx(
-                            tx, &format!("hold:{scope}"), Some(&wait), now,
-                        )?;
-                    } else {
-                        sync_hold_wait_tx(tx, &hold, None, now)?;
-                    }
                     events.push(crate::insert_daemon_event(
                         tx, now, "provider.hold_recovery_needs_owner", "provider", None, None,
                         json!({"scope":scope,"kind":hold.kind,"reason":if missing_target {
@@ -1048,9 +984,6 @@ impl Store {
                 .map_err(sql_error!())?;
             let mut events = Vec::new();
             if changed != 0 {
-                if let Some(hold) = get(&tx, scope)? {
-                    sync_hold_wait_tx(&tx, &hold, None, now)?;
-                }
                 events.push(crate::insert_daemon_event(
                     &tx,
                     now,
@@ -1089,7 +1022,6 @@ pub(super) fn release_retired_holds_tx(
         {
             continue;
         }
-        close_hold_wait_tx(tx, scope, now)?;
         db!(tx.execute(CLEAR_ROUTE_STREAK, [scope]));
         events.push(crate::insert_daemon_event(
             tx,
@@ -1151,7 +1083,6 @@ pub(super) fn clear_hold_after_route_success(
         {
             continue;
         }
-        close_hold_wait_tx(tx, &hold.scope, now)?;
         events.push(crate::insert_daemon_event(
             tx,
             now,
@@ -1327,7 +1258,6 @@ pub(super) fn record_restriction_tx(
         ],
     )
     .map_err(sql_error!())?;
-    sync_hold_wait_tx(tx, &hold, None, write_at)?;
     Ok(Some(crate::insert_daemon_event(
         tx,
         write_at,
@@ -1426,7 +1356,6 @@ pub(super) fn reschedule_failed_probe_tx(
             params![now, scope],
         )
         .map_err(sql_error!())?;
-        sync_breaker_stop_wait_tx(tx, scope, answer, now)?;
         return Ok(None);
     }
     let fresh_code: Option<&str> = match &refusal {

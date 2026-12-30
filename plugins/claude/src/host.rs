@@ -9,7 +9,7 @@ use crate::{
         types::{InitializeReadback, OutboundUserInput, OutboundUserMessage},
     },
 };
-use eliot_core::{ContextItem, Error, InjectPoint, McpPolicy, Result, SecretPolicy};
+use eliot_core::{Error, InjectPoint, McpPolicy, Result, SecretPolicy};
 use eliot_core::{ErrorCode, ExecutionScope, TaskAttemptStartParams};
 use eliot_plugin::peer::{
     RuntimeAttachment,
@@ -1192,14 +1192,7 @@ impl ClaudePlugin {
             }
             Err(error) => return Err(error),
         };
-        dispatch_send(
-            session,
-            &params.command_id,
-            native_content,
-            params.context,
-            None,
-        )
-        .await
+        dispatch_send(session, &params.command_id, native_content, None).await
     }
 
     /// Change the selector only after confirming the owned CLI is idle.
@@ -1945,7 +1938,6 @@ async fn dispatch_send(
     session: &AgentSession,
     command_id: &str,
     content: String,
-    context: Vec<ContextItem>,
     task: Option<events::TaskInput>,
 ) -> Result<Value> {
     let deadline = Instant::now() + SEND_TIMEOUT;
@@ -1964,13 +1956,7 @@ async fn dispatch_send(
     };
     let outcome = match session
         .events
-        .expect_turn(
-            command_id.to_owned(),
-            turn_id.clone(),
-            context,
-            task,
-            deadline,
-        )
+        .expect_turn(command_id.to_owned(), turn_id.clone(), task, deadline)
         .await
     {
         Ok(outcome) => outcome,

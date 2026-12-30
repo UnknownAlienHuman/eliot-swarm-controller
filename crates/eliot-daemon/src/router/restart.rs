@@ -532,7 +532,6 @@ impl Router {
             }),
         };
         self.inner.plugin_host.close_discovery_admission();
-        self.inner.store.finish_var_writes().await;
         self.signal_progress();
         RpcReply::encode_internal(response?, "shutdown result could not be encoded")
     }

@@ -53,7 +53,7 @@ On Linux install enables and starts the systemd user unit for the user default t
 
 Restart or writer stall exits 75 for a live supervisor. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. On Windows the daemon exits 80 if it is inside a Job. The notice includes the OS launch error or exit code when available, never raw child output. A run lasting the startup window resets the delay.
 
-Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery imports it by identity as an Owner Envelope. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
+Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery shows it in the Owner inbox. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
 
 ### Локальный канал Windows
 

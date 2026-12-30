@@ -218,8 +218,7 @@ impl Router {
             self.inner.store.log_writer_holds(&policy, &report);
             report
         });
-        let mut automation_tasks = self.inner.worker_tasks.lock_recover().clone();
-        automation_tasks.push(self.inner.store.var_worker_status());
+        let automation_tasks = self.inner.worker_tasks.lock_recover().clone();
         RpcReply::encode(DaemonStatusResponse {
             boot_recovery: Some(self.boot_health()),
             rpc_latency,

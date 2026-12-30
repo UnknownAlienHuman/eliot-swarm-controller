@@ -303,9 +303,9 @@ impl Store {
                     }
                     .to_owned();
                 } else if reaction.step == "owner_notice"
-                    && write_binding(&self.connection, id)?.is_some_and(
-                        |(principal, method, _, _)| principal == "owner" && method == "mail.send",
-                    )
+                    && db!(self.connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE delivery_id GLOB ?1||'/*' AND sender='swarm')",
+                        [id],|row| row.get::<_,bool>(0)))
                 {
                     reaction.outcome = "applied".to_owned();
                 }

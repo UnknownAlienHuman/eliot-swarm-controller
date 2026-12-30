@@ -158,7 +158,7 @@ impl ClaudePlugin {
                     previous_turn_id: input.previous_turn_id,
                     corrections: input.corrections,
                 };
-                let result = dispatch_send(session, &op, text, Vec::new(), Some(binding)).await?;
+                let result = dispatch_send(session, &op, text, Some(binding)).await?;
                 match result["state"].as_str() {
                     Some("applied") => Ok(json!({"turn_id":result["turn_id"]})),
                     Some("rejected") => Err(Error::new(

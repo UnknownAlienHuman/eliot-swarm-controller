@@ -5,7 +5,7 @@ use super::{Control, EventProcessor, HookConsumerState, HookPoint, PendingHookCa
 use crate::native::ClaudeClient;
 use crate::native::types::{ControlCancelRequest, HookCallbackBody, HookCallbackResponse};
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
-use eliot_core::{ContextItem, ContextOutcome, Error, ErrorCode, InjectPoint, Result};
+use eliot_core::{ContextItem, Error, ErrorCode, Result};
 use eliot_plugin::protocol::HookEvent;
 use eliot_plugin::session::{native_no_write, with_claimed_context};
 use serde_json::{Value, json};
@@ -293,24 +293,8 @@ impl EventProcessor {
                 "Claude session identity disappeared after the hook response write",
             ));
         };
-        let outcome = ContextOutcome {
-            mechanism: format!(
-                "claude.{}.additionalContext",
-                pending.hook.native_event_name()
-            ),
-            application_point: InjectPoint::TurnSafePoint,
-            consumer_id: pending.consumer_id.clone(),
-        };
-        let context_outcome = serde_json::to_value(outcome).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Claude context outcome could not be encoded",
-            )
-        })?;
         let mut data = json!({
             "turn_id": pending.turn_id,
-            "consumer_id": pending.consumer_id,
-            "context_outcome": context_outcome,
         });
         pending.tool.attach(&mut data);
         let native_id = format!(

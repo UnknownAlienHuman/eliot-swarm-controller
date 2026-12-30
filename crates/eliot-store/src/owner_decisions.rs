@@ -69,7 +69,7 @@ fn batch_decisions(value: Value) -> Result<Vec<OwnerDecideRequest>> {
 #[derive(Serialize, Deserialize)]
 pub enum OwnerDecisionAdmission {
     Snoozed,
-    Acknowledged { delivery_id: String },
+    Acknowledged,
     Action { id: String, action: OwnerAction },
 }
 
@@ -334,7 +334,7 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
             || item.subject.starts_with("handoff:agent:")
             || item.subject.starts_with("git-integration:")
             || item.subject.starts_with("disk-reserve:"))
-            && item.envelope.is_some())
+            && item.wait.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {
             state.reason == item.reason && state.due_at == StuckState::due_at(item, now)
         })
@@ -342,7 +342,9 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
 
 fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
     let mut statement = connection
-        .prepare_cached("SELECT kind, subject, revision FROM owner_inbox_snoozes")
+        .prepare_cached(
+            "SELECT kind, subject, revision FROM owner_inbox_snoozes WHERE NOT acknowledged",
+        )
         .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
@@ -498,6 +500,14 @@ impl Store {
             }
             None => CommandWithoutDispatcherStatus::default(),
         };
+        for item in &mut sink.items {
+            if item.wait.is_some() {
+                let seen = db!(connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM owner_inbox_snoozes WHERE kind=?1 AND subject=?2 AND revision=?3 AND acknowledged)",
+                    params![item.kind.as_str(), item.subject, item.revision], |r| r.get(0)));
+                item.envelope = Some(eliot_core::api::WaitAcknowledgement { seen });
+            }
+        }
         Ok(OwnerProjection {
             items: sink.items,
             owner_inbox: sink.owner_inbox,
@@ -650,40 +660,29 @@ impl Store {
         if !is_reportable(&item, now, confirmed) {
             return Err(stale_item());
         }
-        let admission = if request.choice == "acknowledge" {
-            if request.args.is_some() {
+        let admission = if matches!(request.choice.as_str(), "acknowledge" | "snooze") {
+            let acknowledge = request.choice == "acknowledge";
+            if request.args.is_some() || (acknowledge && item.wait.is_none()) {
                 return Err(Error::new(
                     ErrorCode::Invalid,
-                    "Envelope acknowledgement accepts no arguments",
+                    "invalid inbox choice or arguments",
                 ));
             }
-            let envelope = item.envelope.ok_or_else(|| {
-                Error::new(ErrorCode::Invalid, "This item has no open Owner Envelope")
-            })?;
-            super::coordination::acknowledge_owner_wait_tx(&tx, &envelope, now)?;
-            OwnerDecisionAdmission::Acknowledged {
-                delivery_id: envelope.id,
-            }
-        } else if request.choice == "snooze" {
-            if request.args.is_some() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "snooze accepts no arguments",
-                ));
-            }
-            if item.has_unknown_outcome() {
+            if !acknowledge && item.has_unknown_outcome() {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "an unknown outcome remains visible until resolved",
                 ));
             }
-            tx.execute(
-                "INSERT INTO owner_inbox_snoozes(kind, subject, revision) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(kind, subject) DO UPDATE SET revision = excluded.revision",
-                params![item.kind.as_str(), item.subject, item.revision],
-            )
-            .map_err(sql_error!())?;
-            OwnerDecisionAdmission::Snoozed
+            db!(tx.execute(
+                "INSERT INTO owner_inbox_snoozes(kind,subject,revision,acknowledged) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(kind, subject) DO UPDATE SET revision=excluded.revision, acknowledged=excluded.acknowledged",
+                params![item.kind.as_str(), item.subject, item.revision, acknowledge && item.kind != OwnerInboxKind::TriggerWait]));
+            if acknowledge {
+                OwnerDecisionAdmission::Acknowledged
+            } else {
+                OwnerDecisionAdmission::Snoozed
+            }
         } else {
             let mut action = if request.choice == "recommended" {
                 item.recommended
@@ -711,9 +710,7 @@ impl Store {
         }
         let effect_id = match &admission {
             OwnerDecisionAdmission::Action { id, .. } => id,
-            OwnerDecisionAdmission::Snoozed | OwnerDecisionAdmission::Acknowledged { .. } => {
-                &request.id
-            }
+            OwnerDecisionAdmission::Snoozed | OwnerDecisionAdmission::Acknowledged => &request.id,
         };
         let effect = super::WriteEffect {
             id: &request.id,
@@ -822,8 +819,8 @@ impl Store {
         };
         match admission {
             OwnerDecisionAdmission::Snoozed => Ok(Some(json!({"snoozed":true,"result":null}))),
-            OwnerDecisionAdmission::Acknowledged { delivery_id } => Ok(Some(json!({
-                "snoozed":false, "result":{"acknowledged":delivery_id},
+            OwnerDecisionAdmission::Acknowledged => Ok(Some(json!({
+                "snoozed":false, "result":{"acknowledged":true},
             }))),
             OwnerDecisionAdmission::Action { id, action } => {
                 let receipt =
@@ -902,7 +899,7 @@ fn current_item(
 ) -> Result<OwnerInboxItem> {
     let snooze: Option<String> = connection
         .query_row(
-            "SELECT revision FROM owner_inbox_snoozes WHERE kind = ?1 AND subject = ?2",
+            "SELECT revision FROM owner_inbox_snoozes WHERE NOT acknowledged AND kind = ?1 AND subject = ?2",
             params![item.kind.as_str(), item.subject],
             |row| row.get(0),
         )

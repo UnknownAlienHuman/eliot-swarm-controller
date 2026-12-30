@@ -161,9 +161,9 @@ pub(super) fn project_into(
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_checkpoint_custody(connection, now, items, None)?;
-    project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None)?;
     project_supervisor_waits(connection, now, items, None)?;
+    project_trigger_waits(connection, now, items, None)?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
@@ -230,7 +230,11 @@ pub(crate) fn project_item(
     ) -> eliot_core::Result<()>;
     let (projector, key): (Projector, &str) = match kind {
         OwnerInboxKind::TaskWait => return Ok(None),
-        OwnerInboxKind::TriggerWait => (project_trigger_waits, subject),
+        OwnerInboxKind::TriggerWait => {
+            let mut items = Vec::new();
+            project_trigger_waits(db, now, &mut items, Some(subject))?;
+            return Ok(items.pop());
+        }
         OwnerInboxKind::CleanupWorktrees => {
             return if subject == CLEANUP_WORKTREES_SUBJECT {
                 cleanup_worktrees_item(db, now)
@@ -290,58 +294,34 @@ pub(crate) fn project_item(
         kind.as_str()
     };
     match key_kind {
-        "restart-capacity" => {
-            let Some((agent, generation)) = key.split_once(":g") else {
-                return Ok(None);
-            };
-            let (Ok(agent), Ok(generation)) =
-                (eliot_core::parse_agent_id(agent), generation.parse::<i64>())
-            else {
-                return Ok(None);
-            };
-            projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
-        }
-        "harness_request" | "unknown_turn" => {
+        "restart-capacity" | "work_not_in_git" | "worktree-removal" | "harness_request"
+        | "unknown_turn" => {
             let Some((agent, tail)) = key.split_once(":g") else {
                 return Ok(None);
             };
-            let Some((generation, native_id)) = tail.split_once(':') else {
-                return Ok(None);
-            };
+            let (generation, native) = tail
+                .split_once(':')
+                .map_or((tail, None), |(g, id)| (g, Some(id)));
             let (Ok(agent), Ok(generation)) =
                 (eliot_core::parse_agent_id(agent), generation.parse::<i64>())
             else {
                 return Ok(None);
             };
-            projector(
-                db,
-                now,
-                &mut items,
-                &mut stats,
-                &[&agent, &generation, &native_id],
-            )?;
+            if matches!(key_kind, "harness_request" | "unknown_turn") {
+                let Some(id) = native else {
+                    return Ok(None);
+                };
+                projector(db, now, &mut items, &mut stats, &[&agent, &generation, &id])?;
+            } else {
+                projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
+            }
         }
-        "work_not_in_git" | "worktree-removal" => {
-            let mut parts = key.splitn(3, ':');
-            let (Some(agent), Some(generation)) = (parts.next(), parts.next()) else {
-                return Ok(None);
-            };
-            let (Ok(agent), Some(Ok(generation))) = (
-                eliot_core::parse_agent_id(agent),
-                generation.strip_prefix('g').map(str::parse::<i64>),
-            ) else {
-                return Ok(None);
-            };
-            projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
-        }
-        "agent" => {
+        k if k == "agent"
+            || (kind == OwnerInboxKind::Stuck && eliot_core::parse_agent_id(k).is_ok()) =>
+        {
             let Ok(agent) = eliot_core::parse_agent_id(key) else {
                 return Ok(None);
             };
-            projector(db, now, &mut items, &mut stats, &[&agent])?;
-        }
-        agent if kind == OwnerInboxKind::Stuck && eliot_core::parse_agent_id(agent).is_ok() => {
-            let agent = eliot_core::parse_agent_id(agent)?;
             projector(db, now, &mut items, &mut stats, &[&agent])?;
         }
         _ => projector(db, now, &mut items, &mut stats, &[&key])?,
@@ -368,8 +348,7 @@ impl crate::Store {
                  AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL
              UNION ALL SELECT 'orphan_scratch', count(*) FROM artifacts
                WHERE scratch IS NOT NULL AND cleanup_state='orphan'
-             UNION ALL SELECT 'retained_runtime_journals', count(*) FROM messages
-               WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'runtime-journal:retention:*'"
+             UNION ALL SELECT 'retained_runtime_journals', count(*) FROM supervisor_waits WHERE subject GLOB 'runtime-journal:retention:*'"
         ).map_err(sql_error!())?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -423,11 +402,8 @@ impl crate::Store {
             OwnerInboxKind::TaskWait,
             &format!("task:{task_id}"),
             now,
-        )?;
-        Ok(item.and_then(|item| {
-            item.wait
-                .or_else(|| item.envelope.map(|envelope| envelope.wait))
-        }))
+        );
+        Ok(item?.and_then(|item| item.wait))
     }
 }
 
@@ -583,14 +559,9 @@ fn project_task_scoped_waits(
         let changed_at: i64 = row.get(2).map_err(sql_error!())?;
         let task: String = row.get(3).map_err(sql_error!())?;
         let custody_unknown: bool = row.get(4).map_err(sql_error!())?;
-        let delivery = if wait.owner_action.is_some() {
-            super::coordination::owner_wait_delivery_on(db, &subject)?
-        } else {
-            None
-        };
         let check_custody = wait.reason == "check_custody_unproven";
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
-        let mut binding = delivery.clone().unwrap_or(raw);
+        let mut binding = raw;
         let mut detail = None;
         if wait.reason == "task_cleanup_gate"
             && let Some(workspace) = subject.strip_prefix("task-cleanup:")
@@ -633,7 +604,7 @@ fn project_task_scoped_waits(
             choices,
         );
         entry.detail = detail;
-        apply_owner_wait(db, &mut entry, delivery, wait)?;
+        apply_owner_wait(&mut entry, wait);
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error!())?;
         items.push(entry);
@@ -684,16 +655,14 @@ fn project_checkpoint_custody(
         );
         entry.detail = Some(format!("Task {task}, checkpoint {id}."));
         apply_owner_wait(
-            db,
             &mut entry,
-            None,
             OwnerWait {
                 reason: reason.to_owned(),
                 next_step: "Sender identity is not recorded. This repository cannot publish until the outcome is established.".to_owned(),
                 next_at_ms: None,
                 owner_action: None,
             },
-        )?;
+        );
         entry.outcome_unknown = true;
         items.push(entry);
     }
@@ -706,37 +675,34 @@ fn project_supervisor_waits(
     items: &mut dyn OwnerInboxItemSink,
     exact: Option<&str>,
 ) -> eliot_core::Result<()> {
-    // The open-owner-wait partial index covers exactly this filter: scan
-    // the few hundred open waits instead of every owner mailbox row.
     let mut statement = db
         .prepare_cached(
-            "SELECT thread,delivery_id,admitted_at,text FROM messages
-             INDEXED BY messages_open_owner_wait
-         WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND ((thread GLOB 'runtime-journal:*' AND thread NOT GLOB 'runtime-journal:retention:*')
-                OR thread GLOB 'runtime-adoption:*'
-                OR thread GLOB 'handoff:agent:*'
-                OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
-                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
-                OR thread GLOB 'store-writer:*' OR thread GLOB 'git:retention:*'
-                OR thread GLOB 'turn-stall:task:*'
-                OR thread GLOB 'task-check-stall:*'
-                -- An older daemon can finish cleanup without closing this Envelope.
-                OR (thread GLOB 'git-integration:*' AND EXISTS (
-                    SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
-                      AND j.command_id=substr(messages.thread,length('git-integration:')+1))))
-           AND (?1 IS NULL OR thread=?1)",
+            "SELECT subject,updated_at,wait FROM supervisor_waits
+         WHERE (?1 IS NULL OR subject=?1)
+           AND ((subject GLOB 'runtime-journal:*' AND subject NOT GLOB 'runtime-journal:retention:*')
+                OR subject GLOB 'runtime-adoption:*'
+                OR subject GLOB 'handoff:agent:*' OR subject GLOB 'update-stop:*'
+                OR subject GLOB 'daemon-restart:*' OR subject GLOB 'daemon-panic:*'
+                OR subject GLOB 'disk-reserve:*' OR subject GLOB 'store-writer:*'
+                OR subject GLOB 'turn-stall:task:*'
+                OR subject GLOB 'task-check-stall:*' OR (subject GLOB 'git-integration:*' AND EXISTS (
+                   SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
+                     AND j.command_id=substr(subject,length('git-integration:')+1))))
+         UNION ALL
+         SELECT 'git:retention:'||json_extract(body,'$.op_id'),min(coalesce(json_extract(body,'$.wait_since'),cleanup_created,0)),json_extract(body,'$.wait')
+         FROM artifacts WHERE agent IS NULL AND json_valid(body) AND cleanup_state<>'removed'
+           AND json_type(body,'$.wait.owner_action')='text' AND json_type(body,'$.op_id')='text'
+           AND (?1 IS NULL OR 'git:retention:'||json_extract(body,'$.op_id')=?1)
+         GROUP BY json_extract(body,'$.op_id')",
         )
         .map_err(sql_error!())?;
     let mut rows = statement.query([exact]).map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let subject: String = row.get(0).map_err(sql_error!())?;
-        let delivery: String = row.get(1).map_err(sql_error!())?;
-        let admitted = row.get(2).map_err(sql_error!())?;
-        let raw: String = row.get(3).map_err(sql_error!())?;
-        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
-        })?;
+        let admitted = row.get(1).map_err(sql_error!())?;
+        let raw: String = row.get(2).map_err(sql_error!())?;
+        let wait: OwnerWait = serde_json::from_str(&raw)
+            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "Owner wait state is invalid"))?;
         if super::coordination::suppress_actionless_retained_wait(&subject, &wait) {
             continue;
         }
@@ -752,14 +718,14 @@ fn project_supervisor_waits(
             let mut entry = item(
                 OwnerInboxKind::TaskWait,
                 subject,
-                delivery.clone(),
+                format!("{admitted}:{raw}"),
                 now,
                 admitted,
                 &wait.reason,
                 None,
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             );
-            apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
+            apply_owner_wait(&mut entry, wait);
             // Quiet is not a confirmed failure or a permission to interrupt.
             entry.blocks_work = false;
             items.push_task_stall(entry, task_id);
@@ -823,7 +789,7 @@ fn project_supervisor_waits(
                 false,
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
-            [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
+            [_, "retention", name, ..] if !name.is_empty() => (true, Vec::new()),
             ["daemon-restart" | "daemon-panic" | "store-writer", id]
                 if ulid::Ulid::from_string(id).is_ok() =>
             {
@@ -865,14 +831,14 @@ fn project_supervisor_waits(
         let mut entry = item(
             OwnerInboxKind::Stuck,
             subject,
-            delivery.clone(),
+            format!("{admitted}:{raw}"),
             now,
             admitted,
             &wait.reason,
             None,
             actions,
         );
-        apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
+        apply_owner_wait(&mut entry, wait);
         entry.blocks_work = !informational;
         items.push(entry);
     }
@@ -915,24 +881,9 @@ fn active_task_stall_owner(db: &Connection, subject: &str) -> eliot_core::Result
         .map_err(sql_error!())
 }
 
-fn apply_owner_wait(
-    db: &Connection,
-    item: &mut OwnerInboxItem,
-    delivery: Option<String>,
-    wait: OwnerWait,
-) -> eliot_core::Result<()> {
-    item.envelope = delivery
-        .map(|id| super::coordination::owner_wait_envelope_on(db, id))
-        .transpose()?;
-    if item
-        .envelope
-        .as_ref()
-        .is_none_or(|envelope| envelope.wait != wait)
-    {
-        item.wait = Some(wait);
-    }
+fn apply_owner_wait(item: &mut OwnerInboxItem, wait: OwnerWait) {
+    item.wait = Some(wait);
     item.blocks_work = true;
-    Ok(())
 }
 
 fn projection_query<'a>(
@@ -973,23 +924,16 @@ fn project_requests(
            AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
            AND NOT EXISTS (SELECT 1 FROM agent_successors s
              WHERE s.agent=r.agent AND s.generation=r.generation)", "r.agent=?1 AND r.generation=?2 AND r.request_id=?3", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (agent, generation, request, turn, kind, raw_details, since, event_seq) =
-            row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let agent: i64 = db!(row.get(0));
+        let generation: i64 = db!(row.get(1));
+        let request: String = db!(row.get(2));
+        let turn: String = db!(row.get(3));
+        let kind: String = db!(row.get(4));
+        let raw_details: String = db!(row.get(5));
+        let since: i64 = db!(row.get(6));
+        let event_seq: i64 = db!(row.get(7));
         let details: Value = serde_json::from_str(&raw_details).map_err(|e| {
             crate::Error::new(ErrorCode::Corrupt, format!("invalid request details: {e}"))
         })?;
@@ -1144,51 +1088,26 @@ fn project_unknown_commands(
                  AND json_type(check_agent.profile_snapshot, '$._harness_check') IS NOT NULL)"
     );
     let mut stmt = projection_query(db, &sql, "c.id=?1", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, Option<String>>(10)?,
-                r.get::<_, bool>(11)?,
-                r.get::<_, bool>(12)?,
-                r.get::<_, bool>(13)?,
-                r.get::<_, bool>(14)?,
-                r.get::<_, Option<String>>(15)?,
-                r.get::<_, Option<String>>(16)?,
-                r.get::<_, bool>(17)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            id,
-            verb,
-            method,
-            target,
-            generation,
-            turn,
-            _created,
-            raw_state,
-            since,
-            seq,
-            stage,
-            unstarted_workspace,
-            process_active,
-            source_open,
-            owner_handoff_send,
-            detail,
-            removal_outcome,
-            archived_ended,
-        ) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let id: String = db!(row.get(0));
+        let verb: String = db!(row.get(1));
+        let method: String = db!(row.get(2));
+        let target: Option<i64> = db!(row.get(3));
+        let generation: Option<i64> = db!(row.get(4));
+        let turn: Option<String> = db!(row.get(5));
+        let _created: i64 = db!(row.get(6));
+        let raw_state: String = db!(row.get(7));
+        let since: i64 = db!(row.get(8));
+        let seq: i64 = db!(row.get(9));
+        let stage: Option<String> = db!(row.get(10));
+        let unstarted_workspace: bool = db!(row.get(11));
+        let process_active: bool = db!(row.get(12));
+        let source_open: bool = db!(row.get(13));
+        let owner_handoff_send: bool = db!(row.get(14));
+        let detail: Option<String> = db!(row.get(15));
+        let removal_outcome: Option<String> = db!(row.get(16));
+        let archived_ended: bool = db!(row.get(17));
         let state = match raw_state.as_str() {
             "accepted" => eliot_core::CommandState::Accepted,
             "queued" => eliot_core::CommandState::Queued,
@@ -1404,7 +1323,7 @@ fn project_unknown_commands(
                     true,
                 )),
                 "steer" => Some((
-                    "Check the exact turn for a native delivery or hook receipt bound to this Steer. A timeout and the turn's terminal leave delivery unknown.",
+                    "Check the exact turn for delivery of this Steer. A timeout does not prove delivery.",
                     true,
                 )),
                 "interrupt" => Some((
@@ -1478,20 +1397,14 @@ fn project_unknown_turns(
         "t.agent=?1 AND t.generation=?2 AND t.turn_id=?3",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, bool>(5)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (agent, generation, turn, since, seq, archived_ended) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let agent: i64 = db!(row.get(0));
+        let generation: i64 = db!(row.get(1));
+        let turn: String = db!(row.get(2));
+        let since: i64 = db!(row.get(3));
+        let seq: i64 = db!(row.get(4));
+        let archived_ended: bool = db!(row.get(5));
         let queued = queued_sends_blocked_by(db, agent, generation, "turn", &turn)?;
         if archived_ended
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
@@ -1571,14 +1484,7 @@ fn project_restart_capacity(
         let since: i64 = row.get(2).map_err(sql_error!())?;
         let seq: i64 = row.get(3).map_err(sql_error!())?;
         let missing: Option<String> = row.get(4).map_err(sql_error!())?;
-        let adoption_thread = format!("runtime-adoption:agent:{agent}:{generation}");
-        let adoption_envelope = super::coordination::owner_wait_delivery_on(db, &adoption_thread)?
-            .map(|delivery| super::coordination::owner_wait_envelope_on(db, delivery))
-            .transpose()?;
-        let revision = adoption_envelope.as_ref().map_or_else(
-            || format!("event:{seq}"),
-            |envelope| format!("event:{seq}:adoption:{}", envelope.id),
-        );
+        let revision = format!("event:{seq}");
         let mut entry = item(
             OwnerInboxKind::Stuck,
             format!("restart-capacity:{agent}:g{generation}"),
@@ -1596,13 +1502,16 @@ fn project_restart_capacity(
             Some(missing) => format!("Inspect the Agent and its custody evidence. The last probe reported {}. Swarm will release capacity after proving process exit and source drain.", eliot_core::reason_words(&missing)),
             None => "Inspect the Agent and its custody evidence. Swarm will release capacity after proving process exit and source drain.".to_owned(),
         });
-        if let Some(envelope) = adoption_envelope {
+        if let Some(wait) = super::coordination::owner_wait_on(
+            db,
+            &format!("runtime-adoption:agent:{agent}:{generation}"),
+        )? {
             entry.detail = Some(format!(
                 "{} Runtime adoption also remains unresolved: {}",
                 entry.detail.as_deref().unwrap_or_default(),
-                envelope.wait.reason
+                wait.reason
             ));
-            entry.envelope = Some(envelope);
+            entry.wait = Some(wait);
         }
         entry.blocks_work = true;
         items.push(entry);
@@ -1682,18 +1591,12 @@ fn project_handoffs(
         "CAST(json_extract(e.data,'$.switch_command') AS TEXT) = ?1",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (seq, since, switch, successor) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let seq: i64 = db!(row.get(0));
+        let since: i64 = db!(row.get(1));
+        let switch: String = db!(row.get(2));
+        let successor: String = db!(row.get(3));
         if successor_resolved(db, &successor)? {
             continue;
         }
@@ -1794,37 +1697,19 @@ fn project_handoffs(
         "'waiting:a' || a.id || ':g' || a.generation = ?1",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            seq,
-            since,
-            agent,
-            generation,
-            message,
-            reason,
-            harness,
-            profile,
-            account,
-            switch,
-            refusal,
-        ) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let seq: i64 = db!(row.get(0));
+        let since: i64 = db!(row.get(1));
+        let agent: i64 = db!(row.get(2));
+        let generation: i64 = db!(row.get(3));
+        let message: String = db!(row.get(4));
+        let reason: String = db!(row.get(5));
+        let harness: String = db!(row.get(6));
+        let profile: String = db!(row.get(7));
+        let account: Option<String> = db!(row.get(8));
+        let switch: Option<String> = db!(row.get(9));
+        let refusal: Option<i64> = db!(row.get(10));
         if let Some(refusal) = refusal {
             // Both kinds of wait can outlive the refusal event in the journal.
             // Reuse the exact projection so a link alone never hides a wait.
@@ -2088,23 +1973,16 @@ fn project_work_not_in_git(
         "a.id = ?1 AND json_extract(c.value,'$.generation') = ?2",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (agent, generation, state, since, error, branch, paths, workspace) =
-            row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let agent: i64 = db!(row.get(0));
+        let generation: i64 = db!(row.get(1));
+        let state: String = db!(row.get(2));
+        let since: i64 = db!(row.get(3));
+        let error: Option<String> = db!(row.get(4));
+        let branch: Option<String> = db!(row.get(5));
+        let paths: String = db!(row.get(6));
+        let workspace: String = db!(row.get(7));
         let reason = if state == "failed" {
             "checkpoint_failed"
         } else {
@@ -2143,7 +2021,6 @@ fn project_work_not_in_git(
         ));
         items.push(checkpoint);
     }
-    drop(stmt);
     project_worktree_receipts(db, now, items, bindings)
 }
 
@@ -2180,35 +2057,18 @@ fn project_worktree_receipts(
         "w.agent = ?1 AND w.target_generation = ?2",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, Option<String>>(9)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            agent,
-            generation,
-            since,
-            repo,
-            worktree,
-            branch,
-            checkpoint,
-            outcome,
-            no_checkpoint,
-            failed_start,
-        ) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let agent: i64 = db!(row.get(0));
+        let generation: i64 = db!(row.get(1));
+        let since: i64 = db!(row.get(2));
+        let repo: String = db!(row.get(3));
+        let worktree: String = db!(row.get(4));
+        let branch: String = db!(row.get(5));
+        let checkpoint: Option<String> = db!(row.get(6));
+        let outcome: String = db!(row.get(7));
+        let no_checkpoint: bool = db!(row.get(8));
+        let failed_start: Option<String> = db!(row.get(9));
         let outcome: Value = super::decode_json(&outcome)?;
         if let Some(start) = failed_start {
             let id = match crate::Store::failed_worktree_removal_on(
@@ -2426,61 +2286,34 @@ fn project_holds(
                   AND e.kind IN ('provider.hold_updated','provider.hold_probe_started',
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
-                h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
-                CASE WHEN h.task_only=1
-                          OR (h.kind='breaker' AND h.state='held'
-                              AND h.next_probe_at IS NULL AND h.probe_outcome_unknown=0)
-                         THEN m.text END, h.task_only
+                h.source, h.task_probe_op IS NOT NULL, h.task_only,
+                (SELECT json_extract(e.data,'$.reason') FROM events e WHERE e.kind='provider.hold_recovery_needs_owner'
+                 AND e.ts>=h.updated_at AND json_extract(e.data,'$.scope')=h.scope ORDER BY seq DESC LIMIT 1),
+                (SELECT json_extract(e.data,'$.refusal') FROM events e WHERE e.kind='provider.hold_probe_finished'
+                 AND e.ts=h.updated_at AND json_extract(e.data,'$.scope')=h.scope ORDER BY seq DESC LIMIT 1)
          FROM provider_holds h
-         LEFT JOIN messages m ON m.thread='hold:' || h.scope
-            AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-         WHERE h.state IN ('held','probing')
-           AND (h.task_only=0 OR h.probe_outcome_unknown=1 OR m.delivery_id IS NOT NULL)",
+          WHERE h.state IN ('held','probing')",
         "h.scope=?1", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, bool>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, bool>(14)?,
-                r.get::<_, Option<String>>(15)?,
-                r.get::<_, bool>(16)?,
-            ))
-        })
-        .map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
     let mut work_scopes = None;
-    for row in rows {
-        let (
-            scope,
-            raw_kind,
-            retry,
-            probe_command,
-            raw_state,
-            since,
-            next_probe,
-            attempts,
-            unknown,
-            updated,
-            seq,
-            probe_active,
-            source,
-            delivery,
-            task_probe,
-            task_hold_wait,
-            task_only,
-        ) = row.map_err(sql_error!())?;
+    while let Some(row) = db!(rows.next()) {
+        let scope: String = db!(row.get(0));
+        let raw_kind: String = db!(row.get(1));
+        let retry: Option<i64> = db!(row.get(2));
+        let probe_command: Option<String> = db!(row.get(3));
+        let raw_state: String = db!(row.get(4));
+        let since: i64 = db!(row.get(5));
+        let next_probe: Option<i64> = db!(row.get(6));
+        let attempts: i64 = db!(row.get(7));
+        let unknown: bool = db!(row.get(8));
+        let updated: i64 = db!(row.get(9));
+        let seq: i64 = db!(row.get(10));
+        let probe_active: bool = db!(row.get(11));
+        let source: Option<String> = db!(row.get(12));
+        let task_probe: bool = db!(row.get(13));
+        let task_only: bool = db!(row.get(14));
+        let recovery_reason: Option<String> = db!(row.get(15));
+        let refusal: Option<String> = db!(row.get(16));
         let state = serde_json::from_value(Value::String(raw_state))
             .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid provider hold state"))?;
         if !unknown
@@ -2499,18 +2332,7 @@ fn project_holds(
             crate::Error::new(ErrorCode::Corrupt, "invalid provider restriction kind")
         })?;
         let reset_at = next_probe.or(retry);
-        let retained = task_hold_wait
-            .as_deref()
-            .map(serde_json::from_str::<OwnerWait>)
-            .transpose()
-            .map_err(|_| {
-                crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
-            })?;
-        // A Task can try the route even if no standalone probe was available
-        // when the notice was sent. Keep its deadline and explain that distinction.
-        let missing_target = retained
-            .as_ref()
-            .is_some_and(|wait| wait.reason == "probe_target_unavailable")
+        let missing_target = recovery_reason.as_deref() == Some("probe_target_unavailable")
             && state == eliot_core::ProviderHoldState::Held
             && next_probe.is_some_and(|due| due <= now)
             && retry.is_none()
@@ -2552,7 +2374,7 @@ fn project_holds(
                 }),
             ));
         }
-        if delivery.is_some() {
+        {
             let source = source
                 .as_deref()
                 .map(serde_json::from_str)
@@ -2574,38 +2396,37 @@ fn project_holds(
                 probe_outcome_unknown: unknown,
             };
             let mut wait = super::provider_holds::hold_owner_wait(&hold);
-            if let Some(retained) = retained {
-                wait.owner_action = retained.owner_action;
-                if missing_target {
-                    wait.next_step = "An eligible Task can try this route. No standalone probe was available when Swarm sent the notice.".to_owned();
-                }
-                // A stopped Breaker Hold keeps the provider message written
-                // at the stop; the probe Agent that produced it is gone.
-                if kind == eliot_core::ProviderRestrictionKind::Breaker
-                    && state == eliot_core::ProviderHoldState::Held
-                    && next_probe.is_none()
-                    && !unknown
-                {
-                    wait.next_step = retained.next_step.clone();
-                }
-                if kind == eliot_core::ProviderRestrictionKind::Auth
-                    && state == eliot_core::ProviderHoldState::Held
-                    && !unknown
-                    && !task_probe
-                    && next_probe.is_none()
-                    && let Some(source) = hold.source.as_ref()
-                {
-                    choices.push(action(
-                        "sign_in_provider",
-                        "auth.login",
-                        json!({"harness":source.harness,"revision":null}),
-                    ));
-                }
+            if let Some(mismatch) = hold.source.as_ref().and_then(|s| s.model_mismatch.as_ref()) {
+                wait.reason = mismatch.reason();
+            }
+            if missing_target {
+                wait.next_step =
+                    "An eligible Task can try this route. No standalone probe was available."
+                        .into();
+            } else if !unknown
+                && kind == eliot_core::ProviderRestrictionKind::Breaker
+                && reset_at.is_none()
+                && let Some(message) = refusal
+            {
+                wait.next_step = format!("Provider refused this route again: {message}");
+            }
+            if kind == eliot_core::ProviderRestrictionKind::Auth
+                && state == eliot_core::ProviderHoldState::Held
+                && !unknown
+                && !task_probe
+                && next_probe.is_none()
+                && let Some(source) = hold.source.as_ref()
+            {
+                choices.push(action(
+                    "sign_in_provider",
+                    "auth.login",
+                    json!({"harness":source.harness,"revision":null}),
+                ));
             }
             let mut projected = item(
                 OwnerInboxKind::Hold,
                 scope,
-                json!([delivery, updated, seq, &wait]).to_string(),
+                json!([updated, seq, &wait]).to_string(),
                 now,
                 since,
                 &wait.reason,
@@ -2613,39 +2434,7 @@ fn project_holds(
                 choices,
             );
             projected.outcome_unknown = unknown;
-            apply_owner_wait(db, &mut projected, delivery, wait)?;
-            items.push(projected);
-        } else {
-            let reason = if unknown {
-                "provider_probe_outcome_unknown"
-            } else {
-                "provider_hold_needs_owner_release"
-            };
-            let mismatch_reason = source
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<eliot_core::ProviderHoldSource>(raw).ok())
-                .and_then(|source| source.model_mismatch)
-                .map(|mismatch| mismatch.reason());
-            let mut projected = item(
-                OwnerInboxKind::Hold,
-                scope.clone(),
-                format!("held:{since}:updated:{updated}:event:{seq}"),
-                now,
-                since,
-                mismatch_reason.as_deref().unwrap_or(reason),
-                None,
-                choices,
-            );
-            projected.outcome_unknown = unknown;
-            if state == eliot_core::ProviderHoldState::Held
-                && probe_command.is_none()
-                && !task_probe
-                && !unknown
-            {
-                projected.instructions = Some(format!(
-                    "Verify the provider restriction for this scope is resolved (rotated credentials, fixed configuration, or restored quota). Then run `swarm provider clear-hold {scope} --corrective-evidence <credentials_updated|configuration_updated|owner_verified>`. Clearing without verified corrective evidence re-holds on the next probe."
-                ));
-            }
+            apply_owner_wait(&mut projected, wait);
             items.push(projected);
         }
     }
@@ -2676,22 +2465,15 @@ fn project_probe_recovery_artifacts(
         "art.id = ?1",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (artifact_id, agent, generation, kind, created_at, since, scope) =
-            row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let artifact_id: String = db!(row.get(0));
+        let agent: i64 = db!(row.get(1));
+        let generation: i64 = db!(row.get(2));
+        let kind: Option<String> = db!(row.get(3));
+        let created_at: Option<i64> = db!(row.get(4));
+        let since: i64 = db!(row.get(5));
+        let scope: Option<String> = db!(row.get(6));
         let native_session = kind.as_deref() == Some("native_session");
         let reconcile = if native_session {
             action(
@@ -2853,20 +2635,14 @@ fn project_harness_checks(
         "('harness:' || h.harness)=?1",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (harness, checked, checked_at, profile, step, error) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let harness: String = db!(row.get(0));
+        let checked: String = db!(row.get(1));
+        let checked_at: i64 = db!(row.get(2));
+        let profile: String = db!(row.get(3));
+        let step: String = db!(row.get(4));
+        let error: String = db!(row.get(5));
         tally(
             stats,
             &Mover::Asked {
@@ -2947,17 +2723,7 @@ fn project_resume_failures(
         let (agent, generation, id, since, resume_safe, pending, undelivered) =
             row.map_err(sql_error!())?;
         let subject = format!("a{agent}");
-        let workspace_wait = db
-            .query_row(
-                "SELECT delivery_id, text FROM messages WHERE recipient=0 AND thread=?1
-                 AND owner_wait_closed_at IS NULL",
-                [format!("workspace-resume:{subject}")],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if workspace_wait.is_none()
-            && !pending
+        if !pending
             && !undelivered
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
         {
@@ -2971,8 +2737,7 @@ fn project_resume_failures(
         })?;
         let failure = eliot_core::api::AgentResumeFailure::from_command(&command)?;
         let instructions = resume_failure_instructions(db, agent, &subject, generation, &command)?;
-        let recommended = (workspace_wait.is_none()
-            && instructions.is_none()
+        let recommended = (instructions.is_none()
             && resume_safe
             && crate::unknown_start_command(db, agent)?.is_none())
         .then(|| {
@@ -3013,15 +2778,6 @@ fn project_resume_failures(
             detail.push_str(&format!(" {cause}"));
         }
         projected.detail = Some(detail);
-        if let Some((delivery, body)) = workspace_wait {
-            let wait = serde_json::from_str(&body).map_err(|_| {
-                eliot_core::Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "invalid workspace owner Envelope",
-                )
-            })?;
-            apply_owner_wait(db, &mut projected, Some(delivery), wait)?;
-        }
         tally(
             stats,
             &Mover::Asked {
@@ -3048,6 +2804,20 @@ fn resume_failure_instructions(
     let message = outcome["message"].as_str().unwrap_or_default();
     let location = outcome["where"].as_str().unwrap_or_default();
     let retry = format!("swarm resume {subject}");
+    if outcome["stage"] == "workspace_resume_rejected" {
+        return Ok(Some(
+            if code == "workspace_branch_unattributed" || code == "workspace_branch_other_agent" {
+                format!(
+                    "In the retained worktree, preserve your changes and switch back to the expected branch. Then run {retry}."
+                )
+            } else {
+                format!(
+                    "Inspect the refusal with swarm cmd show {}. Correct the workspace precondition, then run {retry}.",
+                    command.id
+                )
+            },
+        ));
+    }
     let instructions = match (code, location, message) {
         ("model_catalogue_changed", _, _)
         | (
@@ -3140,41 +2910,21 @@ fn project_agents(
            AND json_type(a.profile_snapshot, '$._harness_check') IS NULL"
     );
     let mut stmt = projection_query(db, &sql, "a.id=?1", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, bool>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, bool>(9)?,
-                r.get::<_, bool>(10)?,
-                r.get::<_, bool>(11)?,
-                r.get::<_, bool>(12)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            id,
-            generation,
-            raw_state,
-            since,
-            active_turn,
-            launch_queued,
-            process_running,
-            has_request,
-            observed_turn,
-            source_open,
-            unsettled_turn,
-            unsettled_command,
-            owned_plugin_running,
-        ) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let id: i64 = db!(row.get(0));
+        let generation: i64 = db!(row.get(1));
+        let raw_state: String = db!(row.get(2));
+        let since: i64 = db!(row.get(3));
+        let active_turn: Option<String> = db!(row.get(4));
+        let launch_queued: bool = db!(row.get(5));
+        let process_running: bool = db!(row.get(6));
+        let has_request: bool = db!(row.get(7));
+        let observed_turn: bool = db!(row.get(8));
+        let source_open: bool = db!(row.get(9));
+        let unsettled_turn: bool = db!(row.get(10));
+        let unsettled_command: bool = db!(row.get(11));
+        let owned_plugin_running: bool = db!(row.get(12));
         let state = crate::parse_enum(&raw_state, "Agent state")?;
         let result = liveness::mover(
             &LivenessObject::Agent {
@@ -3263,18 +3013,12 @@ fn project_launch_intents(
         "q.id=?1",
         bindings,
     )?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (id, since, raw_view, route) = row.map_err(sql_error!())?;
+    let mut rows = db!(stmt.query(bindings));
+    while let Some(row) = db!(rows.next()) {
+        let id: String = db!(row.get(0));
+        let since: i64 = db!(row.get(1));
+        let raw_view: String = db!(row.get(2));
+        let route: Option<String> = db!(row.get(3));
         let view: LaunchIntentView = serde_json::from_str(&raw_view).map_err(|e| {
             crate::Error::new(
                 ErrorCode::Corrupt,
@@ -3296,33 +3040,26 @@ fn project_launch_intents(
             now,
         );
         tally(stats, &result);
-        if owner_linked {
-            let read = action("inspect", "launch.intent.get", json!({"id":id}));
-            items.push(item(
+        let projection = if owner_linked {
+            Some((
                 OwnerInboxKind::LaunchQueue,
-                format!("launch:{id}"),
-                format!("{since}:{raw_view}:{route:?}"),
-                now,
-                since,
                 "launch_queue_waits_for_owner_change",
-                None,
-                vec![read],
-            ));
-        } else if matches!(result, Mover::Stuck { .. }) {
-            let reason = match result {
-                Mover::Stuck { reason } => reason,
-                _ => unreachable!(),
-            };
-            let inspect = action("inspect", "launch.intent.get", json!({"id":id}));
+            ))
+        } else if let Mover::Stuck { reason } = result {
+            Some((OwnerInboxKind::Stuck, reason))
+        } else {
+            None
+        };
+        if let Some((kind, reason)) = projection {
             items.push(item(
-                OwnerInboxKind::Stuck,
+                kind,
                 format!("launch:{id}"),
                 format!("{since}:{raw_view}:{route:?}"),
                 now,
                 since,
                 reason,
                 None,
-                vec![inspect],
+                vec![action("inspect", "launch.intent.get", json!({"id":id}))],
             ));
         }
     }
@@ -3395,7 +3132,6 @@ fn project_task_owner_wait(
     now: i64,
     row: &super::task_attempts::TaskOwnerWaitRow,
 ) -> eliot_core::Result<OwnerInboxItem> {
-    use super::coordination::owner_wait_delivery_on;
     use eliot_core::api::TaskStatus;
 
     let stopping = row.intent_kind == Some(TaskIntentKind::Stop);
@@ -3436,7 +3172,7 @@ fn project_task_owner_wait(
     } else {
         None
     };
-    let (mut wait, delivery, since) = if let Some(ref current) = row.state_wait {
+    let (mut wait, since) = if let Some(ref current) = row.state_wait {
         let saved = current
             .saved
             .as_deref()
@@ -3480,22 +3216,12 @@ fn project_task_owner_wait(
         {
             wait.next_step = blocker;
         }
-        let delivery = if wait.owner_action.is_some() && wait.next_at_ms.is_none() {
-            let prefix = if current.manager {
-                "task-manager"
-            } else {
-                "task"
-            };
-            owner_wait_delivery_on(db, &format!("{prefix}:{}", row.task_id))?
-        } else {
-            None
-        };
-        (wait, delivery, current.since_ms)
+        (wait, current.since_ms)
     } else if let Some((wait, since)) = parked {
         if wait.next_at_ms.is_none() {
             detail = None;
         }
-        (wait, None, since)
+        (wait, since)
     } else if let Some(kind) = row.intent_kind {
         let blocked = if outcome_unknown {
             "unknown"
@@ -3508,7 +3234,7 @@ fn project_task_owner_wait(
             next_at_ms: row.retry_at_ms,
             owner_action: None,
         };
-        (wait, None, row.changed_at_ms)
+        (wait, row.changed_at_ms)
     } else {
         let reason = row.claim_reason.ok_or_else(|| {
             eliot_core::Error::new(
@@ -3520,11 +3246,6 @@ fn project_task_owner_wait(
             .owner_action
             .as_ref()
             .filter(|_| row.retry_at_ms.is_none());
-        let delivery = if owner_action.is_some() {
-            owner_wait_delivery_on(db, &format!("task-claim:{}", row.task_id))?
-        } else {
-            None
-        };
         let wait = OwnerWait {
             reason: format!("task_claim_blocked_{}", enum_text(reason)?),
             next_step: if row.next_step.is_empty() {
@@ -3535,7 +3256,7 @@ fn project_task_owner_wait(
             next_at_ms: row.retry_at_ms,
             owner_action: owner_action.cloned(),
         };
-        (wait, delivery, row.changed_at_ms)
+        (wait, row.changed_at_ms)
     };
 
     // The Step can be rescheduled without a Task transition.
@@ -3722,7 +3443,6 @@ fn project_task_owner_wait(
         row.intent_id,
         row.intent_kind,
         row.dispatch_state,
-        delivery,
         wait,
         detail,
     ]);
@@ -3746,7 +3466,7 @@ fn project_task_owner_wait(
     );
     projected.detail = detail;
     projected.outcome_unknown = outcome_unknown;
-    apply_owner_wait(db, &mut projected, delivery, wait)?;
+    apply_owner_wait(&mut projected, wait);
     Ok(projected)
 }
 
@@ -3857,35 +3577,40 @@ fn project_trigger_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
-    _stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
+    exact: Option<&str>,
 ) -> eliot_core::Result<()> {
-    // Acknowledgement hides this notification. Accepting a new definition
-    // closes it in the same transaction that supersedes the held revision.
-    let mut statement = projection_query(
-        db,
-        "SELECT thread, delivery_id, admitted_at FROM messages
-           INDEXED BY messages_open_owner_wait
-         WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND thread GLOB 'trigger:*' AND read_at IS NULL",
-        "thread=?1",
-        bindings,
-    )?;
-    let mut rows = statement.query(bindings).map_err(sql_error!())?;
+    let mut statement = db.prepare_cached(
+        "SELECT 'trigger:'||trigger_id,disabled_at,revision,disabled_reason FROM trigger_checkpoints
+         WHERE disabled_reason IS NOT NULL AND retired=0 AND (?1 IS NULL OR 'trigger:'||trigger_id=?1)",
+    ).map_err(sql_error!())?;
+    let mut rows = statement.query([exact]).map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
-        let envelope =
-            super::coordination::owner_wait_envelope_on(db, row.get(1).map_err(sql_error!())?)?;
+        let subject: String = row.get(0).map_err(sql_error!())?;
+        let updated_at: i64 = row.get(1).map_err(sql_error!())?;
+        let rev: i64 = db!(row.get(2));
+        let reason: String = db!(row.get(3));
+        let wait = OwnerWait {
+            reason: format!(
+                "Trigger {} revision {rev} is held ({reason})",
+                &subject[8..]
+            ),
+            next_step: "Swarm will resume scheduling after a new definition is accepted".into(),
+            next_at_ms: None,
+            owner_action: Some(
+                "Read triggers.get and use triggers.edit to accept a corrected revision".into(),
+            ),
+        };
         let mut entry = item(
             OwnerInboxKind::TriggerWait,
-            row.get(0).map_err(sql_error!())?,
-            envelope.id.clone(),
+            subject,
+            format!("{updated_at}:{}", wait.reason),
             now,
-            row.get(2).map_err(sql_error!())?,
-            &envelope.wait.reason,
+            updated_at,
+            &wait.reason,
             None,
             Vec::new(),
         );
-        entry.envelope = Some(envelope);
+        apply_owner_wait(&mut entry, wait);
         entry.blocks_work = true;
         items.push(entry);
     }

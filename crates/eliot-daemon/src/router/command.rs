@@ -1013,12 +1013,6 @@ impl Router {
         if user_event && !self.inner.store.user_event_dispatch_idle() {
             return self.queued_user_event_dispatch(id).await;
         }
-        let mut var_tail = None;
-        enum DispatchPause {
-            PendingVar(tokio::sync::watch::Receiver<u64>),
-            Parked(tokio::sync::watch::Receiver<u64>),
-            Unreadable(Error),
-        }
         loop {
             self.refresh_model_hold_for_dispatch(command).await;
             if !self.wait_for_disk_reserve(id, command).await {
@@ -1043,23 +1037,6 @@ impl Router {
                 let managers = legacy_remote
                     .then(|| crate::config::load_remote_manager_grants(&self.inner.data_root));
                 let mut store = self.inner.store.admission_with_managers(managers).await;
-                // Rule actions commit directly, outside the RPC FIFO. Keep
-                // them undispatched until the preceding intents settle.
-                if command.verb == "var.set" && self.inner.mode.load(Ordering::SeqCst) != MODE_FORCE
-                {
-                    match store.pending_var_write_tail(var_tail) {
-                        Ok(Some(tail)) => {
-                            var_tail = Some(tail);
-                            break 'dispatch Err(DispatchPause::PendingVar(
-                                self.progress_receiver(),
-                            ));
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            break 'dispatch Err(DispatchPause::Unreadable(error));
-                        }
-                    }
-                }
                 if command.verb == "send" {
                     match store.process_loss_send_held(id) {
                         Ok(true) => return None, // Applied Resume schedules the retained SEND.
@@ -1072,9 +1049,7 @@ impl Router {
                 if command.verb == "send" && self.lossless_quiescing() {
                     match store.restart_send_parked(id) {
                         Ok(true) => {
-                            break 'dispatch Err(DispatchPause::Parked(
-                                self.inner.progress.subscribe(),
-                            ));
+                            break 'dispatch Err(self.inner.progress.subscribe());
                         }
                         Ok(false) => {}
                         Err(error) => {
@@ -1174,15 +1149,7 @@ impl Router {
             // Subscribe before releasing the writer, wait only after release.
             let change = match attempt {
                 Ok(change) => change,
-                Err(DispatchPause::Unreadable(error)) => {
-                    self.abandon_unreadable_command(id, &error).await;
-                    return None;
-                }
-                Err(DispatchPause::PendingVar(mut wake)) => {
-                    wake.changed().await.ok()?;
-                    continue;
-                }
-                Err(DispatchPause::Parked(mut wake)) => {
+                Err(mut wake) => {
                     while self.lossless_quiescing() {
                         wake.changed().await.ok()?;
                     }

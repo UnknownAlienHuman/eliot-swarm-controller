@@ -53,11 +53,8 @@ pub use capacity::{
 };
 pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
-pub use context::{ContextDispatch, SendInput, observe_context_digest_warnings};
-pub use coordination::{
-    GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAdmission, VarSetAudit,
-    VarSetGroupOutcome,
-};
+pub use context::{ContextDispatch, SendInput};
+pub use coordination::MailSendResult;
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
@@ -79,7 +76,7 @@ use eliot_core::api::{
     HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
     agent_state_name, is_git_oid,
 };
-use eliot_core::limits::{MAX_COMMAND_ID_BYTES, MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
+use eliot_core::limits::{MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
     self as core, Agent, AgentControl, AgentEdit, AgentState, BatchAck, Command, CommandState,
     Effect, Event, EventSubject, FileChangeHint, FrozenSetupFile, GitBaseline, GitCommit,
@@ -114,7 +111,6 @@ mod command_children;
 mod config_overlay;
 mod context;
 mod coordination;
-pub use coordination::MAX_VAR_WRITE_GROUP;
 
 mod dispatch;
 pub use dispatch::{GroupedUserEventOutcome, MAX_DISPATCH_GROUP};
@@ -257,6 +253,84 @@ mod store_regression_tests {
     }
 
     #[cfg(test)]
+    #[test]
+    fn resumed_agent_takes_unread_mail_and_current_note_once_and_replies() {
+        use eliot_core::api::{MailMode, MailSendRequest};
+        register_test_harness_metadata();
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(&temp.path().join("mail.db")).unwrap();
+        store.task_write(|tx| {
+            tx.execute_batch("INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+                native_scope,native_ref,state,origin,observe_only,depth,control,created_at,updated_at,chat,project_scope)
+                SELECT value,1,'fixture','fixture','fixture','{}','fixture',value,'idle','native',0,0,'self',1,1,0,'fixture'
+                FROM json_each('[1,2]');
+                UPDATE agents SET state='stopped' WHERE id=2").unwrap();
+            Ok(())
+        }).unwrap();
+        let message = |to: &str, reply| MailSendRequest {
+            id: ulid::Ulid::generate().to_string(),
+            to: vec![to.into()],
+            mode: MailMode::Queue,
+            text: "message".into(),
+            wake: false,
+            thread: Some("topic".into()),
+            reply_to_delivery: reply,
+        };
+        let queued = store
+            .mail_send("owner", &message("a2", None), Default::default(), 1)
+            .unwrap();
+        let old_id = &queued.value.deliveries[0].delivery_id;
+        store
+            .task_write(|tx| {
+                tx.execute_batch(
+                    "UPDATE agents SET state='idle',generation=2,
+                effective=json_object('context_points',json_array('next_input')) WHERE id=2",
+                )
+                .unwrap();
+                assert!(crate::coordination::has_unread_mail(tx, 2)?);
+                Ok(())
+            })
+            .unwrap();
+        let sent = store
+            .mail_send("agent:a1:1", &message("a2", None), Default::default(), 2)
+            .unwrap();
+        let id = sent.value.deliveries[0].delivery_id.clone();
+        store
+            .queue_fact_note(&sent.events[0], "task_card", "review this", None, 3)
+            .unwrap();
+        let mut take = || {
+            let op = ulid::Ulid::generate();
+            let now = op.timestamp_ms() as i64;
+            let mut send = eliot_core::SubmitCommand::new(op.to_string(), "send");
+            send.target = Some("a2".into());
+            send.expected_generation = Some(2);
+            send.args = serde_json::json!({"text":"continue"});
+            let cmd = store.submit("owner", send, now).unwrap().command;
+            store
+                .task_write(|tx| {
+                    let agent = crate::load_agent_by_num(tx, 2)?.unwrap();
+                    crate::context::next_input_tx(tx, 2, &agent, &cmd, now, &mut Vec::new())
+                })
+                .unwrap()
+        };
+        let first = take();
+        let mail = first.text_with_mail.unwrap();
+        assert!(mail.contains(old_id) && mail.contains(&id));
+        assert_eq!(first.context_items.len(), 1);
+        assert!(first.context_items[0].text.contains("review this"));
+        assert_eq!(take(), crate::SendInput::default());
+        store
+            .mail_send(
+                "agent:a2:2",
+                &message("a1", Some(id.clone())),
+                Default::default(),
+                4,
+            )
+            .unwrap();
+        let inbox = store.mail_inbox("agent:a1:1", &Default::default()).unwrap();
+        assert_eq!(inbox.deliveries[0].reply_to_delivery.as_ref(), Some(&id));
+    }
+
     #[test]
     fn owner_inbox_keeps_other_tasks_during_routing_publication() {
         use crate::{
@@ -1035,7 +1109,7 @@ mod store_regression_tests {
 
     #[cfg(test)]
     #[test]
-    fn owner_inbox_projects_only_live_task_stall_envelopes() {
+    fn owner_inbox_projects_only_live_task_stalls() {
         use crate::{OwnerInboxPage, ProjectRegistrationInput, Store};
         use eliot_core::{api::OwnerInboxKind, limits::NATIVE_PROGRESS_STALLED_REASON};
         use rusqlite::{Connection, params};
@@ -1114,19 +1188,11 @@ mod store_regression_tests {
                 .record_task_check_stall(check_run, "probe", 60_000, 0, 0, 0, 0, at)
                 .unwrap();
         }
-        // Seed a retained turn Envelope; the check Envelopes above use the real writer.
         let evidence = json!({"reason":NATIVE_PROGRESS_STALLED_REASON,
             "next_step":"No native activity for 60 seconds.", "next_at_ms":null,"owner_action":null});
         db.execute(
-            "INSERT INTO messages(delivery_id,sender,recipient,recipient_generation,
-                 thread,mode,text,content_digest,admitted_at,wake)
-             VALUES (?1,'swarm',0,0,?2,'queue',?3,zeroblob(32),?4,0)",
-            params![
-                format!("{}/owner", id()),
-                turn_subject,
-                evidence.to_string(),
-                at
-            ],
+            "INSERT INTO supervisor_waits(subject,wait,updated_at) VALUES (?1,?2,?3)",
+            params![turn_subject, evidence.to_string(), at],
         )
         .unwrap();
 
@@ -1503,7 +1569,7 @@ mod store_regression_tests {
         let wait = due.owner_wait().unwrap();
         assert_eq!(wait.reason, "outage");
         assert_eq!(wait.next_at_ms, Some(105));
-        assert!(wait.next_step.contains("when Swarm sent the notice"));
+        assert!(wait.next_step.contains("No standalone probe was available"));
         db.execute("UPDATE tasks SET status='cancelled' WHERE id='waiting'", [])
             .unwrap();
         assert!(item().is_none());

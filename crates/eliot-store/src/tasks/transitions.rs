@@ -111,24 +111,16 @@ pub(crate) fn sync_task_notice_tx(
     {
         wait.owner_action = None;
     }
-    // A ready Task already carries its complete blocker in the claim receipt.
-    if kind != "task-claim" {
-        let body = wait.as_ref().map(encode_json).transpose()?;
-        db!(tx.execute(
-            "UPDATE tasks SET counters=CASE WHEN ?3 IS NULL THEN json_remove(counters,?2)
+    let body = wait.as_ref().map(encode_json).transpose()?;
+    db!(tx.execute(
+        "UPDATE tasks SET counters=CASE WHEN ?3 IS NULL THEN json_remove(counters,?2)
              ELSE json_set(counters,?2,json_object('value',json(?3),'since',
                CASE WHEN json_extract(counters,?2||'.value.reason')=json_extract(?3,'$.reason')
                     THEN json_extract(counters,?2||'.since') ELSE ?4 END)) END
              WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3",
-            params![task, path, body, now],
-        ));
-    }
-    crate::coordination::sync_owner_wait_tx(
-        tx,
-        thread,
-        crate::coordination::retained_owner_wait(wait).as_ref(),
-        now,
-    )
+        params![task, path, body, now],
+    ));
+    Ok(())
 }
 
 pub(crate) fn restore_analysis_author_tx(
@@ -621,7 +613,6 @@ pub(crate) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
-    crate::tasks::sync_task_notice_tx(tx, &format!("task-claim:{}", task.task_id), None, now)?;
     let response = TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
@@ -733,9 +724,6 @@ pub(crate) fn apply_task_execution_state_tx(
     if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
         Store::forget_task_paths_tx(tx, &state.task_id)?;
         retire_dependency_gate_tx(tx, &state.task_id, state.status, now)?;
-    }
-    if state.status != TaskStatus::Ready {
-        crate::tasks::sync_task_notice_tx(tx, &format!("task-claim:{}", state.task_id), None, now)?;
     }
     if state.status == TaskStatus::Running {
         let trial: bool = db!(tx.query_row(

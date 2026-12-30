@@ -1423,15 +1423,10 @@ Swarm uses the advertised in-turn point when the bound turn is active. It queues
 note for the next input when no in-turn point is available. The next input is an
 ordinary SEND from any existing sender. Swarm adds context to it without starting a turn.
 
-An unclaimed note whose captured turn ends moves to the next input when the current
-generation supports it and the note is still valid. The original id remains usable.
-`context.moved` and `command.get` report the move. Native confirmation records delivery,
-and settlement reports cancellation or `unknown` when applicable. `inject.wait` waits
-up to 30 seconds for delivery, a move, cancellation or uncertainty and returns the
-retained command. A timeout returns the current command. `command.get` also reports
-final settlement after a move. At its deadline, CLI `inject --wait` prints the
-last validated command snapshot and exits 0 for accepted or queued delivery,
-or 6 for dispatched delivery.
+A pending `soonest` note can fall back to the next input. Explicit turn-only
+notes expire with their turn. Store marks notes delivered when it builds the
+input or hook response. `inject.wait` returns the command's current state
+after up to 30 seconds. No second delivery receipt is required.
 
 The notes row of `autonomy.get` reports Swarm-generated fact notes by kind. It counts
 delivery, moves and cancellation in the requested window and reports later evidence
@@ -2025,18 +2020,8 @@ A harness without text input inside a turn (Muse over ACP) reads a `steer` in it
 `interrupt: true` (`--interrupt`) works on every harness: it ends the running turn and
 sends the text at once.
 
-A session whose plugin declares `steer_delivery: "turn_safe_point"` (Claude) takes `steer`
-at a hook. Its admission also requires `args.text` alone, a live runtime with that hook support, a healthy native stream and no in-flight
-stop, and the `#888` Swarm-note frame must fit the 1 MiB hook response. Store rechecks the
-dispatch gates and claims pending Claude steers in FIFO order
-on the soonest `PreToolUse`, `PostToolUse` or `PostToolUseFailure` callback
-(`hook.event`) for that exact turn
-using the `#888` Swarm note frame (preserving Owner and manager sender identity). A steer
-that cannot be rendered is rejected alone, and the rest of the hook batch is delivered.
-The steer stays bound to its exact turn: if the turn ends before another safe point, it
-settles `rejected` (`captured_turn_ended`) and never moves to a later turn, so the sender
-sees the rejection and can resend with `send`. It settles `unknown` only if a claimed hook
-write outcome is unconfirmed, without replaying or moving to `next_input`.
+A session with `steer_delivery: "turn_safe_point"` takes steers in FIFO order
+at its next hook. If that turn ends first, the steer is rejected.
 
 A dispatched or unknown `configure` also holds the settings lane: do not dispatch a
 later configure or new input until its exact outcome and
@@ -2144,9 +2129,7 @@ evidence leaves the item unknown. The Owner inbox names the receipt or
 readback to check and the exact resolution command. For an unknown Send, Steer
 or Interrupt, use `--status completed` with evidence of delivery bound to that
 command. Use `--status rejected` with evidence of refusal before native delivery.
-A Send with a committed turn binding cannot resolve as `rejected`. Rejecting
-a Send settles its exact pending next-input context claims in the same
-transaction. An exact linked Interrupt fallback Stop can use the reviewed
+A Send with a committed turn binding cannot resolve as `rejected`. An exact linked Interrupt fallback Stop can use the reviewed
 `swarm cmd settle-stopped` path above.
 
 `turn.resolve {id, agent, generation, turn_id, status: completed|failed|interrupted,
@@ -2796,10 +2779,9 @@ request grammar errors distinct from feature availability.
 
 ## Mail acknowledgement
 
-Mail belongs to the stable recipient Agent, while its presentation command remains
-bound to an exact generation. A valid current Agent may explicitly read older unread
-mail for that same Agent; responses show the original recipient generation and any stale
-presentation. Resume does not resend the old prompt or retarget its presentation command.
+Mail belongs to the stable recipient Agent. After resume, its next input can take
+older unread mail. Each delivery keeps the original recipient generation and
+links to the input that took it through `presentation_command`.
 
 `mail.inbox` returns at most 100 deliveries within the encoded response-frame limit
 and marks nothing. `mail.read` is also read-only. After writing complete output, CLI sends:
@@ -2845,14 +2827,7 @@ generation, so the long-poll wakes without reading any body. The CLI is
 `mail.read` returns one exact row. Both are read-only. An Agent caller reads
 only its own stable mailbox and may omit `agent`; the owner must name the
 mailbox explicitly. `mail.ack` acknowledges only the listed exact delivery
-ids, idempotently; an absent id that may have been pruned succeeds as
-already acked, while any other unknown or foreign id rejects the whole
-acknowledgement with `not_found` and marks nothing. An absent delivery whose
-write-id ULID time is older than the retry window plus the allowed clock
-skew may have been pruned and reads `history_gap` on read, inbox cursor
-and reply reference; any other absent delivery reads `not_found` (`invalid`
-for an inbox cursor). All three writes bind
-their ULID idempotently to principal, method and semantic payload.
+ids. Missing or foreign deliveries return `not_found`. An unknown inbox cursor returns `invalid_cursor`.
 
 `var.set` and `var.get` address scopes encoded as `global` or
 `project:<name>`; tree scopes are `unsupported` until hierarchy membership
@@ -2864,10 +2839,7 @@ plus global ones. Values are JSON of at most 16 KiB encoded. An omitted
 current version, where an absent row reads as 0, otherwise the write is
 rejected with `version_conflict` and nothing changes. Every write
 increments the version, records `set_by`, and emits `var.changed`.
-The [variable writer](../../crates/eliot-daemon/src/rpc_latency/variable_writes.rs)
-returns the final outcome. A retry with the same ID and payload joins a
-pending write or reads the retained success or rejection. After a rejected
-compare-and-swap, use a fresh ID for a new attempt.
+Read the current version before repeating a write whose reply was lost.
 `var.get` takes an optional `after_version` baseline; `wait_ms` (clamped to
 30,000) requires it. The read returns at once when the version already differs,
 and otherwise long-polls for the matching `var.changed`; an absent row reads as
@@ -2879,8 +2851,7 @@ versions, writers and write times in one resolved scope in key order. The
 Owner names the scope; an Agent may omit it for its own project or name
 `global`. Values and notes are read separately with `var.get`. See the
 [list DTOs](../../crates/eliot-core/src/api/coordination.rs) for bounds. Pass
-the returned `next` as `cursor` with the same scope. A write in that scope
-invalidates older cursors with `stale_cursor`; writes elsewhere do not.
+the returned `next` as `cursor` to continue after the last key.
 The CLI is `swarm var list [--scope S] [--limit N] [--cursor JSON]`.
 
 The CLI supplies exactly one value source: inline `VALUE` or `--value-file
@@ -2889,40 +2860,18 @@ and its contents become the value; with `--as-json` the contents must parse
 as JSON before admission. The file path is not part of command metadata;
 only the resulting value is stored.
 
-A routed recipient with `wake_on_mail` (profile snapshot, default true) may
-receive one coalesced wake per minute with at most one open notice
-command per recipient. An unread reply
-whose `reply_to_delivery` names mail the recipient itself sent, admitted after
-the last presentation, skips the one-minute cooldown once. The open-notice,
-busy, pending-input, provider-hold and unknown gates still apply.
-Eligible mail for the current generation is presented with sender, thread,
-delivery ID and body within the encoded wake budget. Peer bodies are fenced
-untrusted data. The exact wake's first committed model output or successful
-terminal marks the inline rows read in the same transaction. A definite
-no-output failure leaves them unread for the next eligible wake.
-Command readback redacts wake text that contains mail. Uninlined deliveries
-remain unread and the wake reports their count. Every notice uses the ordinary
-owner `send` path bound to the
-recipient's current generation, and is skipped — never retried — while a
-notice command is open or unknown, a provider hold, pending request or
-unknown command/turn stands, the daemon is draining, or no live plugin
-owner exists. See [coordination](coordination.md#modes-and-wake).
+For inline delivery and the optional wake, see [coordination](coordination.md#modes-and-wake).
 
 ## Work attribution
 
 `claim.set` records one advisory claim — a project-relative glob with an
 optional note and a TTL — owned by an Agent generation. Globs use `/`
-separators with `*`, `**` and `?` only, at most 1024 bytes and at most 8
-`**` segments (the cap keeps the overlap scan against every live claim
-cheap); absolute paths, `..` segments, bracket/brace metacharacters and
-a ninth `**` segment are `invalid`. The
+separators with `*`, `**` and `?` only, at most 1024 bytes. Absolute paths, `..` and bracket/brace metacharacters are invalid. The
 TTL is 1 second to one day (default one hour). An Agent caller claims
 only its own current generation; the owner names the Agent explicitly and
 cannot claim for a terminal Agent (`bad_state`). One generation holds at
 most 100 live claims; beyond that the write is rejected with
-`claim_limit`. Re-setting the same glob refreshes its note and TTL. Both
-writes bind their ULID idempotently to principal, method and semantic
-payload. `claim.set` emits `claim.changed`. `claim.release` removes one
+`claim_limit`. Re-setting the same glob refreshes its note and TTL. `claim.set` emits `claim.changed`. `claim.release` removes one
 live claim, emits `claim.changed`, and reports `released: 1`. It reports
 `released: 0` for an absent, expired or prior-generation claim.
 
@@ -2936,7 +2885,7 @@ a wildcard, with `**` realigning across directories), in the same project
 — is reported in-band in the `claim.set` response. Each holder can receive
 bounded details naming the Agents and globs through a generation-bound
 `next_input` context item. The item waits for an independently scheduled
-input. A replayed claim creates no new context item. Detection is
+input. Detection is
 conservative. The in-band list holds up to 100 conflicts and `truncated`
 signals the scan or report cap. Claims are advisory. `claim.list` pages
 live claims by project and Agent. An Agent caller reads only its own project.
@@ -3185,7 +3134,7 @@ committed update records its preparation with the seal receipt. The replacement
 daemon reads those Stops and continues them even if the updater exits. The
 `on_restart` policy applies to each proven Stop. The daemon and updater use the
 Resume ID retained with that Stop. If custody or the captured turn
-remains unresolved, the owner Inbox has one Envelope with the Agent,
+remains unresolved, the owner Inbox shows the Agent,
 original Stop ID, and readback action.
 
 Parked rows are durable before the online backup. The seal transaction repeats

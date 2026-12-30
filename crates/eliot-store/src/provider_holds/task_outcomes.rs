@@ -472,76 +472,20 @@ pub(crate) fn apply_task_turn_outcome_tx(
     })
 }
 
-pub(crate) fn activate_task_provider_wait_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    now: i64,
-) -> Result<Vec<core::Event>> {
-    let projection: Option<(String, String)> = tx
-        .query_row(
-            "SELECT t.provider_wait_scope,a.route_binding_json
-             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-             WHERE t.id=?1 AND t.status='held' AND t.held_reason='provider'
-               AND t.provider_wait_scope IS NOT NULL",
-            [task],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((scope, route)) = projection else {
-        return Ok(Vec::new());
-    };
-    let Some(hold) = get(tx, &scope)? else {
-        return Ok(Vec::new());
-    };
-    let route = decode_task_route(&route)?;
-    sync_hold_wait_tx(tx, &hold, Some(&route), now)?;
-    Ok(Vec::new())
-}
-
-pub(crate) fn activate_task_manager_provider_wait_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    now: i64,
-) -> Result<bool> {
-    let raw: Option<String> = tx
-        .query_row(
-            "SELECT a.route_binding_json FROM tasks t JOIN task_attempts a
-           ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
-         WHERE t.id=?1 AND a.role='manager'",
-            [task],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some(raw) = raw else {
-        return Ok(false);
-    };
-    let route = decode_task_route(&raw)?;
-    let Some((scope, _)) = task_route_hold_on(tx, &route, None)? else {
-        return Ok(false);
-    };
-    let Some(hold) = get(tx, &scope)? else {
-        return Ok(false);
-    };
-    sync_hold_wait_tx(tx, &hold, Some(&route), now)?;
-    Ok(true)
-}
-
-pub(crate) fn activate_task_route_hold_wait_tx(
-    tx: &Transaction<'_>,
-    scope: &str,
-    now: i64,
-) -> Result<()> {
-    if let Some(hold) = get(tx, scope)? {
-        sync_hold_wait_tx(tx, &hold, None, now)?;
-    }
-    Ok(())
-}
-
 impl Store {
-    pub fn activate_task_manager_provider_wait(&mut self, task: &str, now: i64) -> Result<bool> {
-        self.task_write(|tx| activate_task_manager_provider_wait_tx(tx, task, now))
+    pub fn task_manager_provider_held(&self, task: &str) -> Result<bool> {
+        let route: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT a.route_binding_json FROM tasks t JOIN task_attempts a
+                ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND a.role='manager'",
+                [task],
+                |row| row.get(0)
+            )
+            .optional());
+        let Some(route) = route else { return Ok(false) };
+        Ok(task_route_hold_on(&self.connection, &decode_task_route(&route)?, None)?.is_some())
     }
 }
 

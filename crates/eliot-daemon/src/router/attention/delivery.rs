@@ -389,8 +389,7 @@ async fn send_child_notice(
         };
         request.validate()?;
         // Admit under the same guard that proved the recipient and its child turns.
-        let change =
-            router.mail_send_locked(&mut store, eliot_core::api::SWARM_MAIL_SENDER, &request)?;
+        let change = router.service_mail_locked(&mut store, &request)?;
         Ok((request, change))
     };
     match delivery {
@@ -432,11 +431,12 @@ async fn route_notice(
             thread: Some(attention_thread(incident_id)),
             reply_to_delivery: None,
         };
-        let params = serde_json::to_value(request)
-            .map_err(|_| Error::new(ErrorCode::Internal, "attention mail could not be encoded"))?;
-        router
-            .mail_send_from(&params, eliot_core::api::SWARM_MAIL_SENDER)
-            .await?;
+        crate::config::require_definition_safe(&request, &router.secret_policy_snapshot())?;
+        let change = {
+            let mut store = router.inner.store.admission().await;
+            router.service_mail_locked(&mut store, &request)?
+        };
+        router.mail_send_finish(&request, change).await?;
     } else {
         resume_owner_notify(
             router,

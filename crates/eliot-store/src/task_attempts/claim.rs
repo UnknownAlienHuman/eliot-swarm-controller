@@ -452,15 +452,6 @@ impl Store {
         )?;
         if let Some(transition) = &value.blocker_transition {
             events.clear();
-            // The refusal replaces the automatic-claim wait after Gate approval.
-            let key = if gate
-                .as_ref()
-                .is_some_and(|gate| gate.view.state == core::api::TaskGateState::Approved)
-            {
-                format!("task:{}", input.task_id)
-            } else {
-                format!("task-claim:{}", input.task_id)
-            };
             if prior.is_none() {
                 events.push(insert_task_event(
                     tx,
@@ -469,15 +460,25 @@ impl Store {
                     &input.task_id,
                     json!(value.claim_blocker),
                 )?);
-                crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
             }
-            let wait = core::api::OwnerWait {
-                reason: format!("task_claim_blocked_{}", enum_text(transition.reason)?),
-                next_step: transition.next_step.clone(),
-                next_at_ms: transition.retry_at_ms,
-                owner_action: transition.owner_action.clone(),
-            };
-            crate::tasks::sync_task_notice_tx(tx, &key, Some(&wait), now)?;
+            // Ready Tasks already carry the blocker in the claim. Approved Gates use the primary wait.
+            if gate
+                .as_ref()
+                .is_some_and(|gate| gate.view.state == core::api::TaskGateState::Approved)
+            {
+                let wait = core::api::OwnerWait {
+                    reason: format!("task_claim_blocked_{}", enum_text(transition.reason)?),
+                    next_step: transition.next_step.clone(),
+                    next_at_ms: transition.retry_at_ms,
+                    owner_action: transition.owner_action.clone(),
+                };
+                crate::tasks::sync_task_notice_tx(
+                    tx,
+                    &format!("task:{}", input.task_id),
+                    Some(&wait),
+                    now,
+                )?;
+            }
         }
         events.splice(0..0, gate_events);
         Ok(Change { value, events })

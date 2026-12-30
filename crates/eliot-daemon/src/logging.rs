@@ -95,7 +95,6 @@ pub(crate) fn init(data: &DataDir, lock: &DaemonLock) -> Result<DaemonLog> {
         ));
     }
     *current = Some(LogFile::open(data, lock)?);
-    eliot_store::observe_context_digest_warnings(record_context_digest_warning);
     eliot_store::observe_sqlite_errors(record_sqlite_error);
     eliot_plugin::peer::journal::observe_incomplete_tail(|start, frame, bytes| {
         write_record(
@@ -137,29 +136,6 @@ fn record_sqlite_error(error: &Error, diagnostic: eliot_store::SqliteDiagnostic)
         None,
         Some(detail),
         Some(&safe_error),
-    );
-}
-
-fn record_context_digest_warning(
-    command: &str,
-    agent: Option<&str>,
-    turn: Option<&str>,
-    error: &Error,
-) {
-    // A retained context item uses its inject command ID. The digest error
-    // describes encoding or bounds, and the sink receives no request payload.
-    write_record(
-        &SecretPolicy::default(),
-        "context.legacy_digest_rebuild",
-        &[
-            ("context_id", command),
-            ("command_id", command),
-            ("agent_id", agent.unwrap_or_default()),
-            ("turn_id", turn.unwrap_or_default()),
-        ],
-        None,
-        Some(Map::from_iter([("level".to_owned(), json!("warn"))])),
-        Some(error),
     );
 }
 

@@ -172,13 +172,12 @@ impl EventProcessor {
             Control::AssociateTurn {
                 command_id,
                 turn_id,
-                context,
                 model,
                 effort,
                 reply,
             } => {
                 let result = self
-                    .associate_turn(command_id, turn_id, context, model, effort)
+                    .associate_turn(command_id, turn_id, model, effort)
                     .await;
                 let _ = reply.send(result);
                 true
@@ -652,7 +651,6 @@ impl EventProcessor {
         &mut self,
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<BoxFuture<'static, Result<()>>> {
@@ -702,13 +700,13 @@ impl EventProcessor {
         // so the Store readback shows the carried values instead of the
         // overlay's absent overrides. Omitted when unknown: nothing is
         // invented.
-        let data = turn_started_data(
-            &command_id,
-            &turn_id,
-            model.as_deref(),
-            effort.as_deref(),
-            &next_input_outcomes(&context, &command_id),
-        );
+        let mut data = json!({"command_id": command_id, "turn_id": turn_id});
+        if let Some(model) = model.as_deref().filter(|model| !model.trim().is_empty()) {
+            data["model"] = json!(model);
+        }
+        if let Some(effort) = effort.as_deref().filter(|effort| !effort.trim().is_empty()) {
+            data["effort"] = json!(effort);
+        }
         self.commit_event("turn.started", native_id, data).await?;
         // SEND waits for this exact prefix on the command side. Later facts
         // can already be retained while the daemon is disconnected.

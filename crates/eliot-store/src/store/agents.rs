@@ -822,9 +822,6 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        coordination::close_released_runtime_waits_tx(&tx, now)?;
-        coordination::close_actionless_retained_waits_tx(&tx, now)?;
-        coordination::close_orphaned_legacy_remote_waits_tx(&tx, now)?;
         crate::task_attempts::close_terminal_analysis_tx(&tx)?;
         restart_queue::close_resolved_update_stop_waits_tx(&tx, None, now)?;
         let mut adopted = BTreeMap::new();
@@ -878,10 +875,6 @@ impl Store {
             .collect::<Vec<_>>();
         processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
-        // Clear only commandless notice reservations (crash between claim
-        // commit and submit); notices with a durable command are untouched.
-        db!(coordination::clear_orphaned_notice_reservations(&tx));
-        db!(coordination::clear_orphaned_message_presentations(&tx));
         let mut dispatched_statement = tx
             .prepare(&format!(
                 "SELECT id, target, generation, verb, outcome, state = 'dispatched' FROM commands
@@ -953,8 +946,6 @@ impl Store {
                 );
                 value["next_action"] = json!("inspect_agents");
                 value
-            } else if verb == "inject" {
-                context::unknown_claim_outcome(previous_outcome.as_ref(), "daemon_restart")
             } else {
                 json!({"reason": "daemon_restart"})
             };
@@ -981,8 +972,6 @@ impl Store {
                 resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
             }
         }
-        coordination::close_retired_workspace_resume_waits_tx(&tx, None, now)?;
-
         // A generation-0 Created Agent still has its accepted initial launch:
         // dispatch advances it to Starting and marks that launch dispatched
         // in this same transaction. Ordinary accepted-command recovery
@@ -1026,18 +1015,6 @@ impl Store {
                     json!({"start_op_id":start}),
                 )?);
                 continue;
-            }
-            if let Some(reason) = refusals.get(&key)
-                && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
-                && !coordination::runtime_adoption_custody_released(&tx, agent_num, generation)?
-            {
-                let wait = core::api::OwnerWait {
-                    reason: format!("Runtime adoption refused. {reason}."),
-                    next_step: "Swarm rechecks on process exit, custody changes, maintenance or daemon restart before releasing capacity.".to_owned(),
-                    next_at_ms: None,
-                    owner_action: None,
-                };
-                coordination::sync_owner_wait_tx(&tx, &wait_key, Some(&wait), now)?;
             }
             let evidence = AgentLossEvidence {
                 origin_evidence: refusals
@@ -1146,7 +1123,19 @@ pub(crate) fn admit_command(
             "command admission event does not match its command row",
         ));
     }
-    let cause = ordinary_command_cause(command.id);
+    let mut cause = ordinary_command_cause(command.id);
+    if command.verb == "send" && command.args["notice_kind"] == "mail" {
+        // A trigger must not react to the turn its own mail starts.
+        let mut paths = db!(tx.prepare_cached(
+            "SELECT DISTINCT p.value FROM events e
+             JOIN messages m ON m.delivery_id=json_extract(e.data,'$.delivery_id')
+             JOIN json_each(e.cause,'$.trigger_path') p
+             WHERE e.kind='mail.delivered' AND e.agent=?1
+               AND m.read_at IS NULL AND e.cause IS NOT NULL ORDER BY e.seq,p.key"
+        ));
+        cause.trigger_path = db!(db!(paths.query_map([command.target], |row| row.get(0)))
+            .collect::<rusqlite::Result<Vec<_>>>());
+    }
     insert_command(tx, command, &cause)?;
     if matches!(command.verb, "send" | "resume" | "steer" | "inject") {
         db!(tx.execute(

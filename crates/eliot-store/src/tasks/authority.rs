@@ -264,49 +264,6 @@ impl RemoteFence {
         .map_err(sql_error!())
     }
 
-    pub(crate) fn replay_write(
-        &self,
-        conn: &Connection,
-        id: &str,
-        method: &str,
-        digest: &[u8],
-    ) -> Result<Option<String>> {
-        let Some((principal, bound_method, bound_digest, result)) = crate::write_binding(conn, id)?
-        else {
-            return Ok(None);
-        };
-        if bound_method != method || !self.owns_binding(conn, id, method, &principal)? {
-            return Err(remote_scope_denial(
-                "write receipt is outside the caller's method or identity scope",
-            ));
-        }
-        if bound_digest == digest {
-            return Ok(Some(result));
-        }
-        Err(Error::new(
-            ErrorCode::IdConflict,
-            "write id is already bound to a different payload",
-        ))
-    }
-
-    /// Whether this caller holds the write receipt for `id` with this method and
-    /// payload. Never an error, so it reveals nothing before the scope check.
-    fn holds_write_tx(
-        &self,
-        conn: &Connection,
-        id: &str,
-        method: &str,
-        digest: &[u8],
-    ) -> Result<bool> {
-        let Some((principal, bound_method, bound_digest, _)) = crate::write_binding(conn, id)?
-        else {
-            return Ok(false);
-        };
-        Ok(bound_method == method
-            && bound_digest == digest
-            && self.owns_binding(conn, id, method, &principal)?)
-    }
-
     /// A remote principal acts only through [`Store::as_remote_manager`].
     pub(crate) fn refuse_unfenced(principal: &str) -> Result<()> {
         if principal.starts_with(core::REMOTE_ACCESS_PRINCIPAL_PREFIX) {
@@ -325,7 +282,6 @@ impl RemoteFence {
         method: &str,
         agents: &[String],
         reply_to_delivery: Option<&str>,
-        (id, digest): (&str, &[u8]),
     ) -> Result<VerifiedProjectScope> {
         // A denied Grant must return before any delivery or receipt lookup.
         let grant = self.verify_grant_tx(tx, method)?;
@@ -346,10 +302,6 @@ impl RemoteFence {
                         participants.push(sender);
                     }
                 }
-                // Retention removed the replied-to delivery. This caller's
-                // readback of its committed reply is scoped by its recipients;
-                // a new reply cannot be scoped and is refused.
-                None if self.holds_write_tx(tx, id, method, digest)? => {}
                 None => return Err(remote_scope_denial("reply delivery does not exist")),
                 Some(_) => {
                     return Err(remote_scope_denial(

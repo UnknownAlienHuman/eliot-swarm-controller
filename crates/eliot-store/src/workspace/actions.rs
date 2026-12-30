@@ -274,37 +274,6 @@ impl Store {
                     "managed resume withdrawal lost its workspace marker",
                 ));
             }
-            if record.command.principal == "owner" {
-                let agent_id = &agent.id;
-                let detail = outcome["message"].as_str().unwrap_or(reason);
-                let owner_action = if matches!(
-                    reason,
-                    "workspace_branch_unattributed" | "workspace_branch_other_agent"
-                ) {
-                    format!(
-                        "In the retained worktree, preserve your changes and switch back to the expected branch. Then run swarm resume {agent_id}."
-                    )
-                } else {
-                    format!(
-                        "Inspect the refusal with swarm cmd show {command_id}. Correct the workspace precondition, then run swarm resume {agent_id}."
-                    )
-                };
-                let wait = core::api::OwnerWait {
-                    reason: reason.to_owned(),
-                    next_step: format!(
-                        "Resume for Agent {agent_id} was refused before native dispatch. {}. The daemon will not retry it automatically.",
-                        core::bound_chars(detail, 1024).trim_end_matches('.')
-                    ),
-                    next_at_ms: None,
-                    owner_action: Some(owner_action),
-                };
-                crate::coordination::sync_owner_wait_tx(
-                    &tx,
-                    &format!("workspace-resume:{agent_id}"),
-                    Some(&wait),
-                    now,
-                )?;
-            }
             let command = load_command(&tx, command_id)?
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "withdrawn resume disappeared"))?;
             commit_transaction(tx, &self.write_faulted)?;

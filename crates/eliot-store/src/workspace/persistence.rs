@@ -628,12 +628,6 @@ pub(crate) fn admit_workspace_preparation(
             workspace.setup_index,
         )?;
         let old = workspace.clone();
-        crate::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("workspace-resume:{}", agent.id),
-            None,
-            now,
-        )?;
         let mut previous_outcome = old.outcome.clone().unwrap_or(Value::Null);
         if let Some(outcome) = previous_outcome.as_object_mut() {
             outcome.remove("resume_previous");

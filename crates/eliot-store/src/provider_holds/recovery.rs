@@ -78,8 +78,9 @@ pub(super) fn orphaned_holds(
     now: i64,
     probe_scopes: &str,
 ) -> Result<Vec<(String, bool)>> {
-    let mut statement = conn.prepare_cached(
-        "WITH eligible AS (
+    let mut statement = conn
+        .prepare_cached(
+            "WITH eligible AS (
              SELECT h.*, (h.task_only=1 AND h.retry_after IS NULL
                 AND h.probe_outcome_unknown=0
                 AND h.kind IN ('rate_limit','quota','outage','breaker')
@@ -87,12 +88,9 @@ pub(super) fn orphaned_holds(
                 AND (h.next_probe_at IS NULL OR h.next_probe_at<=?1)) AS missing_target
              FROM provider_holds h WHERE h.state='held' AND h.task_probe_op IS NULL
          ) SELECT h.scope,h.missing_target FROM eligible h
-         WHERE
-           NOT EXISTS (
-             SELECT 1 FROM messages m WHERE m.recipient=0
-               AND m.thread='hold:' || h.scope AND m.owner_wait_closed_at IS NULL
-               AND (NOT h.missing_target OR json_extract(m.text,'$.reason')='probe_target_unavailable')
-           )
+         WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='provider.hold_recovery_needs_owner'
+             AND e.ts>=h.updated_at AND json_extract(e.data,'$.scope')=h.scope
+             AND (NOT h.missing_target OR json_extract(e.data,'$.reason')='probe_target_unavailable'))
            AND NOT EXISTS (
              SELECT 1 FROM tasks t JOIN task_attempts a ON a.task_id=t.id
                AND a.gen=t.gen AND a.authorized_rev=t.rev
@@ -108,7 +106,8 @@ pub(super) fn orphaned_holds(
              OR (h.task_only=0 AND h.kind='outage' AND h.retry_after IS NULL
                    AND h.next_probe_at IS NULL))
          ORDER BY h.held_since,h.scope LIMIT 64",
-    ).map_err(sql_error!())?;
+        )
+        .map_err(sql_error!())?;
     statement
         .query_map(params![now, probe_scopes], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
@@ -512,7 +511,6 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            close_hold_wait_tx(&tx, &expected.scope, now)?;
             let event = crate::insert_daemon_event(
                 &tx,
                 now,

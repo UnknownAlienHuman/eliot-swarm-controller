@@ -1161,12 +1161,6 @@ pub(super) fn open_claim_gate_tx(
     super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
     write_claim_gate_tx(tx, &task.task_id, Some(&gate))?;
     super::super::tasks::sync_task_wait_tx(tx, &task.task_id, Some(CLAIM_WAIT), now)?;
-    super::super::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("task-claim:{}", task.task_id),
-        None,
-        now,
-    )?;
     task_gate_event(tx, &gate.view, "task.gate_opened", now)
 }
 

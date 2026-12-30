@@ -160,35 +160,12 @@ impl Store {
                 "Git notice source no longer matches",
             ));
         }
-        let receipt = self
-            .connection
-            .query_row(
-                "SELECT w.principal='owner' AND w.method='mail.send'
-                AND json_array_length(w.result,'$.deliveries')=1 AND EXISTS(
-                   SELECT 1 FROM messages m
-                   WHERE m.delivery_id=w.id||'/'||?2
-                     AND m.delivery_id=json_extract(w.result,'$.deliveries[0].delivery_id')
-                     AND m.sender='swarm' AND m.sender_generation IS NULL
-                     AND m.mode='queue' AND m.reply_to_delivery IS NULL
-                     AND substr(m.thread,1,9)='git-base:' AND length(m.thread)=73
-                     AND substr(m.thread,10) NOT GLOB '*[^0-9a-f]*'
-                     AND 'a'||m.recipient=?2 AND m.recipient_generation=?3
-                     AND ?2=json_extract(w.result,'$.deliveries[0].recipient')
-                     AND ?3=json_extract(w.result,'$.deliveries[0].recipient_generation')
-                ) FROM writes w WHERE w.id=?1",
-                params![id, agent, generation],
-                |row| row.get::<_, bool>(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        match receipt {
-            Some(true) => Ok(true),
-            None => Ok(false),
-            Some(false) => Err(Error::new(
-                ErrorCode::IdConflict,
-                "Git notice ID has no matching committed mail",
-            )),
-        }
+        Ok(db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE delivery_id=?1||'/'||?2
+             AND sender='swarm' AND thread GLOB 'git-base:*' AND recipient_generation=?3)",
+            params![id, agent, generation],
+            |row| row.get(0)
+        )))
     }
 
     pub fn require_git_base_notice_id(&self, id: &str, now: i64) -> Result<()> {

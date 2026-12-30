@@ -5,8 +5,7 @@ use super::{
 use crate::native::ClaudeClient;
 use crate::native::types::{CommandLifecycle, InitMcpServer, init_mcp_servers};
 use eliot_core::limits::MAX_COMMAND_ID_BYTES;
-use eliot_core::{ContextItem, Error, ErrorCode, Result};
-use eliot_plugin::session::next_input_outcomes;
+use eliot_core::{Error, ErrorCode, Result};
 use eliot_plugin::usage::FirstCallUsage;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -79,7 +78,6 @@ impl EventProcessor {
         &mut self,
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         task: Option<super::TaskInput>,
         outcome: oneshot::Sender<TurnOutcome>,
     ) -> Result<()> {
@@ -124,7 +122,6 @@ impl EventProcessor {
             command_id,
             turn_id,
             overlaps_native: self.status.native_unbound || self.status.background_continuation,
-            context,
             outcome,
         });
         Ok(())
@@ -583,10 +580,6 @@ impl EventProcessor {
         });
         if kind == "turn.input_bound" {
             data["input_id"] = json!(input_id);
-        }
-        let outcomes = next_input_outcomes(&pending.context, &pending.command_id);
-        if !outcomes.is_empty() {
-            data["context_outcomes"] = json!(outcomes);
         }
         if let Err(error) = self.commit_event(kind, native_id, data).await {
             // Rejecting the batch cannot undo the native input.

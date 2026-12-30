@@ -1,9 +1,4 @@
-//! Addressed mail and shared-variable DTOs (L5.1).
-//!
-//! Delivery rows are per-recipient `<write-id>/<recipient>` values bound
-//! to the recipient generation at admission. Reads never mark state; only an
-//! explicit `mail.ack` over exact delivery ids does. Variable writes carry an
-//! optional compare-and-swap version; an absent row reads as version 0.
+//! One delivery per recipient. Inline delivery and explicit acknowledgement mark it read.
 
 use super::{mutations::nullable, reads::validate_identifier};
 use crate::ErrorCode;
@@ -35,9 +30,6 @@ pub const MAX_VAR_NOTE_BYTES: usize = 1024;
 /// Variable scopes encode as `global` or `project:<name>`.
 pub const MAX_VAR_SCOPE_BYTES: usize = 1024;
 pub const MAX_VAR_LIST_ROWS: usize = 100;
-/// A routed recipient receives at most one generic notice per minute through
-/// the shared mail/claim notice gate.
-pub const MAIL_NOTICE_COOLDOWN_MS: i64 = 60 * 1000;
 /// Default unread-text bound per Agent mailbox: 10 MiB.
 pub const DEFAULT_MAX_UNREAD_BYTES_PER_AGENT: i64 = 10 * 1024 * 1024;
 /// Default unread-message bound per Agent mailbox: 10,000 rows.
@@ -150,62 +142,42 @@ const fn default_mail_wake() -> bool {
     true
 }
 
+fn validate_mail(
+    to: &[String],
+    text: &str,
+    thread: Option<&str>,
+    reply: Option<&str>,
+) -> Result<()> {
+    if !(1..=MAX_MAIL_RECIPIENTS).contains(&to.len())
+        || to.iter().collect::<HashSet<_>>().len() != to.len()
+    {
+        return Err(Error::invalid_field(
+            "params.to",
+            "1 to 100 distinct addresses",
+        ));
+    }
+    for address in to {
+        validate_mail_address(address)?;
+    }
+    validate_mail_text(text)?;
+    if let Some(thread) = thread {
+        validate_mail_thread(thread)?;
+    }
+    if let Some(reply) = reply {
+        validate_delivery_id(reply)?;
+    }
+    Ok(())
+}
+
 impl MailSendRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "mail write id must not be empty")
-            .map_err(|e| e.with_field("params.id", "nonblank mutation id"))?;
-        if self.to.is_empty() || self.to.len() > MAX_MAIL_RECIPIENTS {
-            return Err(Error::invalid_field(
-                "params.to",
-                "1 to 100 concrete addresses",
-            ));
-        }
-        let mut seen = HashSet::new();
-        for recipient in &self.to {
-            validate_mail_address(recipient)
-                .map_err(|e| e.with_field("params.to", "distinct Agent or Task addresses"))?;
-            if !seen.insert(recipient) {
-                return Err(Error::invalid_field("params.to", "distinct addresses"));
-            }
-        }
-        validate_mail_text(&self.text).map_err(|e| {
-            e.with_field(
-                "params.text",
-                "string at most 32768 UTF-8 bytes, without NUL",
-            )
-        })?;
-        if let Some(thread) = self.thread.as_deref() {
-            validate_mail_thread(thread).map_err(|e| {
-                e.with_field(
-                    "params.thread",
-                    "nonblank label at most 256 bytes, without control characters",
-                )
-            })?;
-        }
-        if let Some(reply) = self.reply_to_delivery.as_deref() {
-            validate_delivery_id(reply).map_err(|e| {
-                e.with_field(
-                    "params.reply_to_delivery",
-                    "<write-id>/<recipient> delivery id, at most 512 bytes, no NUL",
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &MailSendResponse) -> Result<()> {
-        if self.validate().is_err() || response.deliveries.len() != self.to.len() {
-            return Err(unproven());
-        }
-        for (summary, recipient) in response.deliveries.iter().zip(self.to.iter()) {
-            if summary.recipient != *recipient
-                || summary.delivery_id != format!("{}/{}", self.id, recipient)
-                || summary.recipient_generation < 0
-            {
-                return Err(unproven());
-            }
-        }
-        Ok(())
+        validate_identifier(&self.id, "mail write id must not be empty")?;
+        validate_mail(
+            &self.to,
+            &self.text,
+            self.thread.as_deref(),
+            self.reply_to_delivery.as_deref(),
+        )
     }
 }
 
@@ -233,28 +205,14 @@ pub struct MailDefinitionArgs {
 
 impl MailDefinitionArgs {
     pub fn validate(&self) -> Result<()> {
-        if self.to.is_empty() || self.to.len() > MAX_MAIL_RECIPIENTS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail recipients require 1 to 100 Agent ids",
-            ));
-        }
-        let mut seen = HashSet::new();
+        validate_mail(
+            &self.to,
+            &self.text,
+            self.thread.as_deref(),
+            self.reply_to_delivery.as_deref(),
+        )?;
         for recipient in &self.to {
             parse_agent_id(recipient)?;
-            if !seen.insert(recipient) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "mail recipients must not repeat an Agent",
-                ));
-            }
-        }
-        validate_mail_text(&self.text)?;
-        if let Some(thread) = self.thread.as_deref() {
-            validate_mail_thread(thread)?;
-        }
-        if let Some(reply) = self.reply_to_delivery.as_deref() {
-            validate_delivery_id(reply)?;
         }
         Ok(())
     }
@@ -294,66 +252,8 @@ pub struct MailDelivery {
     pub mode: MailMode,
     pub text: String,
     pub admitted_at: i64,
-    pub presented_at: Option<i64>,
     pub presentation_command: Option<String>,
     pub read_at: Option<i64>,
-}
-
-impl MailDelivery {
-    pub fn validate(&self) -> Result<()> {
-        validate_delivery_id(&self.delivery_id)?;
-        let service_sender = self.sender == "owner" || self.sender == SWARM_MAIL_SENDER;
-        if !service_sender {
-            validate_mail_address(&self.sender)?;
-        }
-        if service_sender && self.sender_generation.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "service mail carries no sender generation",
-            ));
-        }
-        if !service_sender
-            && self
-                .sender_generation
-                .is_none_or(|generation| generation < 0)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Agent mail carries its sender generation",
-            ));
-        }
-        validate_mail_address(&self.recipient)?;
-        if self.recipient_generation < 0 || self.admitted_at < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail delivery carries invalid stamps",
-            ));
-        }
-        if let Some(thread) = self.thread.as_deref() {
-            validate_mail_thread(thread)?;
-        }
-        if let Some(reply) = self.reply_to_delivery.as_deref() {
-            validate_delivery_id(reply)?;
-        }
-        validate_mail_text(&self.text)?;
-        if self.presented_at.is_some_and(|at| at < 0) || self.read_at.is_some_and(|at| at < 0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail delivery carries invalid stamps",
-            ));
-        }
-        if self
-            .presentation_command
-            .as_deref()
-            .is_some_and(|command| command.trim().is_empty())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail presentation command must not be empty",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,89 +296,20 @@ impl MailInboxRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| validate_mail_address(agent).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail mailbox must name an Agent or Task",
-            ));
+        if let Some(address) = &self.agent {
+            validate_mail_address(address)?;
         }
         if !(1..=MAX_MAIL_INBOX_ROWS).contains(&self.effective_limit()) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail inbox limit must be between 1 and 100",
-            ));
+            return Err(Error::invalid_field("params.limit", "1 to 100"));
         }
-        if self
-            .after
-            .as_deref()
-            .is_some_and(|after| validate_delivery_id(after).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail inbox cursor is invalid",
-            ));
+        if let Some(thread) = &self.thread {
+            validate_mail_thread(thread)?;
         }
-        if let Some(thread) = self.thread.as_deref() {
-            validate_mail_thread(thread).map_err(|e| {
-                e.with_field(
-                    "params.thread",
-                    "nonblank label at most 256 bytes, without control characters",
-                )
-            })?;
+        if let Some(after) = &self.after {
+            validate_delivery_id(after)?;
         }
-        if let Some(reply_to) = self.reply_to.as_deref() {
-            validate_delivery_id(reply_to).map_err(|e| {
-                e.with_field(
-                    "params.reply_to",
-                    "<write-id>/<recipient> delivery id, at most 512 bytes, no NUL",
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &MailInboxResponse) -> Result<()> {
-        if self.validate().is_err() || response.deliveries.len() > self.effective_limit() {
-            return Err(unproven());
-        }
-        let mut recipient = None;
-        for delivery in &response.deliveries {
-            delivery.validate().map_err(|_| unproven())?;
-            // A named Task thread includes both directions, even after ACK.
-            if let Some(thread) = &self.thread
-                && delivery.recipient.starts_with("task:")
-            {
-                if delivery.thread.as_ref() != Some(thread)
-                    || self
-                        .agent
-                        .as_ref()
-                        .is_some_and(|a| a != &delivery.recipient && a != &delivery.sender)
-                {
-                    return Err(unproven());
-                }
-                continue;
-            }
-            match recipient {
-                None => recipient = Some(delivery.recipient.as_str()),
-                Some(expected) if expected == delivery.recipient => {}
-                _ => return Err(unproven()),
-            }
-        }
-        if let Some(agent) = self.agent.as_deref()
-            && recipient.is_some_and(|actual| actual != agent)
-        {
-            return Err(unproven());
-        }
-        let expected_next = response
-            .deliveries
-            .last()
-            .map(|delivery| &delivery.delivery_id);
-        if response.next.as_ref() != expected_next {
-            return Err(unproven());
+        if let Some(reply) = &self.reply_to {
+            validate_delivery_id(reply)?;
         }
         Ok(())
     }
@@ -505,36 +336,10 @@ pub struct MailReadRequest {
 
 impl MailReadRequest {
     pub fn validate(&self) -> Result<()> {
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| validate_mail_address(agent).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail mailbox must name an Agent or Task",
-            ));
+        if let Some(address) = &self.agent {
+            validate_mail_address(address)?;
         }
-        validate_delivery_id(&self.delivery_id)?;
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &MailDelivery) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        response.validate().map_err(|_| unproven())?;
-        if response.delivery_id != self.delivery_id {
-            return Err(unproven());
-        }
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| agent != response.recipient)
-        {
-            return Err(unproven());
-        }
-        Ok(())
+        validate_delivery_id(&self.delivery_id)
     }
 }
 
@@ -554,39 +359,17 @@ pub struct MailAckRequest {
 
 impl MailAckRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "mail write id must not be empty")?;
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| validate_mail_address(agent).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail mailbox must name an Agent or Task",
+        if let Some(address) = &self.agent {
+            validate_mail_address(address)?;
+        }
+        if !(1..=MAX_MAIL_ACK_IDS).contains(&self.deliveries.len()) {
+            return Err(Error::invalid_field(
+                "params.deliveries",
+                "1 to 100 delivery ids",
             ));
         }
-        if self.deliveries.is_empty() || self.deliveries.len() > MAX_MAIL_ACK_IDS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "mail acknowledgement requires 1 to 100 delivery ids",
-            ));
-        }
-        let mut seen = HashSet::new();
-        for delivery in &self.deliveries {
-            validate_delivery_id(delivery)?;
-            if !seen.insert(delivery) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "mail acknowledgement must not repeat a delivery",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &MailAckResponse) -> Result<()> {
-        if self.validate().is_err() || response.acked != self.deliveries {
-            return Err(unproven());
+        for id in &self.deliveries {
+            validate_delivery_id(id)?;
         }
         Ok(())
     }
@@ -649,9 +432,6 @@ pub fn parse_var_scope(scope: &str) -> Result<VarScope> {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VarSetRequest {
-    #[schemars(
-        description = "Caller-retained mutation id; MCP callers may omit id and the server mints a ULID, returned for retry. Otherwise use a fresh ULID for a new write."
-    )]
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-maxBytes" = MAX_VAR_SCOPE_BYTES), description = "global (Owner only) or project:<nonempty name>, no NUL. Omission defaults to the Agent project; Owner must supply scope. tree is unsupported.")]
@@ -673,8 +453,6 @@ pub struct VarSetRequest {
 
 impl VarSetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "mail write id must not be empty")
-            .map_err(|e| e.with_field("params.id", "nonblank mutation id"))?;
         validate_var_scope_and_key(self.scope.as_deref(), &self.key)?;
         validate_var_value(&self.value).map_err(|e| {
             e.with_field("params.value", "JSON value encoded in at most 16384 bytes")
@@ -692,29 +470,11 @@ impl VarSetRequest {
         }
         Ok(())
     }
-
-    pub fn validate_response(&self, response: &VarSetResponse) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        if self
-            .scope
-            .as_deref()
-            .is_some_and(|scope| scope != response.scope)
-            || response.key != self.key
-            || response.version < 1
-            || response.set_by.trim().is_empty()
-        {
-            return Err(unproven());
-        }
-        parse_var_scope(&response.scope).map_err(|_| unproven())?;
-        Ok(())
-    }
 }
 
 /// Literal rule definition for one versioned `var.set` rule action.
 ///
-/// Mirrors `VarSetRequest` without the public write id. Scope defaults are
+/// Mirrors `VarSetRequest` for a saved trigger definition. Scope defaults are
 /// resolved under the saved originating principal at admission and again at
 /// execution: an omitted scope means the principal's own project, `global`
 /// stays Owner-only, and any other project scope is rejected.
@@ -804,33 +564,6 @@ impl VarGetRequest {
         }
         Ok(())
     }
-
-    pub fn validate_response(&self, response: &VarGetResponse) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        if self
-            .scope
-            .as_deref()
-            .is_some_and(|scope| scope != response.scope)
-            || response.key != self.key
-            || response.version < 1
-            || response.set_by.trim().is_empty()
-            || response.set_at < 0
-        {
-            return Err(unproven());
-        }
-        parse_var_scope(&response.scope).map_err(|_| unproven())?;
-        validate_var_value(&response.value).map_err(|_| unproven())?;
-        if response
-            .note
-            .as_deref()
-            .is_some_and(|note| validate_var_note(note).is_err())
-        {
-            return Err(unproven());
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -869,7 +602,7 @@ impl VarListRequest {
             ));
         }
         if let Some(cursor) = &self.cursor {
-            if cursor.revision < 0 || cursor.scope.len() > MAX_VAR_SCOPE_BYTES {
+            if cursor.scope.len() > MAX_VAR_SCOPE_BYTES {
                 return Err(Error::new(
                     ErrorCode::InvalidCursor,
                     "variable list cursor is malformed",
@@ -888,47 +621,12 @@ impl VarListRequest {
     pub fn page_size(&self) -> usize {
         self.limit.unwrap_or(50)
     }
-
-    pub fn validate_response(&self, page: &VarListResponse) -> Result<()> {
-        let prefix_matches = self.scope.as_ref().is_none_or(|scope| scope == &page.scope)
-            && self.cursor.as_ref().is_none_or(|cursor| {
-                cursor.scope == page.scope
-                    && cursor.revision == page.revision
-                    && page
-                        .entries
-                        .first()
-                        .is_none_or(|entry| entry.key > cursor.after)
-            });
-        let entries_valid = page.entries.len() <= self.page_size()
-            && page
-                .entries
-                .iter()
-                .all(|entry| entry.version > 0 && validate_var_key(&entry.key).is_ok())
-            && page
-                .entries
-                .windows(2)
-                .all(|pair| pair[0].key < pair[1].key);
-        let next_valid = page.next.as_ref().is_none_or(|next| {
-            next.scope == page.scope
-                && next.revision == page.revision
-                && page.entries.len() == self.page_size()
-                && page
-                    .entries
-                    .last()
-                    .is_some_and(|entry| entry.key == next.after)
-        });
-        if page.revision < 0 || !prefix_matches || !entries_valid || !next_valid {
-            return Err(unproven());
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VarListCursor {
     pub scope: String,
-    pub revision: i64,
     pub after: String,
 }
 
@@ -943,7 +641,6 @@ pub struct VarListEntry {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarListResponse {
     pub scope: String,
-    pub revision: i64,
     pub entries: Vec<VarListEntry>,
     pub next: Option<VarListCursor>,
 }
@@ -1047,20 +744,8 @@ fn validate_var_note(note: &str) -> Result<()> {
     Ok(())
 }
 
-fn unproven() -> Error {
-    Error::new(
-        ErrorCode::Unknown,
-        "coordination response does not match its requested binding",
-    )
-}
-
 /// Project-relative claim globs stay small enough for list output.
 pub const MAX_CLAIM_GLOB_BYTES: usize = 1024;
-/// `**` segments per claim glob. One `claim.set` runs the overlap DP
-/// against every live claim under the Store lock, and the DP grows with
-/// the `**` count on both sides — this cap keeps every production
-/// comparison tiny no matter how the 1024 bytes are shaped.
-pub const MAX_CLAIM_DOUBLE_STAR_SEGMENTS: usize = 8;
 /// Optional claim notes stay small.
 pub const MAX_CLAIM_NOTE_BYTES: usize = 1024;
 /// Live claims per Agent generation stay bounded.
@@ -1078,8 +763,7 @@ pub const MAX_WHO_PATHS: usize = 100;
 /// Normalize a project-relative claim glob: collapse duplicate slashes, drop
 /// leading `./` segments and one trailing slash. Absolute paths, `..`
 /// segments, NUL, backslashes and bracket/brace metacharacters are rejected:
-/// globs use `/` separators with `*`, `**` and `?` only, and at most
-/// [`MAX_CLAIM_DOUBLE_STAR_SEGMENTS`] `**` segments.
+/// globs use `/` separators with `*`, `**` and `?` only.
 pub fn normalize_claim_glob(glob: &str) -> Result<String> {
     if glob.len() > MAX_CLAIM_GLOB_BYTES || glob.contains('\0') || glob.trim().is_empty() {
         return Err(Error::new(ErrorCode::Invalid, "claim glob is invalid"));
@@ -1121,13 +805,6 @@ pub fn normalize_claim_glob(glob: &str) -> Result<String> {
     }
     if segments.is_empty() {
         return Err(Error::new(ErrorCode::Invalid, "claim glob is invalid"));
-    }
-    if segments.iter().filter(|segment| **segment == "**").count() > MAX_CLAIM_DOUBLE_STAR_SEGMENTS
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            format!("claim globs hold at most {MAX_CLAIM_DOUBLE_STAR_SEGMENTS} `**` segments"),
-        ));
     }
     Ok(segments.join("/"))
 }
@@ -1204,63 +881,24 @@ pub fn claim_globs_overlap_normalized(left: &str, right: &str) -> bool {
     if is_literal_glob(right) {
         return claim_glob_matches_normalized(left, right);
     }
-    segments_may_overlap(&collapsed_segments(left), &collapsed_segments(right))
-}
-
-fn collapsed_segments(normalized: &str) -> Vec<&str> {
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in normalized.split('/') {
-        if segment == "**" && segments.last() == Some(&"**") {
-            continue;
-        }
-        segments.push(segment);
-    }
-    segments
-}
-
-fn segment_may_overlap(left: &str, right: &str) -> bool {
-    left == right || left.contains(['*', '?']) || right.contains(['*', '?'])
-}
-
-/// Bounded segment-overlap DP over (left index, right index): each cell
-/// is computed once into a memo table, and a `**` cell scans at most one
-/// row or column, so the worst case is O(n·m·(n+m)) for n×m segments
-/// instead of the exponential re-recursion of naive skip loops. The bound
-/// is load-bearing: globs may be 1024 bytes and this runs under the Store
-/// lock against every live claim, so one adversarial `(**/*)^k` pair must
-/// not stall the daemon. Admission additionally caps `**` segments at
-/// [`MAX_CLAIM_DOUBLE_STAR_SEGMENTS`], so production pairs stay far below
-/// the worst case; the DP stays bounded regardless.
-fn segments_may_overlap(left: &[&str], right: &[&str]) -> bool {
-    let (n, m) = (left.len(), right.len());
-    let stride = m + 1;
-    // dp[i][j]: segments left[i..] may overlap right[j..].
-    let mut dp = vec![false; (n + 1) * stride];
-    for i in (0..=n).rev() {
-        for j in (0..=m).rev() {
-            let cell = match (left.get(i), right.get(j)) {
-                (None, None) => true,
-                (None, Some(_)) => right[j] == "**" && dp[i * stride + j + 1],
-                (Some(_), None) => left[i] == "**" && dp[(i + 1) * stride + j],
-                (Some(first), Some(second)) => {
-                    if *first == "**" && *second == "**" {
-                        dp[(i + 1) * stride + j + 1]
-                            || dp[(i + 1) * stride + j]
-                            || dp[i * stride + j + 1]
-                    } else if *first == "**" {
-                        // `**` absorbs any run of right segments.
-                        (j..=m).any(|skip| dp[(i + 1) * stride + skip])
-                    } else if *second == "**" {
-                        (i..=n).any(|skip| dp[skip * stride + j + 1])
-                    } else {
-                        segment_may_overlap(first, second) && dp[(i + 1) * stride + j + 1]
-                    }
-                }
-            };
-            dp[i * stride + j] = cell;
+    // Compare fixed directory positions; a recursive wildcard frees the middle.
+    let compatible = |(a, b): (&str, &str)| a == b || !is_literal_glob(a) || !is_literal_glob(b);
+    let mut left = left.split('/');
+    let mut right = right.split('/');
+    loop {
+        match (left.next(), right.next()) {
+            (Some("**"), _) | (_, Some("**")) => {
+                return left
+                    .rev()
+                    .zip(right.rev())
+                    .take_while(|&(a, b)| a != "**" && b != "**")
+                    .all(compatible);
+            }
+            (Some(a), Some(b)) if compatible((a, b)) => {}
+            (None, None) => return true,
+            _ => return false,
         }
     }
-    dp[0]
 }
 
 fn validate_claim_note(note: &str) -> Result<()> {
@@ -1289,7 +927,7 @@ impl ClaimSetRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "mail write id must not be empty")?;
+        validate_identifier(&self.id, "claim id must not be empty")?;
         if self
             .agent
             .as_deref()
@@ -1315,35 +953,6 @@ impl ClaimSetRequest {
         }
         Ok(())
     }
-
-    pub fn validate_response(&self, response: &ClaimSetResponse) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        if response.glob != normalize_claim_glob(&self.glob).map_err(|_| unproven())?
-            || response.note.as_deref() != self.note.as_deref()
-            || response.expires_at <= response.admitted_at
-            || response.conflicts.len() > MAX_WHO_WORKERS
-        {
-            return Err(unproven());
-        }
-        parse_agent_id(&response.agent).map_err(|_| unproven())?;
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| agent != response.agent)
-            || response.generation < 0
-        {
-            return Err(unproven());
-        }
-        for conflict in &response.conflicts {
-            conflict.validate().map_err(|_| unproven())?;
-            if conflict.agent == response.agent {
-                return Err(unproven());
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1352,20 +961,6 @@ pub struct ClaimConflict {
     pub agent: String,
     pub generation: i64,
     pub glob: String,
-}
-
-impl ClaimConflict {
-    pub fn validate(&self) -> Result<()> {
-        parse_agent_id(&self.agent)?;
-        if self.generation < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "claim conflict carries invalid stamps",
-            ));
-        }
-        normalize_claim_glob(&self.glob)?;
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1392,23 +987,6 @@ pub struct ClaimView {
     pub note: Option<String>,
     pub expires_at: i64,
     pub created_at: i64,
-}
-
-impl ClaimView {
-    pub fn validate(&self) -> Result<()> {
-        parse_agent_id(&self.agent)?;
-        if self.generation < 0 || self.created_at < 0 || self.expires_at <= self.created_at {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "claim carries invalid stamps",
-            ));
-        }
-        normalize_claim_glob(&self.glob)?;
-        if let Some(note) = self.note.as_deref() {
-            validate_claim_note(note)?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1444,32 +1022,6 @@ impl ClaimListRequest {
         }
         Ok(())
     }
-
-    pub fn validate_response(&self, response: &ClaimListResponse) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        let mut previous: Option<(i64, &str)> = None;
-        for claim in &response.claims {
-            claim.validate().map_err(|_| unproven())?;
-            if self
-                .agent
-                .as_deref()
-                .is_some_and(|agent| agent != claim.agent)
-            {
-                return Err(unproven());
-            }
-            let key = (
-                parse_agent_id(&claim.agent).map_err(|_| unproven())?,
-                claim.glob.as_str(),
-            );
-            if previous.is_some_and(|prior| prior >= key) {
-                return Err(unproven());
-            }
-            previous = Some(key);
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1490,7 +1042,7 @@ pub struct ClaimReleaseRequest {
 
 impl ClaimReleaseRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "mail write id must not be empty")?;
+        validate_identifier(&self.id, "claim id must not be empty")?;
         if self
             .agent
             .as_deref()
@@ -1504,27 +1056,6 @@ impl ClaimReleaseRequest {
         normalize_claim_glob(&self.glob)?;
         Ok(())
     }
-
-    pub fn validate_response(&self, response: &ClaimReleaseResponse) -> Result<()> {
-        if self.validate().is_err() {
-            return Err(unproven());
-        }
-        if response.glob != normalize_claim_glob(&self.glob).map_err(|_| unproven())?
-            || response.generation < 0
-            || response.released > 1
-        {
-            return Err(unproven());
-        }
-        parse_agent_id(&response.agent).map_err(|_| unproven())?;
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| agent != response.agent)
-        {
-            return Err(unproven());
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1533,14 +1064,8 @@ pub struct ClaimReleaseResponse {
     pub agent: String,
     pub generation: i64,
     pub glob: String,
-    #[serde(default = "previous_claim_release_count")]
     #[schemars(range(max = 1))]
     pub released: usize,
-}
-
-// Successful receipts retained before the count was added always removed one claim.
-fn previous_claim_release_count() -> usize {
-    1
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1567,58 +1092,6 @@ impl WhoRequest {
                 ErrorCode::Invalid,
                 "who project filter is invalid",
             ));
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, response: &WhoResponse) -> Result<()> {
-        if self.validate().is_err()
-            || response.workers.len() > MAX_WHO_WORKERS
-            || response.task_commits.len() > MAX_WHO_TASKS
-            || response.attempts.len() > MAX_WHO_TASKS
-        {
-            return Err(unproven());
-        }
-        for worker in &response.workers {
-            worker.validate().map_err(|_| unproven())?;
-            if self
-                .project
-                .as_deref()
-                .is_some_and(|project| project != worker.project)
-            {
-                return Err(unproven());
-            }
-            if !self.want_history() && !worker.recent_history.is_empty() {
-                return Err(unproven());
-            }
-        }
-        for shared in &response.shared {
-            shared.validate().map_err(|_| unproven())?;
-        }
-        for attempt in &response.attempts {
-            if attempt.task.is_empty()
-                || attempt.attempt_id.is_empty()
-                || attempt.route.is_empty()
-                || attempt.rev <= 0
-                || attempt.r#gen < 0
-                || attempt.changed_paths.len() > MAX_WHO_PATHS
-                || self
-                    .project
-                    .as_ref()
-                    .is_some_and(|project| project != &attempt.project)
-            {
-                return Err(unproven());
-            }
-        }
-        for attribution in &response.task_commits {
-            attribution.validate().map_err(|_| unproven())?;
-            if self
-                .project
-                .as_deref()
-                .is_some_and(|project| project != attribution.project)
-            {
-                return Err(unproven());
-            }
         }
         Ok(())
     }
@@ -1655,69 +1128,6 @@ pub struct WhoWorker {
     pub recent_history: Vec<GitCommit>,
 }
 
-impl WhoWorker {
-    pub fn validate(&self) -> Result<()> {
-        parse_agent_id(&self.agent)?;
-        if self.generation < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "who worker carries invalid stamps",
-            ));
-        }
-        if self.state.is_terminal() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "terminal Agents are never current workers",
-            ));
-        }
-        if self.chat {
-            if !self.project.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "who worker chat carries a project",
-                ));
-            }
-        } else if self.project.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "who worker project is invalid",
-            ));
-        }
-        if !self.singly_owned && !self.dirty.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "shared checkouts never attribute dirty files",
-            ));
-        }
-        if self.workspace.is_none() && (self.singly_owned || self.git_available) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "who worker without a workspace",
-            ));
-        }
-        if self.attributed_edits.len() > MAX_WHO_PATHS
-            || self.dirty.len() > MAX_WHO_PATHS
-            || self.committed_paths.len() > MAX_WHO_PATHS
-            || self.claims.len() > MAX_CLAIMS_PER_AGENT
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "who worker lists exceed their bounds",
-            ));
-        }
-        for claim in &self.claims {
-            claim.validate()?;
-            if claim.agent != self.agent || claim.generation != self.generation {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "who worker carries a foreign claim",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WhoSharedWorkspace {
@@ -1738,61 +1148,11 @@ pub struct WhoTaskCommit {
     pub commits: Vec<WhoTaskCommitEvidence>,
 }
 
-impl WhoTaskCommit {
-    pub fn validate(&self) -> Result<()> {
-        if self.task.trim().is_empty() || self.project.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid who Task attribution",
-            ));
-        }
-        if self.scope.len() > MAX_WHO_PATHS || self.commits.len() > MAX_WHO_PATHS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "who Task attribution exceeds bounds",
-            ));
-        }
-        for evidence in &self.commits {
-            if evidence.generation <= 0
-                || !crate::api::is_git_oid(&evidence.commit.oid)
-                || evidence.commit.paths.len() > MAX_WHO_PATHS
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "invalid who Task commit evidence",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WhoTaskCommitEvidence {
     pub generation: i64,
     pub commit: GitCommit,
-}
-
-impl WhoSharedWorkspace {
-    pub fn validate(&self) -> Result<()> {
-        if self.workspace.trim().is_empty() || self.agents.len() < 2 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "shared workspace needs two owners",
-            ));
-        }
-        for agent in &self.agents {
-            parse_agent_id(agent)?;
-        }
-        if self.dirty.len() > MAX_WHO_PATHS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "shared dirty list exceeds its bound",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

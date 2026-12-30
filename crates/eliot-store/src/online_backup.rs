@@ -149,16 +149,6 @@ impl Store {
         runtime_source_watermarks(&self.connection)
     }
 
-    pub fn sync_runtime_restore_wait(
-        &mut self,
-        wait: Option<&eliot_core::api::OwnerWait>,
-        now: i64,
-    ) -> Result<()> {
-        self.task_write(|tx| {
-            super::coordination::sync_owner_wait_tx(tx, "runtime:restore", wait, now)
-        })
-    }
-
     pub fn online_backup_bytes(&self) -> Result<u64> {
         let page_count = page_count(&self.connection).map_err(sql_error!())?;
         let page_size: i64 = self

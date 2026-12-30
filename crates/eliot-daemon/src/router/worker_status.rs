@@ -15,7 +15,6 @@ pub(super) const WORKER_NAMES: &[&str] = &[
     "monitor",
     "git_sampler",
     "attention",
-    "mail_reoffer",
     "background_wake",
     "catalog_refresh",
     "context_notes",

@@ -366,11 +366,7 @@ impl Router {
         } else {
             None
         };
-        // The variable worker includes the audit in its group commit.
-        if !window
-            && operation.handler != MethodHandler::VarSet
-            && let Some(process) = context.owner_process
-        {
+        if !window && let Some(process) = context.owner_process {
             let mutation_id = params
                 .get("id")
                 .and_then(Value::as_str)

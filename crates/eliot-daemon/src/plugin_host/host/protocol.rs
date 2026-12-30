@@ -87,7 +87,6 @@ fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Val
     match verb {
         AgentCommandVerb::Send => {
             args.remove("notice_kind");
-            args.remove("inline_digest");
             args.remove(eliot_store::SEND_SOURCE_BASE_BYTES_ARG);
         }
         AgentCommandVerb::Configure => {

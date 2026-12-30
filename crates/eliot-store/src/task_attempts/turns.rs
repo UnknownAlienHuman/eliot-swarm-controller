@@ -106,7 +106,6 @@ impl Store {
                 "Task initial turn is not awaiting a receipt",
             ));
         }
-        coordination::settle_task_mail_tx(tx, scope, turn_op_id, Some(now))?;
         let (accepted, mut events) = if superseded {
             transitions::observe_superseded_turn_tx(tx, scope, now)?;
 

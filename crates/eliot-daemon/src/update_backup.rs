@@ -902,14 +902,14 @@ pub(crate) fn recover_runtime_restore(
                 next_at_ms: None,
                 owner_action: Some("Preserve the Runtime journals. Restore a matching Store backup or WAL with the original start and committed source receipts, then restart Swarm.".to_owned()),
             };
-            store.sync_runtime_restore_wait(Some(&wait), crate::common::now_ms())?;
+            store.set_supervisor_wait("runtime:restore", Some(&wait), crate::common::now_ms())?;
             return Err(Error::new(
                 error.code,
                 format!("{} {}", wait.reason, wait.next_step),
             ));
         }
     };
-    store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
+    store.set_supervisor_wait("runtime:restore", None, crate::common::now_ms())?;
     fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
     sync_directory(root)?;
     discard_update_backup(root, &id)

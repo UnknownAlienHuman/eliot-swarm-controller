@@ -2,12 +2,9 @@
 //!
 //! Queueing, bounds, acknowledgement and compare-and-swap live in the Store;
 //! the Router only authenticates the caller, rejects known credentials in
-//! payloads, publishes committed events, and fans out at most one wake
-//! notice per Agent through the ordinary `send` path. Task mail can steer
-//! the current turn or join the next ordinary input. An Agent
-//! notice carries Store-selected mail content only when the complete
-//! presentation fits; otherwise it carries the unread count. Every suppression
-//! gate simply skips it.
+//! payloads, publishes committed events, and wakes eligible Agents through
+//! the ordinary `send` path. Task mail can steer the current turn or join the
+//! next ordinary input.
 
 use super::{
     Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
@@ -23,13 +20,9 @@ use eliot_core::{
         VarListRequest, VarListResponse, VarSetRequest, VarSetResponse,
     },
 };
-use eliot_store::{MailSendOutcome, MailSendResult, OwnerProcess};
+use eliot_store::MailSendResult;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{
-    sync::watch,
-    time::{Duration, MissedTickBehavior, interval},
-};
 
 pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
     if event.kind != "var.changed" {
@@ -79,87 +72,38 @@ impl Router {
                 MailSendRequest::validate,
             )
         })?;
-        let response = match principal {
-            // A remote manager's mail is Owner mail inside its Grant fence;
-            // the Store checks every recipient's Project.
-            Principal::RemoteAccess(..) => {
-                let caller = principal.admission_caller();
-                let limits = self.inner.mail.limits();
-                let change = {
-                    let mut store = self.inner.store.admission().await;
-                    let change = store.mail_send(&caller, &request, limits, now_ms())?;
-                    if change.outcome == MailSendOutcome::Fresh {
-                        self.publish_locked(&change.events);
-                    }
-                    change
-                };
-                self.mail_send_finish(&request, change).await?
-            }
-            _ => {
-                self.mail_send_from(params.as_value(), &principal_name(principal))
-                    .await?
-            }
+        let change = {
+            let mut store = self.inner.store.admission().await;
+            let change = store.mail_send(
+                &principal.admission_caller(),
+                &request,
+                self.inner.mail.limits(),
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
+            change
         };
+        let response = self.mail_send_finish(&request, change).await?;
         RpcReply::encode_internal(response, "mail delivery could not be encoded")
     }
 
-    pub(super) async fn mail_send_from(
-        &self,
-        params: &Value,
-        sender: &str,
-    ) -> Result<MailSendResponse> {
-        let request: MailSendRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "mail.send",
-            MailSendRequest::validate,
-        )?;
-        let change = {
-            let mut store = self.inner.store.admission().await;
-            self.mail_send_locked(&mut store, sender, &request)?
-        };
-        self.mail_send_finish(&request, change).await
-    }
-
-    /// Admit one mail inside the caller's Store guard and publish its
-    /// committed events, so a caller can keep that guard from an
-    /// authorization read through the insert.
-    pub(super) fn mail_send_locked(
+    pub(super) fn service_mail_locked(
         &self,
         store: &mut crate::rpc_latency::StoreAdmission<'_>,
-        name: &str,
         request: &MailSendRequest,
     ) -> Result<MailSendResult> {
-        let limits = self.inner.mail.limits();
-        let change = if name == eliot_core::api::SWARM_MAIL_SENDER {
-            store.mail_send_as_swarm(request, limits, now_ms())?
-        } else {
-            store.mail_send(
-                &crate::rpc_latency::AdmissionCaller::Local(name.to_owned()),
-                request,
-                limits,
-                now_ms(),
-            )?
-        };
-        if change.outcome == MailSendOutcome::Fresh {
-            self.publish_locked(&change.events);
-        }
+        let change = store.mail_send_as_swarm(request, self.inner.mail.limits(), now_ms())?;
+        self.publish_locked(&change.events);
         Ok(change)
     }
 
-    /// After the Store guard is released: signal progress, check the
-    /// response binding and wake the recipients of a fresh mail.
     pub(super) async fn mail_send_finish(
         &self,
         request: &MailSendRequest,
         change: MailSendResult,
     ) -> Result<MailSendResponse> {
-        let fresh = change.outcome == MailSendOutcome::Fresh;
-        if fresh {
-            self.signal_progress();
-        }
-        request.validate_response(&change.value)?;
-        if fresh && request.wake {
+        self.signal_progress();
+        if request.wake {
             self.wake_recipients(&change.value).await;
         }
         Ok(change.value)
@@ -199,7 +143,7 @@ impl Router {
             let page = self
                 .read_snapshot(move |store| {
                     router.reauthorize_remote_on(store, &principal, "mail.inbox", &scope)?;
-                    store.mail_inbox(&name, &request, now_ms())
+                    store.mail_inbox(&name, &request)
                 })
                 .await?;
             if !page.deliveries.is_empty()
@@ -217,7 +161,6 @@ impl Router {
                 break page;
             }
         };
-        request.validate_response(&response)?;
         RpcReply::encode_internal(response, "mail inbox could not be encoded")
     }
 
@@ -237,9 +180,8 @@ impl Router {
         let name = principal_name(principal);
         let read = request.clone();
         let response: MailDelivery = self
-            .read_snapshot(move |store| store.mail_read(&name, &read, now_ms()))
+            .read_snapshot(move |store| store.mail_read(&name, &read))
             .await?;
-        request.validate_response(&response)?;
         RpcReply::encode_internal(response, "mail delivery could not be encoded")
     }
 
@@ -263,82 +205,31 @@ impl Router {
             change
         };
         self.signal_progress();
-        request.validate_response(&change.value)?;
         RpcReply::encode_internal(change.value, "mail acknowledgement could not be encoded")
-    }
-
-    pub(crate) fn resume_var_writes(&self, recovered: bool) {
-        self.inner
-            .store
-            .resume_var_writes(&self.inner.bus, &self.inner.progress, recovered);
     }
 
     pub(super) async fn var_set(
         &self,
         params: RpcParams<'_, VarSetRequest>,
         principal: &Principal,
-        owner_process: Option<&OwnerProcess>,
     ) -> Result<RpcReply<VarSetResponse>> {
-        // New intents carry the Owner audit to the group commit. A retry
-        // audits its own attempt without changing the original intent.
-        let request = match params.decode_with(|raw| {
+        let request = params.decode_with(|raw| {
             decode_coordination_request(
                 raw,
                 &self.inner.secrets,
                 "var.set",
                 VarSetRequest::validate,
             )
-        }) {
-            Ok(request) => request,
-            Err(error) => {
-                let mutation_id = params
-                    .as_value()
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| ulid::Ulid::from_string(id).is_ok());
-                self.audit_owner_submission("var.set", mutation_id, owner_process, false)
-                    .await;
-                return Err(error);
-            }
-        };
+        })?;
         let name = principal_name(principal);
-        let mutation_id = ulid::Ulid::from_string(&request.id)
-            .is_ok()
-            .then(|| request.id.clone());
-        let audit = owner_process.map(|process| eliot_store::VarSetAudit {
-            method: "var.set".to_owned(),
-            mutation_id: mutation_id.clone(),
-            process: process.clone(),
-        });
-        let queued = self
-            .inner
-            .store
-            .queue_var_write(&self.inner.bus, &self.inner.progress, name, request, audit)
-            .await;
-        // An uncertain admission may already carry this attempt's audit.
-        if !matches!(&queued, Ok((_, true)))
-            && !matches!(&queued, Err(error) if error.code == ErrorCode::Unknown)
-        {
-            self.audit_owner_submission("var.set", mutation_id.as_deref(), owner_process, false)
-                .await;
-        }
-        let (received, _) = queued?;
-        let response = received.await.map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "variable write result was not delivered",
-            )
-        })??;
-        if let Some(commit) = response.commit {
-            // The group worker boundary is this admission's writer wait:
-            // queueing until the worker acquires the writer for the group.
-            crate::rpc_latency::record_admission(
-                commit,
-                response.writer_wait,
-                response.writer_wait,
-            );
-        }
-        RpcReply::encode_internal(response.value, "variable write could not be encoded")
+        let change = {
+            let mut store = self.inner.store.admission().await;
+            let change = store.var_set(&name, &request, now_ms())?;
+            self.publish_locked(&change.events);
+            change
+        };
+        self.signal_progress();
+        RpcReply::encode_internal(change.value, "variable write could not be encoded")
     }
 
     pub(super) async fn var_list(
@@ -406,7 +297,6 @@ impl Router {
             }
         };
         let response = read?;
-        request.validate_response(&response)?;
         RpcReply::encode_internal(response, "variable read could not be encoded")
     }
 
@@ -444,37 +334,15 @@ impl Router {
         else {
             return Ok(());
         };
-        {
-            let mut store = self.inner.store.admission().await;
-            if let Err(error) = store.check_task_turn_dispatch(&admission) {
-                store.release_unsent_task_mail(&admission)?;
-                return Err(error);
-            }
-        }
-        let result = host.dispatch_task_turn_control(&admission, action).await;
-        if result.as_ref().is_err_and(|error| {
-            matches!(
-                error.code,
-                ErrorCode::NativeNotDispatched | ErrorCode::StaleGeneration
-            )
-        }) {
-            self.inner
-                .store
-                .release_unsent_task_mail(&admission)
-                .await?;
-        }
-        result
+        self.inner
+            .store
+            .admission()
+            .await
+            .check_task_turn_dispatch(&admission)?;
+        host.dispatch_task_turn_control(&admission, action).await
     }
 
-    /// Offer one bounded notice to a routed recipient through the shared
-    /// Store gate. Every gate — the routing pre-check, no live
-    /// plugin owner, the Store's atomic claim (mail-only busy/waiting plus
-    /// pending send input), or the ordinary send admission (provider hold,
-    /// drain, unknown gates, plus final mail-only busy/pending
-    /// revalidation via structured kind) — skips the notice; a skipped
-    /// notice never fails the admitted write. When the claimed `send` is
-    /// not admitted, the claim is released. Ordinary mail spends cooldown
-    /// only on native presentation or definite unsuccessful settlement.
+    /// A busy Agent queues this ordinary send behind its current turn.
     pub(super) async fn offer_notice(&self, recipient: &str) {
         let agent = {
             let store = self.inner.store.admission().await;
@@ -483,12 +351,11 @@ impl Router {
                 _ => return,
             }
         };
-        // No standalone input while the recipient is busy or waiting.
         if !wake_enabled(&agent.profile_snapshot)
             || agent.generation < 1
             || agent.archived
             || agent.is_terminal()
-            || matches!(agent.state, AgentState::Busy | AgentState::Waiting)
+            || agent.state == AgentState::Waiting
         {
             return;
         }
@@ -500,154 +367,19 @@ impl Router {
             return;
         }
         let notice_id = ulid::Ulid::generate().to_string();
-        let claim = {
-            let mut store = self.inner.store.admission().await;
-            match store.notice_claim(recipient, &notice_id, now_ms()) {
-                Ok(claim) => claim,
-                Err(error) if error.code == ErrorCode::HistoryGap => {
-                    drop(store);
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "mail.notice_history_gap",
-                        &[("recipient", recipient)],
-                        Some(&error),
-                    );
-                    return;
-                }
-                Err(_) => return,
-            }
-        };
-        let Some(mut claim) = claim else {
-            return;
-        };
-        let has_inline = claim.inline_text.is_some();
-        let text = claim
-            .inline_text
-            .take()
-            .unwrap_or_else(|| format!("{} unread: mail.inbox, then mail.ack", claim.count));
-        let mut args = json!({"text": text, "notice_kind": "mail"});
-        if has_inline {
-            args["inline_digest"] = json!(true);
-        }
+        let args =
+            json!({"text": "Read the attached mail and reply if needed.", "notice_kind": "mail"});
         let params = json!({
             "id": notice_id,
             "target": recipient,
             "verb": "send",
-            "expected_generation": claim.generation,
+            "expected_generation": agent.generation,
             "args": args,
         });
-        let submitted = match eliot_core::api::discovery::decode_params(params) {
-            Ok(request) => {
-                self.submit_decoded(request, &Principal::Owner, Default::default(), Some(claim))
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if submitted.is_err() {
-            let _ = self.inner.store.notice_release(recipient, &notice_id).await;
-        }
-    }
-
-    /// Re-offer a deferred wake through the authoritative Store claim.
-    pub(super) async fn reoffer_mail_notice(&self, recipient: &str) {
-        self.offer_notice(recipient).await;
-    }
-}
-
-/// Normal notice cooldown re-page interval for the deferred mail wake driver.
-const MAIL_REOFFER_INTERVAL: Duration = Duration::from_secs(2);
-/// Bounded recipient page per driver tick.
-const MAIL_REOFFER_PAGE: usize = 100;
-
-/// Keep a complete paged candidate read until Store inputs or its cutoff change.
-/// Live routing and claim gates are reapplied to cached recipients on each round.
-#[derive(Default)]
-struct MailReofferScan {
-    revision: Option<i64>,
-    started_at: i64,
-    after: Option<String>,
-    complete: bool,
-    next_cooldown_at: Option<i64>,
-    recipients: Vec<String>,
-    replay_at: usize,
-}
-
-impl MailReofferScan {
-    fn page(&mut self, store: &eliot_store::Store, now: i64) -> Result<Vec<String>> {
-        let revision = store.mail_notice_revision()?;
-        if self.complete
-            && self.revision == Some(revision)
-            && now >= self.started_at
-            && self.next_cooldown_at.is_none_or(|deadline| now < deadline)
-        {
-            let end = (self.replay_at + MAIL_REOFFER_PAGE).min(self.recipients.len());
-            let page = self.recipients[self.replay_at..end].to_vec();
-            self.replay_at = if end == self.recipients.len() { 0 } else { end };
-            return Ok(page);
-        }
-        if self.after.is_none() {
-            *self = Self {
-                revision: Some(revision),
-                started_at: now,
-                ..Self::default()
-            };
-        }
-        // Finish the in-progress walk at its original time cutoff. Once it
-        // completes, a changed revision or elapsed cooldown starts a new walk.
-        let page = store.due_mail_notice_recipients(
-            self.after.as_deref(),
-            MAIL_REOFFER_PAGE,
-            self.started_at,
-        )?;
-        self.recipients.extend(page.iter().cloned());
-        if page.len() < MAIL_REOFFER_PAGE {
-            self.next_cooldown_at = store.next_mail_notice_cooldown(self.started_at)?;
-            self.complete = true;
-            self.after = None;
-        } else {
-            self.after = page.last().cloned();
-        }
-        Ok(page)
-    }
-}
-
-pub(crate) async fn run_mail_reoffer(
-    router: Router,
-    mut shutdown: watch::Receiver<bool>,
-    reporter: super::WorkerReporter,
-) -> Result<()> {
-    let mut ticks = interval(MAIL_REOFFER_INTERVAL);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut scan = MailReofferScan::default();
-    reporter.running("mail_reoffer");
-    loop {
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
-            }
-            _ = ticks.tick() => {}
-        }
-        let page = router
-            .inner
-            .store
-            .read(|reader| scan.page(reader, now_ms()));
-        match page {
-            Ok(recipients) => {
-                for recipient in &recipients {
-                    router.reoffer_mail_notice(recipient).await;
-                }
-            }
-            Err(error) => {
-                crate::logging::record(
-                    &eliot_core::SecretPolicy::default(),
-                    "daemon.mail_reoffer_query_failed",
-                    &[],
-                    Some(&error),
-                );
-                scan = MailReofferScan::default();
-            }
+        if let Ok(request) = eliot_core::api::discovery::decode_params(params) {
+            let _ = self
+                .submit_decoded(request, &Principal::Owner, Default::default())
+                .await;
         }
     }
 }

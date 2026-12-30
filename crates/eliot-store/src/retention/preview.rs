@@ -4,9 +4,6 @@ use crate::cleanup::{
     CLEANUP_PLAN_AGE, REMOVED_ARTIFACT, artifact_tombstone_select, cleanup_metadata_cutoff,
     plan_cutoff_id, settled_cleanup_plan_select, stale_cleanup_plan_select,
 };
-use crate::coordination::{
-    ACK_UNPINNED, MAIL_ACKNOWLEDGED, OWNER_WAIT_CLOSED, prune_acknowledged_mail_select,
-};
 use eliot_core::api::{RetentionPreviewRequest, RetentionPreviewResponse, RetentionPreviewRow};
 use rusqlite::named_params;
 use std::collections::HashSet;
@@ -394,31 +391,18 @@ fn mail(
     let unread = format!(
         "SELECT delivery_id,admitted_at FROM messages WHERE {MAIL_UNREAD} AND NOT ({LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE})"
     );
-    let wake_ledger = "SELECT rowid,woken_at FROM attention_wakes";
-    let ack_selected = prune_acknowledged_mail_select();
+    let ack_selected = coordination::ACKNOWLEDGED_MAIL;
     let legacy_candidates = legacy_advisory_retention_candidates(false);
-    let mut ack = summary(
+    let ack = summary(
         db,
         "messages",
         "acknowledged Delivery",
         acknowledged,
-        &ack_selected,
+        ack_selected,
         params![delivery_cutoff, ALL_ROWS],
     )?;
-    protect(
-        &mut ack,
-        "inline_ack_or_open_owner_wait",
-        count(
-            db,
-            &format!(
-                "SELECT count(*) FROM messages WHERE {MAIL_ACKNOWLEDGED} AND read_at<=?1
-                 AND (NOT ({ACK_UNPINNED}) OR NOT ({OWNER_WAIT_CLOSED}))"
-            ),
-            [delivery_cutoff],
-        )?,
-    );
     rows.push(ack);
-    let (legacy_selected, wake_params) = if let Some(cutoff) = legacy_mail_cutoff {
+    if let Some(cutoff) = legacy_mail_cutoff {
         let selected = format!("SELECT delivery_id FROM ({legacy_candidates}) WHERE eligible");
         let mut legacy = summary(
             db,
@@ -435,14 +419,6 @@ fn mail(
         )?;
         protect(&mut legacy, "live_recipient", held);
         rows.push(legacy);
-        (
-            selected.replace("?1", "?3"),
-            vec![
-                rusqlite::types::Value::from(delivery_cutoff),
-                rusqlite::types::Value::from(ALL_ROWS),
-                rusqlite::types::Value::from(cutoff),
-            ],
-        )
     } else {
         rows.push(summary(
             db,
@@ -452,14 +428,7 @@ fn mail(
             NONE,
             [],
         )?);
-        (
-            "SELECT NULL WHERE 0".to_owned(),
-            vec![
-                rusqlite::types::Value::from(delivery_cutoff),
-                rusqlite::types::Value::from(ALL_ROWS),
-            ],
-        )
-    };
+    }
     let mut ordinary = summary(db, "messages", "ordinary unread", &unread, NONE, [])?;
     protect(
         &mut ordinary,
@@ -468,18 +437,5 @@ fn mail(
     );
     rows.push(ordinary);
 
-    let remaining = format!(
-        "(SELECT thread FROM messages WHERE delivery_id NOT IN (
-        SELECT * FROM ({ack_selected}) UNION ALL {legacy_selected}
-    ))"
-    );
-    rows.push(summary(
-        db,
-        "attention_wakes",
-        "thread wake ledger",
-        wake_ledger,
-        &coordination::orphan_attention_wake_select(&remaining),
-        rusqlite::params_from_iter(wake_params.iter()),
-    )?);
     Ok(())
 }

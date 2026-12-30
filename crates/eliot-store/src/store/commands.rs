@@ -510,39 +510,6 @@ pub(crate) fn load_linked_command_record(
     child.map(command_from_raw).transpose()
 }
 
-// Notice claim and command admission are separate transactions. Bind only
-// the Store's frozen claim to its new send, never to a later inbox snapshot.
-pub(crate) fn bind_notice_tx(
-    tx: &Transaction<'_>,
-    request: &SubmitCommand,
-    events: &mut [Event],
-    cause: core::EventCause,
-) -> Result<()> {
-    validate_event_cause_shape(&cause, Some(&request.id))?;
-    let changed = tx.execute(
-        "UPDATE commands SET cause=?1 WHERE id=?2 AND principal='owner' AND verb='send'
-            AND json_extract(args,'$.notice_kind')='mail'
-            AND EXISTS(SELECT 1 FROM mail_notices WHERE recipient=commands.target AND open_notice_command=?2)",
-        params![encode_json(&cause)?, request.id],
-    ).map_err(sql_error!())?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "mail notice claim changed before admission",
-        ));
-    }
-    for event in events {
-        if event
-            .cause
-            .as_ref()
-            .is_some_and(|old| old.command_id == request.id)
-        {
-            annotate_admission_event_cause_tx(tx, event, &cause)?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn ordinary_command_cause(command_id: &str) -> core::EventCause {
     core::EventCause {
         command_id: command_id.to_owned(),
@@ -701,7 +668,10 @@ pub(crate) fn insert_command(
     cause: &core::EventCause,
 ) -> Result<()> {
     validate_event_cause_shape(cause, Some(command.id))?;
-    if cause.depth != 0 || cause.rule.is_some() || !cause.trigger_path.is_empty() {
+    if cause.depth != 0
+        || cause.rule.is_some()
+        || (!cause.trigger_path.is_empty() && command.args["notice_kind"] != "mail")
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
             "ordinary command admission must start at cause depth zero",
@@ -845,7 +815,14 @@ pub(crate) fn write_command_state(
         return Ok(());
     };
     settle_owner_rules_failure_tx(tx, &row, state, outcome)?;
-    coordination::settle_notice_terminal_tx(tx, &row, state, now)?;
+    if row.verb == "send"
+        && matches!(
+            state,
+            CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
+        )
+    {
+        coordination::release_mail_tx(tx, id)?;
+    }
     match row.link_kind.as_deref() {
         Some("handoff") => handoff::refresh_parent_tx(tx, &row, now),
         _ => Ok(()),

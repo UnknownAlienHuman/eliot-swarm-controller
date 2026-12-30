@@ -1329,13 +1329,7 @@ impl Store {
                 // the established stall thread so the reviewer is visible;
                 // exit reconciliation clears it like any stall wait.
                 let subject = turn_recovery::task_stall_subject(&runtime.op_id, turn_id);
-                let open: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages
-                     WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL)",
-                    [&subject],
-                    |row| row.get(0),
-                ));
-                if !open {
+                if coordination::owner_wait_on(tx, &subject)?.is_none() {
                     let wait = eliot_core::api::OwnerWait {
                         reason: eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON.to_owned(),
                         next_step: format!(

@@ -391,18 +391,14 @@ pub(crate) fn terminalize_generation_commands(
 ) -> Result<Vec<native_events::PendingCommandEvent>> {
     let mut statement = tx
         .prepare(
-            "SELECT id, verb, outcome FROM commands
+            "SELECT id, verb FROM commands
              WHERE target = ?1 AND generation = ?2 AND state = 'dispatched'
              ORDER BY created_at, rowid",
         )
         .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent, generation], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(sql_error!())?;
     let mut dispatched = Vec::new();
@@ -410,7 +406,7 @@ pub(crate) fn terminalize_generation_commands(
         dispatched.push(row.map_err(sql_error!())?);
     }
     drop(statement);
-    for (id, verb, encoded_outcome) in dispatched {
+    for (id, verb) in dispatched {
         // A committed session.ended boundary proves the session stopped, but it
         // does not bind that end to an in-flight stop RPC. Keep a dispatched
         // stop pending for its exact agent.stop reply. Generic loss/restart
@@ -419,8 +415,7 @@ pub(crate) fn terminalize_generation_commands(
         if preserve_dispatched_stop && verb == "stop" {
             continue;
         }
-        let previous = encoded_outcome.as_deref().map(decode_json).transpose()?;
-        let outcome = context::unknown_claim_outcome(previous.as_ref(), reason);
+        let outcome = json!({"reason":reason});
         update_command_state(tx, &id, CommandState::Unknown, Some(&outcome), None, now)?;
     }
     let mut context_events = Vec::new();

@@ -386,12 +386,11 @@ async fn run_provider_maintenance(
                 if data_root.join(super::WRITER_STALL).exists() {
                     let mut admission = store.admission().await;
                     if let Err(error) = super::import_writer_stall(&data_root, &policy, |id, wait, at| {
-                        admission.record_daemon_restart_failure(id, wait, at)
+                        admission.set_supervisor_wait(&format!("daemon-restart:{id}"),Some(wait),at)
                     }) {
                         logging::record(&policy, "daemon.writer_stall_evidence_pending", &[], Some(&error));
                     }
                 }
-                router.resume_var_writes(recovered);
                 if recovered {
                     logging::record(&policy, "store.writer_recovered", &[], None);
                     router.signal_launch_wake();

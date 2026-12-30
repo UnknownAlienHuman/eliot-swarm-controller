@@ -1,7 +1,7 @@
 //! Durable provider restriction holds and exact SEND probe claims.
 
 use super::{
-    Change, Error, NoticeClaim, ProviderProbeCandidate, Result, Store, canonical, command_binding,
+    Change, Error, ProviderProbeCandidate, Result, Store, canonical, command_binding,
     commit_transaction, decode_json, encode_json, insert_write_tx, load_agent_by_num,
     require_nonempty, validate_id_age, write_binding,
 };
@@ -35,8 +35,8 @@ pub(super) use admission::{
     require_dispatch_tx, require_model_unheld, require_unheld_tx,
 };
 use admission::{has_model_holds, model_hold, model_route_scope, probe_hold, route_binding};
-pub(super) use management::{close_hold_wait_tx, hold_owner_wait};
-use management::{is_retired_text_quota_hold_attribution, sync_hold_wait_tx};
+pub(super) use management::hold_owner_wait;
+use management::is_retired_text_quota_hold_attribution;
 use probe_policy::{
     BACKGROUND_PROBE_DEFER_MS, PROVIDER_HOLD_RELEASE_BATCH, automatic_probe_paused,
     background_probe_due, is_permanent, next_automatic_probe_at, supports_turn_probe,
@@ -93,6 +93,6 @@ pub(super) fn decode_native_refusal(raw: &str) -> Option<NativeRefusal> {
     let message = error
         .get("message")
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(|message| message.chars().take(500).collect());
     Some(NativeRefusal { code, message })
 }

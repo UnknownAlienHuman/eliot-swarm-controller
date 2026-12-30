@@ -29,12 +29,10 @@ use crate::native_child::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
-    ChildRegistration, ContextItem, ContextWindowTracker, Error, NATIVE_WARNING_EVENT,
-    PendingRequest, ProviderRestriction, Result, SecretPolicy, SessionTokenTotals, SessionUsage,
-    TurnUsage,
+    ChildRegistration, ContextWindowTracker, Error, NATIVE_WARNING_EVENT, PendingRequest,
+    ProviderRestriction, Result, SecretPolicy, SessionTokenTotals, SessionUsage, TurnUsage,
     api::{NativeNotice, NativeNoticeKind},
     limits::{MAX_TOOL_COMMAND_BYTES, MAX_TOOL_ERROR_TAIL_BYTES},
-    turn_started_data,
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
@@ -46,8 +44,8 @@ use eliot_plugin::{
     session::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
         attach_native_error as shared_attach_native_error, attach_provider_restriction,
-        event_id as shared_event_id, native_no_write, next_input_outcomes, rejected_control,
-        request_reply_applied, request_settlement_event, unknown_control,
+        event_id as shared_event_id, native_no_write, rejected_control, request_reply_applied,
+        request_settlement_event, unknown_control,
     },
     usage::{FirstCallUsage, call_input_tokens},
 };

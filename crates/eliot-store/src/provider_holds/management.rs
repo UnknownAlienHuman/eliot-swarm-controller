@@ -90,40 +90,6 @@ pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     }
 }
 
-pub(super) fn sync_hold_wait_tx(
-    tx: &Transaction<'_>,
-    hold: &ProviderHold,
-    route: Option<&core::AcceptedRouteBinding>,
-    now: i64,
-) -> Result<()> {
-    let mut wait = hold_owner_wait(hold);
-    if let Some(route) = route.filter(|_| {
-        matches!(
-            hold.kind,
-            ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch
-        )
-    }) {
-        wait.next_step = format!(
-            "Route `{}` is held because model `{}` was not found.",
-            route.route_id, route.model,
-        );
-        wait.owner_action = Some(format!(
-            "Correct the model for route `{}` in routes.toml, or remove the route. Then run `swarm provider clear-hold {} --corrective-evidence configuration_updated`.",
-            route.route_id, hold.scope,
-        ));
-    } else if let Some(route) = route {
-        wait.next_step = format!(
-            "{} account `{}`, route `{}`. {}",
-            route.harness, route.account_id, route.route_id, wait.next_step,
-        );
-    }
-    crate::coordination::sync_owner_wait_tx(tx, &format!("hold:{}", hold.scope), Some(&wait), now)
-}
-
-pub(crate) fn close_hold_wait_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Result<()> {
-    crate::coordination::sync_owner_wait_tx(tx, &format!("hold:{scope}"), None, now)
-}
-
 impl Store {
     /// Return the Core-owned bounded page, ordered by the frozen provider scope.
     pub fn list_provider_holds(
@@ -230,7 +196,6 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            close_hold_wait_tx(&tx, &expected.scope, now)?;
             let event = crate::insert_daemon_event(
                 &tx,
                 now,
@@ -369,7 +334,6 @@ impl Store {
         };
         request.validate_response(&value)?;
         let events = if cleared {
-            close_hold_wait_tx(&tx, &request.scope, now)?;
             vec![crate::insert_daemon_event(
                 &tx,
                 now,

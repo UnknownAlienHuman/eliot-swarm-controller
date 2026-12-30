@@ -557,18 +557,6 @@ pub(super) fn persist_effects(
     {
         db!(clear_native_followup_pending(tx, agent_num, generation));
     }
-    if matches!(
-        native_event.kind.as_str(),
-        "hook.before_tool" | "hook.after_tool" | "hook.before_model"
-    ) {
-        command_events.extend(context::settle_turn_safe_point_claims_tx(
-            tx,
-            agent_num,
-            generation,
-            native_event,
-            now,
-        )?);
-    }
     for effect in effects {
         match effect {
             Effect::CommandTurnAssociated {
@@ -582,12 +570,7 @@ pub(super) fn persist_effects(
                 command_id,
                 turn_id,
             } => {
-                command_events.extend(persist_turn_unqueued(
-                    scope,
-                    command_id,
-                    turn_id,
-                    &mut provider_events,
-                )?);
+                command_events.extend(persist_turn_unqueued(scope, command_id, turn_id)?);
             }
             Effect::NativeTurnStarted { turn_id, trigger } => {
                 persist_native_turn_started(scope, turn_id, trigger)?;
@@ -696,13 +679,6 @@ pub(super) fn persist_effects(
             increment_turn_tool_calls(tx, agent_num, generation, turn_id),
             "increment turns.tool_calls"
         );
-    }
-    if matches!(
-        native_event.kind.as_str(),
-        "turn.model_observed" | "tool.started" | "tool.completed"
-    ) && let Some(turn_id) = native_event.data["turn_id"].as_str()
-    {
-        confirm_inline_mail_tx(tx, agent_num, generation, turn_id, now)?;
     }
     Ok((command_events, provider_events))
 }
@@ -879,29 +855,13 @@ fn persist_turn_associated(
         command_id,
         OwnerRulesDeliveryStatus::Delivered,
     )?;
-    // Native acceptance starts the wake cooldown and acknowledges only
-    // the inline deliveries bound to this input.
-    db!(coordination::mark_notice_accepted_at_input(
-        tx, now, agent_num, command_id
-    ));
-    ack_inline_mail_tx(tx, agent_num, generation, command_id, now)?;
-    let mut command_events = vec![PendingCommandEvent {
+    Ok(vec![PendingCommandEvent {
         command_id: command_id.to_owned(),
         state: CommandState::Applied,
         data: json!({
             "command_id": command_id, "state": "applied", "outcome": outcome,
         }),
-    }];
-    command_events.extend(context::apply_next_input_claims_tx(
-        tx,
-        agent_num,
-        generation,
-        command_id,
-        turn_id,
-        native_event,
-        now,
-    )?);
-    Ok(command_events)
+    }])
 }
 
 /// Settle a natively unqueued send as rejected: its pre-minted turn never
@@ -913,7 +873,6 @@ fn persist_turn_unqueued(
     scope: EffectScope<'_, '_>,
     command_id: &str,
     turn_id: &str,
-    provider_events: &mut Vec<Event>,
 ) -> Result<Vec<PendingCommandEvent>> {
     let EffectScope {
         tx,
@@ -949,7 +908,6 @@ fn persist_turn_unqueued(
     )? {
         return Ok(Vec::new());
     }
-    context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
     Ok(vec![PendingCommandEvent {
         command_id: command_id.to_owned(),
         state: CommandState::Rejected,
@@ -1419,73 +1377,6 @@ fn persist_message_completed(
         )
         .with_where("store.source_batch.message"));
     }
-    if scope.native_event.data["model_output"].as_bool() != Some(false) {
-        confirm_inline_mail_tx(
-            scope.tx,
-            scope.agent_num,
-            scope.generation,
-            turn_id,
-            scope.now,
-        )?;
-    }
-    Ok(())
-}
-
-fn ack_inline_mail_tx(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    command_id: &str,
-    now: i64,
-) -> Result<()> {
-    db!(coordination::acknowledge_inline_mail(
-        tx, now, agent_num, generation, command_id
-    ));
-    Ok(())
-}
-
-fn confirm_inline_mail_tx(
-    tx: &Transaction<'_>,
-    agent: i64,
-    generation: i64,
-    turn: &str,
-    now: i64,
-) -> Result<()> {
-    let Some(command) = command_id_for_turn_tx(tx, agent, generation, turn)? else {
-        return Ok(());
-    };
-    // A late exact terminal can establish delivery after an unknown was
-    // recorded, as long as a later input has not claimed these same rows.
-    ack_inline_mail_tx(tx, agent, generation, &command, now)?;
-    db!(coordination::spend_inline_attention_wakes_tx(
-        tx,
-        coordination::InlineAttentionWake {
-            woken_at: now,
-            recipient: agent,
-            generation,
-            presentation_command: &command,
-        },
-    ));
-    db!(coordination::confirm_inline_mail(
-        tx, agent, generation, &command
-    ));
-    Ok(())
-}
-
-/// Roll back just the acknowledgements made at input association that still
-/// lack model output or an explicit mailbox acknowledgement.
-pub(super) fn rollback_inline_mail_tx(
-    tx: &Transaction<'_>,
-    agent: i64,
-    generation: i64,
-    turn: &str,
-) -> Result<()> {
-    let Some(command) = command_id_for_turn_tx(tx, agent, generation, turn)? else {
-        return Ok(());
-    };
-    db!(coordination::rollback_inline_mail(
-        tx, agent, generation, &command
-    ));
     Ok(())
 }
 
@@ -1664,19 +1555,9 @@ fn persist_turn_terminal(
             format!("terminal event references missing turn {turn_id}"),
         ));
     }
-    let delivered = outcome == Some("success")
-        || (final_text.is_some_and(|text| !text.trim().is_empty())
-            && native_event.data["model_output"].as_bool() != Some(false));
-    if delivered {
-        confirm_inline_mail_tx(tx, agent_num, generation, turn_id, now)?;
-    } else {
-        rollback_inline_mail_tx(tx, agent_num, generation, turn_id)?;
-    }
     if native_event.kind == "turn.unknown" && next_agent.active_turn.as_deref() == Some(turn_id) {
         // Keep pending native requests available for exact late readback.
-        return context::settle_ended_turn_context_tx(
-            tx, agent_num, generation, turn_id, false, now,
-        );
+        return context::end_turn_tx(tx, agent_num, generation, turn_id, false, now);
     }
     coordination::sync_owner_wait_tx(
         tx,
@@ -1700,7 +1581,7 @@ fn persist_turn_terminal(
             "terminal turn retains pending requests in the Agent projection",
         ));
     }
-    context::settle_ended_turn_context_tx(
+    context::end_turn_tx(
         tx,
         agent_num,
         generation,

@@ -504,7 +504,6 @@ pub struct CommandSubmission {
     pub(crate) request: SubmitCommand,
     // Only Store's conversion of a retained direct launch can reuse a write ID.
     pub(crate) reserved_launch: bool,
-    pub(crate) notice: Option<core::EventCause>,
     pub(crate) event: Option<core::api::UserEventCommand>,
     pub(crate) continuation_text: Option<String>,
     pub(crate) launch_owner_rules: Option<OwnerRulesSnapshot>,
@@ -512,11 +511,6 @@ pub struct CommandSubmission {
 }
 
 impl CommandSubmission {
-    pub fn with_notice(mut self, claim: NoticeClaim) -> Self {
-        self.notice = Some(claim.cause);
-        self
-    }
-
     pub fn user_event(request: SubmitCommand) -> Result<Self> {
         let event = core::api::UserEventCommand::decode(&request.verb, request.args.clone())?;
         event.validate_admission()?;
@@ -524,7 +518,6 @@ impl CommandSubmission {
             request,
             reserved_launch: false,
             event: Some(event),
-            notice: None,
             continuation_text: None,
             launch_owner_rules: None,
             disk_available: None,
@@ -544,7 +537,6 @@ impl CommandSubmission {
             reserved_launch: false,
             event: None,
             continuation_text: Some(text),
-            notice: None,
             launch_owner_rules: None,
             disk_available: None,
         })
@@ -575,7 +567,6 @@ impl From<SubmitCommand> for CommandSubmission {
             request,
             reserved_launch: false,
             event: None,
-            notice: None,
             continuation_text: None,
             launch_owner_rules: None,
             disk_available: None,

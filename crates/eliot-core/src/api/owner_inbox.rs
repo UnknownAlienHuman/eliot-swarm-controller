@@ -98,10 +98,10 @@ pub struct OwnerInboxItem {
     /// Exact commands for the Owner when no single action does the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Desktop acknowledgement control for the current revision, not mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub envelope: Option<OwnerWaitEnvelope>,
-    /// Current blocker guidance when it differs from the delivered Envelope,
-    /// or when the blocker has no delivery.
+    pub envelope: Option<WaitAcknowledgement>,
+    /// Current blocker guidance projected from durable state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<super::OwnerWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,12 +113,7 @@ pub struct OwnerInboxItem {
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct OwnerWaitEnvelope {
-    pub id: String,
-    #[serde(flatten)]
-    pub wait: super::OwnerWait,
-    /// Explicitly acknowledged by the Owner. The wait can still be active.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+pub struct WaitAcknowledgement {
     pub seen: bool,
 }
 
@@ -142,9 +137,7 @@ pub struct UnreadableTaskWait {
 
 impl OwnerInboxItem {
     pub fn owner_wait(&self) -> Option<&super::OwnerWait> {
-        self.wait
-            .as_ref()
-            .or_else(|| self.envelope.as_ref().map(|envelope| &envelope.wait))
+        self.wait.as_ref()
     }
 
     pub fn waiting_over_24h(&self) -> bool {
@@ -245,7 +238,7 @@ pub struct OwnerInboxResponse {
 pub struct OwnerDecideRequest {
     pub id: String,
     pub item: OwnerInboxItemRef,
-    /// Use `acknowledge` to mark this revision's open Envelope as seen.
+    /// Acknowledge or snooze the current projected revision.
     pub choice: String,
     pub args: Option<Value>,
 }

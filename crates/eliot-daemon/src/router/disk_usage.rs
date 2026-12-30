@@ -351,8 +351,11 @@ impl Router {
                     format!("{} used by the {}.", wait.reason, sample.location)
                 });
             }
-            if let Err(error) = store.sync_disk_reserve_wait(sample.volume, wait.as_ref(), now_ms())
-            {
+            if let Err(error) = store.set_supervisor_wait(
+                &format!("disk-reserve:{}", sample.volume),
+                wait.as_ref(),
+                now_ms(),
+            ) {
                 crate::logging::record(
                     &policy,
                     "daemon.disk_reserve_wait_failed",

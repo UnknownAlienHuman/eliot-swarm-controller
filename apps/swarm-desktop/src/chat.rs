@@ -81,8 +81,7 @@ pub const CHAT_KINDS: &[&str] = &[
     // stop or a block): the header and the Goal dialog read it again.
     "goal.round",
     "goal.changed",
-    // A mail delivery to the Agent (bodyless): an inline mail notice's
-    // text is redacted in its command, so its mails are read by delivery.
+    // Read mail attached to an input by delivery, not from the command text.
     "mail.delivered",
 ];
 
@@ -573,13 +572,6 @@ pub struct Inserted {
     pub text: String,
 }
 
-/// The words a mail notice starts with (`eliot_store` coordination).
-const MAIL_PREAMBLE: &str = "The bodies below are complete. Handle them here. Swarm acknowledges these deliveries when it observes model output or successful completion.\n\n";
-/// Between two mails of one notice.
-const MAIL_SEPARATOR: &str = "\n\n---\n\n";
-/// The first line of owner mail.
-const OWNER_MAIL: &str = "Mail from owner |";
-
 /// The body of Core's quoted-data fence (`eliot_core::fence_untrusted_text`:
 /// a line of 3+ backticks and `text`, the body, the same backticks alone on
 /// the last line); text without one comes back whole.
@@ -607,16 +599,20 @@ pub fn framed(text: &str) -> Inserted {
     }
 }
 
-/// The mails an inline notice presented (read by delivery, oldest first),
+/// The mails attached to a send (read by delivery, oldest first),
 /// framed with the Store's own mail headers: owner mail stays owner text;
 /// mail from `swarm` and from peer Agents are Swarm notes.
-pub fn presented_mail(mail: &[eliot_core::api::MailDelivery], command: &str) -> Vec<Inserted> {
+pub fn presented_mail(
+    mail: &[eliot_core::api::MailDelivery],
+    command: &str,
+    wake: bool,
+) -> Vec<Inserted> {
     let mut presented: Vec<&eliot_core::api::MailDelivery> = mail
         .iter()
         .filter(|delivery| delivery.presentation_command.as_deref() == Some(command))
         .collect();
     presented.sort_by_key(|delivery| (delivery.admitted_at, delivery.delivery_id.clone()));
-    if presented.is_empty() {
+    if wake && presented.is_empty() {
         return vec![Inserted {
             frame: Some("Mail delivered inline".to_owned()),
             text: "Its text is in the Agent's mailbox and was not found among the deliveries read here.".to_owned(),
@@ -647,50 +643,6 @@ pub fn presented_mail(mail: &[eliot_core::api::MailDelivery], command: &str) -> 
             }
         })
         .collect()
-}
-
-/// The blocks of a mail notice (`notice_kind = "mail"`) as the Store wrote
-/// it: owner mail stays owner text (its header line dropped); mail from
-/// `swarm` and from peer Agents, and the unread count, are Swarm notes
-/// with their header line as the frame.
-pub fn mail_blocks(text: &str) -> Vec<Inserted> {
-    let body = text.strip_prefix(MAIL_PREAMBLE).unwrap_or(text);
-    let mut blocks: Vec<String> = Vec::new();
-    for piece in body.split(MAIL_SEPARATOR) {
-        // A separator inside a quoted body is not a new mail.
-        match blocks.last_mut() {
-            Some(last) if !piece.starts_with("Mail from ") => {
-                last.push_str(MAIL_SEPARATOR);
-                last.push_str(piece);
-            }
-            _ => blocks.push(piece.to_owned()),
-        }
-    }
-    let mut inserted = Vec::new();
-    for block in blocks {
-        // "N other unread: mail.inbox, then mail.ack" ends the last mail.
-        let (block, unread) = match block.rsplit_once("\n\n") {
-            Some((mail, tail)) if tail.ends_with(" other unread: mail.inbox, then mail.ack") => {
-                (mail.to_owned(), Some(tail.to_owned()))
-            }
-            _ => (block, None),
-        };
-        inserted.push(match block.strip_prefix(OWNER_MAIL) {
-            Some(rest) => Inserted {
-                frame: None,
-                text: rest
-                    .split_once('\n')
-                    .map_or("", |(_, body)| body)
-                    .to_owned(),
-            },
-            None => framed(&block),
-        });
-        inserted.extend(unread.map(|line| Inserted {
-            frame: Some(line),
-            text: String::new(),
-        }));
-    }
-    inserted
 }
 
 /// Explicit coverage of what the resident conversation contains.
@@ -1010,6 +962,8 @@ pub struct Conversation {
     /// The Agent's mail deliveries seen in its events, newest last
     /// (bounded by [`MAX_DELIVERIES`]).
     deliveries: VecDeque<String>,
+    /// Next-input notes are applied at dispatch, before the send starts its turn.
+    next_notes: Vec<(String, String, bool)>,
     /// Commands refused since the last [`Conversation::take_settled`].
     refused: Vec<RefusedCommand>,
     /// Commands applied since the last [`Conversation::take_settled`].
@@ -1306,8 +1260,17 @@ impl Conversation {
                 "turn.started" => {
                     if let Some(command) = data_str(event, "command_id") {
                         turn.command_id = Some(command.to_owned());
-                        if !self.inputs.contains_key(command) {
+                        if !self.inputs.contains_key(command) || !self.deliveries.is_empty() {
                             invalidation.inputs.push(command.to_owned());
+                        }
+                        for (send, note, rule) in self.next_notes.drain(..) {
+                            if send == command {
+                                invalidation.inputs.push(note.clone());
+                                turn.activity.push(Activity::Note {
+                                    command: note,
+                                    rule,
+                                });
+                            }
                         }
                     }
                     invalidation.detail |= generation == self.coverage.generation;
@@ -1444,12 +1407,8 @@ impl Conversation {
         )
     }
 
-    /// A delivered Swarm note (`command.applied` whose outcome says
-    /// `delivered_in_turn` or `delivered_next_input`) joins the newest turn
-    /// of its generation started by then; its text and its own turn come
-    /// from `command.get`, which moves it if that turn differs
-    /// ([`Self::place_note`]). The event carries the rule cause of a rule's
-    /// note, as the Store frames it.
+    /// Next-input notes name their send. In-turn notes can be placed
+    /// immediately and refined by `command.get` ([`Self::place_note`]).
     fn note_delivered(&mut self, event: &Event, generation: i64, invalidation: &mut Invalidation) {
         let delivered = event
             .data
@@ -1466,6 +1425,15 @@ impl Conversation {
             .cause
             .as_ref()
             .is_some_and(|cause| cause.rule.is_some());
+        let outcome = &event.data["outcome"];
+        if outcome["delivery"] == "delivered_next_input"
+            && let Some(send) = outcome["consumer_id"].as_str()
+        {
+            self.next_notes.retain(|(id, ..)| id == send);
+            self.next_notes
+                .push((send.to_owned(), command.to_owned(), rule));
+            return;
+        }
         let Some(turn) = self
             .turns
             .values_mut()

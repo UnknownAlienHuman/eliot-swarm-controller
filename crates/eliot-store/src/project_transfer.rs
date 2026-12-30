@@ -180,7 +180,6 @@ impl Store {
         request: &ProjectTransferRequest,
         launch: Option<Result<CommandSubmission>>,
         policy: &core::SecretPolicy,
-        mail_limits: core::api::MailLimits,
         owner_process: Option<&OwnerProcess>,
         now: i64,
     ) -> Result<Change<ProjectTransferResult>> {
@@ -301,7 +300,7 @@ impl Store {
                         db!(tx.execute_batch("SAVEPOINT project_transfer_commit"));
                         let mut committed = value.clone();
                         let attempt = (|| {
-                            let mut events = commit_transfer(tx, &from, &to, &mut committed, limits, policy, mail_limits, now)?;
+                            let mut events = commit_transfer(tx, &from, &to, &mut committed, limits, policy, now)?;
                             if committed.saved_context.is_some() || task_command.is_some() || !commands.is_empty() {
                                 let handoff = handoff::handoff_tx(
                                     tx,
@@ -339,7 +338,7 @@ impl Store {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
                                 value.blockers.push(blocker(error.code.as_str(), None));
                             }
-                            Err(error) if matches!(error.code.as_str(), "capacity_unavailable" | "mailbox_full" | "project_transfer_child_cleanup_blocked") => {
+                            Err(error) if matches!(error.code.as_str(), "capacity_unavailable" | "project_transfer_child_cleanup_blocked") => {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
                                 value.blockers.push(blocker(error.code.as_str(), Some(*error.message)));
                             }
@@ -931,7 +930,6 @@ fn commit_transfer(
     value: &mut ProjectTransferResult,
     limits: HierarchyLimits,
     policy: &core::SecretPolicy,
-    mail_limits: core::api::MailLimits,
     now: i64,
 ) -> Result<Vec<Event>> {
     if value.assignment.workspace.is_some() && value.assignment.workspace != from.workspace {
@@ -1027,15 +1025,7 @@ fn commit_transfer(
         Some((to_num, to.generation)),
         delegated_start.as_deref(),
     )?;
-    child_cleanup::follow_project_transfer(
-        tx,
-        from,
-        to,
-        &moved.value.moved,
-        mail_limits,
-        now,
-        &mut events,
-    )?;
+    child_cleanup::follow_project_transfer(tx, from, to, &moved.value.moved)?;
     delete_intent(tx, &from.project)?;
     let assignment = read_assignment(tx, &from.project)?;
     events.push(insert_daemon_event(
@@ -1117,7 +1107,6 @@ pub(super) fn successor_launch(
 #[test]
 fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
     use crate::ProjectRegistrationInput;
-    use eliot_core::api::MailLimits;
     crate::store_regression_tests::register_test_harness_metadata();
     let utc = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1264,14 +1253,8 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         };
         // Opt-in can rediscover only the exact staged command's Agent. An
         // unrelated otherwise idle Agent (including a3) cannot be selected.
-        let staged = store.project_transfer(
-            &stage,
-            None,
-            &core::SecretPolicy::default(),
-            MailLimits::default(),
-            None,
-            now,
-        );
+        let staged =
+            store.project_transfer(&stage, None, &core::SecretPolicy::default(), None, now);
         let expected_stage = flag && principal == "owner" && state == "applied" && generation == 1;
         assert_eq!(
             staged
@@ -1323,14 +1306,8 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
                 commands: vec![],
             },
         };
-        let outcome = store.project_transfer(
-            &request,
-            None,
-            &core::SecretPolicy::default(),
-            MailLimits::default(),
-            None,
-            now,
-        );
+        let outcome =
+            store.project_transfer(&request, None, &core::SecretPolicy::default(), None, now);
         if reregister {
             assert!(
                 outcome
@@ -1416,14 +1393,7 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             };
             let transfer = |store: &mut Store, request: &ProjectTransferRequest| {
                 store
-                    .project_transfer(
-                        request,
-                        None,
-                        &core::SecretPolicy::default(),
-                        MailLimits::default(),
-                        None,
-                        now,
-                    )
+                    .project_transfer(request, None, &core::SecretPolicy::default(), None, now)
                     .unwrap()
                     .value
             };

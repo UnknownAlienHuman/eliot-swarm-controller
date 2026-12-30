@@ -183,15 +183,6 @@ fn reconcile_command_tx(
             || has_unclaimed_steer_dispatch(tx, record, target, generation)?)
     {
         events.push(settle(CommandState::Rejected, outcome.clone(), evidence)?);
-        if command.verb == "send" {
-            super::super::context::settle_send_claims_tx(
-                tx,
-                record,
-                CommandState::Rejected,
-                now,
-                events,
-            )?;
-        }
         return Ok(());
     }
     if command.verb == "resume"

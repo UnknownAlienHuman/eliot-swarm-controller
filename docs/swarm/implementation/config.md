@@ -258,7 +258,7 @@ events. In the current scheduler, a matched event with proven ancestry
 cannot reserve a firing for the same trigger or any earlier trigger in
 that chain. A different trigger can still react. Store carries the path through
 Task and runtime events, newly created plan and follow-up children, and mail
-notices. A notice includes the stable trigger IDs of its claimed deliveries.
+wakes. The wake inherits the trigger IDs of unread deliveries.
 A known source without proof stops the dependent reaction with `history_gap`.
 Historical records without any evidence of origin remain unattributed.
 See the [causal rule](operations.md#триггеры-расписание-и-события).

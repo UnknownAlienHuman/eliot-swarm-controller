@@ -1198,6 +1198,7 @@ impl Store {
                     correction_texts: Vec::new(),
                 },
                 revision_input,
+                now,
             )?;
             if revision_input || dispatch_id != turn_op_id {
                 let mut reason = task_intent_reason_on(tx, &scope.op_id)?;

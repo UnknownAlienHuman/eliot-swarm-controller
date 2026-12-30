@@ -1,6 +1,6 @@
 use super::*;
 use eliot_core::ErrorCode;
-use eliot_core::api::{MailLimits, ReparentedAgent};
+use eliot_core::api::ReparentedAgent;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChildCleanupState {
@@ -36,15 +36,13 @@ pub struct ChildCleanupJob {
     pub detail: Option<String>,
     pub plan_id: Option<String>,
     pub apply_id: Option<String>,
-    pub notice_id: Option<String>,
-    pub notice_delivered: bool,
 }
 
 macro_rules! child_cleanup_columns {
     () => {
         "SELECT 'a' || child, child_generation, 'a' || parent,
     parent_generation, not_before, state, reason, detail,
-    plan_id, apply_id, notice_id, notice_delivered"
+    plan_id, apply_id"
     };
 }
 
@@ -217,8 +215,6 @@ fn cleanup_job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChildCleanu
         detail: row.get(7)?,
         plan_id: row.get(8)?,
         apply_id: row.get(9)?,
-        notice_id: row.get(10)?,
-        notice_delivered: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -229,9 +225,6 @@ pub(super) fn follow_project_transfer(
     from: &Agent,
     to: &Agent,
     moved_agents: &[ReparentedAgent],
-    limits: MailLimits,
-    now: i64,
-    events: &mut Vec<Event>,
 ) -> Result<()> {
     if from.id == to.id {
         return Err(Error::new(
@@ -250,7 +243,7 @@ pub(super) fn follow_project_transfer(
             .query_row(
                 &format!("{CHILD_CLEANUP_COLUMNS}, stop_id FROM child_cleanup WHERE child=?1 AND child_generation=?2"),
                 params![child, moved.generation],
-                |row| Ok((cleanup_job_from_row(row)?, row.get(12)?)),
+                |row| Ok((cleanup_job_from_row(row)?, row.get(10)?)),
             )
             .optional()
             .map_err(sql_error!())?;
@@ -294,45 +287,8 @@ pub(super) fn follow_project_transfer(
                 "has an admitted cleanup apply",
             ));
         }
-        let mut notice_id = job.notice_id.clone();
-        let mut notice_delivered = job.notice_delivered;
-        if let Some(id) = &notice_id {
-            if let Some((principal, method, _, _)) = write_binding(tx, id)? {
-                if principal != core::api::SWARM_MAIL_SENDER || method != "mail.send" {
-                    return Err(cleanup_transfer_blocked(
-                        &job,
-                        "has a conflicting notice receipt",
-                    ));
-                }
-                notice_delivered = true;
-            }
-            if notice_delivered {
-                let old_delivery = format!("{id}/{}", from.id);
-                if let Some(mail) = Store::transfer_unread_service_mail(
-                    tx,
-                    &old_delivery,
-                    from,
-                    to,
-                    limits,
-                    now,
-                    events,
-                )? {
-                    notice_id = mail
-                        .delivery_id
-                        .split_once('/')
-                        .map(|(id, _)| id.to_owned());
-                } else {
-                    // Keep read notice receipt and original provenance intact.
-                    db!(tx.execute(
-                        "UPDATE child_cleanup SET notice_delivered=1 WHERE child=?1 AND child_generation=?2",
-                        params![child, moved.generation],
-                    ));
-                    continue;
-                }
-            }
-        }
         db!(tx.execute(
-            "UPDATE child_cleanup SET parent=?1, parent_generation=?2, notice_id=?7, notice_delivered=?8
+            "UPDATE child_cleanup SET parent=?1, parent_generation=?2
              WHERE child=?3 AND child_generation=?4 AND parent=?5 AND parent_generation=?6",
             params![
                 destination,
@@ -341,8 +297,6 @@ pub(super) fn follow_project_transfer(
                 moved.generation,
                 source,
                 job.parent_generation,
-                notice_id,
-                notice_delivered,
             ],
         ));
     }
@@ -377,7 +331,7 @@ impl Store {
         Ok(())
     }
 
-    /// Return due cleanup rows and kept rows whose notice still needs delivery.
+    /// Return child cleanup work that is ready to retry.
     pub fn child_cleanup_due(
         &self,
         now: i64,
@@ -386,15 +340,9 @@ impl Store {
     ) -> Result<Vec<ChildCleanupJob>> {
         let limit = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "child cleanup limit is too large"))?;
-        // A notice expires with its binding. Keep the original row (not a
-        // fictitious delivery); an explicit transfer can bind a new manager.
         let sql = format!(
             "{CHILD_CLEANUP_SELECT} WHERE not_before <= ?1
-            AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))
-            AND (state = 'pending' OR EXISTS (
-                SELECT 1 FROM agents ch JOIN agents p ON p.id = ch.parent
-                WHERE ch.id = child_cleanup.child AND ch.generation = child_cleanup.child_generation
-                  AND p.id = child_cleanup.parent AND p.generation = child_cleanup.parent_generation))
+            AND state = 'pending'
             AND (not_before, child, child_generation) > (?3, ?4, ?5)
             ORDER BY not_before, child, child_generation LIMIT ?2"
         );
@@ -417,7 +365,7 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Lazily reserve the stable K69 plan, apply and notice IDs.
+    /// Lazily reserve the stable K69 plan and apply IDs.
     pub fn reserve_child_cleanup_ids(
         &mut self,
         child: &str,
@@ -445,10 +393,9 @@ impl Store {
         };
         if existing.plan_id.is_none() {
             db!(tx.execute(
-                "UPDATE child_cleanup SET plan_id = ?1, apply_id = ?2, notice_id = ?3
-                 WHERE child = ?4 AND child_generation = ?5 AND plan_id IS NULL",
+                "UPDATE child_cleanup SET plan_id = ?1, apply_id = ?2
+                 WHERE child = ?3 AND child_generation = ?4 AND plan_id IS NULL",
                 params![
-                    ulid::Ulid::generate().to_string(),
                     ulid::Ulid::generate().to_string(),
                     ulid::Ulid::generate().to_string(),
                     child_num,
@@ -481,7 +428,7 @@ impl Store {
                 "UPDATE child_cleanup SET not_before = ?1,
                     detail = CASE WHEN state = 'pending' THEN ?2 ELSE detail END
                  WHERE child = ?3 AND child_generation = ?4
-                   AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))",
+                   AND state = 'pending'",
                 params![
                     retry_after.max(0),
                     detail,
@@ -526,26 +473,6 @@ impl Store {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "child cleanup job is not pending",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn mark_child_cleanup_notice_delivered(
-        &mut self,
-        child: &str,
-        generation: i64,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let changed = self.connection.execute(
-            "UPDATE child_cleanup SET notice_delivered = 1
-             WHERE child = ?1 AND child_generation = ?2 AND state = 'kept' AND notice_id IS NOT NULL",
-            params![parse_agent_id(child)?, generation],
-        ).map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "kept child cleanup notice is not reserved",
             ));
         }
         Ok(())

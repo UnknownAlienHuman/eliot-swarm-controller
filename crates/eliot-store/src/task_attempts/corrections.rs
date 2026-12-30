@@ -154,6 +154,7 @@ pub(super) fn freeze_task_corrections_tx(
     operation_id: &str,
     mut request: TaskAttemptInitialSendParams,
     revision_input: bool,
+    now: i64,
 ) -> Result<TaskAttemptInitialSendParams> {
     let mut outboxes = outboxes_on(tx, &scope.execution_scope())?;
     let mut pending = Vec::new();
@@ -207,16 +208,17 @@ pub(super) fn freeze_task_corrections_tx(
     let mail = coordination::claim_task_mail_tx(
         tx,
         scope,
-        operation_id,
         None,
-        32 - bindings.len(),
-        core::limits::MAX_TEXT_BYTES - bytes,
+        core::limits::MAX_TEXT_BYTES
+            .saturating_sub(request.text.len())
+            .saturating_sub(bytes),
     )?;
-    let mut new_deliveries: Vec<_> = edit.into_iter().collect();
-    for (binding, text) in mail {
-        bindings.push(binding.clone());
-        new_deliveries.push(binding);
-        request.correction_texts.push(text);
+    for (delivery, text) in mail {
+        if !request.text.is_empty() {
+            request.text.push_str("\n\n");
+        }
+        request.text.push_str(&text);
+        coordination::mark_task_mail_read_tx(tx, &delivery, operation_id, now)?;
     }
     if bindings.is_empty() {
         return Ok(request);
@@ -246,17 +248,15 @@ pub(super) fn freeze_task_corrections_tx(
         let (id, reason) = &outboxes[row];
         write_task_intent_reason_tx(tx, id, reason)?;
     }
-    if !new_deliveries.is_empty() {
+    if let Some(envelope) = edit {
         let mut reason = task_intent_reason_on(tx, &input.runtime.op_id)?;
-        for envelope in new_deliveries {
-            reason.corrections.push(CorrectionDelivery {
-                envelope,
-                rev: scope.rev,
-                state: DeliveryState::Sending {
-                    input: input.clone(),
-                },
-            });
-        }
+        reason.corrections.push(CorrectionDelivery {
+            envelope,
+            rev: scope.rev,
+            state: DeliveryState::Sending {
+                input: input.clone(),
+            },
+        });
         write_task_intent_reason_tx(tx, &input.runtime.op_id, &reason)?;
     }
     Ok(request)
@@ -298,7 +298,7 @@ pub(super) fn release_unsent_task_corrections_tx(
             write_task_intent_reason_tx(tx, &id, &reason)?;
         }
     }
-    coordination::settle_task_mail_tx(tx, scope, operation_id, None)
+    coordination::release_mail_tx(tx, operation_id)
 }
 
 pub(crate) fn settle_task_input_corrections(
@@ -347,7 +347,6 @@ pub(crate) fn settle_task_input_corrections(
     if count != receipt.input.deliveries.len() {
         return Err(invalid_receipt());
     }
-    coordination::settle_task_mail_tx(tx, scope, &receipt.input.operation_id, Some(now))?;
     if acknowledge_revision {
         let change = Store::record_task_turn_tx(
             tx,

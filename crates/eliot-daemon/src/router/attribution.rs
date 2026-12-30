@@ -233,7 +233,6 @@ impl Router {
             task_commits,
             truncated,
         };
-        request.validate_response(&response)?;
         RpcReply::encode_internal(response, "who response could not be encoded")
     }
 
@@ -524,7 +523,6 @@ fn build_who_worker(
         claims,
         recent_history: if want_history { commits } else { Vec::new() },
     };
-    worker.validate()?;
     Ok(worker)
 }
 
@@ -602,7 +600,6 @@ fn build_shared_workspaces(
             agents: agents.into_iter().map(str::to_owned).collect(),
             dirty: workspace_dirty.remove(workspace).unwrap_or_default(),
         };
-        entry.validate()?;
         let row_bytes = serde_json::to_vec(&entry)
             .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode shared workspace"))?
             .len();

@@ -120,6 +120,8 @@ const UPGRADES: &[&str] = &[
      DROP TABLE git_work_task_revisions;
      DROP TABLE git_work_tasks;
      DROP TABLE git_checkpoints;",
+    "", // 245: leave this slot open; mail is assigned 246.
+    include_str!("../migrations/246.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

@@ -337,8 +337,7 @@ A plugin with no native steer declares `steer_delivery: "turn_safe_point"` in it
 any other value rejects the event as `invalid`. A daemon restart ends every live
 generation, so each live session carries the declaration of the plugin build that started
 it. Such a session's `steer` does not use `agent.command`: the dispatch transaction leaves it
-pending, and Store claims it alongside `turn_safe_point` injects through the authenticated
-`hook.event` callback and settles it from the committed hook receipt.
+pending until the authenticated `hook.event` callback takes it alongside `turn_safe_point` notes.
 
 An optional shared Core `RouteBinding` travels inside the frozen profile snapshot; it
 does not add a service RPC or a new harness. The controlled Codex process must apply the
@@ -453,20 +452,9 @@ revision. The adapter prefers the overrides over its session values when
 building the native turn request and echoes them in its applied response;
 without an overlay all three stay absent and the frame keeps its exact
 historical shape. The adapter prepends those items inside that native send;
-it does not issue a second send. It reports their application only with the original
-send's exact turn association using `turn.started.data.context_outcomes`, with one
-`ContextOutcome` per claimed item in FIFO order. Store checks the exact claim count and
-consumer binding, then applies them in the same transaction as that turn association.
-`turn_safe_point` items are delivered through the hook callback below for their captured
-turn. An `active_turn` inject is dispatched directly as `agent.command` with verb
-`inject`, the captured exact turn, and the original `InjectArgs` payload; the adapter
-applies it through its actual native turn/steer effect on that turn. An applied ack
-carries `context_outcome` with mechanism `codex.turn/steer`,
-application point `active_turn`, and the original inject command id as consumer.
-A rejected or unknown native result settles the command unchanged; an uncertain
-effect is never retried or carried into a later turn. The shared `ContextItem` and `ContextOutcome` types are defined in
-[Core context types](../../crates/eliot-core/src/context.rs); their DTOs own the field
-catalog.
+it does not issue a second send. Store marks the selected notes delivered as it
+builds that input. Hooks take notes only for the current turn. Direct
+`active_turn` injection uses the native steer result.
 
 `features.discover` defaults to false. A discovery instance initializes independently
 of an Agent and has no authority to call `events.put`, `process.put` or other durable
@@ -555,25 +543,10 @@ OpenCode context hooks only in already-running older instances), its exact
 `turn_id`, and an opaque `consumer_id`; the response carries `context[]` as
 shared Core `ContextItem` values.
 
-For `turn_safe_point`, the host rechecks the authenticated generation, captured turn and
-expiry, then commits FIFO claims in existing command rows before returning the response.
-A committed claim is not yet an applied result: the existing command outcome records the
-actual mechanism/application point/consumer, and an uncertain response is `unknown` and
-never requeued. `next_input` items travel with the same ordinary `agent.command` SEND and
-are not delivered through a later hook. If the callback times out or is cancelled before
-claims are committed, it returns no context; any late context is discarded and never
-applied on a subsequent turn. Permission decisions stay on the existing exact approval
-callbacks.
-
-After the native write is confirmed, the plugin publishes a `hook.before_tool`,
-`hook.after_tool` or `hook.before_model` fact on the existing event path with the exact turn and consumer plus
-one shared `ContextOutcome` for that callback. Store settles its fixed FIFO claims in the
-same source-batch transaction. A failed or uncertain native write emits no applied fact;
-the claim stays frozen and is never requeued. A confirmed receipt may reconcile a claimed
-`unknown` in the same generation against its captured turn record even when its native
-terminal won the race; selection always requires the exact active turn. This adds no second
-source or lifecycle stream. The daemon selects the delivery point and handles an unclaimed
-note that misses its turn. Hooks deliver the committed context selection and supply native facts.
+Store takes the FIFO prefix that fits the hook response for the authenticated
+generation and turn. A second callback gets only later notes. The hook event
+reports native activity; it does not acknowledge a second list of deliveries.
+Permission decisions use their own approval callbacks.
 
 A `hook.before_tool` fact may also carry optional bounded progress diagnostics taken
 only from the native hook input: `tool` (bounded native tool name), `native_tool_id`
@@ -966,14 +939,8 @@ The same rule applies to every terminal outcome and recovered turn. A Core
 Requested route/settings are not proof of effective values; unavailable readback is
 reported as such. The host owns queued-send FIFO and unknown gates.
 
-Injection must reach the requested native application point. `next_input` is prepended
-inside the same native SEND and applies only with that SEND's exact turn association;
-`turn_safe_point` is bound to its captured turn and delivered through the authenticated
-hook callback; `active_turn` is dispatched directly as `agent.command` inject and
-applies through the native turn/steer on the captured exact turn, never reported as a
-safe point. Report the actual native mechanism and application point in the existing
-typed context outcome. Accepted/queued context is not applied, and uncertain claimed
-context is never retried or moved to a later point.
+The context callback handles safe points. Next-input notes travel in
+the SEND, active-turn notes use the adapter's native steer.
 
 A turn the harness started by itself follows the
 [self-started turn contract](core.md#self-started-native-turns). The adapter commits
@@ -1091,7 +1058,7 @@ the verified turn process family. A long silent build or benchmark remains live
 while its family grows. After 30 minutes with neither native events nor family
 growth, the Store commits `turn.unknown` with reason
 `native_progress_stalled` and numeric evidence under the exact binding. The
-Owner Envelope reports that evidence. The live turn binding and pending requests
+Owner Inbox reports that evidence. The live turn binding and pending requests
 stay in place. Later bound facts still commit, later sends stay fenced, and the
 exact native terminal can resolve the unknown outcome. A family exit while the
 turn is open follows the existing exit/recovery path.
@@ -1309,17 +1276,12 @@ approval is discarded, not queued. Hooks do not duplicate the authoritative stre
 Claude Code delivers `turn_safe_point` context and exact-turn `steer` commands through
 the `additionalContext` response to `PreToolUse`, `PostToolUse` or
 `PostToolUseFailure`. The two after-tool hooks share one claim slot per native
-tool invocation. Store frames each claimed item using the shared Swarm note
-format (preserving Owner and manager sender
-identity) and supplies it to the soonest `before_tool` or `after_tool` `hook.event`
-callback for that exact turn. The adapter writes the supplied text on the selected
-callback and reports `claude.<native hook name>.additionalContext` on the committed
-`hook.before_tool` / `hook.after_tool` receipt. Existing approval callbacks retain
-permission decisions.
+tool invocation. Store supplies the sender-labelled notes for that turn.
+Approval callbacks still handle permission decisions.
 
 Claude tool hooks have a three-second native timeout and matching adapter deadlines.
 Empty after-tool responses contribute to `empty_after_tool_hooks` on the turn terminal.
-Only a context delivery emits a `hook.after_tool` receipt. A successful file write
+A nonempty selection emits `hook.after_tool`. A successful file write
 with an empty selection emits a `tool.file.edited` fact. OpenCode and Antigravity
 also emit this fact for successful native edits with an attributable edit path.
 Antigravity checks a supplied tool name against its file mutation tools. With
@@ -1338,10 +1300,7 @@ when its captured turn ends.
 New OpenCode generations publish only `next_input` in the effective
 `context_points` (none for a read-only Goal auditor). An explicit
 `turn_safe_point` is unsupported. Context waits for the next real SEND;
-there is no synthetic prompt on turn end. This does not alter the shared
-hook ABI: an already-running older OpenCode adapter can still report exact
-receipts. Its retained claims are settled by the original turn and consumer
-binding; a lost receipt does not prove non-delivery.
+there is no synthetic prompt on turn end.
 
 The Antigravity `PreInvocation` hook (`before_model`) is a separate consumer. The adapter
 stages a private generation-scoped hook group in a dedicated hook-only directory's
@@ -1350,9 +1309,7 @@ is never exposed) invoking an authenticated helper command. When the vendor runn
 loopback listener and proves its kernel birth identity. The plugin claims FIFO `turn_safe_point`
 context through the existing authenticated `hook.event` channel, combines it with any pending
 exact-turn steer retained inside the plugin, and packages both into one `HookOutput` with native
-`injectSteps` entries using nested `systemMessage.systemMessage`. Only confirmed helper stdout
-write acknowledgment commits
-`hook.before_model` with `ContextOutcome` (mechanism `antigravity.PreInvocation.injectSteps.systemMessage`).
+`injectSteps` entries using nested `systemMessage.systemMessage`. After writing the response, the adapter emits `hook.before_model`.
 A retained exact-turn steer waits for this callback while other control requests remain serviceable;
 this is native `PreInvocation`, not an `active_turn` inject or a new SEND. See [Antigravity harness](../harnesses/antigravity.md)
 for native details.

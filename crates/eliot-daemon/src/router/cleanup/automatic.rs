@@ -412,68 +412,6 @@ impl Router {
         state.active_sweep.take()
     }
 
-    async fn notify_automatic_cleanup_sweep(&self, sweep: &AutomaticCleanupProgress) -> Result<()> {
-        let summary = &sweep.summary;
-        let enablement = match (summary.enabled, summary.plan_only) {
-            (true, true) => "Automatic cleanup is enabled. This first sweep was plan-only.",
-            (true, false) => "Automatic cleanup is enabled.",
-            (false, _) => "Set automation.auto_cleanup = true to apply.",
-        };
-        let message = format!(
-            "{} worktrees/artifacts planned for removal. Would remove {}, removed {}, kept {}, unknown {}; {} need an Owner decision. {enablement}",
-            summary.planned,
-            summary.would_remove,
-            sweep.removed_now,
-            summary.kept,
-            summary.unknown,
-            sweep.owner_decision_worktrees,
-        );
-        let id = ulid::Ulid::generate().to_string();
-        let mut progress = self.progress_receiver();
-        let request = json!({
-            "id": id,
-            "verb": "notify",
-            "args": {
-                "title": "Automatic cleanup sweep",
-                "message": message,
-            },
-        });
-        self.submit(&request, &Principal::Owner, "daemon.archive")
-            .await?;
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let state = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.get_command(&id))?
-                    .map(|c| c.state);
-                match state {
-                    Some(CommandState::Applied) => return Ok(()),
-                    Some(state) if state.is_terminal() => {
-                        return Err(Error::new(
-                            ErrorCode::CleanupNoticeFailed,
-                            "Owner cleanup notice did not apply",
-                        ));
-                    }
-                    _ => {}
-                }
-                progress.changed().await.map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "Owner cleanup notice settlement is unavailable",
-                    )
-                })?;
-            }
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Owner cleanup notice settlement timed out",
-            )
-        })?
-    }
-
     // Ledger-only settlements do not all publish a Bus event. The permit
     // coalesces changes, including those committed while a page is in flight.
     pub(crate) fn cleanup_wake(&self) -> Arc<tokio::sync::Notify> {
@@ -815,7 +753,6 @@ impl Router {
                     &sweep.owner_decisions,
                 )
             })?;
-            let mut new_owner_action = false;
             if decisions_changed {
                 let mut store = self.inner.store.admission().await;
                 if let Some(event) = store.record_cleanup_sweep_decisions(
@@ -824,7 +761,6 @@ impl Router {
                     sweep.summary.finished_at,
                 )? {
                     self.publish_locked(&[event]);
-                    new_owner_action = sweep.owner_decision_worktrees != 0;
                 }
             }
             {
@@ -832,9 +768,6 @@ impl Router {
                 state.owner_decision_worktrees = sweep.owner_decision_worktrees;
                 state.last_sweep = Some(sweep.summary.clone());
                 state.first_sweep_complete = true;
-            }
-            if sweep.removed_now != 0 || new_owner_action {
-                self.notify_automatic_cleanup_sweep(&sweep).await?;
             }
             // Startup must publish a complete dry run before any apply.
             // Removing descendants can make a previously held root eligible.

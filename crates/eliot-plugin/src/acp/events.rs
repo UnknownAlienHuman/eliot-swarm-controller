@@ -15,13 +15,12 @@ use crate::{
     protocol::HookEvent,
     session::{
         EVENT_DEADLINE, StreamSource, attach_final_text, event_id, is_blank_native_text,
-        next_input_outcomes, rejected_control, request_event_id, unknown_control,
+        rejected_control, request_event_id, unknown_control,
     },
     settle::{PermissionRefusal, permission_fallback},
 };
 use eliot_core::{
-    ContextItem, ContextOutcome, Error, InjectPoint, Result, SecretPolicy, SessionUsage,
-    SourceHealthUpdate, TurnOutcome,
+    ContextItem, Error, Result, SecretPolicy, SessionUsage, SourceHealthUpdate, TurnOutcome,
     requests::{
         AnswerArgs, ApprovalArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, QuestionKind,
         QuestionRequest,
@@ -80,7 +79,7 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
         })
 }
 
-/// The steer mechanism named in steer and context receipts.
+/// The native mechanism named in steer acknowledgements.
 pub(crate) fn steer_mechanism() -> &'static str {
     super::vendor::vendor().hooks.as_ref().map_or_else(
         || super::vendor::extensions().map_or("", |ext| ext.steer),
@@ -184,7 +183,6 @@ struct Pending {
     command: Option<String>,
     turn: String,
     opened_at: u64,
-    context: Vec<ContextItem>,
     compaction: Option<ManualCompaction>,
     wait_for_compaction: bool,
     associated: bool,
@@ -956,7 +954,6 @@ impl State {
             command: None,
             turn: turn.clone(),
             opened_at: origin.start_time,
-            context: Vec::new(),
             compaction: None,
             wait_for_compaction: false,
             associated: true,
@@ -1396,7 +1393,6 @@ impl State {
             command: Some(command),
             turn,
             opened_at,
-            context: Vec::new(),
             compaction: manual_compaction_requested.then_some(ManualCompaction::Requested),
             wait_for_compaction,
             associated: false,
@@ -1416,23 +1412,6 @@ impl State {
         self.reset_assistant_text();
         self.assistant_message_seq = 0;
         Ok(result)
-    }
-
-    /// Carry the send's FIFO-claimed context into the pending input. Called
-    /// under the same lock as [`State::prepare`], before the native write;
-    /// refused once the input already associated, so outcomes are never
-    /// attached late or faked.
-    pub fn attach_context(&mut self, command: &str, context: Vec<ContextItem>) -> Result<()> {
-        match self.pending.as_mut() {
-            Some(pending) if pending.command.as_deref() == Some(command) && !pending.associated => {
-                pending.context = context;
-                Ok(())
-            }
-            _ => Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} input association is unresolved", super::vendor::label()),
-            )),
-        }
     }
 
     pub fn withdraw_unwritten(&mut self, command: &str) -> Result<()> {
@@ -1494,11 +1473,6 @@ impl State {
         let mut data = json!({"turn_id": turn});
         if let Some(command) = pending.command.as_deref() {
             data["command_id"] = json!(command);
-        }
-        if !pending.context.is_empty()
-            && let Some(command) = pending.command.as_deref()
-        {
-            data["context_outcomes"] = json!(next_input_outcomes(&pending.context, command));
         }
         let result = self.commit("turn.started", &turn, "started", data).await;
         if result.is_ok() && self.is_task() {
@@ -4236,34 +4210,10 @@ async fn handle_hook_callback(
         return Ok(());
     }
 
-    let mut data = serde_json::json!({
+    let data = serde_json::json!({
         "turn_id": binding.turn.clone(),
         "consumer_id": consumer_id.clone(),
     });
-    if !context.is_empty() {
-        let outcome = ContextOutcome {
-            mechanism: steer_mechanism().to_owned(),
-            application_point: InjectPoint::TurnSafePoint,
-            consumer_id: consumer_id.clone(),
-        };
-        let outcome = serde_json::to_value(outcome).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                format!(
-                    "{} hook outcome could not be encoded",
-                    super::vendor::label()
-                ),
-            )
-        })?;
-        data.as_object_mut()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Internal,
-                    format!("{} hook receipt is not an object", super::vendor::label()),
-                )
-            })?
-            .insert("context_outcome".to_owned(), outcome);
-    }
     state
         .lock()
         .await

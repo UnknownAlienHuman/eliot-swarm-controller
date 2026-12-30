@@ -231,7 +231,6 @@ pub(crate) fn terminal_tx(
                     "provider probe hold changed before successful terminal commit",
                 ));
             }
-            close_hold_wait_tx(tx, &scope, now)?;
             tx.execute(writes::CLEAR_ROUTE_STREAK, [&scope])
                 .map_err(sql_error!())?;
             events.push(crate::insert_daemon_event(
@@ -262,6 +261,7 @@ pub(crate) fn terminal_tx(
             )?);
         } else {
             if release_probe_claim_tx(tx, command_id, now)? {
+                let message = refusal.as_ref().and_then(|r| r.message.clone());
                 let next_probe_at = reschedule_failed_probe_tx(tx, &scope, now, refusal)?;
                 events.push(crate::insert_daemon_event(
                     tx,
@@ -289,6 +289,7 @@ pub(crate) fn terminal_tx(
                         "scope": scope,
                         "probe_command": command_id,
                         "outcome": "held",
+                        "refusal":message,
                         "next_probe_at": next_probe_at,
                     }),
                 )?);

@@ -267,7 +267,6 @@ enum Control {
         task: Option<TaskInput>,
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         registered: oneshot::Sender<Result<()>>,
         outcome: oneshot::Sender<TurnOutcome>,
     },
@@ -335,7 +334,6 @@ struct PendingTurn {
     command_id: String,
     turn_id: String,
     overlaps_native: bool,
-    context: Vec<ContextItem>,
     outcome: oneshot::Sender<TurnOutcome>,
 }
 
@@ -664,7 +662,6 @@ impl EventHandle {
         &self,
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         task: Option<TaskInput>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<TurnOutcome>> {
@@ -687,7 +684,6 @@ impl EventHandle {
                     task: task.clone(),
                     command_id: command_id.clone(),
                     turn_id: turn_id.clone(),
-                    context: context.clone(),
                     registered,
                     outcome: outcome_tx,
                 })
@@ -966,11 +962,10 @@ async fn dispatch_control(
             task,
             command_id,
             turn_id,
-            context,
             registered,
             outcome,
         } => {
-            let result = processor.register_turn(command_id, turn_id, context, task, outcome);
+            let result = processor.register_turn(command_id, turn_id, task, outcome);
             publish(processor, status);
             let _ = registered.send(result);
         }

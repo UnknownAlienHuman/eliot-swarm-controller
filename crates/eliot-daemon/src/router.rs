@@ -74,7 +74,6 @@ pub(crate) use attention::run_attention;
 pub(crate) use auth_login::is_interactive_desktop_refusal;
 pub(crate) use command_admission::PreparedSubmission;
 pub(crate) use context_notes::run_context_notes;
-pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
 pub(crate) use launch_queue::LaunchDrains;
 pub(crate) use settlement::SettlementPayload;

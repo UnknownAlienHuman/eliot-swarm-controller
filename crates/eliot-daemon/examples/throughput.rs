@@ -192,8 +192,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
                             serde_json::from_value::<eliot_core::api::VarSetResponse>(value)
                                 .map_err(|_| {
                                     Error::new(ErrorCode::Unknown, "invalid variable reply")
-                                })
-                                .and_then(|response| request.validate_response(&response));
+                                });
                         samples.consumer_ns += consume_started.elapsed().as_nanos() as u64;
                         if let Err(error) = validated {
                             *errors.entry(error.code.as_str().to_owned()).or_default() += 1;

@@ -224,13 +224,13 @@ impl Store {
                 && record.state == CommandState::Dispatched
                 && args.point == InjectPoint::ActiveTurn
                 && args.expires_at_ms.is_none_or(|expires| expires > now)
-                && context::allows_next_input_fallback(&record, &args)?
+                && args.fallback_to_next_input == Some(true)
                 && let Some(target) = record.target
                 && let Some(agent) = load_agent_by_num(tx, target)?
                 && Some(agent.generation) == record.command.generation
                 && context::next_input_available(&agent)
             {
-                let outcome = context::move_context_to_next_input(tx, id, now, outcome.as_ref())?;
+                let outcome = context::defer_note(tx, id, now)?;
                 let event = insert_daemon_command_event(
                     tx,
                     now,
@@ -369,10 +369,6 @@ impl Store {
 
         if state == CommandState::Applied {
             super::restart_queue::settle_applied_resume_tx(tx, &record, now, &mut events)?;
-        }
-
-        if record.command.verb == "send" && state != CommandState::Applied {
-            context::settle_send_claims_tx(tx, &record, state, now, &mut events)?;
         }
 
         if is_attachment_verb(record.command.verb.as_str()) {
@@ -1041,13 +1037,6 @@ fn check_settle_verb_guards(
             "use typed workspace removal settlement",
         ));
     }
-    if record.target.is_some() && record.command.verb == "inject" && state == CommandState::Applied
-    {
-        let args = context::decode_inject_args(&record.command.args)?;
-        if args.point == InjectPoint::ActiveTurn {
-            context::validate_active_turn_applied_outcome(record, outcome.as_ref())?;
-        }
-    }
     if let Some(agent_num) = record.target
         && let Some(workspace) = workspace::load_workspace(tx, agent_num)?
         && ((workspace.start_command_id == id
@@ -1700,8 +1689,6 @@ pub(super) fn stop_exited_idle_on_restart_tx(
     if !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)? {
         return Ok(false);
     }
-    // Snapshot mail eligibility so arrivals after restart cannot reopen this idle Agent.
-    let undelivered_input = super::coordination::notice_pending_count_tx(tx, agent)?.is_some();
     let stopped = db!(stop_idle_native(tx, now, agent, generation));
     if stopped == 0 {
         return Ok(false);
@@ -1716,7 +1703,6 @@ pub(super) fn stop_exited_idle_on_restart_tx(
         json!({
             "agent_id": format_agent_id(agent),
             "reason": "owned_exit_before_restart",
-            "undelivered_input": undelivered_input,
         }),
     )?);
     Ok(true)
@@ -1787,8 +1773,7 @@ pub(super) fn transition_lost_tx(
         None
     };
     let restart_undelivered_input = reason == core::DAEMON_RESTART_REASON
-        && (super::coordination::notice_pending_count_tx(tx, agent_num)?.is_some()
-            || undelivered_launch_send_id.is_some()
+        && (undelivered_launch_send_id.is_some()
             || tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM commands
@@ -1814,8 +1799,7 @@ pub(super) fn transition_lost_tx(
         {
             continue;
         }
-        let prior = record.command.outcome;
-        let outcome = context::unknown_claim_outcome(prior.as_ref(), reason);
+        let outcome = json!({"reason":reason});
         update_command_state(
             tx,
             &command_id,
@@ -1965,7 +1949,6 @@ fn mark_lost_turn_unknown_tx(
                 },
             )?;
         }
-        super::native_events::rollback_inline_mail_tx(tx, agent_num, generation, turn_id)?;
         super::native_events::settle_unfinished_tools_tx(
             tx, agent, agent_num, turn_id, now, events,
         )?;
@@ -2177,9 +2160,6 @@ pub(super) fn stop_agent_tx(
         settlement,
         StopSettlement::Live | StopSettlement::ProvenExit
     ) && stop.command.principal == "owner";
-    if owner_stop {
-        super::coordination::close_retired_workspace_resume_waits_tx(tx, Some(agent_num), now)?;
-    }
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if settlement == StopSettlement::ProvenExit {
         let active_turn = agent.active_turn.as_deref();
@@ -2243,8 +2223,7 @@ pub(super) fn stop_agent_tx(
         if record.command.verb == "stop" {
             continue;
         }
-        let prior = record.command.outcome;
-        let outcome = context::unknown_claim_outcome(prior.as_ref(), "generation_stopped");
+        let outcome = json!({"reason":"generation_stopped"});
         update_command_state(
             tx,
             &dispatched_id,
@@ -2363,9 +2342,6 @@ fn settle_owner_interrupted_turn_tx(
             "captured Owner-stopped turn changed before stop settlement",
         ));
     }
-    if unresolved {
-        super::native_events::rollback_inline_mail_tx(tx, agent_num, generation, turn_id)?;
-    }
     events.push(insert_daemon_event_for_command(
         tx,
         command_id,
@@ -2384,7 +2360,7 @@ fn settle_owner_interrupted_turn_tx(
             }),
         ),
     )?);
-    for event in context::settle_ended_turn_context_tx(
+    for event in context::end_turn_tx(
         tx,
         agent_num,
         generation,
@@ -2476,12 +2452,7 @@ pub(super) fn defer_stop_turn_tx(
     {
         return Ok(());
     }
-    let mut outcome = context::unknown_claim_outcome(
-        record.command.outcome.as_ref(),
-        "stop_turn_outcome_unproven",
-    );
-    outcome["code"] = json!("stop_turn_outcome_unproven");
-    outcome["readback_turn_id"] = json!(turn_id);
+    let outcome = json!({"reason":"stop_turn_outcome_unproven","code":"stop_turn_outcome_unproven","readback_turn_id":turn_id});
     update_command_state(
         tx,
         command_id,
@@ -2518,7 +2489,6 @@ fn mark_stop_turn_unknown_tx(
     if changed != 1 {
         return Ok(());
     }
-    super::native_events::rollback_inline_mail_tx(tx, agent_num, generation, turn_id)?;
     events.push(insert_daemon_event_for_command(
         tx,
         command_id,

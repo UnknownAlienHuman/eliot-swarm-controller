@@ -353,7 +353,6 @@ async fn dispatch_agent_request(
         agent_id,
         generation,
     };
-    let request_id = request.id.clone();
     let method = request.method.clone();
     // A Store lock timeout must leave time to transmit the proven rejection.
     let request_deadline = match method.as_str() {
@@ -632,12 +631,11 @@ async fn dispatch_agent_request(
                     ))
                 }
                 Ok(event) => match timeout_at(request_deadline, store.admission()).await {
-                    Ok(mut store) => match store.claim_turn_safe_point_context(
+                    Ok(mut store) => match store.hook_context(
                         agent_id,
                         generation,
                         &event.turn_id,
                         &event.consumer_id,
-                        (&event.hook, &request_id),
                         now_ms(),
                     ) {
                         Ok(change) => {
@@ -652,10 +650,7 @@ async fn dispatch_agent_request(
                         }
                         Err(error) => Err(error),
                     },
-                    Err(_) => Err(Error::new(
-                        ErrorCode::Busy,
-                        "hook context claim Store deadline elapsed",
-                    )),
+                    Err(_) => Err(Error::new(ErrorCode::Busy, "hook input deadline elapsed")),
                 },
             },
             _ => Err(Error::new(

@@ -796,7 +796,7 @@ fn method_limits(name: &str) -> &'static str {
             "Scopes: global or project:<name>; Owner must specify scope, Agent omission selects its actual project. Only Owner writes global; Agents can read global. Key: 256 bytes; value: 16384 encoded JSON bytes; note: 1024 bytes. CAS uses expect_version; an absent key has version zero."
         }
         "var.list" => {
-            "One readable global or project scope. Page up to 100 keys with versions and writers, without values. Restart pagination after a scope revision change."
+            "One readable global or project scope. Page up to 100 keys with versions and writers, without values. Continue after the last returned key."
         }
         "agent.discover" | "agent.history" => {
             "Metadata/history only; native support and view availability are capability-dependent. History views are subject, turns or items. No Agent is created; hook callbacks are private plugin traffic."

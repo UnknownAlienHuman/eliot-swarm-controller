@@ -839,7 +839,6 @@ impl CodexPlugin {
             .associate_turn(
                 command_id.clone(),
                 turn_id.clone(),
-                params.context.clone(),
                 sent_model.clone(),
                 sent_effort.clone(),
             )
@@ -966,8 +965,7 @@ impl CodexPlugin {
     }
 
     /// Direct `active_turn` inject: one command is one native turn/steer
-    /// effect on the captured exact turn. The applied ack carries the typed
-    /// context outcome; rejected/unknown results settle unchanged.
+    /// effect on the captured exact turn.
     async fn inject_active_turn(&mut self, params: AgentCommandParams) -> Result<Value> {
         let args: InjectArgs = serde_json::from_value(params.args.clone())
             .map_err(|_| Error::new(ErrorCode::Invalid, "inject args are malformed"))?;
@@ -977,17 +975,7 @@ impl CodexPlugin {
                 "Codex inject point is not available on the active turn",
             ));
         }
-        let consumer_id = params.command_id.clone();
-        let mut result = self.steer(params).await?;
-        if result.get("state").and_then(Value::as_str) == Some("applied") {
-            result["context_outcome"] = serde_json::to_value(ContextOutcome {
-                mechanism: "codex.turn/steer".to_owned(),
-                application_point: InjectPoint::ActiveTurn,
-                consumer_id,
-            })
-            .map_err(|_| Error::new(ErrorCode::Internal, "context outcome could not be encoded"))?;
-        }
-        Ok(result)
+        self.steer(params).await
     }
 
     async fn interrupt(&mut self, params: AgentCommandParams) -> Result<Value> {

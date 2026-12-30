@@ -730,7 +730,7 @@ fn dispatch_send_tx(
             send.render_owner_rules,
             now,
         )?;
-        context::claim_next_input_tx(tx, agent_num, agent, &command.command, now, events)?
+        context::next_input_tx(tx, agent_num, agent, &command.command, now, events)?
     } else {
         SendInput::default()
     };
@@ -746,7 +746,10 @@ fn dispatch_send_tx(
         assignment_usage.as_deref(),
         id
     ));
-    let mut send_args = context::send_args(&command.command.args, &claimed_input.context_items)?;
+    let mut send_args = command.command.args.clone();
+    if !claimed_input.context_items.is_empty() {
+        send_args["context_items"] = json!(claimed_input.context_items);
+    }
     if let Some(text) = &claimed_input.text_with_mail {
         send_args["text"] = json!(text);
     }
@@ -1110,18 +1113,16 @@ fn dispatch_inject_tx(
                 "args": command.command.args,
             }),
         )?;
-        context::claim_context_tx(
+        update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;
+        events.push(insert_daemon_command_event(
             tx,
-            id,
-            context::ContextConsumer {
-                id,
-                point: InjectPoint::ActiveTurn,
-            },
-            agent_num,
-            agent.generation,
             now,
-            events,
-        )?;
+            "command.dispatched",
+            Some(agent_num),
+            Some(agent.generation),
+            id,
+            json!({"command_id":id,"verb":"inject","application_point":"active_turn"}),
+        )?);
     }
     Ok(())
 }

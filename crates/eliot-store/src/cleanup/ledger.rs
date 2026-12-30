@@ -804,22 +804,6 @@ impl GitParkReason {
     }
 }
 
-/// First live wait of one creating operation, if any. Every retained sync
-/// for the operation keys off this single read.
-fn retained_pending_tx(tx: &Transaction<'_>, op: &str) -> Result<Option<OwnerWait>> {
-    let pending: Option<String> = db!(tx
-        .query_row(
-            "SELECT json_extract(body,'$.wait') FROM artifacts
-             WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1
-               AND json_type(body,'$.wait')='object'
-               AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
-            [op],
-            |r| r.get(0)
-        )
-        .optional());
-    pending.as_deref().map(decode_typed_json).transpose()
-}
-
 #[derive(serde::Deserialize)]
 pub struct GitResource {
     pub kind: String,
@@ -1629,38 +1613,14 @@ impl Store {
             .optional()))
     }
 
-    /// Fence one row the worker could not decode. The row keeps its state;
-    /// only its due instant and wait move, and the creating operation's
-    /// Owner wait stays in sync exactly like a settled retention.
+    /// The owner inbox reads the wait directly from this artifact.
     pub fn defer_git_resource(&mut self, id: &str, wait: &OwnerWait, now: i64) -> Result<()> {
         self.task_write(|tx| {
-            let changed = db!(tx.execute(
-                "UPDATE artifacts SET body=json_set(body,'$.due_at',?2,'$.wait',json(?3))
+            db!(tx.execute(
+                "UPDATE artifacts SET body=json_set(body,'$.due_at',?2,'$.wait',json(?3),'$.wait_since',?4)
                  WHERE agent IS NULL AND json_valid(body) AND id=?1
                    AND cleanup_state IN ('planned','live','removing','retained')",
-                params![id, wait.next_at_ms, encode_json(wait)?]
-            ));
-            if changed == 0 {
-                return Ok(());
-            }
-            let op: Option<String> = db!(tx
-                .query_row(
-                    "SELECT json_extract(body,'$.op_id') FROM artifacts WHERE id=?1",
-                    [id],
-                    |r| r.get(0)
-                )
-                .optional());
-            let Some(op) = op else { return Ok(()) };
-            let pending = retained_pending_tx(tx, &op)?;
-            crate::coordination::sync_owner_wait_tx(
-                tx,
-                &format!(
-                    "git:retention:{}",
-                    core::task_revision_digest(op.as_bytes())
-                ),
-                retained_owner_wait(pending).as_ref(),
-                now,
-            )?;
+                params![id,wait.next_at_ms,encode_json(wait)?,now]));
             Ok(())
         })
     }
@@ -1910,7 +1870,7 @@ impl Store {
                     "UPDATE artifacts SET body=json_set(body,'$.state',CASE
                         WHEN json_extract(body,'$.armed') THEN 'removing'
                         WHEN cleanup_state='planned' AND json_type(body,'$.branch')='object' THEN 'planned'
-                        ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2),'$.parked',?4,'$.parked_project',?7)
+                        ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2),'$.parked',?4,'$.parked_project',?7,'$.wait_since',?11)
                     WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?5
                       AND (cleanup_state=?6 OR cleanup_state='removing')
                       AND (?7 IS NULL OR (
@@ -1924,15 +1884,10 @@ impl Store {
                         AND json_extract(body,'$.op_id')=?8
                         AND json_extract(body,'$.reference')=?9
                         AND json_extract(body,'$.task')=?10))",
-                    params![row.id,encode_json(wait)?,wait.next_at_ms,parked,row.oid,row.state,project,row.op_id,row.reference,row.task]
+                    params![row.id,encode_json(wait)?,wait.next_at_ms,parked,row.oid,row.state,project,row.op_id,row.reference,row.task,now]
                 ))
             };
             if changed==0 {return Ok(None);}
-            // One wait per creating operation, even for a whole reflog.
-            let pending = retained_pending_tx(tx, &row.op_id)?;
-            crate::coordination::sync_owner_wait_tx(tx,
-                &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
-                retained_owner_wait(pending).as_ref(),now)?;
             terminal.map(|state| {
                 let mut data=json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task,"state":state});
                 // A lost pin is the visible signal of a vanished ref.

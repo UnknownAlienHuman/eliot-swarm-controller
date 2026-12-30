@@ -1309,20 +1309,6 @@ impl Store {
                 )
                 .optional()
                 .map_err(sql_error!())?;
-            let subject = format!("runtime-adoption:agent:{agent}:{generation}");
-            if coordination::owner_wait_delivery_on(&tx, &subject)?.is_none() {
-                let wait = core::api::OwnerWait {
-                    reason: format!(
-                        "{agent} generation {generation} retains capacity because {}.",
-                        core::reason_words(missing)
-                    ),
-                    next_step: "Swarm rechecks on process exit, custody changes, maintenance or daemon restart."
-                        .to_owned(),
-                    next_at_ms: None,
-                    owner_action: None,
-                };
-                coordination::sync_owner_wait_tx(&tx, &subject, Some(&wait), now)?;
-            }
             if previous.as_deref() == Some(missing) {
                 return commit_transaction(tx, &self.write_faulted).map(|()| Vec::new());
             }

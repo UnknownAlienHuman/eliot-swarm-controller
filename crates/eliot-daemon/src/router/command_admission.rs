@@ -26,7 +26,7 @@ impl Router {
     ) -> Result<RpcReply<CommandSubmitResponse>> {
         let request = params.decode();
         let result = match request {
-            Ok(request) => self.submit_decoded(request, principal, context, None).await,
+            Ok(request) => self.submit_decoded(request, principal, context).await,
             Err(error) => Err(error),
         };
         // Mark a preflight refusal only when this exact ID was never admitted.
@@ -94,7 +94,7 @@ impl Router {
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
         let request = eliot_core::api::discovery::decode_params(params.clone())?;
-        self.submit_decoded(request, principal, context, None).await
+        self.submit_decoded(request, principal, context).await
     }
 
     pub(super) async fn submit_decoded(
@@ -102,13 +102,7 @@ impl Router {
         mut request: CommandSubmitRequest,
         principal: &Principal,
         context: SubmissionContext<'_>,
-        notice: Option<eliot_store::NoticeClaim>,
     ) -> Result<Value> {
-        // Only SEND can settle a claimed mail notice. Reject before any
-        // early return or deferral so the caller runs notice_release.
-        if notice.is_some() && request.verb != "send" {
-            return Err(Error::new(ErrorCode::Invalid, "mail notices require send"));
-        }
         if let Some(scope) = request.task_configure_scope()? {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
@@ -281,10 +275,6 @@ impl Router {
                 }
                 return Err(error);
             }
-        };
-        let submission = match notice {
-            Some(claim) => submission.with_notice(claim),
-            None => submission,
         };
         let admission = match self
             .admit_grouped_submission(principal, submission, workspace, context)

@@ -280,7 +280,7 @@ impl Router {
                     self.publish_locked(&change.events);
                     change
                 };
-                let fresh = change.outcome == eliot_store::MailSendOutcome::Fresh;
+                let fresh = !change.events.is_empty();
                 self.mail_send_finish(&request, change).await?;
                 Ok(fresh)
             }

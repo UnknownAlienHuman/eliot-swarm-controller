@@ -105,7 +105,6 @@ pub(super) enum Control {
     AssociateTurn {
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
         reply: oneshot::Sender<Result<BoxFuture<'static, Result<()>>>>,
@@ -227,7 +226,6 @@ impl EventHandle {
         &self,
         command_id: String,
         turn_id: String,
-        context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<()> {
@@ -237,7 +235,6 @@ impl EventHandle {
             .call_by(deadline, |reply| Control::AssociateTurn {
                 command_id,
                 turn_id,
-                context,
                 model,
                 effort,
                 reply,

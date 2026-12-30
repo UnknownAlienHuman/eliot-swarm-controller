@@ -752,8 +752,9 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
                 outln!("  {detail}");
             }
             if let Some(envelope) = &item.envelope {
-                let receipt = if envelope.seen { " (acknowledged)" } else { "" };
-                outln!("  Envelope {}{receipt}", envelope.id);
+                if envelope.seen {
+                    outln!("  Acknowledged");
+                }
                 if !envelope.seen {
                     outln!(
                         "  Acknowledge: swarm inbox decide {}@{} acknowledge",

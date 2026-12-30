@@ -39,9 +39,9 @@ use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{
-    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, CyberAccessProgram,
-    Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    CommandScope, CompactionFailure, CompactionFailureStage, CyberAccessProgram, Error, InjectArgs,
+    InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy, TaskAttemptInitialSendParams,
+    TaskAttemptStartParams, TaskNativeSession,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,

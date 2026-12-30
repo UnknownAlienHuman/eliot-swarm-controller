@@ -463,7 +463,6 @@ fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Ve
     tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
         .map_err(sql_error!())?;
     for scope in scopes {
-        super::provider_holds::close_hold_wait_tx(tx, &scope, now)?;
         events.push(insert_daemon_event(
             tx,
             now,

@@ -185,9 +185,6 @@ pub(super) fn admit_independent_attempt_tx(
     let mut selected = None;
     let mut retry = None;
     let mut repeats = Vec::new();
-    let mut candidate_count = 0usize;
-    let mut held_count = 0usize;
-    let mut held_scope = None;
     for choice in choices {
         // Reviewer admission always needs another family (backlog 1k);
         // an analyst keeps the configured policy.
@@ -217,16 +214,8 @@ pub(super) fn admit_independent_attempt_tx(
         {
             continue;
         }
-        candidate_count = candidate_count.saturating_add(1);
-        let blocker =
-            role_route_admission_blocker_on(tx, &project_id, &choice.binding, Some(scope))?;
-        if let Some(blocker) = blocker {
-            if blocker.reason == eliot_core::ClaimBlockerReason::Hold {
-                held_count = held_count.saturating_add(1);
-                if held_scope.is_none() {
-                    held_scope = blocker.blocking_ids.first().cloned();
-                }
-            }
+        if role_route_admission_blocker_on(tx, &project_id, &choice.binding, Some(scope))?.is_some()
+        {
             continue;
         }
         // An unrelated routes edit does not change the failed assignment.
@@ -259,12 +248,6 @@ pub(super) fn admit_independent_attempt_tx(
         }
     }
     let Some(choice) = selected.or_else(|| retry.map(|(_, choice)| choice)) else {
-        if candidate_count > 0
-            && candidate_count == held_count + repeats.len()
-            && let Some(scope) = held_scope
-        {
-            provider_holds::activate_task_route_hold_wait_tx(tx, &scope, now)?;
-        }
         if let Some(review) = review {
             if !repeats.is_empty()
                 && let Some(failure) = stopped

@@ -22,9 +22,8 @@ use std::{
 
 use eliot_core::limits::{MAX_SOURCE_BATCH_BYTES, MAX_TOOL_EVENTS_PER_BATCH};
 use eliot_core::{
-    ContextItem, ContextOutcome, Error, InjectPoint, NativeEvent, PendingRequest,
-    PermissionRefusal, ProcessRecord, ProcessState, ProviderRestriction, Result, SecretPolicy,
-    SessionUsage, SourceBatch, SourceGap,
+    ContextItem, Error, InjectPoint, NativeEvent, PendingRequest, PermissionRefusal, ProcessRecord,
+    ProcessState, ProviderRestriction, Result, SecretPolicy, SessionUsage, SourceBatch, SourceGap,
 };
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -437,23 +436,6 @@ pub fn with_claimed_context(text: &str, context: &[ContextItem], harness: &str) 
         ));
     }
     Ok(combined)
-}
-
-/// Build one [`ContextOutcome`] per FIFO-claimed `next_input` item, in claim
-/// order, for the exact send (`consumer_id`) that applied them inside its
-/// native input. Matches the Store `turn.started.data.context_outcomes`
-/// receipt shape: Store zips these positionally against its FIFO claims and
-/// checks the exact count and consumer binding. Empty in, empty out: the
-/// caller omits the key when nothing was claimed. Pure: no I/O, no replay.
-pub fn next_input_outcomes(items: &[ContextItem], consumer_id: &str) -> Vec<ContextOutcome> {
-    items
-        .iter()
-        .map(|_| ContextOutcome {
-            mechanism: "send".to_owned(),
-            application_point: InjectPoint::NextInput,
-            consumer_id: consumer_id.to_owned(),
-        })
-        .collect()
 }
 
 /// Project normalized supported context points into a `session.ready`

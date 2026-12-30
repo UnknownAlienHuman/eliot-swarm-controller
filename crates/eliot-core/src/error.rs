@@ -375,7 +375,6 @@ error_codes! {
     ChildNotQuiescent => "child_not_quiescent",
     ClaimLimit => "claim_limit",
     CleanupDisabled => "cleanup_disabled",
-    CleanupNoticeFailed => "cleanup_notice_failed",
     CleanupRefused => "cleanup_refused",
     CleanupStartupSweepPending => "cleanup_startup_sweep_pending",
     CloudCredentialError => "cloud_credential_error",

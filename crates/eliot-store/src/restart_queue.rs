@@ -186,9 +186,7 @@ impl Store {
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
         let subject = format!("update-stop:{stop}");
-        if coordination::owner_wait_delivery_on(&self.connection, &subject)?.is_none()
-            && wait.is_none()
-        {
+        if coordination::owner_wait_on(&self.connection, &subject)?.is_none() && wait.is_none() {
             return Ok(());
         }
         let tx = self
@@ -692,10 +690,9 @@ pub(super) fn close_resolved_update_stop_waits_tx(
 ) -> Result<()> {
     let mut statement = tx
         .prepare_cached(&format!(
-            "SELECT thread FROM messages
-         WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'update-stop:*'
+            "SELECT subject FROM supervisor_waits WHERE subject GLOB 'update-stop:*'
            AND EXISTS (
-             {RESOLVED_UPDATE_STOP} AND stopped.id=substr(messages.thread,13)
+             {RESOLVED_UPDATE_STOP} AND stopped.id=substr(supervisor_waits.subject,13)
              AND (?1 IS NULL OR stopped.target=?1)
            )"
         ))

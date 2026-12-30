@@ -628,7 +628,6 @@ struct DaemonRuntime {
 /// shutdown drain. Task sets precede their shutdown senders so abort-on-drop
 /// preserves ownership if normal draining cannot complete.
 struct DaemonSupervision {
-    store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
     progress: watch::Receiver<u64>,
     workers: JoinSet<()>,
@@ -866,7 +865,7 @@ async fn initialize_runtime(
     let previous_crash = {
         let writer = &mut store;
         if let Err(error) = import_writer_stall(data_dir.path(), &policy, |id, wait, at| {
-            writer.record_daemon_restart_failure(id, wait, at)
+            writer.set_supervisor_wait(&format!("daemon-restart:{id}"), Some(wait), at)
         }) {
             logging::record(
                 &policy,
@@ -884,16 +883,23 @@ async fn initialize_runtime(
                 Some(&error),
             );
         }
-        if let Err(error) = crate::crash::import_daemon_panics(data_dir.path(), writer, &policy) {
-            crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
-        }
-        match writer.latest_daemon_panic() {
-            Ok(previous) => previous,
-            Err(error) => {
-                crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
-                None
+        let crash = crate::crash::take_daemon_crash(data_dir.path(), &policy);
+        if let Some(marker) = &crash {
+            let wait = eliot_core::api::OwnerWait {
+                reason: marker.summary(),
+                next_step: "Swarm restarted and will reconcile retained work.".to_owned(),
+                next_at_ms: None,
+                owner_action: Some(eliot_core::api::CrashMarker::DAEMON_RECOVERY_ACTION.to_owned()),
+            };
+            if let Err(error) = writer.set_supervisor_wait(
+                &format!("daemon-panic:{}", ulid::Ulid::generate()),
+                Some(&wait),
+                marker.timestamp,
+            ) {
+                logging::record(&policy, "daemon.crash_report_failed", &[], Some(&error));
             }
         }
+        crash
     };
     let readers = readers.with_hierarchy_limits(daemon_config.limits);
     let store = Arc::new(crate::rpc_latency::StoreLock::new(store, readers));
@@ -1025,10 +1031,6 @@ async fn spawn_workers(
         });
     }
 
-    // The endpoint is public. Wake the ordinary FIFO worker even if no
-    // client retries a write left pending by the previous daemon.
-    router.resume_var_writes(true);
-
     let (monitor_stop, monitor_shutdown) = watch::channel(false);
     let mut monitor_tasks = JoinSet::new();
     let monitoring = router.monitoring();
@@ -1153,19 +1155,6 @@ async fn spawn_workers(
             let router = task_publication_router.clone();
             async move { router.run_task_publication(shutdown).await }
         },
-    ));
-    let mail_router = router.clone();
-    let mail_reporter = worker_reporter.clone();
-    let mail_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = mail_router.clone();
-        let reporter = mail_reporter.clone();
-        async move { crate::router::run_mail_reoffer(router, shutdown, reporter).await }
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "mail_reoffer",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        mail_factory,
     ));
     let wake_router = router.clone();
     let wake_reporter = worker_reporter.clone();
@@ -1339,7 +1328,6 @@ async fn spawn_workers(
     let progress = router.progress_receiver();
     let connections = JoinSet::new();
     Ok(DaemonSupervision {
-        store,
         connections,
         progress,
         workers,
@@ -1708,7 +1696,6 @@ async fn shutdown_supervision(
     outcome: Result<()>,
 ) -> Result<()> {
     let DaemonSupervision {
-        store,
         router,
         policy,
         workers,
@@ -1727,7 +1714,6 @@ async fn shutdown_supervision(
     if outcome.is_err() {
         router.request_force().await;
     }
-    store.finish_var_writes().await;
     cloud_mcp_shutdown.cancel();
     while let Some(joined) = cloud_mcp_tasks.join_next().await {
         match joined {
