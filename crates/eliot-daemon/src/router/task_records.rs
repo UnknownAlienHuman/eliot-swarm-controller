@@ -16,7 +16,7 @@ use eliot_store::{Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation, Task
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 /// The parts of a launch that an ordinary Task definition cannot express.
-struct GoalLaunch<'a> {
+pub(super) struct GoalLaunch<'a> {
     command: &'a SubmitCommand,
     revisions: (i64, i64),
     binding: Option<eliot_store::TaskLaunchBinding>,
@@ -206,7 +206,7 @@ impl Router {
         )
     }
 
-    async fn admit_task_create(
+    pub(super) async fn admit_task_create(
         &self,
         request: TaskCreateRequest,
         principal: &Principal,

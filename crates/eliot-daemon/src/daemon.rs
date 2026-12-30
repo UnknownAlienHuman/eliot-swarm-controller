@@ -1675,6 +1675,8 @@ async fn shutdown_supervision(
         );
     }
     monitoring.finish_git().await;
+    // The Agents have ended, so nobody uses the local model any more.
+    router.local_model_down_on_exit().await;
     outcome
 }
 

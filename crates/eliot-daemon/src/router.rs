@@ -25,6 +25,7 @@ mod insertion_facts;
 mod instructions;
 mod launch_queue;
 mod launch_refusal;
+mod local;
 mod loss_recovery;
 mod observations;
 mod organization;

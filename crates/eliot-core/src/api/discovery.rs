@@ -1086,6 +1086,9 @@ macro_rules! swarm_methods {
             ConfigExtension: "config.extension", $crate::api::ConfigExtensionRequest => $crate::api::ConfigExtensionResponse,
                 false, [Owner], false, 30, direct config_extension(request, principal),
                 "Resolve one foreground extension at the expected accepted revision.", {"name":"example","expected_rev":1};
+            LocalRun: "local.run", $crate::api::LocalRequest => $crate::api::LocalResponse,
+                true, [Owner], false, 1260, direct local_run(request, principal),
+                "Run one command of the configured local-model program: models, load, unload or stop. The answer is the program's own JSON.", {"action":"models"};
         }
     };
 }
