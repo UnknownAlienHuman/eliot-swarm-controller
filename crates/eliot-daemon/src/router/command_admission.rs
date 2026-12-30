@@ -233,7 +233,7 @@ impl Router {
                     snapshot.continuation_stop_turn(agent, generation, stop.continue_from_stop)
                 })?;
                 let text = self
-                    .continuation_brief(agent, generation, Some(&turn), &request.id)
+                    .continuation_brief(agent, generation, Some(&turn))
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {

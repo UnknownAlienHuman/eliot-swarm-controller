@@ -900,50 +900,11 @@ without applying file contents or resetting a worktree. Registered refs needed
 to read retained Task history remain available until their readback evidence
 is no longer required.
 
-**Task record.** `refs/eliot/tasks/<input digest>` in the daemon-owned repository
-holds the exact original text in `task.md`, its origin and ordered Owner
-corrections in `instructions.json`, branch, base, Agent, profile, Goal and check
-in `card.json`, and reports in `journal.md`. Known secrets and text shaped like
-a credential are redacted. The Store binds the task ref to its exact selected
-command. A handoff captures the original correction bodies and their delivery
-facts through that binding. The task ref points to one parentless snapshot and
-older revisions are eligible for Git maintenance. A bounded per-source omission
-map adds distinct discarded corrections and compacted source totals. Admission
-order prevents a repeated Store scan from counting a discarded correction twice.
-The reported count remains a lower bound when older coverage is incomplete. For a task the
-Owner wrote directly, the card lists the path, size and SHA-256 of up to eight absolute
-`.md`/`.txt` files the task names. When that task text is only a pointer (at most 512
-bytes outside any delivered source block), the named file is the task, so a regular
-UTF-8 file of at most 256 KiB is also saved, redacted, under `sources/`, and the brief
-names it next to the original task. A file holding a known secret is neither hashed nor
-saved. Other files stay out of this repository. To keep such a file with the task,
-deliver it with `--source`. The journal gains each finished turn's report when work
-changes or the session ends, and keeps its newest 128 KiB. The digest identifies the
-exact original SEND. Store keeps each SEND-to-ref binding per generation alongside
-the currently selected task, so selecting another task does not erase an earlier
-record. Switch and Resume inherit the selected SEND identity and its Git ref in their
-Store transactions; the task and its task card remain available after command
-retention. Agents sharing a branch can hold different task records. The daemon keeps
-these refs outside the project repository, including for mirror pushes.
-
-`binding.list` pages retained Store bindings for one exact Agent generation in
-command ID order. Its cursor is bound to the binding revision. Command
-retention leaves these bindings and their Git snapshots available. `binding.get`
-resolves the exact command through that binding and reads one allowlisted
-text section of the current pinned Git snapshot. Continue with the returned
-Git revision, redacted-section digest and next UTF-8 offset. A changed
-revision or digest requires restarting the read. Neither method accepts an
-arbitrary Git ref or filesystem path. They require the caller's authorized
-Store binding. See the [task DTOs](../../crates/eliot-core/src/api/task_record.rs).
-
-The `manifest` section names the original provenance, saved task and instruction
-presence, retained correction count, lower bound on omissions, and incomplete or
-unresolved history flags. It lists the saved source selectors and counts recorded
-references without saved text when that information exists. Coverage describes
-only that Git revision. Read a listed `source:N` section with the manifest's
-exact `revision` to page the saved blob. The daemon resolves `N` in the pinned
-Git tree. These reads require the caller's authorized Store binding, including
-after handoff. A lineage link alone never grants access.
+**Agent work records.** `binding.list` and `binding.get` read the authorized
+generation's retained SENDs and results from [Store](../../crates/eliot-store/src/work_truth/task_records.rs).
+Migration 242 archives the legacy checkpoint and task references on each Agent.
+Older Git snapshots, including their saved sources, remain readable by the same commands. New messages follow ordinary command retention. Page a section with
+its returned revision, content digest and next UTF-8 offset.
 
 **Signals.** The Task detail read shows retained turn receipts and stop-time
 WIP commit evidence. WIP commits are recorded by the confirmed stop path; a

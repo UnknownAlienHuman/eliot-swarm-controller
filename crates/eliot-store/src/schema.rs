@@ -86,6 +86,40 @@ const UPGRADES: &[&str] = &[
      ALTER TABLE task_admissions DROP COLUMN control_hash;
      ALTER TABLE task_admissions DROP COLUMN control_seq;
      ALTER TABLE task_adoption_receipts DROP COLUMN claim_input_json;",
+    // 244: retain the old Git reads on the Agent row, then remove their writers' tables.
+    "DROP TRIGGER switch_child_id_commands;
+     DROP TRIGGER switch_child_id_writes;
+     DROP TABLE switch_child_id_reservations;
+     DROP TABLE switch_checkout_owners;
+     DROP TABLE automatic_handoff_budgets;
+     INSERT OR IGNORE INTO agent_successors(agent,generation,successor)
+        SELECT h.agent,h.generation,h.successor_agent FROM handoff_task_lineages h
+        JOIN agents a ON a.id=h.agent AND a.generation=h.generation
+        WHERE h.successor_agent IS NOT NULL;
+     DROP TABLE handoff_task_lineages;
+     CREATE INDEX agent_switch_history ON commands(created_at) WHERE verb='switch';
+     DROP TABLE work_truth_cursor;
+     ALTER TABLE agents ADD COLUMN legacy_work TEXT CHECK (legacy_work IS NULL OR json_valid(legacy_work));
+     UPDATE agents SET legacy_work = json_object(
+         'checkpoints', (SELECT json_group_array(json_object(
+             'generation',generation,'state',state,'trigger',coalesce(trigger,''),'turn_id',turn_id,
+             'head',head,'checkpoint_ref',checkpoint_ref,'oid',oid,'paths',json(paths),
+             'paths_truncated',json(iif(paths_truncated,'true','false')),
+             'withheld',json(withheld),'withheld_truncated',json(iif(withheld_truncated,'true','false')),
+             'session_end_pending',session_end_pending,'error',error,'at',updated_at
+         )) FROM git_checkpoints WHERE agent=agents.id),
+         'tasks', (SELECT json_group_array(json_object(
+             'generation',generation,'task_command',task_command,'task_ref',task_ref,
+             'principal',principal,'updated_at',updated_at
+         )) FROM git_work_tasks WHERE agent=agents.id)
+     ) WHERE EXISTS(SELECT 1 FROM git_checkpoints WHERE agent=agents.id)
+        OR EXISTS(SELECT 1 FROM git_work_tasks WHERE agent=agents.id);
+     DROP TRIGGER git_work_task_revision_insert;
+     DROP TRIGGER git_work_task_revision_binding;
+     DROP TRIGGER git_work_task_revision_delete;
+     DROP TABLE git_work_task_revisions;
+     DROP TABLE git_work_tasks;
+     DROP TABLE git_checkpoints;",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

@@ -105,39 +105,6 @@ pub(crate) async fn find(data_root: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(repository))
 }
 
-/// Resolve the one daemon-owned bare repository and ensure it is outside both
-/// the project checkout and its common Git directory.
-pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
-    let git = GitProbe::new()?;
-    let project_root = canonical_root(workspace)?;
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    let common = git
-        .workspace_command(
-            &project_root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            deadline,
-        )
-        .await?;
-    if common.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "project Git common directory is unavailable",
-        ));
-    }
-    let common_path = std::str::from_utf8(&common.stdout)
-        .ok()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "project Git common directory is unreadable",
-            )
-        })?;
-    let common_root = canonical_root(common_path)?;
-    open_checked(data_root, &[project_root, common_root], &git).await
-}
-
 /// Open the private repository when no project workspace is available. Git
 /// discovery is still used to reject a data root inside a checkout or its
 /// common directory; a missing repository is initialized only after that

@@ -214,8 +214,6 @@ fn current_agent_tree_tx(
             ));
         }
         if archived.is_none() {
-            // A reserved switch still needs its source before it has a linked Stop.
-            switch::require_no_active_checkout_switch(tx, *num)?;
             project_transfer::require_deletable(tx, &row)?;
             workspace::require_workspace_owner_deletable(tx, &row)?;
         }
@@ -693,7 +691,7 @@ impl Store {
         if binding.tree != agent_delete_tree(&current)? {
             return Err(cleanup::unproven_agent_delete());
         }
-        let events = delete_tree_tx(&tx, &members, &current, now)?;
+        let events = delete_tree_tx(&tx, &members, now)?;
         let result = AgentTreeResponse {
             agent: agent.to_owned(),
             affected: members.len(),
@@ -1016,8 +1014,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
         [MAX_DELETE_COMMANDS as i64 + 1],
     ));
     if command_count <= MAX_DELETE_COMMANDS {
-        // Include targetless admission ancestors, including a handoff nested
-        // inside a switch. Shared ancestors are removed from this selection below.
+        // Include targetless admission ancestors. Shared ancestors are removed below.
         command_count += delete_db!(tx.execute(
             "WITH RECURSIVE selected(id) AS (
                  SELECT id FROM deleted_commands
@@ -1064,16 +1061,12 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
             "SELECT p.id FROM deleted_commands d CROSS JOIN commands p ON p.id=d.id
          WHERE EXISTS (SELECT 1 FROM commands c WHERE c.parent_command=p.id
                        AND c.id NOT IN (SELECT id FROM deleted_commands))
-            OR EXISTS (SELECT 1 FROM switch_checkout_owners f
-                       WHERE f.switch_command IN (p.id,p.parent_command))
          UNION ALL
          SELECT p.id FROM deleted_commands d CROSS JOIN commands c ON c.id=d.id
          JOIN commands p ON p.id=c.parent_command
          WHERE p.id NOT IN (SELECT id FROM deleted_commands)
            AND (p.state NOT IN ('applied','failed','rejected','cancelled')
-             OR p.target IS NOT NULL
-             OR EXISTS (SELECT 1 FROM switch_checkout_owners f
-                        WHERE f.switch_command IN (p.id,p.parent_command)))
+             OR p.target IS NOT NULL)
          LIMIT 1",
             [],
             |r| r.get(0),
@@ -1114,15 +1107,9 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     Ok(ids)
 }
 
-fn delete_tree_tx(
-    tx: &Transaction<'_>,
-    members: &[i64],
-    current: &[Agent],
-    now: i64,
-) -> Result<Vec<Event>> {
+fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<Vec<Event>> {
     let ids = prepare_delete_tree_tx(tx, members)?;
     let events = capacity::deleted_account_releases_tx(tx, now)?;
-    switch::release_deleted_checkout_owners_tx(tx, current)?;
     for agent in members {
         // Delete prunes the tree's history in this transaction.
         withdraw_swarm_notes_tx(tx, *agent, "agent_deleted", now, None)?;
@@ -1170,10 +1157,6 @@ fn delete_tree_tx(
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     cleanup::delete_agent_tree_artifacts_tx(tx, now)?;
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
-    if !retention::restore_needs_refs(tx)? {
-        delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
-    }
-    delete_db!(work_truth::delete_agent_tree_git_work_tasks_tx(tx));
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(coordination::delete_agent_tree_messages(tx));
     // Mark a conservative history floor before removing individual retained events.

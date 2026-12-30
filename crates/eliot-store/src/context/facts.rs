@@ -67,20 +67,6 @@ impl Store {
         self.fault_on_persistence_error(&result);
         result
     }
-
-    pub fn task_card_has_handoff(&self, agent: &str, generation: i64) -> Result<bool> {
-        let agent = parse_agent_id(agent)?;
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_generation_reasons
-                           WHERE agent=?1 AND generation<=?2 AND reason='handoff')
-                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1 AND generation<=?2
-                           AND link_kind='handoff' AND ordinal=0)",
-                params![agent, generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
 }
 
 pub(super) fn new_note_paths(

@@ -58,18 +58,6 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     if matches!(command.command.verb.as_str(), "send" | "steer" | "resume") {
         handoff::require_not_handed_off(tx, agent_num)?;
     }
-    if command.command.verb == "resume" {
-        switch::require_no_active_checkout_switch(tx, agent_num)?;
-        switch::require_checkout_owner_tx(tx, agent.workspace.as_deref(), Some(agent_num))?;
-    }
-    if command.command.verb == "launch" {
-        switch::require_checkout_launch_tx(
-            tx,
-            &command.command.id,
-            agent_num,
-            agent.workspace.as_deref(),
-        )?;
-    }
     if matches!(command.command.verb.as_str(), "launch" | "send" | "steer") {
         provider_holds::require_dispatch_tx(tx, &agent, &command.command)?;
     } else if command.command.verb == "resume" {
@@ -174,13 +162,16 @@ fn dispatch_launch_tx(
             "launch target changed before its generation token was committed",
         ));
     }
-    let switch_launch =
-        command.link_kind.as_deref() == Some("switch") && command.ordinal == Some(0);
     super::result_page::record_generation_reason_tx(
         tx,
         agent_num,
         1,
-        if switch_launch {
+        if db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE verb='switch'
+             AND state='dispatched' AND json_extract(outcome,'$.launch_command')=?1)",
+            [id],
+            |r| r.get::<_, bool>(0)
+        )) {
             eliot_core::api::GenerationReason::Switch
         } else {
             eliot_core::api::GenerationReason::Launch
@@ -457,7 +448,6 @@ fn dispatch_resume_tx(
         None,
         now,
     )?;
-    Store::inherit_handoff_lineage_tx(tx, agent_num, old_generation, next_generation)?;
     let reason = if restart_resume {
         eliot_core::api::GenerationReason::RestartResume
     } else if command.command.principal == "owner" {
@@ -504,12 +494,6 @@ fn dispatch_resume_tx(
         db!(inherit_command_config_revision(tx, id));
     }
     project_assignment::advance_resume(tx, agent, agent_num, next_generation, id)?;
-    super::work_truth::inherit_work_task_generation_tx(
-        tx,
-        (agent_num, old_generation),
-        (agent_num, next_generation),
-        now,
-    )?;
     install_initial_source_plan(tx, agent_num, next_generation, now)?;
     let dispatch_outcome = restart_fresh_native.then(|| json!({"restart_fresh_native": true}));
     update_command_state(
@@ -817,7 +801,6 @@ fn dispatch_stop_tx(
             ),
         ));
     }
-    super::switch::require_unused_switch_successor(tx, id, agent)?;
     super::launch_refusal::require_refused_launch_stop(tx, &command.command, agent)?;
     let turn = if command.command.principal == "owner" {
         admission::owner_control_turn(tx, agent)?
@@ -1513,12 +1496,6 @@ impl Store {
                 value: command,
                 events,
             });
-        }
-        if handoff::gate_tx(&tx, &command, now, &mut events)? {
-            let value = load_command(&tx, id)?
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff child missing"))?;
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change { value, events });
         }
         let (agent_num, agent, command_generation) = dispatch_target_tx(&tx, &command)?;
         // A safe-point steer has no direct native effect: it stays pending for

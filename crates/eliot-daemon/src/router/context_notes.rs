@@ -5,7 +5,7 @@ use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
-    api::{HandoffResponse, MailMode, MailSendRequest, SWARM_MAIL_SENDER},
+    api::{MailMode, MailSendRequest, SWARM_MAIL_SENDER},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -345,13 +345,9 @@ impl Router {
         }
         // Same-native resumes stay silent; only compaction repeats the brief
         // here, and only a fresh native start uses the resume hook.
-        if event.kind == "session.context.compacted"
-            && event.source == "stream"
-            && let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
-        {
-            let selected_task = self.selected_task_text_for_card(agent, generation).await?;
+        if event.kind == "session.context.compacted" && event.source == "stream" {
             let mut store = self.inner.store.admission().await;
-            self.queue_task_card_locked(&mut store, event, None, selected_task.as_deref())?;
+            self.queue_task_card_locked(&mut store, event)?;
         }
         let paths = self.outside_worktree_edits(event).await?;
         if paths.is_empty() {
@@ -699,19 +695,10 @@ impl Router {
         &self,
         store: &mut crate::rpc_latency::StoreAdmission<'_>,
         event: &Event,
-        brief: Option<&str>,
-        selected_task: Option<&str>,
     ) -> Result<()> {
         let policy = self.secret_policy_snapshot();
         if let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
-            && let Some(text) = super::task_card::read_task_card(
-                store,
-                agent,
-                generation,
-                brief,
-                selected_task,
-                &policy,
-            )?
+            && let Some(text) = super::task_card::read_task_card(store, agent, generation, &policy)?
         {
             self.publish_fact_note(store.queue_fact_note(
                 event,
@@ -724,68 +711,13 @@ impl Router {
         Ok(())
     }
 
-    async fn selected_task_text_for_card(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        let (workspace, task_ref) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let Some(row) = store
-                .get_agent(agent)?
-                .filter(|row| row.generation == generation && !row.is_terminal())
-            else {
-                return Ok(None);
-            };
-            let Some(workspace) = row.workspace else {
-                return Ok(None);
-            };
-            let Some(task_ref) = store.work_task_ref(agent, generation)? else {
-                return Ok(None);
-            };
-            (workspace, task_ref)
-        };
-        Ok(crate::work_truth::task_record_text(&self.inner.data_root, &workspace, &task_ref).await)
-    }
-
-    pub(super) fn queue_handoff_task_card(
-        &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
-        handoff: &HandoffResponse,
-        events: &[Event],
-        task_text: Option<&str>,
-    ) {
-        if let Some(trigger) = events
-            .iter()
-            .find(|event| event.kind == "command.applied" && event.data["command_id"] == handoff.id)
-        {
-            let mut event = trigger.clone();
-            event.agent = Some(handoff.to.clone());
-            event.generation = Some(handoff.to_generation);
-            self.log_task_card_error(self.queue_task_card_locked(
-                store,
-                &event,
-                Some(&handoff.brief_command),
-                task_text,
-            ));
-        }
-    }
-
-    /// Repeat the brief only for a dispatch-proven fresh native start.
     pub(super) async fn queue_resume_task_card(&self, agent: &str, generation: i64) {
-        let selected_task = match self.selected_task_text_for_card(agent, generation).await {
-            Ok(selected) => selected,
-            Err(error) => {
-                self.log_task_card_error(Err(error));
-                return;
-            }
-        };
         let mut store = self.inner.store.admission().await;
         let result = store
             .session_ready_event(agent, generation)
             .and_then(|ready| {
                 ready.map_or(Ok(()), |event| {
-                    self.queue_task_card_locked(&mut store, &event, None, selected_task.as_deref())
+                    self.queue_task_card_locked(&mut store, &event)
                 })
             });
         self.log_task_card_error(result);

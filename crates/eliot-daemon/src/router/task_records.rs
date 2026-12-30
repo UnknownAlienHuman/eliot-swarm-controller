@@ -2064,40 +2064,51 @@ impl Router {
         let request: BindingGetRequest = params.decode()?;
         request.validate()?;
         let offset = request.offset.unwrap_or(0);
-        let binding = || {
-            let principal = principal.clone();
-            let request = request.clone();
-            self.read_snapshot(move |store| {
+        let principal = principal.clone();
+        let policy = SecretPolicy::new(self.daemon_secrets());
+        let query = request.clone();
+        let (task_ref, current) = self
+            .read_snapshot(move |store| {
                 hierarchy::authorize_retained_work_read(
                     store,
                     &principal,
-                    &request.agent,
-                    request.generation,
+                    &query.agent,
+                    query.generation,
                 )?;
-                store.task_record_binding(&request.agent, request.generation, &request.task_command)
+                let task_ref = store
+                    .task_record_binding(&query.agent, query.generation, &query.task_command)?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "task record not found"))?;
+                let current = if task_ref.starts_with("command:") {
+                    let command = store.get_command(&query.task_command)?.ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "task message not retained")
+                    })?;
+                    let turn = command
+                        .turn_id
+                        .as_deref()
+                        .map(|id| store.get_turn(&query.agent, query.generation, id))
+                        .transpose()?
+                        .flatten();
+                    Some((command, turn))
+                } else {
+                    None
+                };
+                Ok((task_ref, current))
             })
-        };
-        let (task_ref, store_revision) = binding()
-            .await?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "task record not found"))?;
-        let policy = SecretPolicy::new(self.daemon_secrets());
-        let (text, next_offset, revision, content_digest) =
-            crate::work_truth::task_record_reads::read_task_record_section(
-                &self.inner.data_root,
-                &task_ref,
-                &request,
-                &policy,
-            )
             .await?;
-        if binding()
-            .await?
-            .is_none_or(|(r, version)| r != task_ref || version != store_revision)
-        {
-            return Err(Error::new(
-                ErrorCode::StaleRevision,
-                "task record binding changed during read",
-            ));
-        }
+        let (text, next_offset, revision, content_digest) = match current {
+            Some((command, turn)) => crate::work_truth::task_record_reads::message_section(
+                &command, turn, &request, &policy,
+            )?,
+            None => {
+                crate::work_truth::task_record_reads::read_task_record_section(
+                    &self.inner.data_root,
+                    &task_ref,
+                    &request,
+                    &policy,
+                )
+                .await?
+            }
+        };
         let response = BindingGetResponse {
             agent: request.agent,
             generation: request.generation,

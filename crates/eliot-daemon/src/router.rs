@@ -82,7 +82,7 @@ pub(crate) use state::{Router, RpcLogContext};
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wait::LongPoll;
 pub(crate) use wake::run_background_wakes;
-pub(crate) use work_truth::{run_task_exports, run_work_truth};
+pub(crate) use work_truth::run_task_exports;
 pub(crate) use worker_status::WorkerReporter;
 
 #[cfg(windows)]

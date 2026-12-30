@@ -171,11 +171,9 @@ truth about work is stored in Git and in the file system, outside every harness.
 - **Store's role.** Store records who works in which worktree and what happened. Git and
   the file system hold the work itself.
 
-Retained task inputs and source copies live in the private `work-truth.git` repository;
-Store binds their refs/revisions to the admitted work. The existing scoped `binding.list/get`
-and `checkpoint.list/get` reads expose that history without copying a vendor transcript
-into another context database. Delivery of a source proves which bytes were supplied,
-not that a model understood or followed them.
+Agent briefs use retained messages and Git state. The scoped `binding.list/get`
+reads also expose historical snapshots. Managed Task definitions have their own
+export, independent of Agent switching.
 
 Live turn previews are bounded, disposable memory in `turn_preview`, served through
 `turn.preview.watch`. They are not Store events, completion evidence or retained history.

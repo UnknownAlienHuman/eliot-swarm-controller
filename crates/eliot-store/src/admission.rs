@@ -350,7 +350,6 @@ pub(super) fn admit_send_member(
             "archived Agents cannot receive input; unarchive the Agent first",
         ));
     }
-    super::switch::require_switch_successor_accepting_input(tx, agent_num, agent.generation)?;
     super::launch_refusal::require_no_refused_launch_stop_in_flight(
         tx,
         agent_num,
@@ -669,14 +668,13 @@ fn admit_launch_tx(
     preparation: &Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    linked_switch_launch: bool,
     events: &mut Vec<Event>,
 ) -> Result<Option<String>> {
     launch_queue::validate_launch_binding(request)?;
     let parent_link = hierarchy::resolve_launch_parent(tx, principal, &request.args)?;
     if let Some(parent) = parent_link.as_ref() {
         hierarchy::check_child_fanout(tx, parent, limits)?;
-        if !linked_switch_launch && preparation.is_none() {
+        if preparation.is_none() {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "a new child needs its own managed worktree",
@@ -696,17 +694,11 @@ fn admit_launch_tx(
     }
     let parent = parent_link.as_ref();
     let delegated = parent.filter(|parent| parent.launched_by_agent);
-    // A switch that continues a projectless source keeps the blank source
-    // namespace on B. Only the switch worker sets this flag after
-    // preparation; callers cannot forge it through `reject_launch_derived_keys`.
-    let switch_blank_scope = launch.switch_blank_scope == Some(true);
     let scope = match parent {
         Some(parent) => parent.project_scope.as_str(),
-        None if principal == "owner" && (chat || switch_blank_scope) => "",
+        None if principal == "owner" && (chat || launch.switch_blank_scope == Some(true)) => "",
         None => LaunchCommandArgs::required_text(launch.project.as_deref(), "project")?,
     };
-    // A child inherits the project; only a linked switch can need the
-    // explicit registration later, when checking its prepared workspace.
     let registered = LaunchCommandArgs::optional_text(
         launch.registered_project.as_deref(),
         &request.args,
@@ -718,10 +710,7 @@ fn admit_launch_tx(
         None => registered.clone()?.unwrap_or(scope),
     };
     let project_scope = (scope != project).then_some(scope);
-    if !project.is_empty()
-        && !linked_switch_launch
-        && request.args.get(project_transfer::LAUNCH_ARG).is_none()
-    {
+    if !project.is_empty() && request.args.get(project_transfer::LAUNCH_ARG).is_none() {
         project_transfer::require_no_intent(tx, project)?;
     }
     let harness = LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?;
@@ -794,18 +783,7 @@ fn admit_launch_tx(
     let encoded_profile_snapshot = encode_json(profile_snapshot)?;
     let workspace = match preparation {
         Some(input) => {
-            // The frozen preparation belongs to the launch scope, or to the
-            // registered project a switch worker resolved for a continue: the
-            // registration is daemon-frozen beside the launch selectors, and
-            // callers cannot forge it through `reject_launch_derived_keys`.
-            // The workspace record keeps the canonical checkout; the project
-            // ID travels separately in `registered_project`.
-            let worktree_parent = if linked_switch_launch {
-                delegated
-            } else {
-                parent
-            };
-            let registered = match worktree_parent {
+            let registered = match parent {
                 Some(parent) => Some(parent.project.as_str()),
                 None => registered?,
             };
@@ -820,7 +798,7 @@ fn admit_launch_tx(
                     core::workspace_path_key(&input.project)
                         == core::workspace_path_key(&registered.checkout)
                 });
-            if let Some(parent) = worktree_parent {
+            if let Some(parent) = parent {
                 let managed = parent
                     .workspace
                     .as_deref()
@@ -866,9 +844,6 @@ fn admit_launch_tx(
         None => LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?,
     };
     workspace::require_managed_path_ready(tx, workspace)?;
-    if !linked_switch_launch {
-        switch::require_checkout_owner_tx(tx, Some(workspace), None)?;
-    }
     if request.args.get("prompt").is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1390,9 +1365,6 @@ pub(super) fn require_resume_admission_tx(
         ));
     }
     handoff::require_not_handed_off(tx, agent_num)?;
-    switch::require_untransferred_handoff_lineage(tx, agent_num, agent.generation)?;
-    switch::require_no_active_checkout_switch(tx, agent_num)?;
-    switch::require_checkout_owner_tx(tx, agent.workspace.as_deref(), Some(agent_num))?;
     cleanup::require_no_cleanup_attempt(tx, agent)?;
     if let Some(path) = &agent.workspace {
         workspace::require_managed_path_ready(tx, path)?;
@@ -2091,10 +2063,6 @@ pub(super) fn admit_control_tx(
 /// Start-command postlude shared by `launch` and `resume`: frozen
 /// workspace preparation, reload of the admitted command, and the
 /// capacity reservation for the next generation.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The shared start admission keeps its transaction inputs and reserve permission explicit."
-)]
 fn admit_start_postlude_tx(
     tx: &Transaction<'_>,
     request: &SubmitCommand,
@@ -2103,7 +2071,6 @@ fn admit_start_postlude_tx(
     now: i64,
     events: &mut Vec<Event>,
     interactive_owner_launch: bool,
-    replacement: Option<(i64, i64)>,
 ) -> Result<(Command, Option<Command>)> {
     if is_start_verb(request.verb.as_str()) {
         workspace::admit_workspace_preparation(tx, request, preparation.as_ref(), now, events)?;
@@ -2135,13 +2102,9 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        if let Some(warning) = capacity::reserve_tx(
-            tx,
-            &agent,
-            generation,
-            interactive_owner_launch,
-            replacement,
-        )? {
+        if let Some(warning) =
+            capacity::reserve_tx(tx, &agent, generation, interactive_owner_launch)?
+        {
             events.push(insert_daemon_command_event(
                 tx,
                 now,
@@ -2175,35 +2138,6 @@ pub(super) fn submit_tx(
     )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The switch launch carries the same explicit admission inputs as ordinary launch."
-)]
-pub(super) fn submit_switch_launch_tx(
-    tx: &Transaction<'_>,
-    submission: CommandSubmission,
-    preparation: Option<WorkspacePreparationInput>,
-    now: i64,
-    limits: core::api::HierarchyLimits,
-    replacement: Option<(i64, i64)>,
-) -> Result<Admission> {
-    if submission.request().verb != "launch" {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "switch launch admission requires a launch command",
-        ));
-    }
-    submit_tx_mode(
-        tx,
-        "owner",
-        submission,
-        preparation,
-        now,
-        limits,
-        StartAdmission::SwitchLaunch { replacement },
-    )
-}
-
 pub(super) fn submit_restart_resume_tx(
     tx: &Transaction<'_>,
     request: SubmitCommand,
@@ -2232,7 +2166,6 @@ pub(super) fn submit_restart_resume_tx(
 enum StartAdmission {
     Ordinary,
     RestartResume { startup_through: Option<i64> },
-    SwitchLaunch { replacement: Option<(i64, i64)> },
 }
 
 #[allow(
@@ -2262,13 +2195,6 @@ fn submit_tx_mode(
         _ => None,
     };
     let restart_resume = matches!(start, StartAdmission::RestartResume { .. });
-    let linked_switch_launch = matches!(start, StartAdmission::SwitchLaunch { .. });
-    if linked_switch_launch && request.verb != "launch" {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "switch launch admission requires a launch command",
-        ));
-    }
     if request.trusted_review_labels.is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -2404,7 +2330,6 @@ fn submit_tx_mode(
             &preparation,
             now,
             limits,
-            linked_switch_launch,
             &mut events,
         )?,
         Send | Stop => {
@@ -2500,7 +2425,6 @@ fn submit_tx_mode(
     }
     let interactive_owner_launch = request.verb == "launch"
         && principal == "owner"
-        && !linked_switch_launch
         && request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_none()
         && request
             .args
@@ -2517,10 +2441,6 @@ fn submit_tx_mode(
         now,
         &mut events,
         interactive_owner_launch,
-        match start {
-            StartAdmission::SwitchLaunch { replacement } => replacement,
-            _ => None,
-        },
     )
     .map_err(|error| {
         if implicit_resume {

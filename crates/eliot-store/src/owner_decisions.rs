@@ -323,8 +323,6 @@ impl OwnerInboxItemSink for OwnerInboxCountSink<'_, '_> {
 
 pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckStates) -> bool {
     item.kind != OwnerInboxKind::Stuck
-        // A persisted interrupted fence already establishes the wait.
-        || item.reason == super::owner_inbox::SWITCH_FENCE_NEEDS_OWNER
         // The startup probe-recovery attempt already establishes the wait for
         // a fenced unknown artifact; a second sample would delay the alert.
         || item.reason == super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER

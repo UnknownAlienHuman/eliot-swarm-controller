@@ -16,8 +16,6 @@ pub(super) fn read_task_card(
     store: &impl crate::rpc_latency::StoreChecks,
     agent: &str,
     generation: i64,
-    handoff: Option<&str>,
-    selected_task: Option<&str>,
     policy: &SecretPolicy,
 ) -> Result<Option<String>> {
     let Some(current) = store.get_agent(agent)? else {
@@ -26,26 +24,10 @@ pub(super) fn read_task_card(
     if current.generation != generation || current.is_terminal() {
         return Ok(None);
     }
-    let continued = handoff.is_some() || store.task_card_has_handoff(agent, generation)?;
-    let text = if let Some(task) = selected_task {
-        Some(task.to_owned())
-    } else if continued {
-        match store.work_task_command(agent, generation)? {
-            Some(id) => store
-                .get_command(&id)?
-                .filter(|command| command.state == eliot_core::CommandState::Applied)
-                .and_then(|command| command.args["text"].as_str().map(str::to_owned)),
-            None => None,
-        }
-    } else if let Some(launch) = store.generation_start_command(agent, 1)? {
-        let linked = store.get_linked_send(&launch.id)?;
-        launch.args["text"]
-            .as_str()
-            .or_else(|| linked.as_ref().and_then(|send| send.args["text"].as_str()))
-            .map(str::to_owned)
-    } else {
-        None
-    };
+    let message = store.task_card_message(&current)?;
+    let text = message
+        .as_ref()
+        .and_then(eliot_store::input_before_owner_rules);
     let (goal, _) = goal_projection(store, &current)?;
     let goal = goal.map(|goal| goal.definition);
     let branch = current
@@ -57,7 +39,7 @@ pub(super) fn read_task_card(
         .map(|(branch, _)| branch)
         .or_else(|| current.branch.clone());
     Ok(render_task_card(
-        text.as_deref(),
+        text,
         branch.as_deref(),
         goal.as_ref(),
         policy,

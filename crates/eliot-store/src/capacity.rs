@@ -175,9 +175,7 @@ const UPDATE_ROSTER: &str = "FROM agents a
 const RESTART_CHECKOUT_ELIGIBLE: &str = concat!(
     "NOT EXISTS (
     SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id
-) AND ",
-    coordination::untransferred_resume_lineage_sql!(),
-    " AND NOT EXISTS (
+) AND NOT EXISTS (
     SELECT 1 FROM commands c INDEXED BY owner_inbox_resume_tip
     WHERE c.target = a.id AND c.generation = a.generation AND ",
     coordination::owner_resume_failure_sql!(),
@@ -1275,7 +1273,6 @@ impl Store {
             }
             if !orphan_possible {
                 git::close_ended_git_source_tx(&tx, agent_num, generation, now, &mut events)?;
-                switch::settle_restart_checkout_tx(&tx, agent_num, generation, now, &mut events)?;
             }
             commit_transaction(tx, &self.write_faulted).map(|()| events)
         })();
@@ -1350,7 +1347,6 @@ pub(super) fn reserve_tx(
     agent: &Agent,
     generation: i64,
     interactive_owner_launch: bool,
-    replacement: Option<(i64, i64)>,
 ) -> Result<Option<Value>> {
     if agent.observe_only {
         return Ok(None);
@@ -1378,8 +1374,6 @@ pub(super) fn reserve_tx(
         None => {}
     }
 
-    // The switch's checkout fence grants this credit only to its own linked
-    // launch. Retain the source reservation until its custody actually exits.
     let original = definitions::frozen_binding(agent)?;
     require_account_room(
         tx,
@@ -1390,7 +1384,6 @@ pub(super) fn reserve_tx(
             generation,
         }),
         interactive_owner_launch,
-        replacement,
     )?;
     // A renamed route authorizes admission without rewriting the identity of
     // a retained native session or dropping its old provider restriction scopes.
@@ -1441,16 +1434,13 @@ pub(super) fn released_attempt_tx(
     account_release_tx(tx, &account, now).map(Some)
 }
 
-/// Reservations, process-only generations and Attempts are disjoint. A linked
-/// replacement can discount only its exact reservation. Its process witnesses
-/// still match that reservation and must not put it back in the count.
+/// Reservations, process-only generations and Attempts are disjoint.
 pub(super) fn require_account_room(
     conn: &Connection,
     account: &str,
     limits: &AccountDefinition,
     requested: Option<&CapacityIdentity>,
     interactive_owner_launch: bool,
-    replacement: Option<(i64, i64)>,
 ) -> Result<()> {
     let allowance = if interactive_owner_launch {
         limits.max_live
@@ -1472,7 +1462,6 @@ pub(super) fn require_account_room(
             "WITH reservations AS NOT MATERIALIZED (
                  SELECT id, capacity_generation AS generation FROM agents
                  WHERE routing_account = :account AND capacity_generation IS NOT NULL
-                   AND NOT (id IS :source AND capacity_generation IS :source_gen)
              ), process_only AS NOT MATERIALIZED (
                  SELECT a.id, CAST(substr(p.owner, length('agent:a' || a.id || '#') + 1) AS INTEGER) AS gen
                  FROM agents a CROSS JOIN processes p INDEXED BY processes_live_owner
@@ -1510,8 +1499,6 @@ pub(super) fn require_account_room(
                 ":agent": agent,
                 ":generation": generation,
                 ":attempt": attempt,
-                ":source": replacement.map(|(id, _)| id),
-                ":source_gen": replacement.map(|(_, generation)| generation),
             },
             |row| row.get(0),
         )
@@ -1628,16 +1615,21 @@ impl Store {
             };
         }
         let account = &routes.account[&binding.account_id];
-        let replacement = replacement
-            .map(|agent| Ok((parse_agent_id(&agent.id)?, agent.generation)))
+        // Preview the slot that Stop will free. Actual launch checks capacity normally.
+        let replacing = replacement
+            .map(|a| -> Result<_> {
+                Ok(CapacityIdentity::AgentGeneration {
+                    agent_id: parse_agent_id(&a.id)?,
+                    generation: a.generation,
+                })
+            })
             .transpose()?;
         match require_account_room(
             &self.connection,
             &binding.account_id,
             account,
-            None,
+            replacing.as_ref(),
             interactive_owner_launch,
-            replacement,
         ) {
             Ok(()) => Ok(None),
             Err(error) if error.code == ErrorCode::CapacityUnavailable => Ok(Some(error)),

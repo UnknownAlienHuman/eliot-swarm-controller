@@ -61,10 +61,7 @@ pub use coordination::{
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
-pub use handoff::{
-    AGENT_HANDED_OFF, BriefFacts, CompactedTaskOmissions, HandoffAdmission, MAX_HANDOFF_TASK_BYTES,
-    TaskInputs, TaskInstruction, TaskOmissionObservation,
-};
+pub use handoff::{AGENT_HANDED_OFF, BriefFacts, HandoffAdmission};
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
 pub use resolution::{RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup};
 pub use retention::{
@@ -174,8 +171,7 @@ mod switch;
 pub use switch::{
     AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
     PROVIDER_CYBER_POLICY_REFUSED, PROVIDER_SWITCH_QUEUED, PROVIDER_SWITCH_SETTLED,
-    PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout, SwitchLiveCheckout,
-    SwitchReservation, SwitchWork,
+    SwitchContinuation, SwitchWork,
 };
 mod check_runs;
 mod swarm_usage;
@@ -210,11 +206,10 @@ pub use tasks::{
     TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice, TaskLaunchBinding,
     TaskLaunchCheckBinding, TaskRequestHistory,
 };
-mod work_truth;
-pub use work_truth::{HandoffTaskBinding, JournalTurn};
 mod background_wakes;
 mod turn_recovery;
 pub(crate) mod usage;
+mod work_truth;
 pub use background_wakes::{
     BackgroundWakeArmContext, BackgroundWakeArmInput, BackgroundWakeRecord,
     BackgroundWakeToolWindow,

@@ -764,17 +764,6 @@ async fn initialize_runtime(
             "Runtime restore worker did not complete",
         )
     })??;
-    store.require_legacy_journal_drained()?;
-    let converted =
-        crate::work_truth::legacy_agent_journal_conversion(data_dir.path(), true).await?;
-    if converted != 0 {
-        logging::record(
-            &policy,
-            "daemon.legacy_agent_journals_retired",
-            &[("refs", &converted.to_string())],
-            None,
-        );
-    }
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
     // Validate owner policy here. Project operations resolve each checkout
@@ -941,9 +930,6 @@ async fn initialize_runtime(
         on_restart: daemon_config.on_restart,
     };
     let first_pass = restart_recovery::inventory(&capacity, true).await?;
-    let switch_events = store.reconcile_switch_checkout_fences().await?;
-    bus.publish(&switch_events);
-    router.note_events(&switch_events);
     store
         .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)
         .await?;
@@ -1128,15 +1114,6 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
             crate::router::run_context_notes(context_router.clone(), shutdown)
-        },
-    ));
-    let work_truth_router = router.clone();
-    workers.spawn(crate::daemon::workers::supervise(
-        "work_truth",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        move |shutdown: watch::Receiver<bool>| {
-            crate::router::run_work_truth(work_truth_router.clone(), shutdown)
         },
     ));
     let task_export_router = router.clone();

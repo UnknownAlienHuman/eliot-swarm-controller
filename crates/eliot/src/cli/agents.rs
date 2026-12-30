@@ -1017,31 +1017,6 @@ pub(crate) async fn run_switch(
             ));
         }
     }
-    if let Some(deadline) = deadline
-        && let (Some(disposal), Some(created), Some(state)) = (
-            response.disposal_command.as_ref(),
-            response.created.as_ref(),
-            response.disposal_state,
-        )
-        && coordination_pending(state)
-    {
-        let stop = WaitClient::Caller(&data_dir)
-            .command(disposal, deadline)
-            .await?;
-        if stop.verb != "stop"
-            || stop.target.as_deref() != Some(&created.agent)
-            || stop.generation != Some(created.generation)
-        {
-            return Err(Failure::new(4, "switch successor stop has another binding"));
-        }
-        response.disposal_state = Some(stop.state);
-        response.disposal_reason = stop
-            .outcome
-            .as_ref()
-            .and_then(|outcome| outcome.get("message"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    }
     let exit = response_exit_code(response.state);
     render::reply(response, json_output, "invalid switch response")?;
     Ok(exit)

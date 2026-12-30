@@ -165,7 +165,6 @@ impl Router {
                 self.schedule_command(id.clone(), None);
             }
             if let Some(handoff) = &change.value.handoff {
-                self.queue_handoff_task_card(&mut store, handoff, &change.events, None);
                 for child in &handoff.children {
                     self.schedule_command(child.clone(), None);
                 }

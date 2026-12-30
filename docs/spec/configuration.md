@@ -1762,14 +1762,9 @@ daemon records the provider refusal on the
 completed turn and names the selected preset in the handoff timeline after the
 transfer. The provider fact applies to the response on the source session.
 
-Each continuation lineage admits at most three switch reservations initiated outside an
-explicit Owner switch. This includes automatic held/lost/provider and rule switches,
-as well as manager-routed switches. The count survives successor Agents and
-resumed generations and does not depend on retained events. An explicit Owner switch and
-resume carry the lineage without spending this budget. A reservation charges once in the
-same Store transaction as the switch command; retry/readback and later routing or settlement
-do not charge again. When the budget is exhausted, the work stays with its current Agent
-until the Owner moves it explicitly.
+Automatic routing reads the source's last switch command before trying again.
+A pending or successful switch prevents a second automatic replacement; a
+failed one remains visible to the Owner. See [Store](../../crates/eliot-store/src/switch/automatic.rs).
 
 ### CLI editing
 

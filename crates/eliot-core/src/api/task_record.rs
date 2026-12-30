@@ -1,4 +1,4 @@
-//! Read-only API for Agent-generation bindings to persisted Git task records.
+//! Read-only API for Agent-generation bindings to retained messages and historical Git task records.
 use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id, validate_command_id};
 use schemars::JsonSchema;
@@ -246,7 +246,7 @@ pub struct BindingGetResponse {
     pub generation: i64,
     pub task_command: String,
     pub section: String,
-    /// Exact Git commit object ID used to read this section.
+    /// Message snapshot digest or historical Git commit ID.
     pub revision: String,
     /// Digest of the full redacted section, binding UTF-8 continuation offsets.
     pub content_digest: String,

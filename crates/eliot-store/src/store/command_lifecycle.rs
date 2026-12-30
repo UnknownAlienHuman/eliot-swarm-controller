@@ -427,9 +427,6 @@ pub(crate) fn terminalize_generation_commands(
     let safe_point_steers =
         load_agent_by_num(tx, agent)?.is_some_and(|agent| agent.steers_at_turn_safe_point());
     for id in pending_command_ids(tx, agent, generation)? {
-        if handoff::held_successor_tx(tx, &id)? {
-            continue;
-        }
         // A restart preparation owns parked input across the session end:
         // sealing then adoption promotes it, while cancellation and recovery
         // settle it. Cancelling here would lose an update-parked SEND.

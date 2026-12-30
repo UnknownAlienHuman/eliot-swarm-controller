@@ -360,19 +360,6 @@ pub const PROVIDER_LAUNCH_OVERRIDE_FIELDS: &[&str] = &[
     "literal_env",
 ];
 
-/// Authority must match exactly for an automatic switch. Profile order,
-/// model and effort can vary. The normal launch still verifies native
-/// readback against the selected frozen permissions and approval policy.
-pub fn provider_switch_authority(snapshot: &Value) -> Result<[u8; 32]> {
-    switch_authority(snapshot, true)
-}
-
-/// A growth switch follows the Owner's current account on the same preset.
-/// All other frozen launch authority, including credentials and endpoint, is exact.
-pub fn growth_switch_authority_matches(source: &Value, candidate: &Value) -> Result<bool> {
-    Ok(switch_authority(source, false)? == switch_authority(candidate, false)?)
-}
-
 const SWITCH_AUTHORITY_FIELDS: [&str; 30] = [
     "harness",
     "access",
@@ -436,32 +423,6 @@ pub fn provider_failover_authority_matches(source: &Value, candidate: &Value) ->
         .iter()
         .filter(|key| !PROVIDER_FAILOVER_EXCLUDED.contains(key))
         .all(|key| source.get(key) == candidate.get(key)))
-}
-
-fn switch_authority(snapshot: &Value, include_account: bool) -> Result<[u8; 32]> {
-    if !snapshot.is_object() || snapshot["harness"].as_str().is_none() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "provider switch has no frozen profile authority",
-        ));
-    }
-    let authority = Value::Object(
-        SWITCH_AUTHORITY_FIELDS
-            .into_iter()
-            .filter(|key| include_account || *key != "account")
-            .filter_map(|key| {
-                snapshot
-                    .get(key)
-                    .map(|value| (key.to_owned(), value.clone()))
-            })
-            .collect(),
-    );
-    crate::canonical_json_sha256(&authority).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "provider switch authority could not be encoded",
-        )
-    })
 }
 
 /// Native access as a closed range on one ladder: 0 read-only, 1 every action

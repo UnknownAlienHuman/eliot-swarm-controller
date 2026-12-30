@@ -365,7 +365,7 @@ Agent Goal records through `goal.get`.
 | `turn.get` | implemented running/completed/unknown turn read |
 | `turn.preview.watch` | long-poll the bounded in-memory assistant preview for one exact live turn |
 | `swarm.wait` | bounded wait over a frozen child command/turn set with all/any, timeout and honest per-entry outcomes |
-| `command.resolve`, `turn.resolve` | constrained Owner resolution of unknown outcomes, interrupted switch checkout release, and asserted application of a failed handoff brief |
+| `command.resolve`, `turn.resolve` | constrained Owner resolution of unknown outcomes and asserted application of a failed handoff brief |
 | `swarm.switch` | Owner launch-plus-handoff to a new Agent, using normal launch and the H2 transfer |
 | `swarm.handoff`, `command.cancel` | atomic task transfer to an existing Agent; Owner or issuing-manager withdrawal of undispatched SEND |
 | `command.children` | implemented scoped, paged child readback for a retained expansion |
@@ -397,7 +397,7 @@ Agent Goal records through `goal.get`.
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
 | `agent.history` | Owner-only retained observer subject for the exact generation |
 | `mail.send/inbox/read/ack`, `var.set/get/list` | addressed queued mail with separate acknowledgement, shared variables with CAS and one-scope key paging |
-| `binding.list/get` | scoped, revision-bound reads of retained Git work records |
+| `binding.list/get` | scoped reads of retained messages and historical Git records |
 | `swarm.reparent` | Owner-only atomic subtree or all-children manager change; generation-bound, no native effect |
 | `who`, `claim.set/list/release` | current-worker file areas plus advisory claims with deferred conflict details |
 
@@ -2286,31 +2286,11 @@ swarm [--id ULID] reparent AGENT --parent MANAGER --generation N --parent-genera
 swarm [--id ULID] reparent --children-of MANAGER_A --parent MANAGER_B --generation N --parent-generation M
 ```
 
-`swarm.handoff` implements the existing-Agent task transfer in
-[Coordination](coordination.md#task-handoff-to-an-existing-agent-implemented).
-[`HandoffRequest` / `HandoffResponse`](../../crates/eliot-core/src/api/handoff.rs)
-are the sole wire shapes. The Owner names exact source/destination generations anywhere;
-a manager may hand off only between two workers in its own controlled scope (neither
-endpoint is the caller itself), and `reparent`/`switch` stay Owner-only. The caller
-names one retained original-task SEND on A's generation, and at most 64 distinct plain
-accepted/queued SEND IDs in successor order (also subject to the configured
-selector-target bound). An Agent handoff transfers only SENDs the caller issued
-itself (each successor keeps the original issuer's principal and rights) and
-never moves children or claims. An Owner handoff transfers live claims and
-children together. Active or unknown turns, pending requests, dispatched or
-unknown commands, and in-progress transitions refuse the handoff. B must have
-no open work. Same-project and shared re-parent invariants apply. No partial
-Store transfer commits.
-
-The result names the applied Store-only parent, brief/ordered child ULIDs,
-original/successor pairs, claims/conflicts, moved children,
-truncation, and current `brief_state`/`successor_gate`. The parent being applied
-means admission, not task success. `command.children` and exact command/turn reads
-retain native outcomes. The gate is `queued_until_brief_applied`,
-`queued_brief_failed` (including rejected/cancelled), `queued_brief_unknown`, or
-`released`. A released gate still observes ordinary turn/FIFO/generation fences.
-Retries return the same transfer identities before live/history/secret rebuild
-checks, with current gate readback; no uncertain effect is repeated.
+`swarm.handoff` [transfers inputs](coordination.md#task-handoff-to-an-existing-agent-implemented)
+to an existing Agent. [HandoffResponse](../../crates/eliot-core/src/api/handoff.rs)
+names the brief, transferred inputs, claims and moved children. Ordinary FIFO
+applies; `successor_gate` is `released` for compatibility with existing windows.
+Read the actual outcomes through `command.children`.
 
 ```text
 swarm [--id ULID] handoff A --to B --generation N --to-generation M --task-command TASK_SEND [SEND_ID...]
@@ -2350,32 +2330,18 @@ a different preset uses that preset's selectors. Cross-harness switches use the
 destination harness's selectors. Handoff to an already-created Agent uses its
 existing configuration.
 
-The immediate reply is the retained reservation, not proof of launch or transfer.
-Use `swarm.wait` on the switch ID or retry that same ID for component readback.
-The independent operation reserves launch/Handoff IDs before external preparation,
-uses normal launch with no input, waits for exact committed session readiness,
-then reuses H2's atomic transfer. The result exposes current parent/launch states,
-created B and generation, Handoff result, error code and explicit `next_action`.
-An explicit Owner preset with active provider-withheld evidence is admitted
-with the warning in the retained switch result once the route is resolved.
-Applied parent means H2 admission, not native task completion. Failed/unknown brief
-behavior remains H2's queued gate. Same-ID retry only reads retained bindings, even
-during drain; it never launches another B or repeats work. See
-[Coordination](coordination.md#agent-switch-implemented) for crash/boundary semantics.
+Use `swarm.wait` or repeat the same request ID to read the outcome.
+The [switch](coordination.md#agent-switch-implemented) applies when the
+handoff is admitted. Brief delivery is an ordinary SEND.
 
 ```text
 swarm [--id ULID] switch A --generation N [--task-command COMMAND] [SEND_ID...] --profile PROFILE [--model MODEL] [--effort EFFORT]
 swarm [--id ULID] switch A --generation N [--task-command COMMAND] [SEND_ID...] --harness HARNESS [--model MODEL] [--effort EFFORT] [--auth INTEGRATION] [--cmd PATH]
 ```
 
-Both forms accept optional `--workspace`, `--worktree` and `--base`. Without
-`--task-command`, or when that command is no longer retained, Swarm finds the task in
-the Store and the Git task record. An initially busy A refuses before B is allocated. If readiness/transfer fails after B is
-created, B remains visible and A's transfer is rolled back. A definitely launched
-but untransferred B is finished with ordinary `swarm.handoff` using B's exact
-identity and a new handoff mutation ID; no finish mutation exists. Stopping either
-Agent is explicit. MCP advertises `swarm.switch` as an Owner mutation and mints an
-omitted ID through its normal rules.
+Both forms accept optional `--workspace`, `--worktree` and `--base`. The brief
+uses the selected message or retained context. A launch failure names the
+reason and leaves the old session available for Resume.
 
 ## Waiting
 

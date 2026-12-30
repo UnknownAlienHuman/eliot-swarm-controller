@@ -1,34 +1,12 @@
-//! One durable switch worker composes normal launch and H2 transfer.
+//! Switch is a stop and a normal launch followed by an ordinary handoff.
 use super::routing::HandoffRoute;
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchRequest,
     SwitchResponse,
 };
-use eliot_store::{
-    PreparedSwitchBrief, SwitchLaunchCheckout, SwitchLiveCheckout, SwitchReservation,
-};
-
-async fn canonical_checkout_identity(workspace: &str) -> (String, String) {
-    let root = match crate::workspace_git::WorkspaceGit::new() {
-        Ok(git) => match git.discover_repository_identity(workspace).await {
-            Ok((root, _, _)) => root,
-            Err(_) => canonical_directory_or_input(workspace),
-        },
-        Err(_) => canonical_directory_or_input(workspace),
-    };
-    let key = eliot_core::workspace_path_key(&root).into_owned();
-    (root, key)
-}
-
-fn canonical_directory_or_input(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_owned())
-}
-
+use eliot_store::SwitchWork;
 async fn switch_source_clean(source: &eliot_core::Agent) -> Option<bool> {
     let Some(workspace) = source.workspace.as_deref() else {
         return Some(true);
@@ -39,20 +17,6 @@ async fn switch_source_clean(source: &eliot_core::Agent) -> Option<bool> {
         .await
         .ok()?;
     snapshot.complete.then_some(snapshot.dirty.is_empty())
-}
-
-fn log_refusal(policy: &eliot_core::SecretPolicy, id: &str, code: &str, reason: &str) {
-    let error = super::error_from_wire_code(code, reason)
-        .with_origin(eliot_core::FailureOrigin::Swarm, reason);
-    crate::logging::record(policy, "switch.refused", &[("command", id)], Some(&error));
-}
-
-/// Whether a switch keeps its source checkout: it requests neither a
-/// workspace override nor a new branch. Reuse is selected before any
-/// preparation so the automatic worktree policy never mints (or fails to
-/// mint) a fresh worktree the replacement would drop anyway.
-fn reuse_source_checkout(launch: &eliot_core::api::SwitchLaunch) -> bool {
-    launch.workspace.is_none() && launch.worktree.is_none()
 }
 
 /// Carry selectors from the source generation without copying route authority.
@@ -84,77 +48,6 @@ pub(super) fn carry_launch_selection(
 }
 
 impl Router {
-    async fn reject_switch_input(&self, id: &str, error: &Error) {
-        let policy = self.secret_policy_snapshot();
-
-        match self
-            .inner
-            .store
-            .fail_switch_preparation(id, error, &policy)
-            .await
-        {
-            Ok(change) => {
-                self.publish_locked(&change.events);
-                if change.value.state == CommandState::Rejected && !change.events.is_empty() {
-                    log_refusal(&policy, id, error.code.as_str(), &error.message);
-                }
-            }
-            Err(error) => crate::logging::record(
-                &policy,
-                "switch.refusal_persist_failed",
-                &[("command_id", id)],
-                Some(&error),
-            ),
-        }
-        self.signal_progress();
-        self.signal_launch_wake();
-    }
-
-    async fn stop_switch_source(&self, brief: &PreparedSwitchBrief, stop: &str) -> Result<()> {
-        self.clone().process_command(stop.to_owned(), None).await;
-        self.inner
-            .store
-            .read(|snapshot| snapshot.check_switch_source_for_launch(brief))?;
-        self.check_command_admission_mode("launch")
-    }
-
-    async fn switch_live_checkout_snapshot(&self) -> Result<Vec<SwitchLiveCheckout>> {
-        let inputs = {
-            let store = self.inner.store.readers().snapshot()?;
-            store.switch_live_workspace_inputs()?
-        };
-        let mut snapshot = Vec::with_capacity(inputs.len());
-        for (agent, generation, workspace) in inputs {
-            let (_, key) = canonical_checkout_identity(&workspace).await;
-            snapshot.push((agent, generation, workspace, key));
-        }
-        Ok(snapshot)
-    }
-
-    /// The profiles a manager may place a worker on: the worker's own and the
-    /// manager's frozen child profiles.
-    async fn manager_successors(&self, manager: &str, source: &Agent) -> Result<Vec<String>> {
-        let id = manager
-            .strip_prefix("agent:")
-            .and_then(|rest| rest.split(':').next())
-            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "switch caller is not a manager"))?;
-        let row = {
-            let store = self.inner.store.readers().snapshot()?;
-            store.get_agent(id)?
-        }
-        .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "switch caller is gone"))?;
-        let mut allowed = vec![source.profile.clone()];
-        allowed.extend(
-            row.profile_snapshot["child_profiles"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
-        Ok(allowed)
-    }
-
     pub(crate) async fn run_provider_switches(
         &self,
         mut receiver: broadcast::Receiver<Event>,
@@ -167,7 +60,7 @@ impl Router {
                     match event {
                         Ok(event)
                             if event.kind == eliot_store::PROVIDER_SWITCH_QUEUED
-                                || event.kind == eliot_store::HANDOFF_QUEUED =>
+                                =>
                         {
                             if let Some(id) = event.data["switch_command"].as_str() {
                                 self.schedule_command(id.to_owned(), None);
@@ -208,535 +101,289 @@ impl Router {
             ));
         }
         let request = params.decode()?;
-        self.swarm_switch_inner(&request, principal, owner_process)
-            .await
-    }
-
-    async fn swarm_switch_inner(
-        &self,
-        request: &SwitchRequest,
-        principal: &Principal,
-        owner_process: Option<&OwnerProcess>,
-    ) -> Result<RpcReply<SwitchResponse>> {
-        if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(params.as_value())
+        {
             return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "only the Owner or a manager may switch Agents",
+                ErrorCode::SecretInPayload,
+                "switch contains a known secret",
             ));
         }
-        request.validate()?;
-        let replay = {
-            let store = self.inner.store.readers().snapshot()?;
-            store.replay_switch(&principal_name(principal), request)?
-        };
-        if let Some(value) = replay {
-            return RpcReply::encode_internal(value, "cannot encode switch replay");
+        let mut store = self.inner.store.admission().await;
+        self.check_command_admission_mode("launch")?;
+        let change = store.queue_switch(
+            &principal_name(principal),
+            &request,
+            owner_process,
+            now_ms(),
+        )?;
+        self.publish_locked(&change.events);
+        if !change.events.is_empty() {
+            self.schedule_command(request.id, None);
         }
-        let source = {
-            let store = self.inner.store.readers().snapshot()?;
-            // Reject callers outside the manager's controlled scope before
-            // resolving a source Agent or touching its workspace checkout.
-            // reserve_switch repeats this authorization in its write
-            // transaction to close the scope-change race.
-            store.authorize_switch_caller(&principal_name(principal), request)?;
-            store
-                .get_agent(&request.from)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?
-        };
-        if source.generation != request.from_generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "source generation moved",
-            ));
-        }
-        let source_identity = match source.workspace.as_deref() {
-            Some(workspace) => Some(canonical_checkout_identity(workspace).await),
-            None => None,
-        };
-        let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
-        let policy = self.secret_policy_snapshot();
-        let change = {
-            let mut store = self.inner.store.admission().await;
-            if let Some(value) = store.replay_switch(&principal_name(principal), request)? {
-                return RpcReply::encode_internal(value, "cannot encode switch replay");
-            }
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "drain prevents new switches",
-                ));
-            }
-            let change = store
-                .reserve_switch(
-                    &principal_name(principal),
-                    request,
-                    &policy,
-                    SwitchReservation {
-                        owner_process,
-                        source_checkout: source_identity
-                            .as_ref()
-                            .map(|(root, key)| (root.as_str(), key.as_str())),
-                        live_checkouts: &live_checkout_snapshot,
-                    },
-                    now_ms(),
-                )
-                .inspect_err(|error| {
-                    log_refusal(&policy, &request.id, error.code.as_str(), &error.message);
-                })?;
-            self.publish_locked(&change.events);
-            // A disconnected caller cannot cancel the independently scheduled operation.
-            if !change.events.is_empty() {
-                self.schedule_command(request.id.clone(), None);
-            }
-            change
-        };
-        self.signal_progress();
-        self.signal_launch_wake();
         RpcReply::encode_internal(change.value, "cannot encode switch")
     }
 
     pub(super) async fn process_switch(&self, id: &str) {
-        let work = {
-            match self.inner.store.start_switch(id).await {
-                Ok(change) => {
-                    self.publish_locked(&change.events);
-                    change.value
-                }
-                Err(_) => None,
-            }
-        };
-        let Some(eliot_store::SwitchWork {
-            request,
-            plan,
-            source_stop_command,
-            source_checkout,
-            source_checkout_root,
-            source_checkout_key,
-            provider_failure,
-            owner_automation,
-            continuation,
-            requested_by,
-            enters_assignment,
-        }) = work
-        else {
-            return;
-        };
-        let source = self
-            .inner
-            .store
-            .read(|store| store.get_agent(&request.from))
-            .ok()
-            .flatten();
-        let Some(source) = source.filter(|source| {
-            source.generation == request.from_generation
-                && source.workspace == source_checkout
-                && match (
-                    source_checkout_root.as_deref(),
-                    source_checkout_key.as_deref(),
-                ) {
-                    (Some(root), Some(key)) => eliot_core::workspace_path_key(root) == key,
-                    (None, None) => true,
-                    _ => false,
-                }
-        }) else {
-            let error = Error::new(
-                ErrorCode::SourceIntegrity,
-                "source generation or canonical checkout changed after reservation",
-            );
-            let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.admission().await;
-            if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
+        let dispatch = self.inner.store.admission().await.dispatch(id, now_ms());
+        let command = match dispatch {
+            Ok(change) => {
                 self.publish_locked(&change.events);
+                change.value
             }
-            self.signal_progress();
-            self.signal_launch_wake();
-            return;
-        };
-        // Reject preparation once, before dispatching any successor.
-        let admission = async {
-            let source_stop_command = source_stop_command.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "switch has no reserved source stop command",
-                )
-            })?;
-            // Resolve the target before stopping a source that may need to keep running.
-            let mut owner_automation = owner_automation;
-            let handoff_route = if let Some(value) = continuation {
-                Some(HandoffRoute {
-                    reason: value.reason,
-                    kind: value.kind,
-                    withheld_fresh_session: value.withheld_fresh_session,
-                    role: None,
-                    allowed: None,
-                })
-            } else if let (Some(manager), Some(role)) =
-                (requested_by.as_deref(), request.launch.role.as_deref())
-            {
-                Some(HandoffRoute {
-                    reason: HandoffReason::Routing,
-                    kind: None,
-                    withheld_fresh_session: false,
-                    role: Some(role.to_owned()),
-                    allowed: Some(self.manager_successors(manager, &source).await?),
-                })
-            } else {
-                None
-            };
-            let provider_route = if let Some(route) = &handoff_route {
-                Some(self.route_handoff(&source, route).await?)
-            } else if let Some(failure) = provider_failure {
-                failure.require_authority(&source.profile_snapshot)?;
-                owner_automation |= source
-                    .profile_choice
-                    .as_ref()
-                    .is_some_and(|choice| choice.owner_automation);
-                Some(self.route_provider_switch(&source, failure.kind, owner_automation).await?)
-            } else {
-                None
-            }
-            .map(|(route, choice)| {
-                (route.name, choice, routing::switch_account_identity(&route.snapshot))
-            });
-            let facts = self
-                .prepare_handoff_facts(&source, Some(&request.task_command))
-                .await?;
-            let brief = self.inner.store.readers().with_reader(|snapshot| {
-                snapshot.prepare_switch_brief(id, &self.secret_policy_snapshot(), &facts, now_ms())
-            })?;
-            // Refuse a dirty cross-checkout move while the source still runs.
-            let mut source_clean = switch_source_clean(&source).await;
-            self.check_command_admission_mode("launch")?;
-            // Continue-in-project resolves the target checkout before any
-            // preparation: an omitted workspace uses the target
-            // registration's checkout, never the source repo. The
-            // registration the worker verifies here is rechecked inside the
-            // admission transaction, so a revocation between preparation and
-            // admission refuses instead of dispatching under stale authority.
-            let target = match request.launch.project.as_deref() {
-                Some(project) => Some({
-                    let store = self.inner.store.readers().snapshot()?;
-                    store
-                        .get_project_registration("owner", project)?
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::NotFound,
-                                format!("switch target project {project} was not found"),
-                            )
-                        })?
-                }),
-                None => None,
-            };
-            if let Some(target) = &target
-                && target.id != source.project
-                && super::goals::launch::resolve_task_launch_goal(
-                    self,
-                    &json!({"registered_project": target.id}),
-                    &Principal::Owner,
-                )
-                .await?
-                .is_some()
-            {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "Switching into a Project with a Goal check requires a Task in that Project.",
-                ));
-            }
-            let mut launch = SubmitCommand::new(&plan.launch_command, "launch");
-            let workspace = match (
-                &target,
-                request.launch.workspace.as_deref(),
-                source.workspace.as_deref(),
-            ) {
-                (Some(_), Some(workspace), _) => workspace.to_owned(),
-                (Some(registration), None, _) => registration.checkout.clone(),
-                (None, workspace, retained) => workspace
-                    .or(retained)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "switch requires a workspace when A has no retained workspace",
-                        )
-                    })?
-                    .to_owned(),
-            };
-            launch.args = request.launch.args(&workspace)?;
-            if let Some((name, _, _)) = &provider_route {
-                if let Some(args) = launch.args.as_object_mut() {
-                    args.remove("role");
-                }
-                launch.args["profile"] = json!(name);
-            }
-            // A targeted continuation explicitly requests standard worktree
-            // preparation, even in a `shared` project: B never starts in the
-            // checkout itself.
-            if target.is_some() && request.launch.worktree.is_none() {
-                launch.args["worktree"] = json!("");
-            }
-            let scope = source.project_scope().to_owned();
-            if let Some(registration) = &target {
-                let git = crate::workspace_git::WorkspaceGit::new()?;
-                let (checkout, common_dir) = git.repository_identity(workspace.as_str()).await?;
-                if checkout != registration.checkout || common_dir != registration.repo_common_dir {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "switch workspace is outside the target project repository",
-                    ));
-                }
-            }
-            let mut prepared = self
-                .prepare_submission_with_routing(
-                    launch,
-                    &Principal::Owner,
-                    false,
-                    super::SubmissionScope::Verify,
-                    routing::LaunchRouting {
-                        owner_automation,
-                        provider_source: provider_failure
-                            .is_some()
-                            .then_some(&source.profile_snapshot),
-                        switch_source: Some(&source),
-                        // A targeted continuation always prepares a new worktree.
-                        switch_reuse_source_checkout: target.is_none()
-                            && reuse_source_checkout(&request.launch),
-                        switch_allows_other_profiles: requested_by.is_none()
-                            && provider_route.is_none()
-                            && request.launch.profile.is_some(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            if let Some((_, choice, identity)) = provider_route {
-                if routing::switch_account_identity(&prepared.request.args["profile_snapshot"])
-                    != identity
-                {
-                    return Err(Error::new(
-                        ErrorCode::BadState,
-                        "provider switch account changed during launch preparation",
-                    ));
-                }
-                prepared.request.args["profile_choice"] = json!(choice);
-            }
-            let (target_checkout_root, target_checkout_key) = match prepared.workspace.as_ref() {
-                Some(workspace) => {
-                    let root = workspace.worktree_path.clone();
-                    let key = eliot_core::workspace_path_key(&root).into_owned();
-                    (root, key)
-                }
-                None => {
-                    let workspace = prepared
-                        .request
-                        .args
-                        .get("workspace")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| Error::new(ErrorCode::Invalid, "switch launch has no checkout"))?;
-                    canonical_checkout_identity(workspace).await
-                }
-            };
-            let same_checkout = source_checkout_key
-                .as_deref()
-                .is_some_and(|key| key == target_checkout_key);
-            if !same_checkout && !enters_assignment && source_clean != Some(true) {
-                return Err(Error::new(
-                    ErrorCode::Dirty,
-                    "switch to a different checkout requires a fully verified clean source worktree",
-                ));
-            }
-            // The replacement retains the source's authorization namespace for handoff.
-            prepared.request.args["project"] = json!(scope);
-            if let Some(target) = &target {
-                // The prepared launch must carry the resolved target
-                // registration; an explicit workspace in another repository
-                // resolves elsewhere and is refused here.
-                if prepared
-                    .request
-                    .args
-                    .get("registered_project")
-                    .and_then(Value::as_str)
-                    != Some(target.id.as_str())
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "switch target project differs from prepared registration",
-                    ));
-                }
-                if prepared
-                    .request
-                    .args
-                    .get("workspace")
-                    .and_then(Value::as_str)
-                    != Some(target.checkout.as_str())
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "switch workspace differs from its target registration",
-                    ));
-                }
-                if let Some(workspace) = prepared.workspace.as_ref()
-                    && (workspace.repo_path != target.checkout
-                        || workspace.repo_common_dir != target.repo_common_dir
-                        || workspace.project != target.checkout)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "switch workspace preparation differs from its target registration",
-                    ));
-                }
-                let current = {
-                    let store = self.inner.store.readers().snapshot()?;
-                    store
-                        .get_project_registration("owner", &target.id)?
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::NotFound,
-                                format!("switch target project {} was not found", target.id),
-                            )
-                        })?
-                };
-                if current.revision != target.revision {
-                    return Err(Error::new(
-                        ErrorCode::StaleAssignment,
-                        "switch target registration changed",
-                    ));
-                }
-                prepared.request.args["registered_project"] = json!(target.id);
-                prepared.request.args[SWITCH_PROJECT_REVISION_ARG] = json!(target.revision);
-            } else {
-                prepared.request.args["registered_project"] = json!(source.project);
-            }
-            if target
-                .as_ref()
-                .is_none_or(|target| target.id == source.project)
-                && let Some(reason) = &source.policy_opt_out_reason
-            {
-                prepared.request.args["no_policy"] = json!(reason);
-            }
-            if scope.is_empty() {
-                prepared.request.args[SWITCH_BLANK_SCOPE_ARG] = json!(true);
-            }
-            let checked_policy = || {
-                let policy = self.secret_policy_snapshot();
-                if policy.contains_payload_secret(&prepared.request.args) {
-                    return Err(Error::new(
-                        ErrorCode::SecretInPayload,
-                        "switch launch contains a known secret",
-                    ));
-                }
-                Ok(policy)
-            };
-            // Automatic admission reserves the successor before Stop. Otherwise
-            // check before stopping the source and again after that external effect.
-            let admit_before_stop = continuation.is_some() || provider_failure.is_some();
-            if !admit_before_stop {
-                checked_policy()?;
-                self.stop_switch_source(&brief, &source_stop_command).await?;
-                if source_checkout_key.as_deref() != Some(&target_checkout_key) {
-                    source_clean = switch_source_clean(&source).await;
-                }
-            }
-            let policy = checked_policy()?;
-            let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
-            let admission = {
-                let _settings = self.inner.store.settings.read().await;
-                let mut store = self.inner.store.admission().await;
-                self.check_command_admission_mode("launch")?;
-                let admission = store.admit_switch_launch(
-                    &brief,
-                    CommandSubmission::from(prepared.request)
-                        .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
-                    prepared.workspace,
-                    SwitchLaunchCheckout {
-                        root: &target_checkout_root,
-                        key: &target_checkout_key,
-                        live_checkouts: &live_checkout_snapshot,
-                        source_clean,
-                    },
-                    &policy,
-                    now_ms(),
-                )?;
-                self.publish_locked(&admission.events);
-                admission
-            };
-            if admit_before_stop {
-                self.stop_switch_source(&brief, &source_stop_command).await?;
-            }
-            Ok::<_, Error>((admission, brief, facts))
-        }
-        .await;
-        let (admission, brief, facts) = match admission {
-            Ok(input) => input,
             Err(error) => {
-                self.reject_switch_input(id, &error).await;
+                if error.code != ErrorCode::BadState {
+                    self.reject_undispatched_error(id, &error).await;
+                }
                 return;
             }
         };
-        // The same ordinary worker owns native dispatch and settlement. No linked launch
-        // prompt is admitted: only H2 can create B's first SEND.
-        let mut progress = self.inner.progress.subscribe();
-        self.clone()
-            .process_command(admission.command.id, None)
-            .await;
-        // Native ready batches can race the start reply. Wait on committed progress,
-        // never infer readiness from Applied alone or from an Owner assertion.
-        let _ = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                {
-                    let store = self.inner.store.readers().snapshot()?;
-                    let value = store.switch_result(id)?;
-                    if value.launch_state != Some(CommandState::Applied)
-                        || store.switch_launch_ready(id)?
-                    {
-                        return Ok::<_, Error>(());
-                    }
-                }
-                if progress.changed().await.is_err() {
-                    return Ok(());
-                }
-            }
-        })
-        .await;
-        let policy = self.secret_policy_snapshot();
-        let result = {
+        if let Err(error) = self.run_switch(&command).await {
+            let policy = self.secret_policy_snapshot();
             let mut store = self.inner.store.admission().await;
-            let result = store.finish_switch(id, &policy, &brief, now_ms());
-            if let Ok(change) = &result {
-                self.publish_locked(&change.events);
-                if let Some(handoff) = &change.value.handoff {
-                    // A provider retry must leave the successor with one
-                    // input. The frozen brief already carries its task.
-                    if provider_failure.is_none() && !enters_assignment {
-                        self.queue_handoff_task_card(
-                            &mut store,
-                            handoff,
-                            &change.events,
-                            facts.applied_task_text(),
-                        );
-                    }
-                    for child in &handoff.children {
-                        self.schedule_command(child.clone(), None);
-                    }
-                }
-                if let Some(stop) = &change.value.disposal_command
-                    && change.value.disposal_state == Some(CommandState::Accepted)
-                {
-                    self.schedule_command(stop.clone(), None);
+            match store.fail_switch(id, &error, &policy, now_ms()) {
+                Ok(change) => self.publish_locked(&change.events),
+                Err(err) => {
+                    crate::logging::record(&policy, "switch.failed", &[("command", id)], Some(&err))
                 }
             }
-            result
-        };
+        }
         self.signal_progress();
         self.signal_launch_wake();
-        if let Ok(change) = &result
-            && let (Some(code), Some(reason)) = (&change.value.error, &change.value.error_reason)
+    }
+
+    async fn run_switch(&self, command: &Command) -> Result<()> {
+        let work = self
+            .inner
+            .store
+            .read(|store| store.switch_inputs(command))?;
+        let SwitchWork {
+            request,
+            source,
+            plan,
+            allowed_profiles,
+            target,
+            ..
+        } = &work;
+        let continuation = work.continuation;
+        let provider_failure = work.provider_failure;
+        let mut owner_automation = work.owner_automation;
+        let handoff_route = if let Some(value) = continuation {
+            Some(HandoffRoute {
+                reason: value.reason,
+                kind: value.kind,
+                withheld_fresh_session: value.withheld_fresh_session,
+                role: None,
+                allowed: None,
+            })
+        } else if let (Some(allowed), Some(role)) =
+            (allowed_profiles.as_ref(), request.launch.role.as_deref())
         {
-            log_refusal(&policy, id, code, reason);
+            Some(HandoffRoute {
+                reason: HandoffReason::Routing,
+                kind: None,
+                withheld_fresh_session: false,
+                role: Some(role.to_owned()),
+                allowed: Some(allowed.clone()),
+            })
+        } else {
+            None
+        };
+        let provider_route = if let Some(route) = &handoff_route {
+            Some(self.route_handoff(source, route).await?)
+        } else if let Some(failure) = provider_failure {
+            owner_automation |= source
+                .profile_choice
+                .as_ref()
+                .is_some_and(|choice| choice.owner_automation);
+            Some(
+                self.route_provider_switch(source, failure, owner_automation)
+                    .await?,
+            )
+        } else {
+            None
         }
-        if let Err(error) = &result {
-            log_refusal(&policy, id, error.code.as_str(), &error.message);
-        }
-        if let Ok(change) = result
-            && let Some(handoff) = change.value.handoff
+        .map(|(route, choice)| {
+            (
+                route.name,
+                choice,
+                routing::switch_account_identity(&route.snapshot),
+            )
+        });
+        self.check_command_admission_mode("launch")?;
+        if let Some(target) = target
+            && target.id != source.project
+            && super::goals::launch::resolve_task_launch_goal(
+                self,
+                &json!({"registered_project": target.id}),
+                &Principal::Owner,
+            )
+            .await?
+            .is_some()
         {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Switching into a Project with a Goal check requires a Task in that Project.",
+            ));
+        }
+        let mut launch = SubmitCommand::new(&plan.launch_command, "launch");
+        let workspace = request
+            .launch
+            .workspace
+            .as_deref()
+            .or_else(|| target.as_ref().map(|p| p.checkout.as_str()))
+            .or(source.workspace.as_deref())
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "switch requires a workspace"))?;
+        launch.args = request.launch.args(workspace)?;
+        if let Some((name, _, _)) = &provider_route {
+            if let Some(args) = launch.args.as_object_mut() {
+                args.remove("role");
+            }
+            launch.args["profile"] = json!(name);
+        }
+        if target.is_some() && request.launch.worktree.is_none() {
+            launch.args["worktree"] = json!("");
+        }
+        let scope = source.project_scope().to_owned();
+        if let Some(registration) = target {
+            let git = crate::workspace_git::WorkspaceGit::new()?;
+            let (checkout, common_dir) = git.repository_identity(workspace).await?;
+            if checkout != registration.checkout || common_dir != registration.repo_common_dir {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "switch workspace is outside the target project repository",
+                ));
+            }
+        }
+        let mut prepared = self
+            .prepare_submission_with_routing(
+                launch,
+                &Principal::Owner,
+                false,
+                super::SubmissionScope::Verify,
+                routing::LaunchRouting {
+                    owner_automation,
+                    provider_source: provider_failure
+                        .is_some()
+                        .then_some(&source.profile_snapshot),
+                    switch_source: Some(source),
+                    // A targeted continuation always prepares a new worktree.
+                    switch_reuse_source_checkout: target.is_none()
+                        && request.launch.workspace.is_none()
+                        && request.launch.worktree.is_none(),
+                    switch_allows_other_profiles: allowed_profiles.is_none()
+                        && provider_route.is_none()
+                        && request.launch.profile.is_some(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some((_, choice, identity)) = provider_route {
+            if routing::switch_account_identity(&prepared.request.args["profile_snapshot"])
+                != identity
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "provider switch account changed during launch preparation",
+                ));
+            }
+            prepared.request.args["profile_choice"] = json!(choice);
+        }
+        prepared.request.args["project"] = json!(scope);
+        if let Some(target) = target {
+            prepared.request.args["registered_project"] = json!(target.id);
+            prepared.request.args[SWITCH_PROJECT_REVISION_ARG] = json!(target.revision);
+        } else {
+            prepared.request.args["registered_project"] = json!(source.project);
+        }
+        if target
+            .as_ref()
+            .is_none_or(|target| target.id == source.project)
+            && let Some(reason) = &source.policy_opt_out_reason
+        {
+            prepared.request.args["no_policy"] = json!(reason);
+        }
+        if scope.is_empty() {
+            prepared.request.args[SWITCH_BLANK_SCOPE_ARG] = json!(true);
+        }
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(&prepared.request.args)
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "switch launch contains a known secret",
+            ));
+        }
+        if work.manager.is_none()
+            && (prepared.workspace.is_some() || Some(workspace) != source.workspace.as_deref())
+            && switch_source_clean(source).await != Some(true)
+        {
+            return Err(Error::new(
+                ErrorCode::Dirty,
+                "save uncommitted changes before moving to a different checkout",
+            ));
+        }
+        if let Some((manager, epoch)) = &work.manager {
+            prepared.request.args["project"] = json!(manager.project_scope());
+            prepared.request.args["parent"] = json!(manager.id);
+            prepared.request.args["assignment_epoch"] = json!(epoch);
+            prepared
+                .request
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove(SWITCH_BLANK_SCOPE_ARG);
+        }
+        if (allowed_profiles.is_some() || continuation.is_some())
+            && let Some(reason) = eliot_core::handoff_authority_refusal(
+                &source.profile_snapshot,
+                &prepared.request.args["profile_snapshot"],
+            )
+        {
+            return Err(Error::new(ErrorCode::NotAllowed, reason));
+        }
+
+        // A standalone Owner Stop interrupts a live turn and settles custody
+        // even for a Failed or Lost generation. Never delete the native session.
+        let mut stop = SubmitCommand::new(ulid::Ulid::generate().to_string(), "stop");
+        stop.target = Some(source.id.clone());
+        stop.expected_generation = Some(source.generation);
+        let admission = self
+            .inner
+            .store
+            .admission()
+            .await
+            .submit("owner", stop, now_ms())?;
+        self.publish_locked(&admission.events);
+        self.run_switch_command(admission.command.id).await?;
+        let facts = self.prepare_handoff_facts(source).await?;
+        let launch = {
+            let _settings = self.inner.store.settings.read().await;
+            let mut store = self.inner.store.admission().await;
+            self.check_command_admission_mode("launch")?;
+            self.admit_prepared_submission(
+                &mut store,
+                "owner",
+                prepared,
+                SubmissionContext::default(),
+            )?
+        };
+        self.publish_locked(&launch.events);
+        self.run_switch_command(launch.command.id).await?;
+        let policy = self.secret_policy_snapshot();
+        let change =
+            self.inner
+                .store
+                .admission()
+                .await
+                .finish_switch(&work, &facts, &policy, now_ms())?;
+        self.publish_locked(&change.events);
+        if let Some(handoff) = change.value.handoff {
+            for child in handoff.children {
+                self.schedule_command(child, None);
+            }
             self.notify_claim_conflicts(
                 &handoff.to,
                 &handoff.claims,
@@ -745,5 +392,54 @@ impl Router {
             )
             .await;
         }
+        Ok(())
+    }
+
+    async fn run_switch_command(&self, id: String) -> Result<()> {
+        self.clone().process_command(id.clone(), None).await;
+        let command = self
+            .inner
+            .store
+            .read(|s| s.get_command(&id))?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "switch command missing"))?;
+        if command.state != CommandState::Applied {
+            let outcome = command.outcome.unwrap_or_default();
+            let message = outcome["message"]
+                .as_str()
+                .or_else(|| outcome["reason"].as_str())
+                .unwrap_or(command.state.as_str());
+            return Err(Error::new(
+                ErrorCode::BadState,
+                format!("{}: {message}", command.verb),
+            ));
+        }
+        if command.verb == "stop" {
+            return Ok(());
+        }
+        let id = command
+            .target
+            .ok_or_else(|| Error::new(ErrorCode::LaunchNotReady, "launch returned no Agent"))?;
+        let mut progress = self.inner.progress.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(agent) = self.inner.store.read(|s| s.get_agent(&id))? {
+                if agent.state == eliot_core::AgentState::Idle {
+                    return Ok(());
+                }
+                if agent.is_terminal() || progress.changed().await.is_err() {
+                    break;
+                }
+            }
+            Err(Error::new(
+                ErrorCode::LaunchNotReady,
+                format!("{id} exited during launch"),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::LaunchNotReady,
+                "replacement session did not become ready",
+            )
+        })?
     }
 }

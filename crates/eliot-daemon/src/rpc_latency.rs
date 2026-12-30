@@ -368,8 +368,7 @@ mod writer {
             native_children_revision(manager: &str, generation: i64) -> Result<Option<i64>>;
             #[cfg(windows)]
             task_cache_workspace_quiescent(row: &TaskWorkspaceCustodyRow) -> Result<bool>;
-            task_card_has_handoff(agent: &str, generation: i64) -> Result<bool>;
-            work_task_command(agent: &str, generation: i64) -> Result<Option<String>>;
+            task_card_message(agent: &Agent) -> Result<Option<Command>>;
             worktree_branch_base(workspace: &str) -> Result<Option<(String, String)>>;
             #[cfg(windows)]
             agent_cache_workspace_quiescent(preparation: &eliot_core::WorkspacePreparation) -> Result<bool>;
@@ -394,7 +393,6 @@ mod writer {
             #[cfg(windows)]
             exited_agent_job_namespace(agent: &str, generation: i64) -> Result<Option<String>>;
             failed_generation_exit_basis(agent: &str, generation: i64) -> Result<Option<String>>;
-            first_work_task_send(agent: &str) -> Result<Option<Command>>;
             frozen_native_delete_artifacts(producer: &Agent, reserved: bool) -> Result<Vec<eliot_core::api::CleanupNativeChild>>;
             get_agent(id: &str) -> Result<Option<Agent>>;
             get_agent_owner_rules_delivery(id: &str) -> Result<Option<OwnerRulesDeliveryView>>;
@@ -441,9 +439,7 @@ mod writer {
             recover_accepted_admission(id: &str) -> Result<Option<Admission>>;
             refused_initial_model_workspace(agent: &Agent, turn_id: &str, allowed_stop: Option<&str>) -> Result<Option<WorkspacePreparation>>;
             refused_launch_cleanup_workspace(agent: &Agent, command_id: &str) -> Result<Option<WorkspacePreparation>>;
-            replay_handoff(principal: &str, request: &HandoffRequest) -> Result<Option<HandoffResponse>>;
             replay_project_transfer(request: &ProjectTransferRequest, now: i64) -> Result<Option<ProjectTransferResult>>;
-            replay_switch(principal: &str, request: &SwitchRequest) -> Result<Option<SwitchResponse>>;
             require_project_manager_task(principal: &str, task_id: &str) -> Result<()>;
             require_task_workspace_creation(scope: &CommandScope, now: i64) -> Result<()>;
             #[cfg(windows)]
@@ -472,8 +468,6 @@ mod writer {
             task_launch_binding(task: &str) -> Result<Option<TaskLaunchBinding>>;
             trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
             verify_child_cleanup_manager(expected: &ChildCleanupJob) -> Result<()>;
-            work_task_ref(agent: &str, generation: i64) -> Result<Option<String>>;
-            work_task_send(agent: &str, id: &str) -> Result<Option<Command>>;
             workspace_removal_eligibility(agent: &str, now: i64) -> Result<WorkspacePreparation>;
         }
         impl super::StoreAdmission<'_> {
@@ -779,7 +773,6 @@ mod writer {
             admit_folder_trigger(trigger: TriggerAdmission<'_>, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             admit_launch_intent(intent: &PendingLaunch, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, now: i64) -> Result<Admission>;
             admit_provider_attention_notices(now: i64, policy: &eliot_core::SecretPolicy) -> Result<Vec<eliot_store::Admission>>;
-            admit_switch_launch(brief: &PreparedSwitchBrief, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, checkout: SwitchLaunchCheckout<'_>, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Admission>;
             admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Vec<Event>>;
             admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Change<bool>>;
             admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute], now: i64) -> Result<Vec<Event>>;
@@ -833,10 +826,10 @@ mod writer {
             ensure_git_source(agent: &str, generation: i64, workspace: &str, now: i64) -> Result<Vec<Event>>;
             ensure_process_source(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             expire_parked_restart(restart_id: &str, now: i64) -> Result<Change<Option<Error>>>;
-            fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Command>>;
+            fail_switch(id: &str, error: &Error, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<SwitchResponse>>;
             fence_refused_runtime(agent: &str, generation: i64, namespace: &str) -> Result<bool>;
             finish_local_check_cleanup(run: &TaskCheckRun) -> Result<()>;
-            finish_switch(id: &str, policy: &eliot_core::SecretPolicy, brief: &PreparedSwitchBrief, now: i64) -> Result<Change<SwitchResponse>>;
+            finish_switch(work: &SwitchWork, facts: &BriefFacts, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<SwitchResponse>>;
             group_by_content(principal: &str, request: &ChatGroupRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             handoff(principal: &str, request: &HandoffRequest, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, facts: &BriefFacts, now: i64) -> Result<HandoffAdmission>;
             hold_task_provider_auth(scope: &CommandScope, now: i64) -> Result<Vec<Event>>;
@@ -920,9 +913,9 @@ mod writer {
             replan_after_child_change(task_id: &str, now: i64) -> Result<Vec<Event>>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
             request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
-            reserve_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Option<SwitchResponse>>>;
+            queue_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, now: i64) -> Result<Change<Option<SwitchResponse>>>;
             reserve_native_recovery(principal: &str, request: &CleanupApplyRequest, plan: &CleanupPlan, response: &CleanupApplyResponse) -> Result<Option<Arc<Vec<String>>>>;
-            reserve_switch(principal: &str, request: &SwitchRequest, policy: &eliot_core::SecretPolicy, reservation: SwitchReservation<'_>, now: i64) -> Result<Change<SwitchResponse>>;
+            queue_switch(principal: &str, request: &SwitchRequest, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<SwitchResponse>>;
             reserve_task_workspace(scope: &CommandScope, input: &WorkspacePreparationInput, handoff: Option<&TaskWorkspaceHandoff>, now: i64) -> Result<TaskWorkspaceCustody>;
             resolve_command_with_absent_removal(request: &CommandResolveRequest, preparation: &WorkspacePreparation, outcome: &eliot_core::WorkspaceRemovalOutcome, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_command(principal: &str, request: &CommandResolveRequest, now: i64) -> Result<Change<CommandResolveResponse>>;
@@ -930,7 +923,6 @@ mod writer {
             resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
             retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> Result<()>;
             retire_observer_sources(now: i64) -> Result<Vec<Event>>;
-            select_work_task(agent: &str, generation: i64, command: &str, now: i64) -> Result<Option<String>>;
             set_check_cleanup_wait(run: &TaskCheckRun, detail: &str, now: i64) -> Result<()>;
             set_check_custody_wait(id: &str, waiting: bool, now: i64) -> Result<()>;
             set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
@@ -1063,7 +1055,6 @@ mod writer {
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;
             acknowledge_task_export_notice(notice: &TaskExportNotice) -> ();
-            advance_work_truth_cursor(event: &Event, skip: Option<&str>;) -> Vec<Event>;
             apply_agent_config(command_id: &str;) -> AgentConfig;
             apply_agent_config_native(command_id: &str; native_model: Option<String>, native_effort: Option<String>) -> AgentConfig;
             archive_agent_tree(id: &str, agent: &str, archived: bool;) -> Change<AgentTreeResponse>;
@@ -1117,7 +1108,7 @@ mod writer {
             expire_next_input_contexts(;) -> Vec<Event>;
             external_ci_work(id: &str;) -> TaskExternalCiWork;
             fail_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, error: &Error) -> ();
-            fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy;) -> Change<Command>;
+
             finish_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<AgentTreeResponse>;
             finish_child_cleanup(child: &str, generation: i64, outcome: ChildCleanupOutcome, reason: &str, detail: Option<&str>) -> ();
             finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
@@ -1143,7 +1134,7 @@ mod writer {
             queue_worktree_edit_note(event: &Event, paths: &[ContextEditPath];) -> Change<Option<String>>;
             rearm_task_planned_claims_on_boot(;) -> usize;
             reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
-            reconcile_switch_checkout_fences(;) -> Vec<Event>;
+
             #[cfg(windows)]
             record_automatic_cache_cleanup(items: &[CleanupWorktreeCache];) -> Event;
             record_cleanup_discovery_slice(issues: Vec<CleanupInventoryIssue>, complete: bool) -> ();
@@ -1168,7 +1159,6 @@ mod writer {
             record_task_start_recovery_exit(start: &CommandScope, readback: &CommandScope, proof: &TaskStopProof) -> ();
             record_task_terminal_after_exit(scope: &CommandScope, process: &ProcessIdentity, readback: &TaskTerminalReadback, native_outcome: Option<eliot_core::api::TurnResolveStatus>;) -> Option<Event>;
             record_task_turn(scope: &CommandScope, turn_op_id: &str, turn_id: &str, stop_op_id: &str;) -> Change<bool>;
-            record_work_task(agent: &str, generation: i64, task_ref: &str, command: &Command, select: bool;) -> ();
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
             refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
@@ -1205,7 +1195,6 @@ mod writer {
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;
-            settle_journal_turn(agent: &str, generation: i64, command: Option<&str>, expected_task_ref: &str, completed_at: i64) -> bool;
             settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>;) -> Vec<Event>;
             settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>, scan: Option<&SecretScanKey>;) -> Vec<Event>;
             settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
@@ -1221,7 +1210,6 @@ mod writer {
             settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome;) -> Change<WorkspacePreparation>;
             settle_workspace_removal(command: &str, target_generation: i64, outcome: WorkspaceRemovalOutcome;) -> Change<WorkspacePreparation>;
             settle_workspace_setup(command: &str, target_generation: i64, index: usize, outcome: WorkspaceSetupOutcome;) -> Change<WorkspacePreparation>;
-            start_switch(id: &str;) -> Change<Option<SwitchWork>>;
             submit_task_plan(scope: &CommandScope, credential_digest: &str, request: &TaskPlanRequest, secrets: &eliot_core::SecretPolicy;) -> Change<TaskPlanResponse>;
             sync_runtime_custody_wait(scope: &eliot_core::ExecutionScope, wait: Option<&eliot_core::api::OwnerWait>;) -> ();
             sync_task_dispatch_wait(task: &str, wait: Option<&eliot_core::api::OwnerWait>;) -> ();

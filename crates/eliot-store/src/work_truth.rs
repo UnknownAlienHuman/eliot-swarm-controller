@@ -1,35 +1,9 @@
-//! Where an Agent's work is recorded in Git. The daemon writes the Git objects;
-//! Store keeps the latest fact per generation and the event history.
+//! Workspace custody, historical Git records and Agent handoff details.
 use super::*;
 use eliot_core::ErrorCode;
-use std::collections::BTreeSet;
 mod task_records;
 
-pub enum HandoffTaskBinding {
-    Keep,
-    Select(String),
-    MissingOriginal,
-}
-use eliot_core::api::{
-    AgentHandoffView, AgentWorkTruthView, GitCheckpointState, GitCheckpointView, HandoffReason,
-    SendTransfer,
-};
-
-pub(super) fn delete_agent_tree_git_checkpoints_tx(
-    tx: &Transaction<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "DELETE FROM git_checkpoints WHERE agent IN (SELECT id FROM deleted_agents)",
-        [],
-    )
-}
-
-pub(super) fn delete_agent_tree_git_work_tasks_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
-    tx.execute(
-        "DELETE FROM git_work_tasks WHERE agent IN (SELECT id FROM deleted_agents)",
-        [],
-    )
-}
+use eliot_core::api::{AgentHandoffView, AgentWorkTruthView, HandoffReason};
 
 /// Both Workspace cleanup paths use the existing Agent custody readback.
 /// Ordinary removal checks its exact owner separately.
@@ -63,10 +37,10 @@ pub(super) fn require_workspace_agents_idle(
                 format!("Workspace overlaps active Agent {}", format_agent_id(id)),
             ));
         }
-        if let Some(blocker) = handoff::session_exit_blocker(tx, &agent)? {
+        if let Some(blocker) = agent_custody::custody_blocker_tx(tx, id, false, None)? {
             return Err(Error::new(
                 ErrorCode::Busy,
-                format!("Workspace Agent {} has unproven exit: {blocker}", agent.id),
+                format!("Workspace Agent {} still has {}", agent.id, blocker.detail),
             ));
         }
         if has_pending_resume_tx(tx, id, agent.generation, "")? {
@@ -79,514 +53,7 @@ pub(super) fn require_workspace_agents_idle(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-pub struct JournalTurn {
-    pub command: Option<String>,
-    pub outcome: String,
-    pub completed_at: i64,
-    pub final_text: Option<String>,
-}
-
-/// Copy the already-bound Git task through a lifecycle change in the same
-/// transaction. Command and event retention cannot change this binding.
-pub(super) fn inherit_work_task_tx(
-    tx: &Transaction<'_>,
-    from: &Agent,
-    to: &Agent,
-    transfers: &[SendTransfer],
-    now: i64,
-) -> Result<()> {
-    let from = (parse_agent_id(&from.id)?, from.generation);
-    let to = (parse_agent_id(&to.id)?, to.generation);
-    inherit_work_task_generation_tx(tx, from, to, now)?;
-    for transfer in transfers {
-        inherit_work_task_binding_tx(tx, from, to, &transfer.original, &transfer.successor, now)?;
-    }
-    Ok(())
-}
-
-fn inherit_work_task_binding_tx(
-    tx: &Transaction<'_>,
-    from: (i64, i64),
-    to: (i64, i64),
-    original: &str,
-    successor: &str,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref, principal, updated_at)
-         SELECT ?3, ?4, ?7, task_ref, principal, ?5
-         FROM git_work_tasks
-         WHERE agent = ?1 AND generation = ?2 AND task_command = ?6
-         ON CONFLICT(agent, generation, task_command) DO UPDATE SET
-             task_ref = excluded.task_ref,
-             principal = COALESCE(excluded.principal, git_work_tasks.principal),
-             updated_at = excluded.updated_at",
-        params![from.0, from.1, to.0, to.1, now, original, successor],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn inherit_work_task_generation_tx(
-    tx: &Transaction<'_>,
-    from: (i64, i64),
-    to: (i64, i64),
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref, principal, updated_at)
-         SELECT ?3, ?4, checkpoint.task_command, checkpoint.task_ref,
-                COALESCE(task.principal, original.principal), ?5
-         FROM git_checkpoints checkpoint
-         LEFT JOIN git_work_tasks task
-           ON task.agent = checkpoint.agent AND task.generation = checkpoint.generation
-          AND task.task_command = checkpoint.task_command
-         LEFT JOIN commands original ON original.id = checkpoint.task_command
-         WHERE checkpoint.agent = ?1 AND checkpoint.generation = ?2
-           AND checkpoint.task_ref IS NOT NULL AND checkpoint.task_command IS NOT NULL
-         ON CONFLICT(agent, generation, task_command) DO UPDATE SET
-             task_ref = excluded.task_ref,
-             principal = COALESCE(excluded.principal, git_work_tasks.principal),
-             updated_at = excluded.updated_at",
-        params![from.0, from.1, to.0, to.1, now],
-    )
-    .map_err(sql_error!())?;
-    if from.0 == to.0 {
-        tx.execute(
-            "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref, principal, updated_at)
-             SELECT ?3, ?4, task_command, task_ref, principal, ?5
-             FROM git_work_tasks
-             WHERE agent = ?1 AND generation = ?2
-             ON CONFLICT(agent, generation, task_command) DO UPDATE SET
-                 task_ref = excluded.task_ref,
-                 principal = COALESCE(excluded.principal, git_work_tasks.principal),
-                 updated_at = excluded.updated_at",
-            params![from.0, from.1, to.0, to.1, now],
-        )
-        .map_err(sql_error!())?;
-    }
-    tx.execute(
-        "INSERT INTO git_checkpoints(agent, generation, state, task_ref, task_command,
-                    inherited_task_command, updated_at)
-         SELECT ?3, ?4, 'none', task_ref, task_command, task_command, ?5
-         FROM git_checkpoints WHERE agent = ?1 AND generation = ?2 AND task_ref IS NOT NULL
-         ON CONFLICT(agent, generation) DO UPDATE SET task_ref = excluded.task_ref,
-             task_command = excluded.task_command,
-             inherited_task_command = COALESCE(git_checkpoints.inherited_task_command,
-                                               excluded.inherited_task_command)",
-        params![from.0, from.1, to.0, to.1, now],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
 impl Store {
-    /// Read at most one outstanding event per Agent, in sequence order.
-    pub fn work_truth_events(&self, deferred: &BTreeSet<String>) -> Result<Vec<Event>> {
-        let floor = retention::coverage_pruned_through(&self.connection)?;
-        let mut query = db!(self.connection.prepare_cached(
-            "SELECT seq,ts,kind,agent,generation,source,native_id,data,subject,cause
-             FROM events WHERE seq IN (
-                 SELECT MIN(e.seq) FROM events e
-                 JOIN agents a ON a.id=e.agent
-                 JOIN work_truth_cursor floor ON floor.id=1
-                 LEFT JOIN work_truth_cursor cursor ON cursor.agent=a.id
-                 WHERE e.seq>MAX(?1,floor.seq) AND e.seq>COALESCE(cursor.seq,0)
-                   AND (e.kind IN ('turn.completed','turn.resolved')
-                       OR e.source='stream' AND e.kind IN ('session.ready','turn.started'))
-                   AND 'a'||a.id NOT IN (SELECT value FROM json_each(?2))
-                 GROUP BY e.agent)
-             ORDER BY seq LIMIT 128",
-        ));
-        let rows = db!(query.query_map(
-            params![floor, encode_json(deferred)?],
-            event_record_from_row
-        ));
-        let mut events = rows
-            .map(|row| event_from_record(row.map_err(sql_error!())?))
-            .collect::<Result<Vec<_>>>()?;
-        enforce_page_bytes(&mut events)?;
-        Ok(events)
-    }
-
-    /// Record an Agent's next durable boundary, with an explicit skip fact when required.
-    pub fn advance_work_truth_cursor(
-        &mut self,
-        event: &Event,
-        skip: Option<&str>,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        let agent = parse_agent_id(event.agent.as_deref().unwrap_or_default())?;
-        self.task_write(|tx| {
-            let advanced = db!(tx.execute(
-                "INSERT INTO work_truth_cursor(id,agent,seq)
-                 SELECT -id,id,?2 FROM agents WHERE id=?1
-                 ON CONFLICT(id) DO UPDATE SET seq=excluded.seq WHERE excluded.seq>work_truth_cursor.seq",
-                params![agent, event.seq],
-            ));
-            let Some(reason) = skip.filter(|_| advanced == 1) else { return Ok(Vec::new()) };
-            Ok(vec![insert_daemon_event(tx, now, "git.journal_skipped", "git", Some(agent), event.generation,
-                json!({"source_seq":event.seq,"turn_id":event.data["turn_id"],"reason":reason}))?])
-        })
-    }
-
-    pub fn work_task_ref(&self, agent: &str, generation: i64) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        let value: Option<Option<String>> = self
-            .connection
-            .query_row(
-                "SELECT task_ref FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        Ok(value.flatten())
-    }
-
-    pub fn work_task_command(&self, agent: &str, generation: i64) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        let value: Option<Option<String>> = self
-            .connection
-            .query_row(
-                "SELECT task_command FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        Ok(value.flatten())
-    }
-
-    pub fn generation_journal_binding(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<(Option<String>, String)>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT w.task_command,c.task_ref FROM git_checkpoints c
-             LEFT JOIN git_work_tasks w ON w.agent=c.agent AND w.generation=c.generation
-               AND w.task_command=c.task_command AND w.task_ref=c.task_ref
-             WHERE c.agent=?1 AND c.generation=?2 AND c.task_ref IS NOT NULL",
-                params![parse_agent_id(agent)?, generation],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    pub fn inherited_journal_command(
-        &self,
-        agent: &str,
-        generation: i64,
-        send: &str,
-    ) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        let binding = db!(self
-            .connection
-            .query_row(
-                "SELECT inherited_task_command, task_command FROM git_checkpoints
-             WHERE agent=?1 AND generation=?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?
-                )),
-            )
-            .optional());
-        let Some((inherited, legacy_selected)) = binding else {
-            return Ok(None);
-        };
-        if inherited.is_some() {
-            return Ok(inherited);
-        }
-        // Pre-206 checkpoints cannot distinguish inherited and selected bindings.
-        if result_page::is_restart_continuation_send(&self.connection, send)?
-            || handoff::is_brief_tx(&self.connection, send)?
-        {
-            return Ok(legacy_selected);
-        }
-        Ok(None)
-    }
-
-    /// Select the handoff task: the requested SEND, or the generation's selected
-    /// binding. A requested restart continuation is not a task, so the handoff
-    /// keeps the selected binding; the original is missing only when no usable
-    /// binding is retained.
-    pub fn handoff_task_command(
-        &self,
-        agent: &str,
-        generation: i64,
-        requested: Option<&str>,
-    ) -> Result<HandoffTaskBinding> {
-        let selected = self.work_task_command(agent, generation)?;
-        let requested = requested.filter(|id| !id.is_empty());
-        if let Some(id) = requested
-            && !result_page::is_restart_continuation_send(&self.connection, id)?
-        {
-            return Ok(HandoffTaskBinding::Select(id.to_owned()));
-        }
-        match selected {
-            Some(id) if !result_page::is_restart_continuation_send(&self.connection, &id)? => {
-                Ok(HandoffTaskBinding::Keep)
-            }
-            None if requested.is_none() => Ok(HandoffTaskBinding::Keep),
-            _ => Ok(HandoffTaskBinding::MissingOriginal),
-        }
-    }
-
-    /// Capture bounded Owner corrections in Store admission order.
-    /// The Git task record keeps them after command retention or another switch.
-    pub fn task_corrections(
-        &self,
-        agent: &str,
-        generation: i64,
-        task: &str,
-        policy: &core::SecretPolicy,
-    ) -> Result<(
-        Vec<crate::TaskInstruction>,
-        Option<crate::TaskOmissionObservation>,
-    )> {
-        self.ensure_committed_reads()?;
-        const LIMIT: u32 = 64;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT c.id, COUNT(*) OVER (), c.created_at, c.rowid FROM commands c
-             LEFT JOIN commands parent ON parent.id = c.parent_command
-             WHERE c.target = ?1 AND c.generation = ?2 AND c.principal='owner'
-               AND c.id <> ?3 AND c.verb IN ('send', 'steer', 'inject')
-               AND c.state NOT IN ('rejected','cancelled')
-               AND c.link_kind IS NOT 'handoff' AND c.link_kind IS NOT 'rule_action'
-               AND json_type(parent.args,'$.continue_from_stop') IS NOT 'text'
-               AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
-                               WHERE r.command_id=c.parent_command AND r.continuation_brief)
-               AND json_extract(c.cause, '$.rule') IS NULL
-               AND json_extract(parent.cause, '$.rule') IS NULL
-               AND json_type(c.args, '$.text') = 'text'
-               AND NOT EXISTS (SELECT 1 FROM commands t WHERE t.id = ?3
-                 AND t.target = c.target AND t.generation = c.generation
-                 AND (c.created_at, c.rowid) <= (t.created_at, t.rowid))
-               AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.method = 'goal.round'
-                 AND json_extract(w.result, '$.continuation_id') = c.id)
-             ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![parse_agent_id(agent)?, generation, task, LIMIT + 1],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        (row.get(2)?, row.get(3)?),
-                    ))
-                },
-            )
-            .map_err(sql_error!())?;
-        let mut corrections = Vec::new();
-        let mut omitted = None;
-        for (index, row) in rows.enumerate() {
-            let (id, total, order) = row.map_err(sql_error!())?;
-            if index == LIMIT as usize {
-                omitted = Some(crate::TaskOmissionObservation {
-                    count: usize::try_from(total.saturating_sub(i64::from(LIMIT)))
-                        .unwrap_or(usize::MAX),
-                    through: order,
-                });
-                break;
-            }
-            let command = load_command(&self.connection, &id)?.ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "task correction disappeared")
-            })?;
-            let text = input_before_owner_rules(&command).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "task correction text is unreadable",
-                )
-            })?;
-            if let Some(mut input) =
-                crate::TaskInstruction::from_command(&command, policy.payload_text(text).to_owned())
-            {
-                input.admission_order = Some(order);
-                corrections.push(input);
-            }
-        }
-        corrections.reverse();
-        Ok((corrections, omitted))
-    }
-
-    pub(super) fn work_task_binding(
-        connection: &Connection,
-        agent: &str,
-        generation: i64,
-        command: &str,
-    ) -> Result<Option<(String, Option<String>)>> {
-        connection
-            .query_row(
-                "SELECT task_ref, principal FROM git_work_tasks
-                 WHERE agent = ?1 AND generation = ?2 AND task_command = ?3",
-                params![parse_agent_id(agent)?, generation, command],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    pub(super) fn selected_work_task_command(
-        connection: &Connection,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        connection
-            .query_row(
-                "SELECT task_command FROM git_checkpoints
-                 WHERE agent = ?1 AND generation = ?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(|value: Option<Option<String>>| value.flatten())
-            .map_err(sql_error!())
-    }
-
-    /// Select an already-recorded original SEND, even after command retention.
-    pub fn select_work_task(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        command: &str,
-        now: i64,
-    ) -> Result<Option<String>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let Some((task_ref, _)) = Self::work_task_binding(&tx, agent, generation, command)?
-            else {
-                return Ok(None);
-            };
-            tx.execute(
-                "INSERT INTO git_checkpoints(agent, generation, state, task_ref,
-                         task_command, updated_at)
-                 VALUES (?1, ?2, 'none', ?3, ?4, ?5)
-                 ON CONFLICT(agent, generation) DO UPDATE SET
-                     task_ref = excluded.task_ref, task_command = excluded.task_command",
-                params![parse_agent_id(agent)?, generation, task_ref, command, now],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(Some(task_ref))
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    /// Find an original SEND for an Agent launched without a prompt. A
-    /// queued input is eligible for transfer as its own command.
-    pub fn first_work_task_send(&self, agent: &str) -> Result<Option<Command>> {
-        self.ensure_committed_reads()?;
-        let id = self
-            .connection
-            .query_row(
-                "SELECT id FROM commands INDEXED BY commands_target
-                 WHERE target = ?1 AND verb = 'send'
-                   AND state IN ('dispatched','applied','unknown')
-                   AND (link_kind IS NOT 'handoff' OR ordinal > 0)
-                   AND principal NOT LIKE 'swarm_note:%'
-                   AND NOT EXISTS (SELECT 1 FROM commands p WHERE p.id=commands.parent_command
-                                   AND json_type(p.args,'$.continue_from_stop')='text')
-                   AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
-                                   WHERE r.command_id=commands.parent_command AND r.continuation_brief)
-                   AND json_type(args, '$.text') = 'text'
-                 ORDER BY created_at, rowid LIMIT 1",
-                [parse_agent_id(agent)?],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        match id {
-            Some(id) => load_command(&self.connection, &id),
-            None => Ok(None),
-        }
-    }
-
-    pub fn work_task_send(&self, agent: &str, id: &str) -> Result<Option<Command>> {
-        self.ensure_committed_reads()?;
-        let Some(command) = load_command(&self.connection, id)? else {
-            return Ok(None);
-        };
-        if command.verb != "send"
-            || command.target.as_deref() != Some(agent)
-            || command.principal.starts_with("swarm_note:")
-            || handoff::is_brief_tx(&self.connection, id)?
-            || result_page::is_restart_continuation_send(&self.connection, id)?
-            || !matches!(
-                command.state,
-                CommandState::Dispatched | CommandState::Applied | CommandState::Unknown
-            )
-        {
-            return Ok(None);
-        }
-        Ok(Some(command))
-    }
-
-    pub fn record_work_task(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        task_ref: &str,
-        command: &Command,
-        select: bool,
-        now: i64,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let agent = parse_agent_id(agent)?;
-            tx.execute(
-                "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref,
-                         principal, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(agent, generation, task_command) DO UPDATE SET
-                     task_ref = excluded.task_ref,
-                     principal = COALESCE(excluded.principal, git_work_tasks.principal),
-                     updated_at = excluded.updated_at",
-                params![
-                    agent,
-                    generation,
-                    command.id,
-                    task_ref,
-                    command.principal,
-                    now
-                ],
-            )
-            .map_err(sql_error!())?;
-            tx.execute(
-                "INSERT INTO git_checkpoints(agent, generation, state, task_ref,
-                         task_command, updated_at)
-                 VALUES (?1, ?2, 'none', ?3, ?4, ?5)
-                 ON CONFLICT(agent, generation) DO UPDATE SET
-                     task_ref = excluded.task_ref, task_command = excluded.task_command
-                 WHERE ?6 OR git_checkpoints.task_ref IS NULL",
-                params![agent, generation, task_ref, command.id, now, select],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(())
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     /// The managed branch and base of a worktree, shared by its successors.
     pub fn worktree_branch_base(&self, workspace: &str) -> Result<Option<(String, String)>> {
         self.ensure_committed_reads()?;
@@ -646,14 +113,15 @@ impl Store {
             .map(parse_agent_id)
             .transpose()?
             .unwrap_or(custody_agent);
+        // Until handoff commits, use the launch named by the switch.
         if current != holder
-            && !switch::pending_same_checkout_successor(
-                &self.connection,
-                workspace,
-                holder,
-                current,
-                current_generation,
-            )?
+            && !db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands s JOIN commands l ON l.id=json_extract(s.outcome,'$.launch_command')
+             WHERE l.target=?1 AND l.generation=?2 AND s.verb='switch' AND l.verb='launch'
+               AND s.state='dispatched' AND json_extract(s.args,'$.from')=?3)",
+                params![current, current_generation, format_agent_id(holder)],
+                |row| row.get::<_, bool>(0),
+            ))
         {
             return Ok(None);
         }
@@ -686,224 +154,44 @@ impl Store {
             .map(|value| value.flatten())
     }
 
-    /// Whether the Owner wrote this task directly. Text produced by a rule
-    /// or other automation can quote outside input, so it never names files
-    /// for the daemon to capture.
-    pub fn command_is_owner_authored(&self, id: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let row: Option<(String, Option<String>, Option<String>)> = self
-            .connection
-            .query_row(
-                "SELECT principal, link_kind, parent_command FROM commands WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((principal, link, parent)) = row else {
-            return Ok(false);
-        };
-        if principal != "owner" || link.as_deref() == Some("rule_action") {
-            return Ok(false);
-        }
-        for command in std::iter::once(id).chain(parent.as_deref()) {
-            if command_cause_tx(&self.connection, command)?
-                .is_some_and(|cause| cause.rule.is_some())
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Read one closed projected turn.
-    pub fn journal_turn(
-        &self,
-        agent: &str,
-        generation: i64,
-        turn_id: &str,
-    ) -> Result<Option<JournalTurn>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT COALESCE(t.outcome, t.state), t.completed_at, t.final_text,
-                        t.start_command_id
-                 FROM turns AS t
-                 WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
-                   AND t.state <> 'running' AND t.completed_at IS NOT NULL",
-                params![parse_agent_id(agent)?, generation, turn_id],
-                |row| {
-                    Ok(JournalTurn {
-                        outcome: row.get(0)?,
-                        completed_at: row.get(1)?,
-                        final_text: row.get(2)?,
-                        command: row.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    /// Verify a live or retained Store has no pre-cutover turn left to export.
-    pub fn require_legacy_journal_drained(&self) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let floor = self.event_bounds()?.pruned_through;
-        let pending: bool = db!(self.connection.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM events e JOIN agents a ON a.id=e.agent
-                JOIN work_truth_cursor legacy ON legacy.id=1
-                LEFT JOIN work_truth_cursor own ON own.agent=e.agent
-                WHERE e.seq>MAX(?1,legacy.seq,COALESCE(own.seq,0)) AND e.seq<=legacy.legacy_readback_through
-                  AND e.kind IN ('turn.completed','turn.resolved')
-             )",
-            [floor],
-            |row| row.get(0),
-        ));
-        if pending {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "legacy Agent journal turns are still pending; settle them on the previous release before retiring their journal metadata",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Settle a Git-proven turn against its original task ref and Store cursor.
-    pub fn settle_journal_turn(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        command: Option<&str>,
-        expected_task_ref: &str,
-        completed_at: i64,
-    ) -> Result<bool> {
-        self.task_write(|tx| {
-            let agent = parse_agent_id(agent)?;
-            let matched: bool = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM git_work_tasks
-                    WHERE agent=?1 AND generation=?2 AND task_command=?3 AND task_ref=?4
-                    UNION ALL SELECT 1 FROM git_checkpoints
-                    WHERE ?3 IS NULL AND agent=?1 AND generation=?2 AND task_ref=?4)",
-                params![agent, generation, command, expected_task_ref], |row| row.get(0),
-            ));
-            if !matched {
-                return Ok(false);
-            }
-            db!(tx.execute(
-                "UPDATE git_checkpoints SET journaled_through = MAX(journaled_through, ?1)
-                 WHERE agent=?2 AND generation=?3 AND task_ref=?4 AND (?5 IS NULL OR task_command=?5)",
-                params![completed_at, agent, generation, expected_task_ref, command],
-            ));
-            Ok(true)
-        })
-    }
-
     pub fn agent_work_truth(
         &self,
         agent: &str,
         generation: i64,
     ) -> Result<Option<AgentWorkTruthView>> {
         self.ensure_committed_reads()?;
-        type Row = (
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            bool,
-            Option<String>,
-            Option<String>,
-            i64,
-            String,
-            bool,
-            bool,
-        );
-        let row: Option<Row> = self
+        let archived = db!(self
             .connection
             .query_row(
-                "SELECT state, trigger, turn_id, head, checkpoint_ref, oid, paths,
-                        paths_truncated, error, task_ref, updated_at, withheld,
-                        withheld_truncated, session_end_pending
-                 FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
+                "SELECT CASE WHEN json_extract(c.value,'$.state')!='none'
+                    THEN json_remove(c.value,'$.generation','$.session_end_pending') END,
+                    json_extract(c.value,'$.session_end_pending')
+             FROM agents a JOIN json_each(a.legacy_work,'$.checkpoints') c
+             WHERE a.id=?1 AND json_extract(c.value,'$.generation')=?2",
                 params![parse_agent_id(agent)?, generation],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        row.get(9)?,
-                        row.get(10)?,
-                        row.get(11)?,
-                        row.get(12)?,
-                        row.get(13)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
             )
-            .optional()
-            .map_err(sql_error!())?;
-        let (checkpoint, task_ref, awaiting_exit) = match row {
-            None => (None, None, false),
-            Some((
-                state,
-                trigger,
-                turn,
-                head,
-                reference,
-                oid,
-                paths,
-                truncated,
-                error,
-                task,
-                at,
-                withheld,
-                withheld_truncated,
-                awaiting_exit,
-            )) => {
-                let state = match state.as_str() {
-                    "snapshot" => Some(GitCheckpointState::Snapshot),
-                    "clean" => Some(GitCheckpointState::Clean),
-                    "failed" => Some(GitCheckpointState::Failed),
-                    _ => None,
-                };
-                let view = match state {
-                    Some(state) => Some(GitCheckpointView {
-                        state,
-                        trigger: trigger.unwrap_or_default(),
-                        turn_id: turn,
-                        head,
-                        checkpoint_ref: reference,
-                        oid,
-                        paths: serde_json::from_str(&paths).map_err(|_| {
-                            Error::new(ErrorCode::SourceIntegrity, "checkpoint paths are invalid")
-                        })?,
-                        paths_truncated: truncated,
-                        withheld: serde_json::from_str(&withheld).map_err(|_| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "checkpoint withheld list is invalid",
-                            )
-                        })?,
-                        withheld_truncated,
-                        error,
-                        at,
-                    }),
-                    None => None,
-                };
-                (view, task, awaiting_exit)
-            }
-        };
+            .optional());
+        let (checkpoint, awaiting_exit) = archived.unwrap_or_default();
+        let checkpoint = checkpoint
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid archived checkpoint"))?;
         let handoff = self
             .latest_handoff_event(agent, generation)?
             .map(|event| handoff_view(&event));
+        let task_ref = db!(self
+            .connection
+            .query_row(
+                "SELECT json_extract(t.value,'$.task_ref')
+                 FROM agents a JOIN json_each(a.legacy_work,'$.tasks') t
+                 WHERE a.id=?1 AND json_extract(t.value,'$.generation')=?2
+                 ORDER BY json_extract(t.value,'$.updated_at') DESC LIMIT 1",
+                params![parse_agent_id(agent)?, generation],
+                |row| row.get(0)
+            )
+            .optional());
         if checkpoint.is_none() && task_ref.is_none() && handoff.is_none() && !awaiting_exit {
             return Ok(None);
         }

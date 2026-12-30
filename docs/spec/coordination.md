@@ -1090,14 +1090,8 @@ a native recipient and a retained native source.
   triggers B's normal mail wake. Original delivery receipts and already-read
   mail remain retained. A full destination mailbox blocks commit and leaves
   the source mail unread.
-  Saved continuation context and any expressly selected source SENDs enter the
-  ordinary Handoff delivery gate in the same transaction. The Owner may cite a
-  retained original task and select ordered plain SENDs from the exact source
-  generation that the transfer drain fence rejected during dispatch preflight
-  or that source stop cancelled before dispatch. Their successors preserve
-  the original principals and wait for the brief to become Applied. The
-  retained handoff parent reports brief delivery and the original-to-successor
-  command links. Failed or unknown brief delivery keeps successors queued.
+  The handoff queues the saved context, then selected source SENDs in order
+  under their original principals. Read delivery through the child commands.
 - **Cancel** removes the intent and lifts its drain fence once any staged
   replacement has settled without open custody. Owner can stop a staged B
   through ordinary recovery.
@@ -1168,384 +1162,37 @@ is an unknown observation until that readback; there is no native effect to repl
 
 ### Task handoff to an existing Agent (implemented)
 
-`swarm.handoff` is one Owner-or-manager operation bound to explicit A/B generations, an explicit
-original-task SEND command ID and an ordered set of at most 64 distinct undispatched
-SEND IDs, also bounded by the configured selector-target limit. The sole DTOs live in
-[`api/handoff.rs`](../../crates/eliot-core/src/api/handoff.rs). Empty selection transfers
-context (Owner: plus claims and children) without successor task inputs; an
-Agent empty selection transfers context only.
-Refuse rather than implicitly wait while A has an active/unknown turn, pending
-request, dispatched/unknown command or generation transition. B must be controlled, nonterminal, same-scope (the
-authorization scope, `COALESCE(project_scope, project)`) and cleanly idle
-under the existing input/unknown gates. Explicitly retry after quiescence with a new
-operation ID only if the previous operation was definitely rejected before admission.
-Authority never widens: the Owner hands off anywhere, while a manager may hand off
-only between two workers in its own controlled scope (both endpoints pass the
-frozen `control` scope check, and neither endpoint is the caller itself). An
-Agent handoff transfers only task inputs the caller issued itself (Owner-issued
-or other-principal SENDs refuse; each successor keeps the original issuer's
-principal and rights) and never moves children, claims or Goals;
-moving children stays Owner-only. `reparent` and `switch` stay Owner-only.
+[Handoff](../../crates/eliot-store/src/handoff.rs) transfers work between two
+Agent generations in one project. The destination must be idle. A manager
+may transfer only its own inputs between workers it controls. An Owner
+transfer includes live claims and controlled children. Existing Agent
+handoff does not itself stop the source or change managed Task ownership.
 
-Only plain `send` commands in `accepted|queued` state are transferable. Never transfer
-in-flight, unknown, turn/request-bound controls or queued context injections; reject
-the requested set atomically if any entry has moved state. Cancel the selected
-originals with a durable no-effect outcome and admit fresh B-generation SENDs in the
-same transaction. The original-task SEND may also be selected when undispatched: its
-text appears as labelled context, and exactly one successor carries its work. Preserve
-immutable original targets/payloads and retain explicit
-old-command/new-command pairs in the handoff parent's result. Use the existing
-Store-only parent/ordered-child command representation for the brief and successor
-inputs, not a second work queue. Successor IDs and ordinals are frozen at admission;
-their native dispatch uses the ordinary router after commit. Unselected work stays
-on A; stopping A is a separate explicit command.
-
-In that transaction, an Owner handoff releases A-generation claims and recreates all
-live globs/notes on B's generation with their exact remaining expiry, reporting
-advisory conflicts. All live A-generation claims transfer; expired and old-generation
-claims do not. An exact live destination glob collision or destination claim-cap
-overflow rejects the operation rather than overwriting B's claim. Known secrets in
-notes are redacted; known-secret identifiers refuse the transfer. An Agent handoff
-transfers no claims: live claims stay on A.
-Claims never prove ownership or silently reassign work. An Owner handoff
-transfers controlled children through the same re-parent transaction and its
-limits. Observed native children keep their harness-owned parentage. An Agent
-handoff leaves children in place. Validation failure rolls back the transfer.
-
-The first successor input is one bounded handoff brief, admitted as ordinary `send`
-to B's exact generation. The selected Git task record supplies the original text
-and standing constraints after redaction. Owner corrections in the Git task
-record include their
-source Agent and generation, command ID, principal, verb and delivery state.
-The task binding carries these inputs through subsequent switches. The brief
-quotes a bounded selection and reports known omissions, clipped text and
-unverified coverage in its result. The exact retained corrections remain in
-the private Git task record at `instructions.json`. At each handoff Swarm
-refreshes delivery states from matching retained Store commands. The brief
-includes the latest accepted instruction from the Owner or the source's own
-manager, with its body and delivery state,
-and any distinct delivered instruction whose turn is unfinished. If a separate
-successor SEND will deliver an item, its copy in the brief is context.
-Cancelled inputs are excluded from pending instructions. Unknown
-or dispatched inputs appear by ID and never include their text. Pending trusted
-review findings are quoted with their provenance within the review excerpt
-budget. A legacy record can show unavailable delivery evidence separately from
-an explicit unknown outcome and link its retained predecessor brief. Automatic
-Goal continuations are excluded. The brief also
-includes Store facts about A (workspace, branch and base, Git work, Goal status and
-last check exit, immediate children and their states, open claims, open or unknown commands of the handed-off generation,
-and any last turn whose effects are uncertain), labelled as recorded by Swarm. It
-then quotes facts the Router read from
-[Git and the file system](monitoring.md#work-recorded-in-git) for this transfer:
-current branch, HEAD, clean or dirty state, base and recent commits, followed by
-optional status and diff excerpts. The excerpts show the diff from the base, the uncommitted
-patch of tracked files, the latest checkpoint and the task record. New files are named
-in the status and kept in the checkpoint, because the brief itself is persisted. It carries
-pointers to A/generation/command/turn retained history. A vendor transcript or a
-model's own report is never part of the brief. Apply existing known-secret
-filtering/redaction and SEND/frame limits; label any truncated text and history gaps.
-Never copy credentials, raw native context or an inferred successful result. B keeps
-its own native context. An ordinary handoff to an existing Agent labels the brief as
-context only. A switch tells B to continue the task from the worktree. The brief
-precedes successor inputs in FIFO order.
-The builder reads retained source text in the transfer transaction. Each new input receives a fresh ULID,
-frozen in the parent result before commit, and shares its parent/ordinal representation.
-
-Local admission is atomic; native application is not. The Store-only parent is `applied`
-when the transfer transaction commits, meaning admission rather than task completion.
-The retained parent result names each cancellation, claim/child transfer and admitted successor ID.
-New handoffs leave the compatibility `goal_revision` empty; retained old outcomes
-and historical Goal facts remain readable. This transfers ordinary Agent input
-bindings, not autonomous Task or Attempt ownership. Ordinary child
-command/turn readback distinguishes pending/applied/failed/unknown delivery. Only the
-brief SEND becoming `applied` releases successor dispatch; B's ordinary
-turn/FIFO gates still apply. Failed, rejected, cancelled or unknown brief commands
-leave successors queued. Automatic native loss/restart preserves these withheld rows,
-even when B becomes terminal. Owner may assert an unknown brief applied via
-`command.resolve`; the same Owner assertion is narrowly available for a failed
-handoff brief. It records `resolution_source=owner`, invents no native receipt and
-never resends input. The Owner can withdraw each accepted/queued handoff input
-with `command.cancel`; a manager may cancel a `send` it issued itself while still
-accepted/queued in its controlled scope (handoff child, ordinary SEND or own
-selector SEND child), with no effect once dispatched.
-Dispatched/unknown input cannot be cancelled. Explicit
-generation/stop lifecycle cancellation keeps its ordinary no-effect semantics.
-The parent result updates only `brief_state` and `successor_gate` as delivery settles;
-its original transfer identities and component facts remain fixed. `command.children`
-provides each actual child outcome. Same-ID retry returns those same identities and
-current brief-gate readback, and never repeats Store transfers or external effects.
-The CLI waits for the brief's delivery outcome by default. `--no-wait` returns
-the committed transfer and its current brief state.
+The transaction queues a short SEND with the selected task, goal, recent
+messages and Git state, followed by up to 64 selected pending SENDs. It
+cancels each undispatched original and records the replacement ID. Ordinary
+FIFO delivery applies. Admission does not mean the work has finished.
+`command.children` shows delivery; `command.cancel` withdraws a pending
+input. `swarm handoff` waits for the brief unless given `--no-wait`.
 
 ### Agent switch (implemented)
 
-`swarm.switch` is the one operation that moves work to a new session. It serves
-every [`HandoffReason`](../../crates/eliot-core/src/api/switch.rs): an Owner or manager
-request, a routing choice, a provider hold, and a lost or failed session. A session is
-disposable. [Git and the file system](../architecture.md#work-truth-lives-in-git-and-the-file-system)
-hold the task, so B in the same worktree continues from the files as they are and no
-commit is required first. Moving dirty work to a different checkout is refused until
-the source checkout is clean; the new checkout would otherwise omit its uncommitted
-files.
+`swarm.switch` selects a profile, role or harness and model. The Owner or a
+manager can replace a worker. Managers stay within their controlled workers,
+allowed profiles and worktree. Automatic replacements use the same operation.
 
-Its sole wire DTOs are
-[`SwitchRequest` / `SwitchResponse`](../../crates/eliot-core/src/api/switch.rs).
-Choose an explicit profile, a routing `role`, or the existing ad-hoc
-`harness/model/effort/auth/cmd` selectors, including another harness. A manager may
-switch a worker in its controlled scope to that worker's profile or one of the manager's
-frozen `child_profiles`, by profile or role, in the worker's worktree. B takes A's place
-under A's live manager. Workspace defaults to A's retained workspace;
-explicit workspace/worktree/base use normal launch canonicalization and Git freeze.
-The route binds B to A's retained project identity, including worktree preparation;
-it does not make B a child of A or rewrite either frozen native profile.
-Normal launch profile/credential checks, provider holds, capacity and workspace
-reservation/dispatch still apply. No native process or context is transplanted.
+[Router](../../crates/eliot-daemon/src/router/switch.rs) resolves the route,
+runs ordinary Owner Stop before launching in the same folder and hands off once the
+replacement is idle. A different checkout must not strand uncommitted changes.
+Continuing a projectless chat under a registered manager requires an approved
+profile and a new worktree. It does not transfer private chat history.
 
-A daemon-initiated or manager switch must pass
-[`handoff_authority_refusal`](../../crates/eliot-core/src/routing.rs) at routing, launch
-admission and transfer. B's authority must be provably equal or narrower than A's:
-
-- Each adapter reports native access as a range on one ladder (read-only, ask,
-  automatic, full). B's
-  highest possible level must not exceed A's lowest. A value that native settings can
-  still change spans every level it could resolve to. OpenCode has no frozen permission
-  knob or OS sandbox, so it counts as ask through full.
-- Swarm control is equal or narrower. Native subagents and MCP inheritance are not
-  enabled unless A had them. `mcp_allow`, `child_profiles`, `pass_env` and `scratch` are subsets.
-  B's shell receives the Agent identity only if A's did.
-- Sandbox, environment selection, collaboration mode and setup commands are identical.
-- The worktree is A's exact worktree.
-
-Credentials, model and executable belong to the profile the Owner named in policy.
-A held account is never replaced by another account of the same harness.
-
-A source generation has at most one open switch. The Store records the canonical source
-checkout at reservation and rechecks its current owner at reservation and launch
-admission. Plain Owner launches and resumes compare the
-canonical workspace identity with settled owner rows, matching the canonical checkout
-root and its subdirectories. A launch or resume by a different Agent, including a child
-borrowing that checkout, is refused while the owner is nonterminal or process-custody
-exit is unproven; the refusal names the current owner. A settled row no longer fences
-when its Agent is terminal and Store proves its process custody exited. For generated
-workspaces, launch admission checks the Store-finalized checkout path after allocation,
-before native dispatch. Unsettled switch rows retain their path fences. A switch-reserved
-launch is rejected at native dispatch if its parent is no longer Dispatched, even after
-its fence row is cleared; while the parent is Dispatched, the linked launch bypasses the
-ordinary owner check and its matching switch fence. The durable `switch_checkout_owners`
-row stores the canonical checkout key, current Agent and any in-flight switch; a
-successful handoff moves ownership to B in the H2 transaction.
-Preparation rejection commits cancellation of the undispatched source Stop,
-release of the exact reservation, the parent refusal and the automatic
-attempt's settlement in one Store transaction.
-Startup reconciles matching stranded rejected reservations. The canonical
-owner remains. Checkout admission's custody check is authoritative after
-rejection, including rejection for unproven process custody, and continues to
-fence every launch or resume by a different Agent until source exit is settled.
-
-A stop for a Failed generation can use exact no-spawn proof or daemon-verified
-closure of the local Windows Job and retained process identities. When that
-proof is unavailable, the Owner can use
-`swarm cmd resolve-custody A --generation N --reason TEXT` after verifying
-the whole process family's exit. The daemon refuses the assertion while any
-retained PID and start time still match a live process or a recorded family
-is live, even after daemon restart. The Store retains the exact generation,
-proof basis and reason. Checkout admission, switch and handoff consume that
-closure while independently checking native sources, workspace helpers and
-unresolved work.
-`agent_successors` retains the same-checkout transfer after event retention. A same-checkout
-transfer records the successor even when the caller explicitly repeats the workspace path.
-A second switch from a retired owner is refused and names the current Agent to switch instead. From then on the source
-refuses `send`, `steer`, `inject` and `resume` with `handed_off`, naming the Agent that
-now holds the worktree, and automatic resume skips it. `stop` still works. The
-transfer closes any lost or failed `owner.inbox` item for the source. A busy source is
-refused with the remedy: run `swarm interrupt <agent>`, then retry.
-
-A Codex `workspace-write` Agent in a managed worktree gets its worktree admin directory
-and the repository's common `objects` directory as writable roots. Generated branches
-use `<project>/<aN>/work`; Git's full ref inventory and the on-disk directories verify
-whether its ref and reflog parents are exclusive. Store
-admission prevents another managed worktree from sharing the `<project>/<aN>` parent,
-and a successor inherits the same roots from its managed branch despite having a different
-Agent ID.
-
-Explicit and legacy branches receive their actual ref and reflog parents at any depth.
-A one-component branch receives `refs/heads` and `logs/refs/heads`. These recursive
-directory grants allow writes to every loose branch ref and reflog beneath each granted
-parent, including siblings. Before
-granting them, the daemon verifies that the selected branch is the worktree's current
-HEAD branch, exists in Git's ref inventory without a case-only alias or parent/child ref
-conflict, and that each granted directory tree contains only regular files and plain
-directories. A reparse point or special entry blocks the grant. These roots require a
-managed worktree.
-
-The writable object root is the repository-wide common `objects` tree. A sandboxed Agent
-can create, replace, remove or corrupt object data visible through that tree, including
-loose objects and pack data, and can affect objects used by other refs. Eliot does not
-broker object writes or provide per-Agent object integrity. The branch grants exclude
-`packed-refs`, tags, refs outside `refs/heads`, repository config and hooks.
-
-A may be idle, or lost, failed or stopped with its process tree proven gone, in any
-generation. The switch first admits and executes an exact-generation source stop. Git
-facts and checkpointing wait until Store proves both the complete owned process-family
-exit and native source drain, including for a Lost source. No successor launch is
-admitted without that proof. The task comes from the named command of any of A's
-generations, else its currently selected durable SEND binding, else A's first retained
-instruction, else the [Git task record](monitoring.md). A pruned named SEND with a Git
-binding uses that exact record; without one, the first retained instruction remains
-the fallback. None of them being retained does not refuse the switch: the brief says so
-and points at Git. An uncertain
-command or turn of an ended generation cannot still land, so it is named in the brief
-and never replayed. On a live idle A, the switch itself applies the source stop before
-reading Git facts.
-
-The brief does not repeat a selected SEND that the transfer admits separately. It also
-omits a Git task record bound to that same SEND. Unknown or still-dispatched inputs appear
-only as quoted history with their state; the successor does not receive them as new SENDs
-and must verify their effects before continuing.
-
-A switch freezes the caller's selected SENDs first and appends other plain SENDs
-with proven no effect in queue order. It includes accepted or queued inputs,
-provider-held inputs refused before dispatch, and generation-stop or loss
-cancellations or refusals eligible for transfer from an ended source. The replay
-digest still binds the caller's request. H2 refuses if new owed input appears.
-At most 64 can move in one switch; excess inputs must be settled before switching. The
-selected task binding and each transferred SEND's existing Git task binding move in the
-same Store transaction, with the latter attached to its successor SEND. Dispatched or
-unknown inputs are not part of this set and are never replayed.
-
-Before external preparation the Store checks A's exact generation and readiness,
-any named task and selected SENDs, and controlled child
-limits for the prospective root. The parent freezes the launch and handoff IDs
-after these checks pass. The worker rechecks the source checkout identity and stop
-proof when admitting the ordinary promptless launch and its parent link. H2 validates the complete
-transfer against current A and B.
-
-Before dispatching the source stop, Owner and automatic switches update the Git
-task record and freeze the rendered successor input. They size the exact text and
-encoded frame with room for the widest destination identity. Oversize text is
-truncated with an explicit marker and a pointer to its full retained command
-or Git source. If a legacy generated restart note has no retained original task
-binding, the brief says so and carries the best retained instructions and
-current Git facts. A successful brief reports the count of saved sources it
-delivered in full. H2 consumes the frozen text after it revalidates the task
-binding and custody. The post-stop source checkpoint updates the Store's work
-truth independently of the brief.
-
-Only an Applied launch plus the exact generation/command-bound committed
-`session.ready` stream event and Idle B permits transfer. For adapters omitting the
-ready event's command ID, B's unique generation-1 start must be the reserved launch;
-a supplied contradictory command/cause ID refuses. Start reply and ready
-batch can race; the worker waits up to 30 seconds for committed readiness after
-the ordinary launch worker returns. B must have no previous SEND/turn. In one
-immediate transaction a savepoint calls the same H2 handoff implementation,
-revalidates A/B, links the Handoff parent as the switch's second child and records
-completion. A definite refusal admits a linked ordinary stop for the exact
-unused successor, including when its readiness could not be established. The
-Store admits disposal only after any attempted transfer has rolled back. If B has
-any SEND or turn when the stop would be admitted or dispatched, B stays running
-and the receipt records the reason. SEND admission checks that disposal has not
-already dispatched or become uncertain. An uncertain transfer keeps B's state
-for readback.
-
-The switch parent is Accepted at reservation and Dispatched while orchestrating.
-Store reserves the launch and handoff IDs in the shared mutation ID space in
-the parent admission transaction, before the receipt or any source Stop. A
-linked child consumes only its own reservation in the transaction that binds
-the child command. A rejected switch releases unused child IDs in the same
-transaction as its refusal. Exact replay keeps the original receipt without
-reserving those IDs again. Boot recovery also releases unused IDs retained by
-older rejected switches.
-Applied means the H2 Store transfer committed, not that the brief/task succeeded.
-A lost or failed source qualifies once
-[custody proves its process tree exited](monitoring.md#work-recorded-in-git). Its unknown
-commands and turns stay unknown, retain their inbox items for unarchived sources and are named in the
-brief. Input its end cancelled, or a hold refused at dispatch, had no native effect and
-transfers to B. When the last turn may have left partial effects, the brief tells B not
-to repeat its steps before checking them, and the Owner inbox gets a `handoff` item.
-Swarm never replays that turn.
-The inbox omits an applied handoff notice after the source is archived or
-the linked source turn settles. It also omits the notice once the recorded
-successor ended cleanly: the successor ran at least one turn, every
-successor turn completed, no successor command still needs an outcome, and
-no retained successor Goal is marked active or blocked. Linked unknown commands and turns
-keep their own items; uncertain effects are never settled by omitting the
-notice. It shows the exact linked unknown command
-or turn once. An uncertain handoff with no recorded task binding stays
-visible while the source is unarchived, unless the successor ended cleanly
-as above. A failed or interrupted turn with
-possible partial effects can still need review.
-
-A session-loss wait records its unfinished turn when known. It closes on
-exact settlement when no other turn, queued input or retained active Goal still
-needs that generation. A first-generation launch that failed before spawn,
-with no turns, input other than SENDs cancelled by that launch failure, or
-retained active or blocked Goal, also leaves no session-loss handoff decision.
-
-[Automatic handoff](configuration.md#automatic-handoff-918) reserves this same operation.
-An opt-in [provider switch](configuration.md#routing-policy-s3) reserves the same
-operation in the exact failed turn's transaction. It rechecks the source again
-at successor launch admission and H2 transfer. The first H2 SEND carries the
-original task text after a confirmed pre-work refusal. Ordinary readiness,
-workspace, authority, claims and successor delivery rules still apply.
-Rejected means preparation/admission refused; Failed means a known launch or
-handoff refusal; Unknown retains an uncertain launch or interrupted orchestration.
-
-After restart, Swarm releases an interrupted checkout fence once Store can prove that
-the source and any successor stopped writing. Recovery cancels linked operations
-that never dispatched and leaves uncertain native effects available for readback.
-A fence that still needs Owner review appears in `swarm inbox` as Stuck with
-`release_checkout`. After verifying that the writers exited, the Owner can run
-`swarm cmd resolve <switch-id> --status failed --reason "<exit evidence>"`. The
-transaction releases only that switch's fence, rejects known live writers or active
-workspace operations, and records the Owner's reason.
-
-Switch reservations outside an explicit Owner switch have a durable budget of three per
-continuation lineage. This includes automatic held/lost/provider and rule
-switches and manager-routed switches. Store maps each Agent generation to its lineage,
-initially the root Agent ID, and carries that mapping through completed switches and resume.
-The budget and last outcome live in Store independently of retained events. Store charges
-in the same transaction that admits the parent switch command; replaying the same switch,
-later routing, and settlement do not charge again. A reserved or unknown outcome is not
-retried, while a definite refusal or failure follows its existing cooldown. Explicit Owner
-switches and resume carry the lineage without spending the budget.
-The result keeps the child IDs, created Agent/generation, launch state and
-handoff or disposal outcome. Refusals carry a code and a bounded reason in the
-result and daemon log. A terminal failure has an empty `next_action`.
-`command.children` shows the source stop, launch, handoff and any successor stop. The CLI waits
-for the switch and any admitted successor stop by default. `--no-wait` returns
-the current receipt.
-
-Same-ID identical-payload retry is readback before live/config/model/auth checks;
-it never schedules another worker, creates another Agent or repeats launch/transfer.
-A crash before the parent worker is claimed may recover that unattempted parent.
-A claimed orchestration becomes Unknown on restart with its reserved IDs intact.
-Workspace recovery can read back Git preparation for its launch. Native launch
-dispatch requires an active Dispatched parent.
-An exact Accepted, unattempted successor stop is recoverable through ordinary
-command recovery. Dispatched or unknown children retain the normal no-replay
-rules. A ready B from an interrupted orchestration can receive an explicit
-ordinary Owner handoff after the Owner checks its generation and the retained
-transfer outcome.
-
-For an explicit Owner switch with `launch.project`, the switch receipt binds
-the target registration revision and assignment epoch. An active local
-assignment accepts a projectless root chat with no controlled children or
-transferable SENDs. Its successor is a new worker of the recorded manager
-generation, in a separate prepared worktree of the target repository and
-using the project's profile and the selected Account's limit. The Owner supplies a
-project-approved named profile at reservation. The switch rechecks the
-binding during preparation, before launch, at dispatch and before handoff.
-Worktree and capacity reservations commit with launch admission. A refusal
-rolls them back before Git creates the worktree.
-A changed binding or open transfer refuses the affected phase. A vacant
-project still gets a new worktree and retains the source authorization scope.
-
-The projectless-chat path delivers the existing bounded handoff brief. The
-source directory, history, attribution, claims, Goal, and command receipts stay
-with the source. Unknown effects remain unresolved. Completion records
-`continued_from` on the successor's revisioned organization link and publishes
-`organization.changed`. Attach, detach, and tag preserve the pointer. It is
-plain text so it remains readable if the source is deleted.
+[Store](../../crates/eliot-store/src/switch.rs) records the successor only on
+successful transfer. If launch fails, the response gives the reason. Resume the
+old Agent with `swarm resume A`; its native session was not deleted. If launch
+reached idle but transfer failed, use `swarm handoff` on the ready Agent.
+[Restart](../../crates/eliot-store/src/store/agents.rs) rejects an undispatched
+replacement instead of launching it after an interrupted switch.
 
 ## Prompt guidance
 

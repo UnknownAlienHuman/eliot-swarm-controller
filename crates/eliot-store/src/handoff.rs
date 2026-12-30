@@ -12,97 +12,11 @@ pub(super) use brief::{last_turn_uncertain, last_unfinished_turn};
 /// Committed when a generation's task inputs, claims, Goal and children move.
 pub const AGENT_HANDED_OFF: &str = "agent.handed_off";
 
-/// What the Router read from Git and the file system for one brief.
+/// Git state collected before the handoff transaction.
 #[derive(Clone, Debug, Default)]
 pub struct BriefFacts {
-    pub original_task_missing: bool,
-    pub task_sources_truncated: bool,
-    pub git_summary: Option<String>,
-    pub git: Option<String>,
-    /// Exact original SEND bound to the task record read for this brief.
-    pub task_command: Option<String>,
-    pub task_ref: Option<String>,
-    /// Where the task's own saved files can be read, shown with the task.
-    pub task_note: Option<String>,
-    pub saved_sources: Option<usize>,
-    /// The task text from the Git record, used when the Store retains none.
-    pub task_text: Option<String>,
-    pub task_inputs: TaskInputs,
+    pub git: String,
 }
-
-impl BriefFacts {
-    pub fn applied_task_text(&self) -> Option<&str> {
-        self.task_inputs
-            .original
-            .as_ref()
-            .filter(|original| original.state == CommandState::Applied)
-            .and(self.task_text.as_deref())
-    }
-}
-
-/// Exact retained command provenance, independent of prior rendered briefs.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct TaskInstruction {
-    pub command_id: String,
-    pub source: String,
-    pub generation: i64,
-    pub principal: String,
-    pub verb: String,
-    pub state: CommandState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_order: Option<(i64, i64)>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub text: String,
-}
-
-impl TaskInstruction {
-    pub fn from_command(command: &Command, text: String) -> Option<Self> {
-        Some(Self {
-            command_id: command.id.clone(),
-            source: command.target.clone()?,
-            generation: command.generation?,
-            principal: command.principal.clone(),
-            verb: command.verb.clone(),
-            state: command.state,
-            admission_order: None,
-            text,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct TaskInputs {
-    pub original: Option<TaskInstruction>,
-    pub corrections: Vec<TaskInstruction>,
-    /// Known omissions by source generation, so recapture does not double-count.
-    pub omitted: std::collections::BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub omitted_through: std::collections::BTreeMap<String, (i64, i64)>,
-    /// Legacy lower bound without contributing source identities.
-    #[serde(default)]
-    pub compacted_omissions: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compacted: Option<CompactedTaskOmissions>,
-    pub history_incomplete: bool,
-    #[serde(default)]
-    pub history_unresolved: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct CompactedTaskOmissions {
-    pub through: (i64, i64),
-    pub count: usize,
-}
-
-#[derive(Clone, Copy)]
-pub struct TaskOmissionObservation {
-    pub count: usize,
-    pub through: (i64, i64),
-}
-
-/// Allow fixed H2 framing and Store facts even when all optional excerpts
-/// have been reduced to completeness markers.
-pub const MAX_HANDOFF_TASK_BYTES: usize = MAX_TEXT_BYTES - 32 * 1024;
 
 /// Bound on following a chain of same-worktree handoffs.
 const MAX_SUCCESSOR_CHAIN: usize = 64;
@@ -116,62 +30,37 @@ pub struct HandoffAdmission {
 }
 
 impl Store {
+    pub fn task_card_message(&self, agent: &Agent) -> Result<Option<Command>> {
+        source_task(&self.connection, agent, "", None)
+    }
+
     /// Render the same bounded brief for an interrupted generation's linked
     /// restart SEND. There is no transfer to another Agent.
     pub fn prepare_restart_brief(
         &self,
         source: &Agent,
         turn: Option<&str>,
-        resume_id: &str,
         facts: &BriefFacts,
         policy: &core::SecretPolicy,
-        now: i64,
     ) -> Result<String> {
         self.ensure_committed_reads()?;
         let tx = self
             .connection
             .unchecked_transaction()
             .map_err(sql_error!())?;
-        let request = HandoffRequest {
-            id: format!("{resume_id}/send"),
-            from: source.id.clone(),
-            from_generation: source.generation,
-            to: source.id.clone(),
-            to_generation: i64::MAX,
-            task_command: facts.task_command.clone().unwrap_or_default(),
-            commands: Vec::new(),
-        };
-        let task = if request.task_command.is_empty() && !facts.original_task_missing {
-            let agent_num = parse_agent_id(&source.id)?;
-            turn.map(|turn_id| load_turn_record(&tx, agent_num, source.generation, turn_id))
-                .transpose()?
-                .flatten()
-                .and_then(|turn| turn.start_command_id)
-                .map(|id| load_command(&tx, &id))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
+        let agent_num = parse_agent_id(&source.id)?;
+        let task = turn
+            .map(|id| load_turn_record(&tx, agent_num, source.generation, id))
+            .transpose()?
+            .flatten()
+            .and_then(|turn| turn.start_command_id)
+            .map(|id| load_command(&tx, &id))
+            .transpose()?
+            .flatten();
         let directive =
             core::format_restart_interrupted_turn_note_body(&source.id, source.generation, turn);
-        Ok(brief::build(
-            &tx,
-            &request,
-            task.as_ref(),
-            policy,
-            brief::BriefInput {
-                saved_context: None,
-                transferred: &[],
-                facts: Some(facts),
-                directive: Some(&directive),
-                read_decisions: false,
-                input_principal: None,
-                restart: true,
-                now,
-            },
-        )?
-        .text)
+        let (text, _) = brief::build(&tx, source, task.as_ref(), policy, Some(facts), &directive)?;
+        Ok(core::swarm_note(&text, core::RESTART_PRINCIPAL))
     }
 
     pub fn continuation_stop_turn(
@@ -184,17 +73,7 @@ impl Store {
         continuation_stop_turn_tx(&self.connection, agent, generation, stop)
     }
 
-    pub fn handoff_history_unresolved(&self, agent: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        brief::has_unverified_instructions(&self.connection, agent)
-    }
-
-    /// An exact current successor may read an earlier Agent in its committed
-    /// task-continuation lineage. Follow directed edges, not a shared root:
-    /// the latter would also admit a sibling continuation. Every edge must
-    /// stay within its immutable Agent Project scope; older brief-only
-    /// assignment entries may still have a retained cross-Project edge.
-    /// A manual handoff of selected inputs is not full-history inheritance.
+    /// Resolve a predecessor only along the committed successor chain.
     pub fn handoff_predecessor_generation(
         &self,
         successor: &str,
@@ -207,137 +86,34 @@ impl Store {
         if successor_num == predecessor_num {
             return Ok(None);
         }
-        let current = load_agent_by_num(&self.connection, successor_num)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::StaleGeneration,
-                "successor Agent is no longer current",
-            )
-        })?;
-        if current.generation != successor_generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "successor Agent generation is no longer current",
-            ));
-        }
-        let handed_generation: Option<i64> = self
-            .connection
-            .query_row(
-                "WITH RECURSIVE predecessors(agent, generation, lineage_agent, depth) AS (
-                     SELECT source.agent, source.generation, source.lineage_agent, 1
-                     FROM handoff_task_lineages source
-                     JOIN handoff_task_lineages caller
-                       ON caller.agent = ?1 AND caller.generation = ?2
-                      AND caller.lineage_agent = source.lineage_agent
-                     JOIN agents source_agent ON source_agent.id = source.agent
-                     JOIN agents successor_agent ON successor_agent.id = source.successor_agent
-                     WHERE source.successor_agent = ?1
-                       AND COALESCE(source_agent.project_scope, source_agent.project)
-                           = COALESCE(successor_agent.project_scope, successor_agent.project)
-                     UNION ALL
-                     SELECT source.agent, source.generation, source.lineage_agent,
-                            predecessors.depth + 1
-                     FROM handoff_task_lineages source
-                     JOIN predecessors ON source.successor_agent = predecessors.agent
-                       AND source.lineage_agent = predecessors.lineage_agent
-                     JOIN agents source_agent ON source_agent.id = source.agent
-                     JOIN agents successor_agent ON successor_agent.id = source.successor_agent
-                     WHERE predecessors.depth < ?4
-                       AND COALESCE(source_agent.project_scope, source_agent.project)
-                           = COALESCE(successor_agent.project_scope, successor_agent.project)
-                 )
-                 SELECT generation FROM predecessors WHERE agent = ?3
-                 ORDER BY depth LIMIT 1",
-                params![
-                    successor_num,
-                    successor_generation,
-                    predecessor_num,
-                    MAX_SUCCESSOR_CHAIN as i64
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some(handed_generation) = handed_generation else {
-            return Ok(None);
-        };
-        // A predecessor cannot resume after transfer. If a repaired or
-        // inconsistent row did advance, do not expose that later history.
-        Ok(load_agent_by_num(&self.connection, predecessor_num)?
-            .filter(|agent| agent.generation == handed_generation)
-            .map(|_| handed_generation))
-    }
-
-    /// Router preflight permits retained retries during drain, before new admission.
-    pub fn replay_handoff(
-        &self,
-        principal: &str,
-        request: &HandoffRequest,
-    ) -> Result<Option<HandoffResponse>> {
-        self.ensure_committed_reads()?;
-        request.validate()?;
-        let digest = canonical::digest(
-            &serde_json::to_value(request)
-                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?,
-        )?;
-        let Some((p, method, binding)) = command_binding(&self.connection, &request.id)? else {
-            if write_exists(&self.connection, &request.id)? {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "handoff id used by another write",
-                ));
-            }
-            if principal == "owner" || principal.starts_with("agent:") {
-                return Ok(None);
-            }
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "only Owner may hand off tasks",
-            ));
-        };
-        if p != principal || method != METHOD || binding != digest {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "handoff id has another binding",
-            ));
-        }
-        let parent = load_command(&self.connection, &request.id)?
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff parent missing"))?;
-        let value = serde_json::from_value(
-            parent
-                .outcome
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
-        )
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "handoff result malformed"))?;
-        request.validate_response(&value)?;
-        Ok(Some(value))
+        self.connection.query_row(
+            "WITH RECURSIVE chain(agent,generation,scope) AS (
+                SELECT id,generation,coalesce(project_scope,project) FROM agents WHERE id=?1 AND generation=?2
+                UNION
+                SELECT a.id,a.generation,c.scope FROM chain c
+                JOIN agent_successors s ON s.successor=c.agent
+                JOIN agents a ON a.id=s.agent AND a.generation=s.generation
+                WHERE coalesce(a.project_scope,a.project)=c.scope
+            ) SELECT generation FROM chain WHERE agent=?3",
+            params![successor_num,successor_generation,predecessor_num], |row|row.get(0)
+        ).optional().map_err(sql_error!())
     }
 
     /// The caller's authority over this source, before any worktree read
     /// or record that the transfer would need.
-    pub fn check_handoff_caller(&self, principal: &str, request: &HandoffRequest) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let from = load_agent_by_num(&self.connection, parse_agent_id(&request.from)?)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
-        if from.generation != request.from_generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "handoff generation moved",
-            ));
-        }
-        let input_principal = if principal == "owner" {
-            None
-        } else {
-            let caller = hierarchy::parse_caller(&self.connection, principal)?;
-            hierarchy::caller_may_command(&self.connection, &caller, &from)?;
-            Some(principal)
-        };
-        source_task(
-            &self.connection,
-            &from,
-            &request.task_command,
-            input_principal,
-        )
-        .map(|_| ())
+    pub fn handoff_source(&self, principal: &str, request: &HandoffRequest) -> Result<Agent> {
+        let from = self
+            .get_agent(&request.from)?
+            .filter(|a| a.generation == request.from_generation)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "handoff source generation moved",
+                )
+            })?;
+        let caller = hierarchy::parse_caller(&self.connection, principal)?;
+        hierarchy::caller_may_command(&self.connection, &caller, &from)?;
+        Ok(from)
     }
 
     pub fn handoff(
@@ -374,156 +150,89 @@ impl Store {
     ) -> Result<Change<CommandCancelResponse>> {
         request.validate()?;
         let digest = canonical::digest(&json!({"command_id":request.command_id}))?;
-        self.task_write(|tx| Self::cancel_handoff_input_tx(tx, principal, request, &digest, now))
-    }
-
-    fn cancel_handoff_input_tx(
-        tx: &Transaction<'_>,
-        principal: &str,
-        request: &CommandCancelRequest,
-        digest: &[u8],
-        now: i64,
-    ) -> Result<Change<CommandCancelResponse>> {
-        if command_binding(tx, &request.id)?.is_some() {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "cancel id used by another mutation",
-            ));
-        }
-        if let Some((p, m, d, result)) = write_binding(tx, &request.id)? {
-            if p != principal || m != "command.cancel" || d != digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "cancel id has another binding",
-                ));
+        self.task_write(|tx| {
+            let method = "command.cancel";
+            if let Some(json) = coordination::retained_write_binding(
+                tx,
+                principal,
+                &request.id,
+                method,
+                &digest,
+                "cancel id already used",
+            )? {
+                return serde_json::from_str(&json)
+                    .map(Change::without_events)
+                    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cancel result"));
             }
-            let value = serde_json::from_value(decode_json(&result)?)
-                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cancel result"))?;
-            return Ok(Change::without_events(value));
-        }
-        validate_id_age(&request.id, now)?;
-        let record = load_command_record(tx, &request.command_id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
-        let parent = record
-            .parent_command
-            .as_deref()
-            .map(|id| load_command_row(tx, id))
-            .transpose()?
-            .flatten();
-        let eligible = record.link_kind.as_deref() == Some("handoff")
-            && parent
-                .as_ref()
-                .is_some_and(|row| row.method == "swarm.handoff");
-        let selector = parent.filter(|row| {
-            record.link_kind.as_deref() == Some("selector") && row.selector.is_some()
-        });
-        let reason = if principal == "owner" {
-            if !eligible {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "command.cancel supports only handoff SEND children; launch/resume inputs and ordinary commands cannot be withdrawn",
-                ));
+            validate_id_age(&request.id, now)?;
+            if command_binding(tx, &request.id)?.is_some() {
+                return Err(Error::new(ErrorCode::IdConflict, "cancel id already used"));
             }
-            if record.command.verb != "send"
-                || !matches!(record.state, CommandState::Accepted | CommandState::Queued)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "cancel requires an undispatched handoff SEND",
-                ));
-            }
-            "owner_handoff_no_effect"
-        } else {
-            // A manager may cancel a send it issued itself while still
-            // accepted/queued, before dispatch. The target must be in the
-            // caller's controlled scope; dispatched work is never withdrawn.
-            let caller = hierarchy::parse_caller(tx, principal)?;
-            let caller_num = match &caller {
-                hierarchy::Caller::Agent { num, .. } => *num,
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "only Owner may withdraw a handoff input",
-                    ));
-                }
+            let record = load_command_record(tx, &request.command_id)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
+            let command = &record.command;
+            let (Some(target), Some(generation)) = (record.target, command.generation) else {
+                return Err(Error::new(ErrorCode::BadState, "input has no target"));
             };
-            let caller_agent = load_agent_by_num(tx, caller_num)?.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::StaleGeneration,
-                    "caller generation is no longer current",
-                )
-            })?;
-            observer::require_controlled(&caller_agent)?;
-            if record.command.principal != principal {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "only the send issuer may cancel its queued input",
-                ));
-            }
-            let target_num = record
-                .target
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?;
-            let target_agent = load_agent_by_num(tx, target_num)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "cancel target is no longer retained")
-            })?;
-            observer::require_controlled(&target_agent)?;
-            hierarchy::caller_may_command(tx, &caller, &target_agent)?;
-            let ordinary = record.parent_command.is_none() && record.link_kind.is_none();
-            if selector
-                .as_ref()
-                .is_some_and(|row| row.principal != principal)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "only the send issuer may cancel its queued input",
-                ));
-            }
-            if !eligible && !ordinary && selector.is_none() {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "command.cancel supports only own handoff SEND children, own ordinary SENDs and own selector SEND children; launch/resume inputs cannot be withdrawn",
-                ));
-            }
-            if record.command.verb != "send"
+            if command.verb != "send"
+                || command.turn_id.is_some()
                 || !matches!(record.state, CommandState::Accepted | CommandState::Queued)
-                || record.command.turn_id.is_some()
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "cancel requires an undispatched SEND",
                 ));
             }
-            "manager_cancel_no_effect"
-        };
-        let mut events = Vec::new();
-        cancel_pending_command_tx(
-            tx,
-            record
-                .target
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?,
-            record.command.generation.ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "input generation missing")
-            })?,
-            &request.command_id,
-            reason,
-            now,
-            &mut events,
-        )?;
-        let value = CommandCancelResponse {
-            command_id: request.command_id.clone(),
-            state: CommandState::Cancelled,
-        };
-        coordination::retain_write_tx(
-            tx,
-            &request.id,
-            principal,
-            "command.cancel",
-            digest,
-            &serde_json::to_value(&value)
-                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode cancel"))?,
-            now,
-        )?;
-        Ok(Change { value, events })
+            let link = record.link_kind.as_deref();
+            let reason = if principal == "owner" {
+                if link != Some("handoff") {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "only a handoff SEND can be withdrawn",
+                    ));
+                }
+                "owner_handoff_no_effect"
+            } else {
+                let caller = hierarchy::parse_caller(tx, principal)?;
+                if command.principal != principal
+                    || !matches!(link, None | Some("handoff" | "selector"))
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "a manager may cancel only its own queued SEND",
+                    ));
+                }
+                let to = load_agent_by_num(tx, target)?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "target is gone"))?;
+                observer::require_controlled(&to)?;
+                hierarchy::caller_may_command(tx, &caller, &to)?;
+                "manager_cancel_no_effect"
+            };
+            let mut events = Vec::new();
+            cancel_pending_command_tx(
+                tx,
+                target,
+                generation,
+                &command.id,
+                reason,
+                now,
+                &mut events,
+            )?;
+            let value = CommandCancelResponse {
+                command_id: command.id.clone(),
+                state: CommandState::Cancelled,
+            };
+            coordination::retain_write_tx(
+                tx,
+                &request.id,
+                principal,
+                method,
+                &digest,
+                &json!(value),
+                now,
+            )?;
+            Ok(Change { value, events })
+        })
     }
 }
 
@@ -577,29 +286,6 @@ pub(super) fn continuation_stop_turn_tx(
     ))
 }
 
-/// Validate the retained source work before allocation and again in the transfer.
-pub(super) fn source_inputs(
-    connection: &Connection,
-    from: &Agent,
-    task_command: &str,
-    commands: &[String],
-    principal: Option<&str>,
-    policy: &core::SecretPolicy,
-) -> Result<(Option<Command>, Vec<Command>)> {
-    let task = continuation_task(connection, from, task_command, principal)?;
-    let transfer_commands =
-        switch_transfer_commands(connection, from, commands, from.is_terminal())?;
-    let originals = source_sends(
-        connection,
-        from,
-        &transfer_commands,
-        principal,
-        policy,
-        from.is_terminal(),
-    )?;
-    Ok((task, originals))
-}
-
 /// Preserve the caller's explicit order, then append every other SEND this
 /// source can safely transfer in Store order.
 pub(super) fn switch_transfer_commands(
@@ -608,172 +294,84 @@ pub(super) fn switch_transfer_commands(
     commands: &[String],
     stopped_source: bool,
 ) -> Result<Vec<String>> {
-    const SCAN_LIMIT: usize = 256;
-    if commands.len() > core::api::MAX_HANDOFF_SENDS {
-        return Err(Error::new(
-            ErrorCode::FanoutLimit,
-            "switch has more transferable SENDs than one handoff can carry; settle some before switching",
-        ));
-    }
-    for id in commands {
-        if is_brief_tx(connection, id)? {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                format!("handoff brief {id} is context, not a transferable task SEND"),
-            ));
-        }
-    }
-    let mut transfer_commands = commands.to_vec();
-
-    let mut statement = connection
-        .prepare(
-            "SELECT id FROM commands INDEXED BY commands_target
-             WHERE target = ?1 AND generation = ?2 AND verb = 'send'
-               AND state IN ('accepted','queued','cancelled','rejected')
-             ORDER BY created_at, rowid LIMIT ?3",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map(
-            params![
-                parse_agent_id(&from.id)?,
-                from.generation,
-                (SCAN_LIMIT + 1) as i64
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(sql_error!())?;
-    for (index, row) in rows.enumerate() {
-        if index == SCAN_LIMIT {
-            return Err(Error::new(
-                ErrorCode::FanoutLimit,
-                "switch SEND inventory exceeds its safe scan bound; settle older SENDs before switching",
-            ));
-        }
-        let id = row.map_err(sql_error!())?;
-        if is_brief_tx(connection, &id)? {
-            continue;
-        }
-        let record = load_command_record(connection, &id)?
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "switch SEND disappeared"))?;
-        if transferable_send(&record, stopped_source) && !transfer_commands.contains(&id) {
-            if transfer_commands.len() == core::api::MAX_HANDOFF_SENDS {
+    let mut selected = commands.to_vec();
+    let mut query = db!(connection.prepare(
+        "SELECT id FROM commands WHERE target=?1 AND generation=?2 AND verb='send'
+         AND state IN ('accepted','queued','cancelled','rejected')
+         AND NOT (link_kind IS 'handoff' AND ordinal IS 0)
+         ORDER BY created_at,rowid"
+    ));
+    let ids = db!(
+        query.query_map(params![parse_agent_id(&from.id)?, from.generation], |r| {
+            r.get::<_, String>(0)
+        })
+    );
+    for row in ids {
+        let id = db!(row);
+        if !selected.contains(&id)
+            && let Some(record) = load_command_record(connection, &id)?
+            && transferable_send(&record, stopped_source)
+        {
+            selected.push(id);
+            if selected.len() > core::api::MAX_HANDOFF_SENDS {
                 return Err(Error::new(
                     ErrorCode::FanoutLimit,
-                    "switch has more transferable SENDs than one handoff can carry; settle some before switching",
+                    "settle waiting messages before switching",
                 ));
             }
-            transfer_commands.push(id);
         }
     }
-    Ok(transfer_commands)
+    Ok(selected)
 }
 
-pub(super) fn source_task(
+fn source_task(
     connection: &Connection,
     from: &Agent,
     task_command: &str,
     principal: Option<&str>,
 ) -> Result<Option<Command>> {
-    let binding =
-        crate::Store::work_task_binding(connection, &from.id, from.generation, task_command)?;
-    let Some(task) = load_command(connection, task_command)? else {
-        if let Some((_, issuer)) = binding {
-            if principal.is_some_and(|principal| issuer.as_deref() != Some(principal)) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "handoff transfers only SENDs issued by the caller",
-                ));
-            }
-            return Ok(None);
+    let mut task = load_command(connection, task_command)?;
+    if task.is_none() && principal.is_none() {
+        let num = parse_agent_id(&from.id)?;
+        let id: Option<String> = db!(connection
+            .query_row(
+                "SELECT c.id FROM commands c JOIN agents a ON a.id=c.target
+             WHERE c.target=?1 AND c.verb IN ('launch','send') AND c.state='applied'
+               AND json_type(c.args,'$.text')='text' AND c.principal NOT LIKE 'swarm_note:%'
+             ORDER BY (c.id IS a.first_owner_command) DESC, c.created_at DESC,c.rowid DESC LIMIT 1",
+                [num],
+                |row| row.get(0)
+            )
+            .optional());
+        task = id
+            .map(|id| load_command(connection, &id))
+            .transpose()?
+            .flatten();
+    }
+    if let Some(task) = &task {
+        if !matches!(task.verb.as_str(), "send" | "launch")
+            || task.target.as_deref() != Some(&from.id)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "selected message does not belong to the source Agent",
+            ));
         }
+        if principal
+            .is_some_and(|p| task.principal != p || task.generation != Some(from.generation))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "a manager can transfer only its own inputs",
+            ));
+        }
+    } else if principal.is_some() {
         return Err(Error::new(
             ErrorCode::NotFound,
-            format!("original task SEND {task_command} is not retained"),
-        ));
-    };
-    if task.verb != "send"
-        || (task.target.as_deref() != Some(&from.id) || task.generation != Some(from.generation))
-            && binding.is_none()
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            format!(
-                "original task {task_command} must be a SEND on {} generation {}",
-                from.id, from.generation
-            ),
+            "selected message was not retained",
         ));
     }
-    if principal.is_some_and(|principal| task.principal != principal) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "handoff transfers only SENDs issued by the caller",
-        ));
-    }
-    Ok(Some(task))
-}
-
-/// Resolve the selected original SEND, including a pruned command with a Git record.
-fn continuation_task(
-    connection: &Connection,
-    from: &Agent,
-    task_command: &str,
-    principal: Option<&str>,
-) -> Result<Option<Command>> {
-    let selected = if task_command.is_empty() {
-        crate::Store::selected_work_task_command(connection, &from.id, from.generation)?
-    } else {
-        Some(task_command.to_owned())
-    };
-    if let Some(id) = selected.filter(|id| !id.is_empty()) {
-        if let Some((_, issuer)) =
-            crate::Store::work_task_binding(connection, &from.id, from.generation, &id)?
-        {
-            if principal.is_some_and(|principal| issuer.as_deref() != Some(principal)) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "handoff transfers only SENDs issued by the caller",
-                ));
-            }
-            return Ok(None);
-        }
-        if let Some(task) = load_command(connection, &id)? {
-            if task.target.as_deref() != Some(&from.id)
-                || !matches!(task.verb.as_str(), "send" | "launch")
-                || task.args.get("text").and_then(Value::as_str).is_none()
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("task {id} is not an instruction to {}", from.id),
-                ));
-            }
-            if principal.is_some_and(|principal| task.principal != principal) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "handoff transfers only SENDs issued by the caller",
-                ));
-            }
-            return Ok(Some(task));
-        }
-    }
-    let id: Option<String> = connection
-        .query_row(
-            "SELECT id FROM commands INDEXED BY commands_target
-             WHERE target = ?1 AND verb IN ('send', 'launch')
-               AND principal NOT LIKE 'swarm_note:%'
-               AND (?2 IS NULL OR principal = ?2)
-               AND json_type(args, '$.text') = 'text'
-             ORDER BY (link_kind IS 'handoff' AND ordinal = 0), state = 'rejected',
-                      created_at, rowid
-             LIMIT 1",
-            params![parse_agent_id(&from.id)?, principal],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    id.map(|id| load_command(connection, &id))
-        .transpose()
-        .map(Option::flatten)
+    Ok(task)
 }
 
 fn source_sends(
@@ -795,6 +393,7 @@ fn source_sends(
         let c = &record.command;
         if c.target.as_deref() != Some(&from.id)
             || c.generation != Some(from.generation)
+            || is_brief_tx(connection, id)?
             || !transferable_send(&record, stopped_source)
         {
             let required = if stopped_source {
@@ -874,8 +473,11 @@ pub(super) fn transferable_send(record: &CommandRecord, stopped_source: bool) ->
 pub(super) enum HandoffInput<'a> {
     /// Context for an existing destination, which waits for its own input.
     Brief { facts: &'a BriefFacts },
-    /// Exact payload sized before dispatching the source stop.
-    Switch(&'a crate::switch::PreparedSwitchBrief),
+    /// A stopped source switched to a new generation; only project entry differs.
+    Switch {
+        facts: &'a BriefFacts,
+        enters_assignment: bool,
+    },
     /// The project transfer has proved source custody and performed the team edits.
     ProjectTransfer {
         saved_context: Option<&'a str>,
@@ -894,70 +496,37 @@ pub(super) fn handoff_tx(
     input: HandoffInput<'_>,
 ) -> Result<HandoffAdmission> {
     let project_transfer = matches!(input, HandoffInput::ProjectTransfer { .. });
-    let from_switch = matches!(input, HandoffInput::Switch(_));
-    let enters_assignment = matches!(input, HandoffInput::Switch(plan) if plan.enters_assignment);
-    if (!project_transfer && !from_switch) || !request.task_command.is_empty() {
+    let enters_assignment = matches!(
+        input,
+        HandoffInput::Switch {
+            enters_assignment: true,
+            ..
+        }
+    );
+    if matches!(input, HandoffInput::Brief { .. }) || !request.task_command.is_empty() {
         request.validate()?;
     }
-    // Owner hands off anywhere with claims, Goal and children. A manager may
-    // hand off only between two workers in its own controlled scope, never
-    // itself, transferring only task inputs it issued itself. Agent handoffs
-    // never move children, claims or Goals; moving children stays Owner-only.
     let manager_caller = if principal == "owner" {
         None
     } else {
-        let caller = hierarchy::parse_caller(tx, principal)?;
-        match &caller {
-            hierarchy::Caller::Owner => None,
-            hierarchy::Caller::Agent { num, .. } => {
-                let caller_agent = load_agent_by_num(tx, *num)?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::StaleGeneration,
-                        "caller generation is no longer current",
-                    )
-                })?;
-                observer::require_controlled(&caller_agent)?;
-                Some(caller)
-            }
-        }
+        Some(hierarchy::parse_caller(tx, principal)?)
     };
-    let mut payload = serde_json::to_value(request)
-        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?;
-    if project_transfer
-        && request.task_command.is_empty()
-        && let Some(args) = payload.as_object_mut()
-    {
-        args.remove("task_command");
-    }
-    let digest = canonical::digest(&payload)?;
-    // Resolve the immutable operation binding before all mutable Agent/history gates.
-    if let Some((old_principal, method, old_digest)) = command_binding(tx, &request.id)? {
-        if old_principal != principal || method != METHOD || old_digest != digest {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "handoff id has another binding",
-            ));
+    let mut parent = SubmitCommand::new(&request.id, "handoff");
+    parent.args = json!(request);
+    if let Some(old) = load_command(tx, &request.id)? {
+        if old.principal != principal || old.method != METHOD || old.args != parent.args {
+            return Err(Error::new(ErrorCode::IdConflict, "handoff id already used"));
         }
-        let parent = load_command(tx, &request.id)?
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff parent missing"))?;
-        let value: HandoffResponse = serde_json::from_value(
-            parent
-                .outcome
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
-        )
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "handoff result malformed"))?;
-        request.validate_response(&value)?;
+        let value = serde_json::from_value(old.outcome.unwrap_or_default())
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "missing handoff outcome"))?;
         return Ok(HandoffAdmission {
             value,
-            events: Vec::new(),
+            events: vec![],
             is_new: false,
         });
     }
     if write_exists(tx, &request.id)? {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "handoff id is used by another write",
-        ));
+        return Err(Error::new(ErrorCode::IdConflict, "handoff id already used"));
     }
     validate_id_age(&request.id, now)?;
     if request.commands.len() as i64 > limits.max_selector_targets {
@@ -1009,38 +578,14 @@ pub(super) fn handoff_tx(
     }
     project_transfer::require_no_intent(tx, &from.project)?;
     project_transfer::require_no_intent(tx, &to.project)?;
-    if project_transfer && from.is_terminal() {
-        require_settled_input(tx, &from, parse_agent_id(&from.id)?)?;
-    } else if from_switch {
-        transfer_source_ready(tx, &from)?;
+    if from.is_terminal() {
+        observer::require_controlled(&from)?;
     } else {
         quiescent(tx, &from, false)?;
     }
     quiescent(tx, &to, true)?;
     let input_principal = manager_caller.as_ref().map(|_| principal);
-    let binding = match input {
-        HandoffInput::Brief { facts } => {
-            facts.task_command.as_deref().zip(facts.task_ref.as_deref())
-        }
-        HandoffInput::Switch(plan) => plan
-            .binding
-            .as_ref()
-            .map(|(command, reference)| (command.as_str(), reference.as_str())),
-        HandoffInput::ProjectTransfer { .. } => None,
-    };
-    if let Some((command, reference)) = binding {
-        let selected = Store::selected_work_task_command(tx, &from.id, from.generation)?;
-        let bound = Store::work_task_binding(tx, &from.id, from.generation, command)?;
-        if selected.as_deref() != Some(command)
-            || bound.as_ref().map(|(reference, _)| reference.as_str()) != Some(reference)
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "the source Git task binding changed after handoff preparation",
-            ));
-        }
-    }
-    let task = if from_switch || (project_transfer && request.task_command.is_empty()) {
+    let task = if project_transfer && request.task_command.is_empty() {
         None
     } else {
         source_task(tx, &from, &request.task_command, input_principal)?
@@ -1051,53 +596,30 @@ pub(super) fn handoff_tx(
         &request.commands,
         input_principal,
         policy,
-        project_transfer || (from_switch && from.is_terminal()),
+        from.is_terminal(),
     )?;
-    let built = match input {
-        HandoffInput::Brief { facts, .. } => brief::build(
-            tx,
-            request,
-            task.as_ref(),
-            policy,
-            brief::BriefInput {
-                saved_context: None,
-                transferred: &originals,
-                facts: Some(facts),
-                directive: None,
-                read_decisions: false,
-                input_principal,
-                restart: false,
-                now,
-            },
-        )?,
-        HandoffInput::Switch(plan) => {
-            if policy.contains_native_secret(&plan.brief.text) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "the frozen handoff input contains a known secret",
-                ));
-            }
-            plan.brief.clone()
-        }
+    let (text, brief_truncated) = match input {
         HandoffInput::ProjectTransfer {
             saved_context,
             read_decisions,
-        } => brief::build(
-            tx,
-            request,
-            task.as_ref(),
-            policy,
-            brief::BriefInput {
-                saved_context,
-                transferred: &originals,
-                facts: None,
-                directive: None,
-                read_decisions,
-                input_principal,
-                restart: false,
-                now,
-            },
-        )?,
+        } => {
+            let mut text = policy
+                .payload_text(saved_context.unwrap_or("Project handoff."))
+                .to_owned();
+            if read_decisions {
+                text.push_str("\nFollow the registered project decisions.");
+            }
+            brief::build(tx, &from, task.as_ref(), policy, None, &text)?
+        }
+        HandoffInput::Brief { facts } | HandoffInput::Switch { facts, .. } => {
+            let directive = if matches!(input, HandoffInput::Brief { .. }) {
+                "Handoff context only. Wait for the next task input."
+            } else {
+                "Continue the task in this workspace. Check the current files before repeating work."
+            };
+            let context = (manager_caller.is_none() && !enters_assignment).then_some(facts);
+            brief::build(tx, &from, task.as_ref(), policy, context, directive)?
+        }
     };
     let mut events = Vec::new();
     // Agent authority never widens: an Agent handoff transfers only task
@@ -1156,23 +678,12 @@ pub(super) fn handoff_tx(
         conflicts_truncated,
         goal_revision: None,
         reparented,
-        brief_truncated: built.truncated,
-        brief_omitted_instructions: built.omitted_instructions,
-        brief_history_incomplete: built.history_incomplete,
-        brief_saved_sources: built.saved_sources,
+        brief_truncated,
         brief_state: CommandState::Accepted,
-        successor_gate: "queued_until_brief_applied".into(),
+        successor_gate: "released".into(),
     };
-    let outcome = serde_json::to_value(&value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff result"))?;
-    if encode_json(&outcome)?.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "handoff result exceeds retained command budget",
-        ));
-    }
-    let mut parent = SubmitCommand::new(request.id.clone(), "handoff");
-    parent.args = payload;
+    let outcome = json!(value);
+    let digest = admission::command_payload_digest(&parent)?;
     events.push(admit_command(
         tx,
         &CommandInsert {
@@ -1213,7 +724,7 @@ pub(super) fn handoff_tx(
         child.target = Some(to.id.clone());
         child.expected_generation = Some(to.generation);
         let (child_principal, args) = if ordinal == 0 {
-            (principal, json!({"text":built.text}))
+            (principal, json!({"text":text}))
         } else {
             let original = &originals[ordinal - 1];
             let text = input_before_owner_rules(original).ok_or_else(|| {
@@ -1256,80 +767,12 @@ pub(super) fn handoff_tx(
         Some(from.generation),
         json!({"handoff": request.id, "to": to.id, "to_generation": to.generation}),
     )?);
-    if matches!(input, HandoffInput::Brief { .. }) {
-        super::work_truth::inherit_work_task_tx(tx, &from, &to, &transfers, now)?;
-    }
     super::result_page::record_handoff_origin_tx(tx, parse_agent_id(&to.id)?, to.generation)?;
-    if let Some(brief) = load_command_row(tx, &brief_command)? {
-        refresh_parent_tx(tx, &brief, now)?;
-    }
-    let parent = load_command(tx, &request.id)?
-        .ok_or_else(|| Error::new(ErrorCode::Internal, "handoff parent disappeared"))?;
-    // A missing outcome must error like the replay siblings below, never
-    // panic: json_set on a NULL outcome keeps it NULL, and this store runs
-    // in the daemon process.
-    let value = serde_json::from_value(
-        parent
-            .outcome
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
-    )
-    .map_err(|_| Error::new(ErrorCode::Internal, "handoff result malformed"))?;
-    request.validate_response(&value)?;
     Ok(HandoffAdmission {
         value,
         events,
         is_new: true,
     })
-}
-
-/// A continuation source is idle, or an ended session whose processes have
-/// fully drained. Unknown outcomes of an ended generation cannot still land:
-/// they stay recorded, are named in the brief and are never replayed.
-pub(super) fn transfer_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
-    observer::require_controlled(agent)?;
-    if !agent.is_terminal() {
-        return live_source_ready(tx, agent);
-    }
-    if let Some(blocker) = session_exit_blocker(tx, agent)? {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "Agent {} may still be writing to its worktree: {blocker}",
-                agent.id
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Only the running generation can still act on an uncertain command or
-/// turn, so only that blocks a live source, and stopping it clears the block.
-fn live_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
-    require_idle(agent, false)?;
-    let num = parse_agent_id(&agent.id)?;
-    let open: Option<String> = tx
-        .query_row(
-            "SELECT verb || ' ' || id || ' (' || state || ')' FROM commands
-             WHERE target = ?1 AND generation = ?2 AND state IN ('dispatched', 'unknown')
-             UNION ALL
-             SELECT 'turn ' || turn_id || ' (' || state || ')' FROM turns
-             WHERE agent = ?1 AND generation = ?2 AND state IN ('running', 'unknown')
-             LIMIT 1",
-            params![num, agent.generation],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if let Some(open) = open {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "the running session of Agent {} may still apply {open}. Run `swarm stop {}`, then retry; the brief will name it",
-                agent.id, agent.id
-            ),
-        ));
-    }
-    require_no_pending_request(tx, agent, num)
 }
 
 /// Last successor in the same-worktree handoff chain. A deleted terminal
@@ -1375,113 +818,24 @@ pub(crate) fn require_not_handed_off(connection: &Connection, agent: i64) -> Res
     }
 }
 
-/// What still prevents treating an ended generation's process tree as gone.
-/// A lost state alone proves nothing: orphaned harness children can keep
-/// writing until custody records the whole family's exit.
-pub(super) fn session_exit_blocker(tx: &Connection, agent: &Agent) -> Result<Option<String>> {
-    let num = parse_agent_id(&agent.id)?;
-    if let Some(blocker) = agent_custody::custody_blocker_tx(tx, num, false, None)? {
-        return Ok(Some(blocker.detail));
-    }
-    if super::failed_custody::failed_generation_exit_basis_tx(tx, num, agent.generation)?.is_some()
-    {
-        return Ok(None);
-    }
-    let proof = capacity::owned_exit_proof_tx(tx, num, agent.generation)?;
-    if proof.is_complete() {
-        return Ok(None);
-    }
-    // A generation refused before any process started has nothing to drain.
-    let started: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM processes WHERE owner = ?1)",
-            [format!("agent:{}#{}", agent.id, agent.generation)],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if !started {
-        return Ok(None);
-    }
-    Ok(Some(
-        proof
-            .missing_reason()
-            .unwrap_or("process exit is unproven")
-            .to_owned(),
-    ))
-}
-
 pub(super) fn quiescent(tx: &Transaction<'_>, agent: &Agent, destination: bool) -> Result<()> {
     observer::require_controlled(agent)?;
     let num = parse_agent_id(&agent.id)?;
-    require_idle(agent, destination)?;
-    require_settled_input(tx, agent, num)?;
-    let open: Option<String> = tx
-        .query_row(
-            "SELECT id FROM commands WHERE target=?1 AND
-              (state IN ('dispatched','unknown') OR (?2 AND state IN ('accepted','queued')))
-             ORDER BY created_at,id LIMIT 1",
-            params![num, destination],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if let Some(command) = open {
+    let busy = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND
+          (state IN ('dispatched','unknown') OR (?2 AND state IN ('accepted','queued'))))
+         OR EXISTS(SELECT 1 FROM pending_requests WHERE agent=?1 AND state='pending')",
+        params![num, destination],
+        |row| row.get::<_, bool>(0)
+    ));
+    if busy
+        || agent.state != AgentState::Idle
+        || agent.active_turn.is_some()
+        || !agent.pending.is_empty()
+    {
         return Err(Error::new(
             ErrorCode::Busy,
-            format!("Agent {} has unresolved command {command}", agent.id),
-        ));
-    }
-    require_no_pending_request(tx, agent, num)
-}
-
-fn require_idle(agent: &Agent, destination: bool) -> Result<()> {
-    if agent.state == AgentState::Idle && agent.active_turn.is_none() && agent.pending.is_empty() {
-        return Ok(());
-    }
-    let remedy = if destination {
-        String::new()
-    } else {
-        format!(". Run `swarm interrupt {}`, then retry", agent.id)
-    };
-    Err(Error::new(
-        ErrorCode::Busy,
-        format!(
-            "handoff requires idle Agent {} generation {} with no active turn or pending request; its state is {}{remedy}",
-            agent.id,
-            agent.generation,
-            agent_state_name(agent.state),
-        ),
-    ))
-}
-
-fn require_no_pending_request(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Result<()> {
-    let pending: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_requests WHERE agent=?1 AND state='pending')",
-            [num],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if pending {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "Agent {} has an unresolved request blocking handoff",
-                agent.id
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn require_settled_input(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Result<()> {
-    if has_unknown_gate(tx, num)? || !send_outcome_gate_open(tx, num, agent.generation)? {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "Agent {} generation {} has an unresolved outcome blocking handoff",
-                agent.id, agent.generation
-            ),
+            format!("{} needs to be idle before handoff", agent.id),
         ));
     }
     Ok(())
@@ -1489,116 +843,22 @@ fn require_settled_input(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Resul
 
 /// Only ordinal-zero SEND is the brief; links are the existing command representation.
 pub(super) fn is_brief_tx(tx: &Connection, id: &str) -> Result<bool> {
-    let Some(row) = load_command_row(tx, id)? else {
-        return Ok(false);
-    };
-    is_brief(tx, &row)
+    Ok(load_command_row(tx, id)?.is_some_and(|row| is_brief(&row)))
 }
 
-fn is_brief(tx: &Connection, row: &CommandRecordRaw) -> Result<bool> {
-    let Some(parent) = row.parent_command.as_deref() else {
-        return Ok(false);
-    };
-    Ok(row.link_kind.as_deref() == Some("handoff")
-        && row.ordinal == Some(0)
-        && row.verb == "send"
-        && load_command_row(tx, parent)?
-            .is_some_and(|row| row.method == "swarm.handoff" && row.verb == "handoff"))
-}
-
-/// Automatic native loss cannot discard withheld work. Explicit Owner cancellation
-/// and generation/lifecycle actions keep their normal no-effect cancellation rules.
-pub(super) fn held_successor_tx(tx: &Transaction<'_>, id: &str) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM commands c JOIN commands brief
-        ON brief.parent_command=c.parent_command AND brief.link_kind='handoff' AND brief.ordinal=0
-        WHERE c.id=?1 AND c.link_kind='handoff' AND c.ordinal>0 AND brief.state<>'applied')",
-        [id],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
-
-/// Keep only delivery readback mutable in the parent result. No new receipt table.
 pub(super) fn refresh_parent_tx(
     tx: &Transaction<'_>,
     brief: &CommandRecordRaw,
     now: i64,
 ) -> Result<()> {
-    if !is_brief(tx, brief)? {
-        return Ok(());
+    if is_brief(brief)
+        && let Some(parent) = brief.parent_command.as_deref()
+    {
+        db!(refresh_handoff_parent(tx, &brief.state, now, parent));
     }
-    let parent = brief
-        .parent_command
-        .as_deref()
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff brief parent missing"))?;
-    let state = parse_enum(&brief.state, "command state")?;
-    let gate = match state {
-        CommandState::Applied => "released",
-        CommandState::Unknown => "queued_brief_unknown",
-        CommandState::Failed | CommandState::Rejected | CommandState::Cancelled => {
-            "queued_brief_failed"
-        }
-        _ => "queued_until_brief_applied",
-    };
-    refresh_handoff_parent(tx, &brief.state, gate, now, parent).map_err(sql_error!())?;
     Ok(())
 }
 
-/// A failed or unknown brief holds successors, never cancels or replays them.
-pub(super) fn gate_tx(
-    tx: &Transaction<'_>,
-    command: &CommandRecord,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<bool> {
-    let (Some(parent), Some(ordinal)) = (
-        command
-            .parent_command
-            .as_ref()
-            .filter(|_| command.link_kind.as_deref() == Some("handoff")),
-        command.ordinal,
-    ) else {
-        return Ok(false);
-    };
-    let brief = tx
-        .query_row(
-            concat!(
-                command_record_select!(),
-                " WHERE parent_command=?1 AND link_kind='handoff' AND ordinal=0"
-            ),
-            [parent],
-            command_record_from_row,
-        )
-        .map_err(sql_error!())?;
-    if !is_brief(tx, &brief)? {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "invalid handoff child set",
-        ));
-    }
-    if ordinal == 0 || brief.state == "applied" {
-        return Ok(false);
-    }
-    let brief_id = brief.id;
-    if command.state == CommandState::Accepted {
-        update_command_state(
-            tx,
-            &command.command.id,
-            CommandState::Queued,
-            None,
-            None,
-            now,
-        )?;
-        events.push(insert_daemon_command_event(
-            tx,
-            now,
-            "command.queued",
-            command.target,
-            command.command.generation,
-            &command.command.id,
-            json!({"reason":"handoff_brief_not_applied","brief":brief_id}),
-        )?);
-    }
-    Ok(true)
+fn is_brief(row: &CommandRecordRaw) -> bool {
+    row.link_kind.as_deref() == Some("handoff") && row.ordinal == Some(0) && row.verb == "send"
 }

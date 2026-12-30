@@ -244,9 +244,7 @@ and reader drain are proven; after that proof Resume may open the next generatio
 while the stop stays `unknown` and is never reissued. Terminal settlement cancels undispatched work,
 revokes token/own identity and releases claims atomically.
 
-The handoff brief gate preserves withheld successor SENDs across automatic native loss
-and restart until Owner resolution or cancellation; explicit lifecycle cancellation
-retains its ordinary no-effect behavior (see [Handoff](coordination.md#handoff)).
+Handoff inputs follow ordinary SEND ordering and cancellation.
 If a running turn has no terminal evidence, retain it as `unknown` before clearing the
 active-turn pointer; do not erase or fabricate its result. Dispatched/unknown commands
 remain historical and are never reissued.
