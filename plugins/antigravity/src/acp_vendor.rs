@@ -5,8 +5,8 @@ use eliot_plugin::{
     acp::{
         InitializeResult,
         vendor::{
-            AcpPlan, AcpVendor, BoxFuture, ConfigureTarget, FutureExt, HookVendor, PlanInput,
-            RuntimeQuota,
+            AcpPlan, AcpVendor, BoxFuture, Checkpoints, ConfigureTarget, FutureExt, HookVendor,
+            PlanInput, RuntimeQuota,
         },
     },
     native_transport::{NativeLabels, NativeLaunch},
@@ -56,12 +56,40 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     native_delete,
     quota_read: Some(quota_read),
     hooks: Some(HookVendor {
+        checkpoints,
         stage: crate::hook_config::stage,
         stop_outcome,
         steer_mechanism: "antigravity.PreInvocation.injectSteps.systemMessage",
         steer_turn_refusal: STEER_TURN_REFUSAL,
     }),
 };
+
+fn checkpoints(path: &std::path::Path, first_step: u64) -> Option<Checkpoints> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    // PreInvocation runs before agy writes the checkpoint. Read only the
+    // rows appended between invocations, including the final batch at Stop.
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(0)).ok()?;
+    let mut reader = BufReader::new(file);
+    let protocol = crate::settings::load_or_defaults().protocol;
+    Some(Box::new(move || {
+        reader
+            .by_ref()
+            .lines()
+            .map_while(std::io::Result::ok)
+            .filter_map(|line| {
+                let row: Value = serde_json::from_str(&line).ok()?;
+                let step = row["step_index"].as_u64()?;
+                (step >= first_step
+                    && row["source"] == protocol.checkpoint_source
+                    && row["type"] == protocol.checkpoint_type
+                    && row["status"] == protocol.checkpoint_status)
+                    .then_some(step)
+            })
+            .collect()
+    }))
+}
 
 /// agy 1.5.10 emits this complete assistant warning before `end_turn`, with
 /// no structured quota error. Match the whole assembled answer only; never

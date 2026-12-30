@@ -185,6 +185,7 @@ struct Pending {
     turn: String,
     opened_at: u64,
     compaction: Option<ManualCompaction>,
+    checkpoints: Option<super::vendor::Checkpoints>,
     wait_for_compaction: bool,
     associated: bool,
     interruption_reported: bool,
@@ -837,10 +838,7 @@ impl State {
         input: &HookInput,
         origin: ProcessBirthIdentity,
     ) -> Option<HookTurnBinding> {
-        if input.is_stop()
-            || self.conversation != input.conversation_id
-            || input.conversation_id.trim().is_empty()
-        {
+        if self.conversation != input.conversation_id || input.conversation_id.trim().is_empty() {
             return None;
         }
         if self.failure.is_some()
@@ -929,6 +927,7 @@ impl State {
             turn: turn.clone(),
             opened_at: origin.start_time,
             compaction: None,
+            checkpoints: None,
             wait_for_compaction: false,
             associated: true,
             interruption_reported: false,
@@ -981,29 +980,60 @@ impl State {
         }))
     }
 
+    async fn observe_checkpoints(&mut self, input: &HookInput) -> Result<()> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let Some(read) = &mut pending.checkpoints else {
+            if let (Some(hooks), Some(path), Some(first)) = (
+                &super::vendor::vendor().hooks,
+                &input.transcript_path,
+                input.initial_num_steps,
+            ) {
+                pending.checkpoints = (hooks.checkpoints)(path.as_ref(), first);
+            }
+            return Ok(());
+        };
+        let steps = read();
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let turn = pending.turn.clone();
+        let command = pending.command.clone();
+        let requested = pending.compaction.take().is_some();
+        self.associate().await?;
+        for (index, step) in steps.into_iter().enumerate() {
+            let manual = requested && index == 0;
+            let trigger = if manual { "manual" } else { "auto" };
+            let mut data = json!({"turn_id": turn, "trigger": trigger, "step_index": step});
+            if let Some(id) = &command {
+                data["command_id"] = json!(id);
+            }
+            self.commit(
+                "session.context.compacted",
+                &turn,
+                &format!("checkpoint-{step}"),
+                data,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn observe_stop(
         &mut self,
         input: &HookInput,
-        origin: ProcessBirthIdentity,
+        binding: &HookTurnBinding,
         client: &AcpChannel,
     ) -> Result<()> {
-        if !input.is_stop()
-            || input.conversation_id != self.conversation
-            || self.failure.is_some()
-            || self.source_unknown
-            || self.batch_unknown
-            || self.writes_blocked
-            || self.stopping
-            || self.stopped
-            || self.native_stop.is_observed()
-        {
+        if self.native_stop.is_observed() || !self.hook_binding_is_live(binding) {
             return Ok(());
         }
         let active = self
             .pending
             .as_ref()
             .filter(|pending| pending.command.is_none());
-        let Some(active) = active.filter(|pending| origin.start_time > pending.opened_at) else {
+        let Some(active) = active else {
             return Ok(());
         };
         let target = active.turn.clone();
@@ -1309,6 +1339,7 @@ impl State {
             turn,
             opened_at,
             compaction: manual_compaction_requested.then_some(ManualCompaction::Requested),
+            checkpoints: None,
             wait_for_compaction,
             associated: false,
             interruption_reported: false,
@@ -3387,7 +3418,9 @@ impl State {
         let compacted = status == "completed"
             && native_status == "end_turn"
             && (matches!(pending.compaction, Some(ManualCompaction::Completed))
-                || (pending.compaction.is_some() && super::vendor::extensions().is_none()));
+                || (pending.compaction.is_some()
+                    && super::vendor::extensions().is_none()
+                    && super::vendor::vendor().hooks.is_none()));
         if compacted {
             let mut data = json!({"turn_id": turn, "trigger": "manual"});
             if let Some(command_id) = command.as_deref() {
@@ -3965,7 +3998,7 @@ async fn note_stream_fault(state: &Shared, current: StreamState) {
 
 async fn handle_hook_callback(
     callback: HookCallback,
-    mut binding: Option<HookTurnBinding>,
+    binding: Option<HookTurnBinding>,
     state: &Shared,
     client: &AcpChannel,
 ) -> Result<()> {
@@ -3973,53 +4006,39 @@ async fn handle_hook_callback(
     let origin = *callback.origin();
     let origin_is_live =
         process_birth_identity(origin.pid).is_ok_and(|observed| observed == origin);
-    if input.is_stop() {
-        let _ = callback.respond(HookOutput::empty()).await;
-        if origin_is_live {
-            state
-                .lock()
-                .await
-                .observe_stop(&input, origin, client)
-                .await?;
-        }
-        return Ok(());
-    }
-    if state.lock().await.is_task() {
-        let _ = callback.respond(HookOutput::empty()).await;
-        return Ok(());
-    }
-    let opened = if origin_is_live && input.starts_execution() {
-        state
-            .lock()
-            .await
-            .begin_native_run(&input, origin, client)
-            .await?
+    let mut current = state.lock().await;
+    let opened = if !current.is_task() && origin_is_live && input.starts_execution() {
+        current.begin_native_run(&input, origin, client).await?
     } else {
         None
     };
     let native_execution_open = opened.is_some();
-    binding = opened.or(binding);
-    let Some(binding) = binding else {
+    let Some(binding) = opened
+        .or(binding)
+        .filter(|b| origin_is_live && current.hook_binding_is_live(b))
+    else {
+        drop(current);
         let _ = callback.respond(HookOutput::empty()).await;
         return Ok(());
     };
-    let live_binding = {
-        let mut state = state.lock().await;
-        if origin_is_live && state.hook_binding_is_live(&binding) {
-            state.associate().await?;
-            Some((
-                state.take_pending_steer(&binding.turn),
-                state.host.clone(),
-                state.credential.clone(),
-            ))
-        } else {
-            None
+    current.observe_checkpoints(&input).await?;
+    if input.is_stop() || current.is_task() {
+        drop(current);
+        let _ = callback.respond(HookOutput::empty()).await;
+        if input.is_stop() {
+            state
+                .lock()
+                .await
+                .observe_stop(&input, &binding, client)
+                .await?;
         }
-    };
-    let Some((steer, host, credential)) = live_binding else {
-        let _ = callback.respond(HookOutput::empty()).await;
         return Ok(());
-    };
+    }
+    current.associate().await?;
+    let steer = current.take_pending_steer(&binding.turn);
+    let host = current.host.clone();
+    let credential = current.credential.clone();
+    drop(current);
 
     let consumer_id = Ulid::generate().to_string();
     let event = HookEvent {

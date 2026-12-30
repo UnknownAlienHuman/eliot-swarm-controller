@@ -114,6 +114,9 @@ pub struct Files {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Protocol {
     pub compact_command: String,
+    pub checkpoint_source: String,
+    pub checkpoint_type: String,
+    pub checkpoint_status: String,
     pub file_edit_tools: Vec<String>,
     pub always_checked_efforts: Vec<String>,
     pub steer_mechanism: String,

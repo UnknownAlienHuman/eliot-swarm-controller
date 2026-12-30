@@ -188,10 +188,14 @@ pub trait RuntimeQuota: Send + Sync {
     ) -> BoxFuture<'a, Option<eliot_core::ProviderRestriction>>;
 }
 
+/// Reads newly completed checkpoint steps in this run's transcript.
+pub type Checkpoints = Box<dyn FnMut() -> Vec<u64> + Send + Sync>;
+
 /// Vendor command hooks: the native CLI runs the Eliot helper on its
 /// `PreInvocation` and `Stop` events, and the helper queries the plugin over
 /// private IPC ([`super::hooks`]).
 pub struct HookVendor {
+    pub checkpoints: fn(&Path, u64) -> Option<Checkpoints>,
     /// Stage the hook-discovery root for one generation.
     pub stage: fn(
         instance: &Path,

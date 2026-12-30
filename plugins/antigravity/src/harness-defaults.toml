@@ -113,6 +113,9 @@ hook_command_tail = "plugin antigravity-hook"
 
 [protocol]
 compact_command = "/compact"
+checkpoint_source = "SYSTEM"
+checkpoint_type = "CHECKPOINT"
+checkpoint_status = "DONE"
 file_edit_tools = [
     "write_file",
     "write_to_file",
