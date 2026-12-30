@@ -622,6 +622,7 @@ struct OwnerRulesConfig {
     #[serde(default)]
     default_commit_only: Option<bool>,
 }
+
 /// One desktop display name: a sidebar project (`project:<key>`) or an
 /// Agent (`agent:<id>`) and the name the owner gave it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1892,7 +1893,7 @@ fn decode_config(
             if ignored.len() < 16
                 && !matches!(
                     path.split('.').next(),
-                    Some("extensions" | "process_profiles")
+                    Some("desktop" | "extensions" | "process_profiles")
                 )
             {
                 ignored.push(path);
