@@ -200,6 +200,9 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
         (_, "failed") => {
             "It is not known whether the last message arrived. Discard it and send it again if the agent did not answer."
         }
+        (_, "applied" | "completed") => {
+            "It is not known whether the last step was finished. Look into the chat: if its work is there, it was done."
+        }
         (Kind::Hold, _) => {
             "The maker refused to work. When the cause is fixed, let its agents try again."
         }
