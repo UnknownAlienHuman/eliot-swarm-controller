@@ -308,25 +308,21 @@ impl Store {
         })
     }
 
-    /// Resolve a card revision that this Workspace's Attempt could have written.
+    /// Resolve the exported definition of a card revision of this Task.
+    /// Whichever Attempt's Workspace holds the card, a card of any revision
+    /// of the same Task is the Task's own card, not a human edit.
     pub fn task_cleanup_card_definition(
         &self,
         scope: &CommandScope,
         revision: i64,
     ) -> Result<Option<TaskDefinition>> {
         self.ensure_committed_reads()?;
-        // A correction writes the card before dispatch, so even a
-        // superseded correction can have left its card in the Workspace.
         let definition: Option<String> = db!(self
             .connection
             .query_row(
-                "SELECT e.definition FROM export_pending e
-                 WHERE e.task_id=?1 AND e.rev=?4 AND EXISTS (
-                   SELECT 1 FROM task_assignment_history i WHERE i.task_id=e.task_id
-                     AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=e.rev
-                     AND i.kind IN ('start','revision_changed')
-                 )",
-                params![scope.task, scope.r#gen, scope.attempt_id, revision],
+                "SELECT definition FROM export_pending
+                 WHERE task_id=?1 AND rev=?2",
+                params![scope.task, revision],
                 |row| row.get(0),
             )
             .optional());

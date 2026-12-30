@@ -22,8 +22,10 @@ impl WorkspaceManager {
         bytes: &[u8],
     ) -> Result<bool> {
         let scope = &workspace.scope;
-        // Use the card's revision only as a lookup key. The exact Attempt's
-        // retained definition must reproduce all of the bytes before removal.
+        // Use the card's revision only as a lookup key. The card was rendered
+        // from the exported definition of that revision; the Attempt's
+        // retained copy of the same revision can have moved on since (a
+        // definition updated in place), so either copy may reproduce it.
         let revision = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| text.strip_prefix("+++\n"))
@@ -32,27 +34,29 @@ impl WorkspaceManager {
             .and_then(|header| header.get("rev").and_then(toml::Value::as_integer))
             .unwrap_or(workspace.attempt.authorized_rev);
         self.inner.store.read(|snapshot| {
-            let retained;
-            let definition = if revision == workspace.attempt.authorized_rev
+            let exported = snapshot.task_cleanup_card_definition(scope, revision)?;
+            let history = snapshot.task_request_history(&scope.task, revision)?;
+            let mut candidates: Vec<&eliot_core::api::TaskDefinition> = Vec::new();
+            if revision == workspace.attempt.authorized_rev
                 && let Some(definition) = &workspace.task_definition
             {
-                definition
-            } else {
-                retained = snapshot.task_cleanup_card_definition(scope, revision)?;
-                let Some(definition) = &retained else {
-                    return Ok(false);
-                };
-                definition
-            };
-            crate::work_truth::matches_workspace_card(
-                workspace,
-                revision,
-                definition,
-                snapshot
-                    .task_request_history(&scope.task, revision)?
-                    .as_ref(),
-                bytes,
-            )
+                candidates.push(definition);
+            }
+            if let Some(definition) = &exported {
+                candidates.push(definition);
+            }
+            for definition in candidates {
+                if crate::work_truth::matches_workspace_card(
+                    workspace,
+                    revision,
+                    definition,
+                    history.as_ref(),
+                    bytes,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
