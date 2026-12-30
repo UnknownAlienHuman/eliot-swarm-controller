@@ -432,46 +432,6 @@ pub struct GoalScopeStart {
     pub check_files: Vec<String>,
 }
 
-crate::wire_enum! {
-    /// Older daemons can report a running check. With the driver retired,
-    /// an unresolved round has an unknown outcome.
-    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum GoalMarkerState {
-        Running => "running",
-        Unknown => "unknown",
-    }
-    parse_error: Internal, "invalid stored goal marker state",
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalRoundMarker {
-    pub round_key: String,
-    pub generation: i64,
-    pub revision: i64,
-    pub state: GoalMarkerState,
-    pub updated_at: i64,
-}
-
-impl GoalRoundMarker {
-    pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.round_key, "goal round marker key must be nonempty")?;
-        if self.generation < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal round marker generation must be nonnegative",
-            ));
-        }
-        if self.revision < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal round marker revision must be nonnegative",
-            ));
-        }
-        Ok(())
-    }
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalView {
@@ -501,9 +461,6 @@ pub struct GoalView {
     pub cost_baseline_observed_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round_key: Option<String>,
-    /// Latest unresolved round for this generation, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round_marker: Option<GoalRoundMarker>,
     pub updated_at: i64,
 }
 
@@ -556,9 +513,6 @@ impl GoalView {
             256,
             "goal cost status must be short text",
         )?;
-        if let Some(marker) = &self.round_marker {
-            marker.validate()?;
-        }
         Ok(())
     }
 }

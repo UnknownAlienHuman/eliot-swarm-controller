@@ -81,7 +81,6 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
             .as_ref()
             .and_then(|base| base.observed_at),
         last_round_key: row.last_round_key,
-        round_marker: None,
         updated_at: row.updated_at,
     })
 }

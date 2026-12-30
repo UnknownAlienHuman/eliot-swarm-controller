@@ -339,7 +339,7 @@ impl Router {
         let mut unresolved = Vec::new();
         let mut restart_fences = Vec::new();
         if let Some(goal) = store.goal_get(agent, "eliot")?
-            && (goal.status != eliot_core::api::GoalStatus::Cleared || goal.round_marker.is_some())
+            && goal.status != eliot_core::api::GoalStatus::Cleared
         {
             let state = goal.status.as_str();
             let reason = goal
@@ -360,13 +360,6 @@ impl Router {
             {
                 message.push_str(". ");
                 message.push_str(observation);
-            }
-            if let Some(marker) = &goal.round_marker {
-                message.push_str(&format!(
-                    ". Round {} is {}",
-                    marker.round_key,
-                    marker.state.as_str()
-                ));
             }
             if goal.generation != generation {
                 message.push_str(&format!(". Bound to generation {}", goal.generation));
