@@ -18,6 +18,7 @@ pub enum TaskControllerAction {
     Manager(TaskClaimCandidate, bool),
     Aggregate(Box<crate::TaskAggregateReview>),
     Review,
+    FailedTurn,
 }
 
 impl Store {
@@ -141,6 +142,9 @@ impl Store {
             return Ok(None);
         }
         match (state.status, state.held_reason.as_deref()) {
+            (TaskStatus::Running, _) => {
+                Ok(failed_task_turn_on(conn, task)?.map(|_| Action::FailedTurn))
+            }
             (TaskStatus::Ready, _) | (_, Some("gate:claim")) => {
                 Ok(self.ready_direct_task(task)?.map(Action::Claim))
             }
@@ -171,6 +175,35 @@ impl Store {
             }
             _ => Ok(None),
         }
+    }
+
+    pub fn recover_failed_task_turn(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            let Some((id, repeated)) = failed_task_turn_on(tx, task)? else {
+                return Ok(Vec::new());
+            };
+            let scope = task_start_scope_on(tx, &id)?;
+            let Some(attempt) = load_task_attempt_on(tx, task, id)? else {
+                return Ok(Vec::new());
+            };
+            let binding = &attempt.route_binding;
+            if let Some((route, _)) = provider_holds::task_route_hold_on(tx, binding)? {
+                return providers::enter_task_provider_hold_tx(tx, &scope, &route, now);
+            }
+            if !repeated {
+                request_input_tx(tx, &attempt.id,
+                    "The turn failed or was interrupted. Check the workspace for completed work and continue the current Task.")?;
+                return Ok(Vec::new());
+            }
+            let route = binding.scope()?;
+            let mut events = provider_holds::record_route_failure_tx(
+                tx, &route, core::ProviderRestrictionKind::Outage,
+                core::ProviderHoldSource::from_code(&binding.harness, "repeated_turn_failure"),
+                None, now, None,
+            )?;
+            events.extend(providers::enter_task_provider_hold_tx(tx, &scope, &route, now)?);
+            Ok(events)
+        })
     }
 
     /// Rebuild the controller's queue from committed facts, including pending
@@ -315,4 +348,41 @@ impl Store {
         }
         Ok(deadlines)
     }
+}
+
+// A lost or refused SEND may never acquire a turn. Do not send another
+// continuation to that session. Otherwise a successful turn breaks the streak.
+fn failed_task_turn_on(conn: &Connection, task: &str) -> Result<Option<(String, bool)>> {
+    let mut statement = db!(conn.prepare_cached(
+        "SELECT a.attempt_id,coalesce(u.outcome IN ('failure','interrupted'),0),
+           coalesce((SELECT s.turn_id IS NULL AND s.state IN ('rejected','failed','interrupted')
+                       AND s.updated_at >= coalesce(u.completed_at,0)
+                     FROM commands s WHERE s.target=g.id AND s.generation=g.generation AND s.verb='send'
+                     ORDER BY s.created_at DESC,s.rowid DESC LIMIT 1),0)
+         FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+         JOIN agents g ON g.attempt_id=a.attempt_id
+         LEFT JOIN turns u ON u.agent=g.id AND u.generation=g.generation
+         WHERE t.id=?1 AND t.status='running' AND a.status='running' AND a.role='executor'
+           AND a.start_text IS NULL AND g.state='idle' AND g.active_turn IS NULL
+           AND g.native_wake_interrupted_generation IS NOT g.generation
+           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=g.id AND c.generation=g.generation
+               AND c.verb IN ('send','steer','interrupt','stop','resume')
+               AND c.state IN ('accepted','queued','dispatched'))
+         ORDER BY u.insertion_seq DESC LIMIT 2"
+    ));
+    let mut rows = db!(statement.query([task]));
+    let Some(last) = db!(rows.next()) else {
+        return Ok(None);
+    };
+    let refused = db!(last.get::<_, bool>(2));
+    if !(refused || db!(last.get::<_, bool>(1))) || detector::pending_done(conn, task)? {
+        return Ok(None);
+    }
+    let attempt = db!(last.get(0));
+    let repeated = refused
+        || match db!(rows.next()) {
+            Some(previous) => db!(previous.get(1)),
+            None => false,
+        };
+    Ok(Some((attempt, repeated)))
 }

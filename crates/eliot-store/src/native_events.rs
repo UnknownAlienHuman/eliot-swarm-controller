@@ -630,6 +630,7 @@ pub(super) fn persist_effects(
                             tx,
                             &assignment,
                             turn_id,
+                            terminal_outcome,
                             now,
                         )?);
                     }

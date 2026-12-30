@@ -33,6 +33,25 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
+    prompt_failure: |error, policy| {
+        let quota = &error["data"]["error"]["quota"];
+        let restriction = eliot_core::ProviderRestriction {
+            kind: eliot_core::ProviderRestrictionKind::Quota,
+            retry_after: quota["resetsAtMs"].as_i64(),
+            code: Some(quota["limitKind"].as_str()?.into()),
+            http_status: None,
+        };
+        let mut fields = json!({});
+        eliot_plugin::session::attach_provider_restriction(&mut fields, restriction, policy);
+        eliot_plugin::session::attach_failure_origin(
+            &mut fields,
+            "muse",
+            eliot_core::FailureOrigin::Provider,
+            "Muse ACP model quota",
+            policy,
+        );
+        Some(fields)
+    },
     owner_rules_meta: |_, _| Ok(None),
     plan,
     resolve_configure_target: |args, _, _| {

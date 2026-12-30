@@ -8,6 +8,8 @@ The controller claims a ready Task, selects its route and launches an executor A
 
 An Owner stop pauses the Task as **Stopped by you** and must not schedule another Attempt. Other Agent exits follow the existing recovery and scheduling path. Resume clears the owner pause. Project-manager reassignment changes authorization and routing without replacing or renaming existing Agents; concurrent Tasks keep their own Attempt scope.
 
+After a failed or interrupted turn, an idle executor continues once unless stopped or another input is pending. A second failure, a lost or refused input with no turn, or a provider limit uses [route fallback and retry deadlines](routing.md).
+
 ## Steering
 
 `task.steer` delivers text to the current Attempt. By default it follows chat steer semantics: queue text for the next turn when the harness cannot steer live. `interrupt: true` ends the active turn and sends the text immediately. `task.interrupt` ends the turn without replacement text. Both operations are scoped to the Task revision, generation and Attempt ID; an idle Agent receives steer text as next input.

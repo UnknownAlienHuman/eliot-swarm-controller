@@ -8,38 +8,37 @@ pub(crate) const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
           OR text GLOB ('Eliot attention recovery for Agent a' || recipient || ' generation *. Incident *'))
      AND text GLOB '*See the structured x.user.agent.attention event for details.'";
 
-/// Rows that still block drain, excluding passive Swarm notes. Shared by the bounded list and its total so the
-/// drain report can mark truncation honestly for any omission (the list
-/// bound or the page byte bound trimming full command rows).
+// Older generations and cancelled Tasks cannot consume queued input. A
+// future generation may still start, and dispatched work must always settle.
+macro_rules! unsettled_commands {
+    () => {
+        "state IN ('accepted','queued','dispatched') AND NOT (
+            state='queued' AND EXISTS (
+                SELECT 1 FROM agents a WHERE a.id=commands.target AND (
+                    commands.generation<a.generation
+                    OR (commands.generation=a.generation AND (
+                        a.state IN ('stopped','failed','lost')
+                        OR EXISTS(SELECT 1 FROM agent_successors h
+                                  WHERE h.agent=a.id AND h.generation=a.generation)))
+                    OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=a.task_id AND t.status='cancelled')
+                )
+            )
+        )"
+    };
+}
+
 const UNSETTLED_COMMANDS_WHERE: &str = concat!(
-    "state IN ('accepted', 'queued', 'dispatched') AND NOT ",
-    undispatched_swarm_note_sql!(),
-    "
-                  AND NOT (state = 'queued' AND target IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM agents a WHERE a.id = commands.target
-                      AND (commands.generation < a.generation OR (
-                        commands.generation = a.generation AND (
-                          a.state IN ('stopped','failed','lost')
-                          OR EXISTS(SELECT 1 FROM agent_successors h WHERE h.agent = a.id
-                              AND h.generation = commands.generation))))))"
+    unsettled_commands!(),
+    " AND NOT ",
+    undispatched_swarm_note_sql!()
 );
-// Deferred Swarm notes can wait for a post-restart safe point. A claimed
-// note is dispatched and remains subject to the ordinary settlement gate.
-// Older-generation queued rows cannot dispatch. Future-generation inputs
-// may still acquire their binding and must retain their drain gate.
-const RESTART_COMMANDS_WHERE: &str = "state = 'dispatched'
-    OR (state IN ('accepted', 'queued') AND NOT (
-            verb = 'inject' AND principal GLOB 'swarm_note:*'
-            AND COALESCE(json_extract(args, '$.point'), '') IN ('next_input', 'turn_safe_point')
-        ) AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id = commands.id)
-        AND NOT (state = 'queued' AND target IS NOT NULL AND EXISTS (
-            SELECT 1 FROM agents a WHERE a.id = commands.target
-              AND (commands.generation < a.generation OR (
-                commands.generation = a.generation AND (
-                  a.state IN ('stopped','failed','lost')
-                  OR EXISTS(SELECT 1 FROM agent_successors h WHERE h.agent = a.id
-                      AND h.generation = commands.generation))))
-        )))";
+const RESTART_COMMANDS_WHERE: &str = concat!(
+    unsettled_commands!(),
+    " AND (state='dispatched' OR (NOT (
+        verb='inject' AND principal GLOB 'swarm_note:*'
+        AND COALESCE(json_extract(args, '$.point'), '') IN ('next_input','turn_safe_point')
+    ) AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id)))"
+);
 
 /// Only unsettled commands still awaiting dispatch. Keep the sparse index
 /// predicate and all drain exclusions, even for project-scoped overviews.
@@ -96,26 +95,40 @@ pub(super) fn has_restart_work_on(
     exited: &[(String, i64)],
 ) -> Result<bool> {
     let exited = encode_json(&exited)?;
-    // Detached Windows chats keep their turns across daemon adoption.
+    // Project conversations need not be scratch chats. Quota samples bump
+    // updated_at even while a turn is silent, so prefer actual progress.
     let detached: Vec<_> = core::api::HarnessCapabilities::declarations()
         .iter()
         .filter(|(_, caps)| cfg!(windows) && caps.detached_runtime)
         .map(|(name, _)| name)
         .collect();
     let active: bool = connection
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE observe_only=0 AND
            (state IN ('created','starting') OR
             (?1 AND (active_turn IS NOT NULL OR state IN ('busy','waiting'))
-             AND NOT (chat AND harness IN (SELECT value FROM json_each(?3)))))
+             AND NOT (chat AND harness IN (SELECT value FROM json_each(?3)))
+             AND NOT (task_id IS NULL AND active_turn IS NOT NULL AND (
+                coalesce((",
+            native_children::native_progress_select!("agents.id", "agents.generation"),
+            "), updated_at) <= unixepoch('subsec')*1000 - ?4
+                OR NOT EXISTS (SELECT 1 FROM processes
+                    WHERE owner='agent:a'||agents.id||'#'||agents.generation
+                      AND state IN ('running','unknown') AND role IN ('plugin','harness'))))))
            AND NOT EXISTS (SELECT 1 FROM json_each(?2)
                WHERE json_extract(value,'$[0]')='a'||agents.id
-                 AND json_extract(value,'$[1]')=agents.generation))",
-        )
+                 AND json_extract(value,'$[1]')=agents.generation))"
+        ))
         .map_err(sql_error!())?
-        .query_row(params![lossless, exited, encode_json(&detached)?], |row| {
-            row.get(0)
-        })
+        .query_row(
+            params![
+                lossless,
+                exited,
+                encode_json(&detached)?,
+                core::limits::NATIVE_PROGRESS_WINDOW.as_millis() as i64
+            ],
+            |row| row.get(0),
+        )
         .map_err(sql_error!())?;
     if active {
         return Ok(true);

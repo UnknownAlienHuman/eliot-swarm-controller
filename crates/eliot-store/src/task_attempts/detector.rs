@@ -95,6 +95,7 @@ pub(crate) fn settle_observed_report_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     turn_id: &str,
+    outcome: core::TurnOutcome,
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -133,6 +134,9 @@ pub(crate) fn settle_observed_report_tx(
             result: TaskResultTransition::Blocked { blocker, repeated },
             park_op_id: format!("result-park-{seq}"),
         }
+    } else if attempt.role == AttemptRole::Executor && outcome != core::TurnOutcome::Success {
+        // The controller recovers failed turns, not missing reports.
+        return Ok(Vec::new());
     } else {
         // A queued steer is already the next input. Do not request a report
         // in another turn or reassign the Task before the Agent has read it.

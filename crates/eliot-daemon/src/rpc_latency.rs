@@ -713,6 +713,7 @@ mod writer {
             refuse_task_agent_start(scope:&CommandScope,code:&str,detail:&str,now:i64) -> Result<Vec<Event>>;
             task_agent_exited(scope:&CommandScope,live_recovery:bool,now:i64) -> Result<Vec<Event>>;
             finish_task_agent(scope:&CommandScope,now:i64) -> Result<Vec<Event>>;
+            recover_failed_task_turn(task:&str,now:i64) -> Result<Vec<Event>>;
             submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
             supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;

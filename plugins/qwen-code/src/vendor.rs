@@ -32,6 +32,7 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
+    prompt_failure: |_, _| None,
     owner_rules_meta,
     plan: crate::profile::plan,
     resolve_configure_target: crate::profile::resolve_configure_target,
