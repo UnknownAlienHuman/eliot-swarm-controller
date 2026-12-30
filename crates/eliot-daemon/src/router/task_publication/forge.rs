@@ -499,7 +499,7 @@ impl Router {
                 .await;
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
-        let _ = task_publication::send_task_pr(
+        if let Err(error) = task_publication::send_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
@@ -507,7 +507,10 @@ impl Router {
             shutdown.clone(),
             lease,
         )
-        .await;
+        .await
+        {
+            self.publication_error(&step.id, error);
+        }
         self.reconcile_pr_forge(step, &gh, &intent, shutdown).await
     }
 
@@ -543,6 +546,13 @@ impl Router {
             Ok(task_publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
             Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent)
                 if !current.sender_started =>
+            {
+                TaskForgeOutcome::NotSent
+            }
+            // GitHub opens one PR for a head and a base, so the next create
+            // either works or finds the late one and adopts it.
+            Ok(task_publication::TaskPrRead::Absent)
+                if intent.previous.is_none() && self.confirm_pr_sender_closed(&current).await? =>
             {
                 TaskForgeOutcome::NotSent
             }
