@@ -861,6 +861,8 @@ mod writer {
 
             #[cfg(windows)]
             record_external_ci(id: &str, probe: &TaskExternalCiProbe, repository_id: Option<u64>, observations: &BTreeMap<String, ExternalCiObservation>;) -> (Option<i64>, Vec<Event>);
+            #[cfg(windows)]
+            record_pr_remark(id: &str, probe: &TaskExternalCiProbe, finding: &str;) -> Vec<Event>;
             record_handoff_waiting(candidate: &AutomaticHandoff, message: &str, withheld_routes_blocked: bool, fallback_empty: bool;) -> Vec<Event>;
             record_harness_check_failure(harness: &str, version: &str, profile: &str, failure: HarnessCheckFailure<'_>;) -> ();
             record_launch_instruction_delivery(command_id: &str, facts: &InstructionDeliveryView, expected_text: Option<&str>, delivered_text: Option<&str>;) -> bool;

@@ -1207,6 +1207,6 @@ fn check_diagnosis_distinguishes_real_environment_changes_not_job_paths() {
 /// The endpoint check is deliberately performed before any forge effect.
 mod forge;
 pub(crate) use forge::{
-    close_cleanup_pr, read_cleanup_pr, read_task_external_ci, read_task_pr, send_task_pr,
-    task_pr_repository, validate_github_paths,
+    close_cleanup_pr, read_cleanup_pr, read_task_external_ci, read_task_pr, read_task_pr_remarks,
+    send_task_pr, task_pr_repository, validate_github_paths,
 };

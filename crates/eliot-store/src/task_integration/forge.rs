@@ -82,6 +82,45 @@ impl Store {
         })
     }
 
+    /// Record one read of the task's PR remarks. When the PR step this
+    /// task last published is still the one the probe read, the joined
+    /// owner texts return the task through the same verdict as a red
+    /// external CI result. No read state is kept: after the return the
+    /// task sends the PR again, and its newer send stamp leaves these
+    /// texts behind, so the same remark is never read twice.
+    pub fn record_pr_remark(
+        &mut self,
+        id: &str,
+        probe: &TaskExternalCiProbe,
+        finding: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let Some(expected) = &probe.pr_remark else {
+                return Ok(Vec::new());
+            };
+            if integration_control_pending(tx, &step.candidate.author.task)? {
+                return Ok(Vec::new());
+            }
+            if let Some(events) = discard_changed_train_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            let Some((_, current)) = pr_remark_target_on(tx, &step)? else {
+                return Ok(Vec::new());
+            };
+            if current != *expected {
+                return Ok(Vec::new());
+            }
+            let progress = ExternalCiProgress {
+                next_probe_at: now,
+                state: ExternalCiState::Failed,
+                finding: Some(finding.to_owned()),
+            };
+            settle_ci_verdict(tx, &step, &progress, now)
+        })
+    }
+
     pub fn integration_pr_config(&self, id: &str) -> Result<ProjectGitHubCliView> {
         self.ensure_committed_reads()?;
         pr_config(&self.connection, &read_step(&self.connection, id)?)
@@ -493,20 +532,16 @@ pub(super) fn external_ci_policy_on(
                 .with_where("publication.admission.ci_configuration")
         })?;
     verify_forge_predecessor(conn, step)?;
-    let expected_repository_id = if publication.task_publication == TaskPublicationMode::PullRequest
-    {
-        let raw: String = db!(conn.query_row(
-            "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
-             WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3
-               AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
-             ORDER BY updated_at DESC,id DESC LIMIT 1",
-            params![step.candidate.author.task,encode_json(&step.candidate)?,encode_json(&step.transport)?,outgoing_on(step)?],
-            |row| row.get(0),
-        ));
-        Some(decode_step::<TaskPrReceipt>(&raw)?.repository_id)
+    let pr_remark = if publication.task_publication == TaskPublicationMode::PullRequest {
+        Some(
+            pr_remark_target_on(conn, step)?
+                .map(|(_, target)| target)
+                .ok_or_else(|| stale("GitHub pull request receipt is missing"))?,
+        )
     } else {
         None
     };
+    let expected_repository_id = pr_remark.as_ref().map(|target| target.repository_id);
     let scope = ExternalCiScope {
         step_id: step.id.clone(),
         workflow_rev,
@@ -521,8 +556,45 @@ pub(super) fn external_ci_policy_on(
         github,
         requirements,
         expected_repository_id,
+        pr_remark,
         scope,
     }))
+}
+
+/// The latest published PR step for this exact candidate owns the remark
+/// readback: its receipt carries the PR identity, and its write stamp is
+/// the moment this task last sent the PR.
+fn pr_remark_target_on(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<Option<(String, TaskPrRemarkTarget)>> {
+    let row: Option<(String, String, i64)> = db!(conn
+        .query_row(
+            "SELECT id,json_extract(admissions,'$.pr_receipt'),updated_at FROM integration_steps
+         WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3
+           AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
+         ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                encode_json(&step.candidate)?,
+                encode_json(&step.transport)?,
+                outgoing_on(step)?
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional());
+    let Some((pr_step_id, raw, published_at_ms)) = row else {
+        return Ok(None);
+    };
+    let receipt = decode_step::<TaskPrReceipt>(&raw)?;
+    Ok(Some((
+        pr_step_id,
+        TaskPrRemarkTarget {
+            repository_id: receipt.repository_id,
+            number: receipt.number,
+            published_at_ms,
+        },
+    )))
 }
 
 fn sync_external_ci_wait(

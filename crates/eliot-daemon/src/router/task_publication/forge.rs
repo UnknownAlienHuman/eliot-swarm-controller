@@ -136,6 +136,30 @@ impl Router {
             }
             _ => None,
         };
+        if let Some(target) = &probe.pr_remark
+            && repository_id == Some(target.repository_id)
+            && let Some(finding) = task_publication::read_task_pr_remarks(
+                &probe.github,
+                target,
+                &step.transport.canonical_checkout,
+                &policy,
+                shutdown.clone(),
+            )
+            .await
+        {
+            if *shutdown.borrow() {
+                return Ok(ExternalCiPreflight::Waiting);
+            }
+            let events = self
+                .inner
+                .store
+                .record_pr_remark(&step.id, &probe, &finding)
+                .await?;
+            if !events.is_empty() {
+                self.publish_locked(&events);
+                return Ok(ExternalCiPreflight::Waiting);
+            }
+        }
         let observations = if repository_id.is_some() {
             task_publication::read_task_external_ci(
                 &probe.github,
