@@ -126,19 +126,6 @@ pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     }
 }
 
-/// Whether the owner process recorded beside a private daemon lock is still
-/// alive. A reused PID reads as alive, which only keeps a directory.
-pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        windows::lock_owner_process_alive(pid)
-    }
-    #[cfg(not(windows))]
-    {
-        unix::lock_owner_process_alive(pid)
-    }
-}
-
 /// Bounded live metadata for one inspected process node.
 #[derive(Clone, Debug)]
 pub(crate) struct ProcessNodeInfo {

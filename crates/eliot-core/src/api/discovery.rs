@@ -801,16 +801,13 @@ macro_rules! swarm_methods {
                 "Read scoped interactive launch intents and their wait reasons.", {};
             AgentArchive: "agent.archive", $crate::api::AgentArchiveRequest => $crate::api::AgentTreeResponse,
                 true, [Owner], false, 30, direct rpc_agent_archive(request),
-                "Archive or unarchive an idle or ended Agent tree (ended: custody resolved); never stops it.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","archived":true};
+                "Archive or unarchive an idle or ended Agent tree; never stops it.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","archived":true};
             AgentDelete: "agent.delete", $crate::api::AgentDeleteRequest => $crate::api::AgentTreeResponse,
                 true, [Owner], false, 30, direct agent_delete(request, principal),
                 "Delete stopped or failed Agent trees and clean up their eligible managed worktrees and native sessions.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             ArtifactRegister: "artifact.register", $crate::api::ArtifactRegisterRequest => $crate::api::ArtifactView,
                 true, [Agent], false, 30, direct artifact_register(request, principal),
-                "Register an existing Agent-owned artifact directory with exact generation and opened identity.", {"id":$crate::api::discovery::EXAMPLE_ID,"path":"C:/scratch/build","kind":"build","purpose":"assignment build"};
-            ArtifactReconcile: "artifact.reconcile", $crate::api::ArtifactReconcileRequest => $crate::api::ArtifactView,
-                true, [Owner], false, 30, direct artifact_reconcile(request, principal),
-                "Owner only: re-read an unknown directory or explicitly release uncertain artifact custody.", {"id":$crate::api::discovery::EXAMPLE_ID,"artifact":$crate::api::discovery::EXAMPLE_ID};
+                "Set expiry for a temporary directory under ELIOT_ARTIFACT_ROOT.", {"id":$crate::api::discovery::EXAMPLE_ID,"path":"C:/scratch/build","kind":"build","purpose":"assignment build"};
             ChatOrganization: "chat.organization", $crate::api::ChatOrganizationRequest => $crate::api::ChatOrganizationResponse,
                 false, [Owner], false, 30, direct chat_organization(request, principal),
                 checked, "Grouped work projection by assignment, manager, repo and ancestry with event-watermark readback.", {};
@@ -827,17 +824,11 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct chat_group(request, principal),
                 checked, "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
             CleanupPlan: "cleanup.plan", $crate::api::CleanupPlanRequest => $crate::api::CleanupPlan,
-                true, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
-                "Retain a bounded cleanup plan: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
+                false, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
+                "Preview finished work: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
             CleanupApply: "cleanup.apply", $crate::api::CleanupApplyRequest => $crate::api::CleanupApplyResponse,
                 true, [Owner, Agent], false, 30, direct cleanup_apply(request, principal),
-                "Accept a cleanup plan for guarded daemon execution; inspect progress with cleanup.status.", {"id":$crate::api::discovery::EXAMPLE_ID,"plan_id":$crate::api::discovery::EXAMPLE_ID};
-            CleanupApplyAll: "cleanup.apply_all", $crate::api::CleanupApplyAllRequest => $crate::api::CleanupJobStatus,
-                true, [Owner], false, 30, direct cleanup_apply_all(request, principal),
-                "Owner only: accept guarded cleanup across all pages of a project or fleet.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"all"};
-            CleanupStatus: "cleanup.status", $crate::api::CleanupStatusRequest => $crate::api::CleanupJobStatus,
-                false, [Owner, Agent], false, 30, direct cleanup_status(request, principal),
-                "Read the retained progress and tally of a cleanup apply by mutation id.", {"id":$crate::api::discovery::EXAMPLE_ID};
+                "Free selected finished work.", {"id":$crate::api::discovery::EXAMPLE_ID,"plan_id":r#"{"scope":"self_tree"}"#};
             ApiMethods: "api.methods", $crate::api::discovery::MethodsRequest => $crate::api::discovery::MethodsResponse,
                 false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct methods(request, principal),
                 "List/search callable canonical methods in bounded pages.", {"query":"mail", "limit":20};

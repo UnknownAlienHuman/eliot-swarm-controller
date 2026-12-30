@@ -1,7 +1,7 @@
 //! Owned read-only native query transport for discovery and retained evidence.
 use super::{
-    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE, StoreHandle,
-    metadata_secret_snapshot, now_ms, source_secret_snapshot,
+    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE,
+    metadata_secret_snapshot, source_secret_snapshot,
 };
 #[cfg(unix)]
 use crate::platform::CustodyObserver;
@@ -11,7 +11,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, ExecutionScope, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::protocol::MODEL_READER_DIR;
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
-use eliot_store::{ModelCatalogueArtifact, ModelCatalogueSettlement};
+
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::time::Duration;
@@ -26,7 +26,7 @@ use ulid::Ulid;
 // waits (2s + 5s), request drain (2s), and stderr drain (2s). Unix uses a
 // single 5s process-group check, so its worst case is 18s.
 pub(super) const READER_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-pub(super) const MODEL_LIST_READER: &str = ModelCatalogueArtifact::READER;
+pub(super) const MODEL_LIST_READER: &str = "model-list";
 
 pub(super) struct ReaderTransport {
     pub child: OwnedChild,
@@ -36,7 +36,6 @@ pub(super) struct ReaderTransport {
     pub credential: String,
     instance_dir: PathBuf,
     scope: ExecutionScope,
-    model_catalogue_dir: Option<Box<ReaderCatalogue>>,
     scratch: Box<ReaderScratch>,
     store_root: PathBuf,
     #[cfg(unix)]
@@ -51,7 +50,6 @@ pub(super) enum ReaderCleanup {
     // Keep the private catalogue until the whole process family has exited.
     Closing {
         child: Box<OwnedChild>,
-        model_catalogue_dir: Option<Box<ReaderCatalogue>>,
         scratch: Box<ReaderScratch>,
     },
     // An uncertain spawn provides no handle to recheck.
@@ -201,17 +199,12 @@ impl PluginHost {
             return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
         }
         let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
-        let reserved = self.reserve_reader_instance_dir(key, scope).await;
-        let (instance_dir, scratch) = match reserved {
-            Ok(instance) => instance,
-            Err(error) => {
-                return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
-            }
+        let _ = scope;
+        let instance_dir = match self.create_discovery_instance_dir(key) {
+            Ok(dir) => dir,
+            Err(error) => return ReaderOpen::failed(error, ReaderCleanup::Confirmed),
         };
-        let scratch = Box::new(ReaderScratch {
-            store: self.state.store.clone(),
-            owner: scratch.owner,
-        });
+        let scratch = Box::new(ReaderScratch(instance_dir.clone()));
         let credential = if credentialless_discovery {
             None
         } else {
@@ -227,14 +220,14 @@ impl PluginHost {
         let command = match self.plugin_command(harness, &instance_dir, false, None) {
             Ok(command) => command,
             Err(error) => {
-                let _ = scratch.settle(true).await;
+                scratch.remove();
                 return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
             }
         };
         if let ReaderPurpose::Catalogue { deadline } = purpose
             && Instant::now() >= deadline
         {
-            let _ = scratch.settle(true).await;
+            scratch.remove();
             return ReaderOpen::failed(crate::adhoc::discovery_timeout(), ReaderCleanup::Confirmed);
         }
         let mut child = match crate::scripts::process::spawn_process(command) {
@@ -245,19 +238,7 @@ impl PluginHost {
                     _ => ReaderCleanup::Confirmed,
                 };
                 if cleanup.confirmed() {
-                    let _ = scratch.settle(true).await;
-                } else if let Ok(Some(row)) =
-                    scratch.store.read(|s| s.active_scratch(&scratch.owner))
-                {
-                    let _ = scratch
-                        .store
-                        .settle_scratch(
-                            &row,
-                            eliot_store::ScratchOutcome::Orphan(
-                                "Reader spawn has no process handle.",
-                            ),
-                        )
-                        .await;
+                    scratch.remove();
                 }
                 return ReaderOpen::failed(error.into_error(), cleanup);
             }
@@ -297,13 +278,11 @@ impl PluginHost {
             #[cfg(not(any(unix, windows)))]
             let empty = false;
             let cleanup = if reaped && empty {
-                let _ = scratch.settle(true).await;
+                scratch.remove();
                 ReaderCleanup::Confirmed
             } else {
-                let _ = scratch.settle(false).await;
                 ReaderCleanup::Closing {
                     child: Box::new(child),
-                    model_catalogue_dir: None,
                     scratch,
                 }
             };
@@ -345,7 +324,6 @@ impl PluginHost {
                 instance_dir,
                 scope: key.execution_scope(),
                 scratch,
-                model_catalogue_dir: None,
                 store_root: self.state.data_root.join("plugins"),
                 #[cfg(unix)]
                 observer,
@@ -360,32 +338,11 @@ impl PluginHost {
 impl ReaderTransport {
     pub(super) async fn create_model_catalogue_dir(&mut self, host: &PluginHost) -> Result<()> {
         // Quota reads share the opener but never own catalogue directories.
-        if !ModelCatalogueArtifact::owns_scope(&self.scope) {
-            return Ok(());
+        if matches!(&self.scope,ExecutionScope::AgentGeneration{agent_id,generation:0} if agent_id==MODEL_LIST_READER)
+        {
+            let instance = host.canonical_plugin_instance_dir(&self.instance_dir)?;
+            Directory::open(&instance)?.create_directory(MODEL_READER_DIR)?;
         }
-        let instance = host.canonical_plugin_instance_dir(&self.instance_dir)?;
-        let parent = Directory::open(&instance)?;
-        let dir = instance.join(MODEL_READER_DIR);
-        let mut row = ModelCatalogueArtifact::planned(
-            ulid::Ulid::generate().to_string(),
-            self.scope.clone(),
-            self.child.root_process_identity()?,
-            dir.to_str()
-                .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid catalogue path"))?
-                .to_owned(),
-            cleanup::catalogue_identity(&parent)?,
-            now_ms(),
-        );
-        // No cancellation point between the committed reservation and bind.
-        host.state
-            .store
-            .admission()
-            .await
-            .create_model_catalogue(&mut row, || create_private_catalogue(&parent, &dir))?;
-        self.model_catalogue_dir = Some(Box::new(ReaderCatalogue {
-            store: host.state.store.clone(),
-            row,
-        }));
         Ok(())
     }
 
@@ -484,30 +441,16 @@ impl ReaderTransport {
         if !self.credential.is_empty() {
             host.remove_plugin_secret(&self.credential);
         }
-        if reaped
-            && empty
-            && let Some(catalogue) = &mut self.model_catalogue_dir
-            && matches!(
-                timeout_at(close_until, catalogue.retire()).await,
-                Ok(Ok(()))
-            )
-        {
-            self.model_catalogue_dir = None;
+        let closed = reaped && empty && drained;
+        if closed {
+            self.scratch.remove();
         }
-        // The child has its own durable removal plan. Only retire the empty
-        // reader instance after the catalogue has settled.
-        let closed = self.model_catalogue_dir.is_none()
-            && matches!(
-                timeout_at(close_until, self.scratch.settle(reaped && empty && drained)).await,
-                Ok(Ok(true))
-            );
         ReaderClose {
             cleanup: if closed {
                 ReaderCleanup::Confirmed
             } else {
                 ReaderCleanup::Closing {
                     child: Box::new(self.child),
-                    model_catalogue_dir: self.model_catalogue_dir,
                     scratch: self.scratch,
                 }
             },
@@ -516,137 +459,14 @@ impl ReaderTransport {
     }
 }
 
-fn create_private_catalogue(parent: &Directory, dir: &std::path::Path) -> Result<String> {
-    #[cfg(windows)]
-    {
-        if !crate::platform::windows::create_private_directory(dir)? {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "model reader directory already exists",
-            ));
-        }
-        let child = parent.open_chat_child(MODEL_READER_DIR)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::IdentityChanged,
-                "model reader directory disappeared",
-            )
-        })?;
-        cleanup::catalogue_identity(&child)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        cleanup::catalogue_identity(&parent.create_directory(MODEL_READER_DIR)?)
-    }
-}
-
-pub(super) struct ReaderCatalogue {
-    store: StoreHandle,
-    row: ModelCatalogueArtifact,
-}
-
-impl ReaderCatalogue {
-    /// Only called after the owned handle proves family closure. A timeout
-    /// can drop this future at either lock. The next pass uses the same row.
-    pub(super) async fn retire(&self) -> Result<()> {
-        if !self
-            .store
-            .admission()
-            .await
-            .plan_model_catalogue_removal(&self.row)?
-        {
-            return Ok(());
-        }
-        // No Store lock during recursive I/O. A lost or failed return still
-        // requires readback, including any interrupted Linux staging move.
-        let _ = cleanup::remove_model_catalogue_dir(&self.row);
-        let settlement = self
-            .store
-            .admission()
-            .await
-            .settle_model_catalogue(&self.row, cleanup::confirm_catalogue_absent)?;
-        match settlement {
-            ModelCatalogueSettlement::Removed | ModelCatalogueSettlement::Retained => (),
-            ModelCatalogueSettlement::Retry => {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "model catalogue removal pending",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct ReaderScratch {
-    store: StoreHandle,
-    owner: eliot_store::ScratchOwner,
-}
-
+pub(super) struct ReaderScratch(PathBuf);
 impl ReaderScratch {
-    pub(super) async fn settle(&self, closed: bool) -> Result<bool> {
-        use eliot_store::ScratchOutcome;
-        let Some(row) = self.store.read(|s| s.active_scratch(&self.owner))? else {
-            return Ok(true);
-        };
-        if row.artifact.state == "orphan" {
-            return Ok(closed);
+    pub(super) fn remove(&self) {
+        if let Some(root) = self.0.parent() {
+            let _ = cleanup::remove_dir_all(root, &self.0);
         }
-        if !closed {
-            self.store
-                .settle_scratch(
-                    &row,
-                    ScratchOutcome::Retained("Reader process closure is unconfirmed."),
-                )
-                .await?;
-            return Ok(false);
-        }
-        let path = std::path::Path::new(&row.artifact.path);
-        let absent = |p: &std::path::Path| {
-            std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        };
-        let plan = self
-            .store
-            .apply(crate::rpc_latency::PlanScratch(&row))
-            .await?;
-        if !absent(path) {
-            let Ok(parent) = Directory::open(path) else {
-                self.store
-                    .settle_scratch(
-                        &plan,
-                        ScratchOutcome::Retained("Reader directory cannot be opened."),
-                    )
-                    .await?;
-                return Ok(false);
-            };
-            if parent.identity()? != row.artifact.identity {
-                self.store
-                    .settle_scratch(
-                        &plan,
-                        ScratchOutcome::Orphan("Reader directory was replaced."),
-                    )
-                    .await?;
-                return Ok(true);
-            }
-            drop(parent);
-            // Only the private catalogue permits recursion. Keep other content.
-            if std::fs::remove_dir(path).is_err() && !absent(path) {
-                self.store
-                    .settle_scratch(
-                        &plan,
-                        ScratchOutcome::Orphan("Reader closed with remaining directory content."),
-                    )
-                    .await?;
-                return Ok(true);
-            }
-        }
-        self.store
-            .settle_scratch(&plan, ScratchOutcome::Removed)
-            .await?;
-        Ok(true)
     }
 }
-
 fn bounded_deadline(close_until: Instant, budget: std::time::Duration) -> Instant {
     (Instant::now() + budget).min(close_until)
 }

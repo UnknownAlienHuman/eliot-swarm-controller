@@ -54,18 +54,6 @@ pub(crate) fn transfer_workspace_custody(
             from_num
         ],
     ));
-    let ancestry = encode_json(&json!([format!("{}:{}", to.id, to.generation)]))?;
-    db!(cleanup::transfer_workspace_artifacts_tx(
-        tx,
-        cleanup::WorkspaceArtifactTransfer {
-            successor_agent: to_num,
-            successor_generation: to.generation,
-            successor_id: &to.id,
-            ancestry_json: &ancestry,
-            predecessor_agent: from_num,
-            path,
-        },
-    ));
     close_drained_workspace_process_source(tx, from_num, workspace.target_generation, now, events)?;
     Ok(())
 }
@@ -433,7 +421,6 @@ pub(crate) fn reserve_workspace(
         }
     };
     crate::work_truth::require_workspace_agents_idle(tx, &input.worktree_path, agent)?;
-    cleanup::require_workspace_unreserved(tx, &input.worktree_path)?;
     let mut statement = db!(tx.prepare_cached(
         "SELECT worktree_path, repo_common_dir=?1 AND requested_branch=?2
          FROM workspaces WHERE phase<>'removed'"
@@ -600,7 +587,6 @@ pub(crate) fn admit_workspace_preparation(
         }
         events.push(workspace_event(tx, &workspace, now)?);
     } else if let Some(mut workspace) = load_workspace(tx, agent_num)? {
-        cleanup::require_workspace_unreserved(tx, &workspace.worktree_path)?;
         if workspace.phase != WorkspacePhase::Ready
             || workspace_cancel_requested(&workspace)
             || workspace.target_generation != agent.generation

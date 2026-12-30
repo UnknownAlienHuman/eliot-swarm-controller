@@ -2207,7 +2207,6 @@ pub(super) fn stop_agent_tx(
         )?;
     }
     if agent.state == AgentState::Stopped {
-        super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
         return Ok(());
     }
     if agent.state == AgentState::Failed {
@@ -2263,7 +2262,6 @@ pub(super) fn stop_agent_tx(
         )?;
     }
     db!(mark_stopped(tx, now, agent_num, generation));
-    super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
     stale_generation_requests(tx, agent_num, generation)?;
     db!(source_state::close_stopped_sources(
         tx, now, agent_num, generation

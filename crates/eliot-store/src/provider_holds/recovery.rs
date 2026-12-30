@@ -135,13 +135,8 @@ fn require_ended_probe(conn: &Connection, num: i64) -> Result<i64> {
         return Err(Error::new(ErrorCode::Busy, "provider probe has not ended"));
     }
     if let Some(blocker) = crate::agent_custody::custody_blocker_tx(conn, num, false, None)? {
-        let code = if blocker.unknown_artifact {
-            ErrorCode::ProviderProbeArtifactUnknown
-        } else {
-            ErrorCode::Busy
-        };
         return Err(Error::new(
-            code,
+            ErrorCode::Busy,
             format!("provider probe cleanup blocked by {}", blocker.detail),
         ));
     }

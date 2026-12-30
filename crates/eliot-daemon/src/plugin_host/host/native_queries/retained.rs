@@ -4,56 +4,23 @@ use super::*;
 #[derive(PartialEq, Eq)]
 enum SessionQuery {
     Archive,
-    Retired,
-    Presence,
     Inventory,
-    Subtree(Vec<String>, Vec<String>),
-}
-
-#[derive(Default)]
-struct SessionProof {
-    present: Option<bool>,
-    descendants: Vec<String>,
-    deletion: Option<NativeDeleteEvidence>,
-    retired: Option<RetiredNativeStore>,
+    Subtree(Vec<String>),
 }
 
 impl PluginHost {
-    pub(crate) async fn native_session_present(
-        &self,
-        agent: &eliot_core::Agent,
-        reference: &str,
-    ) -> Result<bool> {
-        self.run_native_archive(
-            agent.profile_snapshot.clone(),
-            reference,
-            agent,
-            SessionQuery::Presence,
-        )
-        .await?
-        .present
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ReadbackUnavailable,
-                "Native presence proof is missing",
-            )
-        })
-    }
-
     pub(crate) async fn native_subtree_inventory(
         &self,
         agent: &eliot_core::Agent,
         root: &str,
     ) -> Result<Vec<String>> {
-        Ok(self
-            .run_native_archive(
-                agent.profile_snapshot.clone(),
-                root,
-                agent,
-                SessionQuery::Inventory,
-            )
-            .await?
-            .descendants)
+        self.run_native_archive(
+            agent.profile_snapshot.clone(),
+            root,
+            agent,
+            SessionQuery::Inventory,
+        )
+        .await
     }
 
     pub(crate) async fn archive_native_subtree(
@@ -61,22 +28,20 @@ impl PluginHost {
         agent: &eliot_core::Agent,
         root: &str,
         descendants: Vec<String>,
-        confirmed: &[String],
-    ) -> Result<NativeDeleteEvidence> {
+    ) -> Result<()> {
         self.run_native_archive(
             agent.profile_snapshot.clone(),
             root,
             agent,
-            SessionQuery::Subtree(descendants, confirmed.to_vec()),
+            SessionQuery::Subtree(descendants),
         )
-        .await?
-        .deletion
-        .ok_or_else(|| Error::new(ErrorCode::Unknown, "native subtree evidence missing"))
+        .await
+        .map(drop)
     }
 
     /// Archive one terminal native session through the harness's own
     /// documented method (Codex `thread/archive`, OpenCode
-    /// `DELETE /api/session/{id}` on the retained per-Agent store). A
+    /// ACP `session/delete` on the retained per-Agent store). A
     /// dedicated metadata reader calls `native.archive` with no turn and no
     /// inference. Every other harness stays `unsupported` without spawning
     /// a reader, and the caller keeps the session. Never deletes raw native
@@ -92,39 +57,13 @@ impl PluginHost {
             .map(|_| ())
     }
 
-    pub(crate) async fn verify_retired_native_store(
-        &self,
-        agent: &eliot_core::Agent,
-    ) -> Result<RetiredNativeStore> {
-        let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "retired session binding is missing",
-            )
-        })?;
-        self.run_native_archive(
-            agent.profile_snapshot.clone(),
-            native_ref,
-            agent,
-            SessionQuery::Retired,
-        )
-        .await?
-        .retired
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "retired store proof is missing",
-            )
-        })
-    }
-
     async fn run_native_archive(
         &self,
         profile: Value,
         native_ref: &str,
         agent: &eliot_core::Agent,
         query: SessionQuery,
-    ) -> Result<SessionProof> {
+    ) -> Result<Vec<String>> {
         if HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .native_archive
             .is_none()
@@ -144,18 +83,7 @@ impl PluginHost {
             ));
         }
         let environment = Value::Object(build_process_environment(&profile)?);
-        let registration = if query == SessionQuery::Presence {
-            let scope = agent.native_scope.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeScopeUnverified,
-                    "missing native presence scope",
-                )
-            })?;
-            let binding = json!([agent.id, agent.generation, scope, native_ref]);
-            self.register_reader(None, Some(format!("presence:{binding}")))?
-        } else {
-            self.register_metadata_reader()?
-        };
+        let registration = self.register_metadata_reader()?;
         let agent = agent.clone();
         let native_ref = native_ref.to_owned();
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
@@ -174,7 +102,7 @@ impl PluginHost {
         agent: &eliot_core::Agent,
         query: SessionQuery,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<SessionProof> {
+    ) -> MetadataRead<Vec<String>> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -228,15 +156,10 @@ impl PluginHost {
             // frozen binding inside the profile.
             let request = NativeArchiveParams {
                 subtree_inventory: query == SessionQuery::Inventory,
-                confirmed_absent: match &query {
-                    SessionQuery::Subtree(_, ids) => ids.clone(),
-                    _ => Vec::new(),
-                },
                 expected_descendants: match &query {
-                    SessionQuery::Subtree(ids, _) => Some(ids.clone()),
+                    SessionQuery::Subtree(ids) => Some(ids.clone()),
                     _ => None,
                 },
-                verify_retired_store: query == SessionQuery::Retired,
                 target_environment: Some(if workspace_bound {
                     environment
                 } else {
@@ -245,7 +168,7 @@ impl PluginHost {
                 profile,
                 native_ref,
                 agent_id: workspace_bound.then(|| agent.id.clone()),
-                native_scope: (workspace_bound || query == SessionQuery::Presence)
+                native_scope: workspace_bound
                     .then(|| agent.native_scope.clone())
                     .flatten(),
                 workspace: workspace_bound.then(|| agent.workspace.clone()).flatten(),
@@ -253,7 +176,7 @@ impl PluginHost {
             let request = serde_json::to_value(&request).map_err(|_| {
                 Error::new(ErrorCode::Invalid, "native.archive params cannot encode")
             })?;
-            if matches!(query, SessionQuery::Presence | SessionQuery::Inventory) {
+            if query == SessionQuery::Inventory {
                 const METHOD: &str = "native.session_presence";
                 let value = reader.client.call(METHOD, request.clone()).await?;
                 reject_reserved_metadata(&value, &metadata_secrets, METHOD)?;
@@ -266,19 +189,11 @@ impl PluginHost {
                         "Native presence proof does not match the retained session",
                     ));
                 }
-                return Ok(SessionProof {
-                    present: value["present"].as_bool(),
-                    descendants: if query == SessionQuery::Inventory {
-                        serde_json::from_value(value["descendants"].clone()).map_err(|_| {
-                            Error::new(
-                                ErrorCode::NativeScopeUnverified,
-                                "native subtree inventory missing",
-                            )
-                        })?
-                    } else {
-                        Vec::new()
-                    },
-                    ..SessionProof::default()
+                return serde_json::from_value(value["descendants"].clone()).map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "native subtree inventory missing",
+                    )
                 });
             }
             archive_dispatched = true;
@@ -293,57 +208,13 @@ impl PluginHost {
                         "native.archive result is malformed",
                     )
                 })?;
-            if let SessionQuery::Subtree(expected, _) = &query {
-                let refs: Vec<String> =
-                    serde_json::from_value(value["deleted_native_refs"].clone()).map_err(|_| {
-                        Error::new(ErrorCode::Unknown, "missing native subtree readback")
-                    })?;
-                let unique: HashSet<_> = refs.iter().collect();
-                if unique.len() != refs.len()
-                    || refs
-                        .iter()
-                        .any(|id| Some(id) != agent.native_ref.as_ref() && !expected.contains(id))
-                    || (archived && refs.len() != expected.len() + 1)
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "native subtree readback differs",
-                    ));
-                }
-                return Ok(SessionProof {
-                    deletion: Some(NativeDeleteEvidence {
-                        deleted: archived,
-                        deleted_native_refs: refs,
-                    }),
-                    ..SessionProof::default()
-                });
-            }
             if !archived {
                 return Err(Error::new(
                     ErrorCode::NativeArchiveFailed,
                     "native archive did not confirm the session",
                 ));
             }
-            if query == SessionQuery::Retired {
-                let proof = value.get("retired_store").cloned().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NativeScopeUnverified,
-                        "retired store proof is missing",
-                    )
-                })?;
-                return serde_json::from_value(proof)
-                    .map(|proof| SessionProof {
-                        retired: Some(proof),
-                        ..SessionProof::default()
-                    })
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "retired store proof is malformed",
-                        )
-                    });
-            }
-            Ok(SessionProof::default())
+            Ok(Vec::new())
         };
         let result = tokio::select! {
             result = read => result,

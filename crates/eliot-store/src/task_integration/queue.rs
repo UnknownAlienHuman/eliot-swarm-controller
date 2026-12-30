@@ -485,7 +485,6 @@ pub(super) fn verify_source_admission(
     candidate: &TaskPublicationCandidate,
     transport: &PublicationTarget,
 ) -> Result<Value> {
-    crate::cleanup::require_workspace_unreserved(conn, &transport.canonical_checkout)?;
     let task = &candidate.author.task;
     let summary = task_summary(conn, task)?;
     if current_candidate(conn, task)? != *candidate {

@@ -1013,7 +1013,7 @@ impl Router {
                     self.publish_locked(&closed);
                 }
             }
-            let inspected = self.inspect_agent_delete(id, agent, None).await;
+            let inspected = self.inner.store.inspect_agent_delete(id, agent, None).await;
             match inspected {
                 Ok(_) => break,
                 Err(error)

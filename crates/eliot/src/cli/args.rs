@@ -314,27 +314,6 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
-        /// Read stopped worktree cache holds and measured bytes. Owner only.
-        #[arg(long)]
-        stopped_worktree_holds: bool,
-        /// Refresh legacy ownership before previewing, without applying cleanup.
-        #[arg(long)]
-        refresh_inventory: bool,
-        /// Plan retirement of stopped worktrees older than this exclusive cutoff. Owner only.
-        #[arg(long, value_name = "UNIX_MS")]
-        stopped_older_than: Option<i64>,
-        /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
-        #[arg(long, value_name = "AGENT")]
-        retire_native_store: Option<String>,
-        /// Continue a truncated listing with the opaque token from the
-        /// previous plan response. Legacy JSON text and continuation
-        /// objects are accepted; the emitted token is PowerShell-safe.
-        #[arg(
-            long = "after",
-            alias = "continuation",
-            help = "Opaque token from the previous cleanup plan (PowerShell-safe)"
-        )]
-        after: Option<String>,
     },
     ApplyAll {
         #[arg(long, value_parser=["all","project"])]
@@ -350,14 +329,6 @@ pub(crate) enum CleanupCommand {
         /// Apply only this safe candidate ID. Repeat to select multiple.
         #[arg(long = "artifact")]
         artifacts: Vec<String>,
-        /// After a local branch is removed, delete it from its upstream
-        /// remote as well. Owner-only; never automatic.
-        #[arg(long)]
-        delete_remote: bool,
-    },
-    Status {
-        /// Mutation/job ID printed by `cleanup apply` or `cleanup apply-all`.
-        id: String,
     },
 }
 #[derive(Args)]
@@ -367,13 +338,6 @@ pub(crate) struct ArtifactArgs {
 }
 #[derive(Subcommand)]
 pub(crate) enum ArtifactCommand {
-    /// Re-read an unknown artifact as Owner without performing cleanup.
-    Reconcile {
-        artifact: String,
-        /// Relinquish custody with this reason, without asserting removal.
-        #[arg(long, value_name = "REASON")]
-        release_custody: Option<String>,
-    },
     Register {
         path: String,
         #[arg(long,value_parser=["build","data_dir","temp","other"])]

@@ -1364,7 +1364,7 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
                    ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END,
                    json_extract(p.input,'$.scope')) AS owner,
                 p.transport,t.project_id
-         FROM artifacts a JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
+         FROM git_resources a JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
          JOIN tasks t ON t.id=json_extract(a.body,'$.task')
          JOIN task_attempts x ON x.task_id=t.id AND x.gen=a.generation AND x.role='executor'
            AND x.attempt_id=COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author.attempt_id')
@@ -1504,15 +1504,6 @@ impl Store {
     }
 
     pub fn begin_git_removal(&mut self, row: &GitResource, op: &str, boot: &str) -> Result<()> {
-        if let Some(branch) = &row.branch
-            && row.remote.is_some()
-            && !self.cleanup_agent_quiescent(branch)?
-        {
-            return Err(Error::new(
-                ErrorCode::AgentNotQuiescent,
-                "Agent custody changed",
-            ));
-        }
         self.task_write(|tx| {
             if row.task.is_some() && matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
                 publication_removal_on(tx, row)?.require_ready()?;

@@ -1042,110 +1042,19 @@ wrong types and out-of-range values are `invalid`. `observations` defaults to fa
 when omitted and must be a boolean when present; explicit null is `invalid`. Absent
 optional members are omitted when requests are serialized.
 
-`agent.archive {id, agent:"aN", archived:bool}` is Owner-only and atomically
-archives or unarchives the selected Agent and all current descendants. Every
-member must be idle, ended (stopped, failed or lost), or an external observer in
-`unknown` state, with no active turn, no pending request and no blocking command.
-Native observed children use the same committed activity as the fleet.
-`idle` or `interrupted` activity with no open turn qualifies as idle and keeps
-the observation source open. A subsequent open child turn clears that child's
-archive flag in the same transaction as the new turn fact. An ended native
-observation keeps its `unknown` turn as retained ended-observation evidence.
-Other uncertain turns block archive unless their ended generation has drained.
-An accepted or queued `swarm_note:*` context injection has no native claim.
-Archive cancels it in the same transaction as the flag change and records
-`delivery: "withdrawn"` and `reason: "agent_archived"` on the command.
-Ordinary accepted or queued Owner and Agent input still blocks archive.
-Dispatched input blocks archive while it is unsettled. Archive can preserve
-an ended Agent's unknown outcomes once the affected generations have drained.
-Archiving an ended member also needs its custody resolved: no unexited owned process,
-`unknown` artifact or open native source (Eliot's `os`/`git`/`workspace_process`
-observers may stay open). Archiving an external observer in `unknown` state
-also requires resolved custody, so an open `observe` source blocks it.
-A failed guard returns typed `busy` and names the blocking Agent and its state,
-request, command, turn, process, source or artifact. Archive stops nothing and
-preserves retained unknown evidence. For a native observation with uncertain
-activity and a current producer, both the refusal and `swarm why` name the
-generation-bound Owner Stop command for that producer. An unknown artifact names
-its exact ledger ID. The Owner can use [artifact reconciliation](coordination.md#registered-artifacts-and-cleanup-k69)
-before retrying Archive or Delete.
-The desktop offers Archive and Unarchive in the task row and header menus.
-Show archived in the sidebar includes archived tasks in the list.
-Unarchive applies the same state, turn, request and command guards and skips
-the custody check. The flag is durable. An explicit Owner Resume, or admission of
-steer or inject, atomically unarchives its target, including selector members,
-so new activity appears in the default list. Send and other Resume paths require
-an unarchived target.
-`agent.list` accepts `archived:"exclude"` (default), `"only"` or `"include"`;
-totals and cursors use the same filter. The default also lists an archived ended
-(stopped, failed or lost) Agent while its custody is unresolved, as when an archived
-idle Agent is lost with its process left running; `"only"` lists it too. The
-default exclusion collects the live custody set once per page from the process,
-artifact, and source tables (bounded by live custody, never by archived history):
-the archived leg seeks those ids by primary key and the totals use the same set,
-so no page scans archived history or probes custody per archived row. Summaries and full Agents expose `archived`.
-CLI: `swarm archive aN`, `swarm unarchive aN`, `swarm ls --archived include`.
+`agent.archive {id, agent:"aN", archived:bool}` changes only the visibility of
+an idle or ended tree. The default list hides archived members; use
+`--archived include` or `--archived only` to see them.
 
+`agent.delete {id, agent:"aN"}` removes the ended tree's records and
+Swarm-owned directories. Active writers and unfinished commands block deletion,
+not archiving. A busy or dirty worktree blocks deletion of the whole tree
+before any native session is removed. Attached external
+sessions and project directories are not removed. Native deletion that can
+cascade requires explicit subtree approval with the reviewed generation.
 
-`agent.delete {id, agent:"aN"}` is Owner-only and removes a tree whose Agents are ended
-(stopped or failed), a detached external observer, or an ended native observation with
-its `unknown` turn retained as ended-observation evidence, using retention's leaf-first
-command cleanup. A failed launch can be removed after its sources and custody drain; an
-already-terminal `stop` does not need to rewrite its failure state. Delete removes
-settled targetless selector, rule, timer, switch and handoff ancestors when their
-full member command set retires. A settled targetless ancestor shared with another
-tree keeps its receipt and surviving members at their original ordinals. Its
-`command.children` readback reports `history_gap` if any direct members were deleted.
-Delete refuses a crossing that would remove a parent still needed by a retained
-child, or cut a link still needed by a targeted or unsettled parent or a held switch.
-A `busy` refusal names
-the blocking Agent and its actual state, pending requests, command, turn (including
-generation and retained state) or undrained process, source or artifact, rather than
-treating stopped lifecycle as proof of drained history. An ordinary retained `unknown`
-turn still blocks deletion after stop; the ended-observation evidence retires with its
-tree instead. Delete removes the tree's turns and events without resolving them: no
-resolution is recorded and no `turn.resolved` event is emitted. Live custody, open
-commands other than undispatched Swarm notes, uncertain turns, or active or
-uncertain cleanup attempts return `busy`. Oversized operations
-return `unavailable` before cleanup.
-The final delete transaction cancels undispatched Swarm note injections with
-`delivery: "withdrawn"` and `reason: "agent_deleted"` before pruning the tree's
-command history.
-Before removing the records, Delete uses the [cleanup ledger](coordination.md#registered-artifacts-and-cleanup-k69)
-to archive eligible Codex chats, delete eligible OpenCode chats and remove the tree's
-eligible Swarm-created worktrees. It uses the same worktree ownership and cleanliness
-checks as `cleanup.apply`. Ordinary checkouts, Git branches, external sessions and
-Claude Code, Muse and Antigravity chat history stay in place. The desktop confirms
-the scope and offers Delete only for eligible stopped or failed task trees.
-For `native_session_foreign` or `worktree_root_foreign`, run
-`swarm delete <selected-agent> --data-dir <owning-data-dir>` against the original
-daemon that owns the generation or managed worktree. A Store copy gets a new
-namespace and cannot perform cleanup on the original daemon's behalf. An already
-removed or explicitly released native session needs no cleanup.
-Preflight can defer a settled managed workspace's process source to worktree
-removal. Open or uncertain processes still block preflight, and the source must
-close before the task records are removed.
-If cleanup is refused or uncertain, Delete keeps the task records. An unsuccessful
-native session cleanup also keeps the tree's worktrees. Earlier confirmed cleanup
-in the same request still stands. Uncertain effects are fenced. The refusal
-identifies the artifact for readback or explicit Owner release. An exact retry
-reads the retained outcome. After reconciliation, use a fresh delete ID. For
-tracked changes, preserve the work and clean the checkout. For branch drift,
-preserve the current branch and restore the originally recorded checkout branch.
-For a dependent retained worktree, use guarded `swarm worktree remove` on the
-dependent Agent before retrying removal of its source.
-A successful Delete supersedes unapplied cleanup
-reviews for the deleted tree's items. Process records for every generation are removed;
-consumed cleanup plans and their exact apply replay remain retained. A deleted command
-keeps any existing write receipt verbatim, including the receipt for a managed
-`project.assignment.launch`. Delete records a retry tombstone when the command ID has
-no receipt. Both preserve the ID binding until the retry window expires, preventing a
-deleted native effect from being readmitted. A Store constraint refusal returns
-`source_integrity` after rollback and leaves the writer available.
-Archive/delete replies are `{agent, affected, archived:bool|null, deleted:bool}`;
-mutation ID, result and changes commit together. Exact retries return the retained
-reply even after deletion; changed payloads return `id_conflict`. MCP mints `id`
-when omitted, as for other durable writes. CLI: `swarm delete aN`.
+Both operations are Owner-only and return
+`{agent, affected, archived:bool|null, deleted:bool}`.
 
 Removing a project already uses the settings writer: call
 `settings.read {sections:["projects"]}`, remove its key from the returned complete
@@ -3356,113 +3265,9 @@ In direct mode that path belongs to the Owner. Cleanup removes the stand's
 SQLite files and other stand-owned files after daemon exit.
 See [Codex project trust](../harnesses/codex.md#project-trust-on-private-stands).
 
-When run inside a managed Agent session with inherited credentials, omitting
-`--root` and `SWARM_STANDS_ROOT` places the stand under `ELIOT_ARTIFACT_ROOT`,
-and `stand up` automatically registers the stand with the issuing parent daemon
-via `artifact.register` (`kind: data_dir`, `purpose: SWARM_STAND_ARTIFACT_PURPOSE`,
-`expires_at`). Otherwise `SWARM_STANDS_ROOT` selects the designated parent,
-defaulting to the fixed stand home: `.eliot-stands` under the account's profile
-Known Folder on Windows, or `.local/state/eliot-stands` under the account's
-password-database home on Unix. The private registry always lives in
-`.registry` under that fixed stand home; no environment variable selects it.
-On Windows the home is outside AppData because Windows redirects AppData writes
-from a process inside an MSIX package, such as a shell started by Claude
-Desktop, to that package's private cache, where the out-of-package stand daemon
-cannot see them. A packaged process refuses a stand root or designated parent
-under AppData ([packaged-process rule](configuration.md#private-data-directory)).
-It binds the random creation token to the canonical stand path outside the
-stand itself and records the directory identity of the directory `stand up`
-created and the issuing daemon root when created inside an Agent session;
-a `stand up` run without an Agent environment records no issuing parent.
-While starting the daemon it created, `stand up` records the SHA-256 of
-the owner token that daemon minted. The transition lock guards registration
-through daemon start; the bind first refuses protected roots and reads the
-token after matching the recorded directory identity and marker. A token
-still being written is retried, never bound. While a stand daemon prepares a
-managed worktree, before any Git effect, it records the repository common
-directory, branch, creation OID and worktree path in a sidecar of its
-registration; a stand whose registration cannot be verified refuses the
-creation. A missing registration refuses with `not_found`. One that exists but
-is not a plain file, exceeds the record size limit, or cannot be inspected,
-opened, read or parsed refuses with `not_allowed`. Both refusals precede any
-effect and name the exact lookup path; the second names the reason without
-quoting file content. An existing worktree record or stand marker that cannot
-be used is refused the same way. `stand list` inspects registered stands with
-expiry and liveness state. The local Owner can prune every expired registered
-stand. An Agent can prune only stands its current generation registered, as
-verified against the issuing daemon's artifact ownership record. Missing
-ownership records are skipped with `stand_owner_unknown`. Stands registered
-by another principal are skipped with `stand_not_owned`. Both commands
-report every registry file they cannot use with its path and
-reason. `stand prune` never tears down such an entry, because it cannot prove
-its expiry or root, and exits 4.
-
-`stand down` accepts the local Owner or the current Agent generation that
-registered the stand, using the same ownership record as `stand prune`.
-This check also applies to offline Store copies, which have no live daemon
-to authenticate teardown. The local Owner can tear down a registered stand
-even if the selected daemon data directory is unavailable.
-
-For a published stand, `stand down` requires the registry binding, stand
-marker and owner binding before any action. It refuses every daemon root the caller could resolve
-as its own: the root resolved without `--data-dir`, `ELIOT_HOME`, the durable
-selected root and the default, read from the environment and from the account's
-fixed profile location, plus the issuing daemon persisted in the registration
-(never inherited environment). The root is resolved through its canonicalized
-parent, so a link at the root cannot redirect the lookup; its directory
-identity must equal the recorded creation identity, its marker must match and
-its `owner.token` must hash to the value `stand up` recorded, so a copied,
-forged or junction-swapped root cannot qualify without the target's own
-secret. A
-root with a live daemon is refused unless it carries that full binding. It then stops owned processes, records exit proof
-before removal, and deletes the marker last. Its local stand owner-credential
-helper applies the same checks and permits only stand lifecycle and readback
-RPCs (`daemon.status`, `agent.list`, `agent.get`, `swarm.wait`, `command.get`,
-`daemon.shutdown`, and `command.submit` with `verb == "stop"`), leaving
-server-side `#846`/`#886` owner boundaries unchanged. If orderly drain fails,
-the CLI requests Force on that same verified daemon and reports the drain
-blocker. Force uses the daemon's owned process custody, and removal still
-requires exact daemon exit and a completed shutdown record. An offline copy
-with no daemon record is removed through the same registry and root checks.
-A stand whose startup failed before owner-token binding and daemon publication
-can also be removed offline. Teardown rechecks the registered directory and
-marker while holding the offline daemon lock and checks for external Git
-resources before removing the stand. This path cannot authorize daemon RPCs.
-A retry uses the recorded removal phase. If marker deletion succeeded and the
-root is still present, a retry removes it only when its identity matches the
-external registration and the directory is empty, before reopening any daemon
-lock.
-After a crash without
-exit proof, start the registered stand again so boot can reconcile custody,
-then retry teardown. [Workspace cancellation recovery](monitoring.md#workspace-preparation)
-settles exact pre-effect cancellations before drain. Stand cleanup still requires
-its own proof for any remaining Git artifacts.
-
-After proving the stand daemon stopped, cleanup skips Store workspace rows
-whose resolved paths are outside the stand's `worktrees` directory, including
-rows inherited from a Store backup. They do not count toward the 256-workspace cleanup
-bound. `stand down` and `stand prune` report the skipped count as
-`skipped_foreign_workspaces` in JSON.
-
-After proving the stand daemon stopped, `stand down`, `stand prune`, and parent
-`cleanup` remove stand files owned by the stand, including its scratch
-repository, and remove stand-created clean worktrees in external repositories
-in two passes: worktrees first, then detached branches, using non-force Git
-commands settled by repository readback. Recorded chat workspaces under the stand's
-derived chats root are removed with a matching directory identity, and the
-chats root itself once empty; chats under an explicit `daemon.chats_root`
-and the Owner's chats root are never touched. Detached stand-created branches in external
-repositories are retired to local `refs/eliot/archive/<branch>` refs. A worktree
-or branch from the stand Store is touched
-only when the external creation record matches its repository common directory,
-branch, creation OID and worktree path; otherwise it is kept
-(`unregistered_worktree`, or `not_allowed` with the record path and failed step
-when the record exists but cannot be used). Any unusable file among the
-creation records, even one no Store worktree refers to, is reported the same
-way and keeps the stand until it is repaired or removed. Dirty or uncertain
-external worktrees and branches whose retirement is blocked keep the stand directory and
-registration (`retained`, CLI exit 4) so retried `stand down` after cleanup
-completes removal (CLI exit 0).
+`stand down PATH` stops the private daemon and removes the marked directory.
+The default stand root is scanned by `stand list` and `stand prune`; pruning
+skips running stands. Use the original path for a custom root.
 
 ## CLI
 
@@ -3475,7 +3280,7 @@ Pagination uses `--after` and `--limit`; cursor-based pages use
 `--generation`, and `--project` keep one spelling across command families.
 For one compatibility release, the former pagination flags remain aliases:
 `events --since`, `discover --cursor`, `history --cursor`,
-`project overview --cursor`, and `cleanup plan --continuation`.
+and `project overview --cursor`.
 The legacy `--agent` options for `usage`, `heavy`, mail show/ack, and
 claim set/list/release remain accepted.
 The default presentation is concise human-readable output for status, Agent,
@@ -3504,12 +3309,10 @@ swarm auth login --harness H [--json]
 swarm autonomy [--since TIME] [--json]
 swarm store compact | retention-preview [--commands-days N] [--events-days N] [--events-seconds N] [--mail-days N] [--processes-seconds N]
 swarm maintenance compact | run
-swarm cleanup plan [--scope self_tree|project|all] [--project PROJECT] [--older-than UNIX_MS] [--after TOKEN]
-swarm cleanup apply <PLAN_ID> [--artifact ID]... [--delete-remote]
+swarm cleanup plan [--scope self_tree|project|all] [--project PROJECT] [--older-than UNIX_MS]
+swarm cleanup apply <PLAN_ID> [--artifact ID]...
 swarm cleanup apply-all [--scope all|project] [--project PROJECT] [--older-than TIMESTAMP]
-swarm cleanup status <ID>
 swarm artifact register <PATH> --kind build|data_dir|temp|other --purpose TEXT [--ttl DURATION]
-swarm artifact reconcile <ARTIFACT_ID> [--release-custody REASON]
 swarm launch [--profile P | --role R | --harness H] [--model M] [--effort E] [--auth INTEGRATION] [--access ask|auto|full] [--cmd PATH] --workspace PATH [--worktree [BRANCH] [--base REF]] [--parent AGENT] [--source PATH]... [--no-policy REASON] [--goal-json JSON_OBJECT] [PROMPT] [--queue] [--wait] [--timeout-seconds N]
 swarm launch [--workspace PATH | --chat] [--parent AGENT] [--no-policy REASON] [--goal-json JSON_OBJECT] [PROMPT] [--queue] [--wait] [--timeout-seconds N]
 swarm settings read

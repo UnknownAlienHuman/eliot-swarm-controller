@@ -233,32 +233,21 @@ quota decisions, routing, and hold settlement.
 | `model.list` | [`ModelListParams`](../../crates/eliot-plugin/src/protocol.rs) | Read a dedicated reader's normalized `ModelCatalogue`. OpenCode can return optional metadata for the primary inventory from a second owned reader. |
 | `agent.models` | exact Agent and generation ([`AgentModelsParams`](../../crates/eliot-plugin/src/protocol.rs)) | Read the owned session's model catalogue. OpenCode advertises `models` and returns `AgentModelCatalogue` with the exact binding. A control request can preempt this bounded read. |
 | `discover` | frozen profile, target environment without Agent identity, optional exact scope/cursor, `archived` (default `false`), bounded limit | read-only native-subject metadata page |
-| `native.archive` | shared [`NativeArchiveParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, retained store selectors for Codex, and the Agent id, retained native scope and workspace for OpenCode | invoke archive/delete for the selected retained native session of a terminal Swarm-created Agent through the documented native call; a native root operation can also affect descendants (Codex `thread/archive`, OpenCode `DELETE /api/session/{id}` on an owned reader server bound to the retained store). OpenCode returns `native_archive_refused` for a confirmed refusal and reports uncertainty if exact readback is unavailable after an ambiguous response. The daemon owns all cleanup policy and keeps raw store files out of cleanup. Other harnesses return `unsupported` |
-| `native.delete` | shared [`NativeDeleteParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, Agent id, retained native scope and workspace | Delete the retained session of a terminal Swarm-created Agent. Codex uses app-server `thread/delete` and returns [`NativeDeleteEvidence`](../../crates/eliot-plugin/src/protocol.rs#L341) as described below. Antigravity (`agy conversations clean`), OpenCode (`DELETE /api/session/{id}`) and Claude (retained transcript file) acknowledge success with `{"deleted": true}`. A `native_delete_refused` response proves no mutation. Antigravity refuses isolated `--gemini-dir` sessions the conversations CLI cannot address. Other harnesses return `unsupported`. |
+| `native.archive` | [`NativeArchiveParams`](../../crates/eliot-plugin/src/protocol.rs) | Codex uses `thread/archive`. OpenCode lists the authorized subtree and removes it via ACP `session/delete`. A partial deletion does not confirm the root. |
+| `native.delete` | [`NativeDeleteParams`](../../crates/eliot-plugin/src/protocol.rs) | Delete a retained session. Codex reports `thread/delete` results as `NativeDeleteEvidence`. Antigravity and Claude acknowledge success with `{"deleted": true}`. |
 | `profile.store` (L3) | shared [`ProfileStoreParams`](../../crates/eliot-plugin/src/protocol.rs) | Return [`ProfileStoreResult`](../../crates/eliot-plugin/src/protocol.rs): the effective `NativeStoreBinding` and optional plugin-owned startup projection, using the caller's actual prepared workspace and one bounded, owned metadata reader. Store freezes both with the exact launch dispatch; success requires confirmed reader cleanup. It creates no model or thread, performs no native control and publishes no Agent events. This is outside the L1/L2 first-harness subset. |
 | `shutdown` | none | close owned paths, drain, exit; never kill an adopted service |
 
 **Codex cleanup.** The [dedicated reader](../../plugins/codex/src/discovery.rs#L615)
 pins the retained `CODEX_HOME` and SQLite root and verifies both on the same
 app-server connection before calling [`thread/delete`](https://learn.chatgpt.com/docs/app-server#delete-a-thread).
-Current configuration cannot redirect cleanup. A missing thread, including
-one looked up in another store, never proves deletion.
+The reader reports `thread/deleted` IDs in `deleted_native_refs`. If that
+verified store rejects deletion with `no rollout found`, the root is already
+gone: close the reader and report the requested ID without waiting for notices.
+If the reply is lost, use only notifications from the same request.
 
-The reader reports the exact `thread/deleted` IDs in `deleted_native_refs`.
-The [host rejects a boolean-only reply](../../crates/eliot-daemon/src/plugin_host/host/native_queries.rs#L1801).
-The reader sets `deleted` to true only after it witnesses the requested root's
-notification, drains the stream and confirms cleanup. If the reply is lost, it
-uses notifications from that same request. An unsupported method refuses
-only this operation. Neither case triggers another mutation.
-
-The [cleanup owner](../../crates/eliot-daemon/src/router/cleanup.rs#L4019)
-matches those IDs to the registered descendants reserved for this root.
-It [settles confirmed descendants](../../crates/eliot-store/src/cleanup.rs#L3273)
-under the original cleanup ID. The root stays unresolved until `deleted` is
-true and every registered descendant is confirmed or already removed.
-After a possible mutation, unconfirmed effects stay `unknown`. A confirmed
-refusal leaves previously registered descendants `registered`. A successful
-`thread/archive` reply alone cannot settle descendant artifacts.
+**OpenCode cleanup.** Delete the session before removing the checkout. If
+cleanup already removed the managed worktree, leave the session in its store.
 
 The native command envelope carries the stable verb spelling. Host and adapter
 dispatch use the shared typed verb. The frozen launch model and effort share one
@@ -271,17 +260,6 @@ The daemon uses its verified process custody to retire the generation and
 drain its event source. A proven pre-admission failure settles `failed` after
 owned exit and releases capacity. A possible native write or unproved exit
 settles `unknown`.
-
-When the native session may exist and its identity is known, Swarm records an
-`unknown` native-session artifact before retiring the process tree. If that
-artifact write is refused, the unknown command outcome keeps the exact
-scope and session ID with the custody error for Owner readback. The daemon
-log retains the identity if command persistence also fails. The Owner
-can release that custody with `swarm artifact reconcile ID --release-custody REASON`
-after verified generation exit and source drain. This releases the artifact
-binding and leaves the vendor session and command outcome intact. An
-unidentified or uncertain native effect never authorizes another create or
-deletion by guesswork.
 
 An ordinary stop attempts `agent.command` with `interrupt` for the captured
 active or uncertain turn under the stop's authority, then sends `agent.stop` to

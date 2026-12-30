@@ -120,7 +120,19 @@ const UPGRADES: &[&str] = &[
      DROP TABLE git_work_task_revisions;
      DROP TABLE git_work_tasks;
      DROP TABLE git_checkpoints;",
-    "", // 245: leave this slot open; mail is assigned 246.
+    // 245: keep publication references, not directory inventory.
+    "DROP TABLE child_cleanup;
+     CREATE TABLE git_resources (
+       id TEXT PRIMARY KEY, generation INTEGER NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL,
+       seq INTEGER NOT NULL UNIQUE, cleanup_state TEXT AS (json_extract(body,'$.state')) VIRTUAL
+     );
+     INSERT INTO git_resources(id,generation,path,body,seq)
+       SELECT id,generation,path,body,seq FROM artifacts
+       WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.reference') IS NOT NULL;
+     DROP TABLE artifacts;
+     DROP TABLE cleanup_plans;
+     DROP INDEX pending_cleanup_applies;
+     DELETE FROM writes WHERE method IN ('cleanup.apply','cleanup.apply_all','artifact.register','artifact.reconcile');",
     include_str!("../migrations/246.sql"),
 ];
 

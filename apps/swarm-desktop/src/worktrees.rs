@@ -397,23 +397,11 @@ pub fn result_lines(
             .filter(|item| item.outcome == outcome)
             .count()
     };
-    let state = reply
-        .state
-        .as_ref()
-        .map(|state| match state {
-            eliot_core::api::CleanupJobState::Running => "Running · ",
-            eliot_core::api::CleanupJobState::Completed => "Completed · ",
-            eliot_core::api::CleanupJobState::Failed => "Failed · ",
-            eliot_core::api::CleanupJobState::Interrupted => "Interrupted · ",
-        })
-        .unwrap_or_default();
     let mut lines = vec![format!(
-        "{state}Removed {} ({}) · kept {} · failed {} · couldn't confirm {}",
+        "Removed {} ({}) · kept {}",
         count("removed"),
         size_words(reply.bytes_reclaimed),
-        count("skipped"),
-        count("failed"),
-        count("unknown")
+        count("skipped")
     )];
     for item in &reply.items {
         let reason = item
@@ -424,11 +412,7 @@ pub fn result_lines(
         lines.push(match item.outcome.as_str() {
             "removed" => format!("Removed {}", name(&item.artifact_id)),
             "skipped" => format!("Kept {}: {reason}", name(&item.artifact_id)),
-            "failed" => format!("Failed to remove {}: {reason}", name(&item.artifact_id)),
-            _ => format!(
-                "Couldn't confirm {}: {reason}; it is never retried automatically",
-                name(&item.artifact_id)
-            ),
+            _ => continue,
         });
     }
     lines

@@ -1,7 +1,6 @@
 //! Bound Git commands for planning and retiring local branches.
 
 use crate::git_monitor::GitBinding;
-use eliot_core::api::CleanupGitBinding;
 use eliot_core::{Error, ErrorCode, Result};
 use std::path::Path;
 use tokio::{sync::watch, time::Instant};
@@ -31,123 +30,6 @@ pub(crate) fn valid_cleanup_branch(branch: &str) -> bool {
         && !branch.contains("..")
         && !branch.ends_with('/')
         && !branch.ends_with(".lock")
-}
-
-pub(crate) struct LocalBranchState {
-    pub branch: Option<String>,
-    pub archive: Option<String>,
-}
-
-/// An archive can collide only with a live branch. Once the branch is gone
-/// the archive is independent evidence and gives cleanup no deletion rights.
-pub(crate) async fn read_local_branch_state(
-    repo: &str,
-    common: &Path,
-    branch: &str,
-    deadline: impl Into<Option<Instant>>,
-) -> Result<LocalBranchState> {
-    let deadline = deadline.into();
-    if !valid_cleanup_branch(branch) {
-        return Err(Error::new(
-            ErrorCode::InvalidBranch,
-            "branch name is not admissible",
-        ));
-    }
-    let probe = crate::git_monitor::GitProbe::new()?;
-    let branch_ref = format!("refs/heads/{branch}");
-    let archive_ref = format!("refs/eliot/archive/{branch}");
-    // Both ref reads are independent: joining them keeps the same
-    // commands and the same error precedence as the sequential reads.
-    let (branch, archive) = tokio::join!(
-        cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline),
-        cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
-    );
-    let (branch, archive) = (branch?, archive?);
-    if let (Some(tip), Some(archived)) = (&branch, &archive)
-        && tip != archived
-    {
-        return Err(Error::new(
-            ErrorCode::ArchiveCollision,
-            "local branch archive ref already names a different tip",
-        ));
-    }
-    Ok(LocalBranchState { branch, archive })
-}
-
-pub(crate) enum BranchRetirement {
-    Deleted,
-    AlreadyAbsent(Option<String>),
-}
-
-/// Atomically create or verify the local archive ref and CAS-delete the
-/// branch ref. Checkout guards and the plan's pinned local tip are checked
-/// immediately before each transaction.
-pub(crate) async fn delete_local_branch(
-    git: &CleanupGitBinding,
-    expected_tip: Option<&str>,
-    cancellation: watch::Receiver<bool>,
-    reserve: impl AsyncFnOnce(bool) -> Result<()>,
-) -> Result<BranchRetirement> {
-    let repo = git.repo.as_str();
-    let common = Path::new(&git.common);
-    let state = read_local_branch_state(repo, common, &git.branch, None).await?;
-    let Some(tip) = state.branch.as_deref() else {
-        return Ok(BranchRetirement::AlreadyAbsent(state.archive));
-    };
-    // A plan that observed absence never authorizes deleting a recreated ref.
-    if Some(tip) != expected_tip {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "branch tip moved since planning",
-        ));
-    }
-    let probe = crate::git_monitor::GitProbe::new()?;
-    let branch_ref = format!("refs/heads/{}", git.branch);
-    let archive_ref = format!("refs/eliot/archive/{}", git.branch);
-    ensure_branch_detached(&probe, repo, common, &git.branch).await?;
-    reserve(state.archive.is_none()).await?;
-    let archive = match state.archive {
-        Some(_) => format!("verify {archive_ref} {tip}"),
-        None => format!("create {archive_ref} {tip}"),
-    };
-    let transaction = format!(
-        "start\noption no-deref\n{archive}\noption no-deref\ndelete {branch_ref} {tip}\nprepare\ncommit\n"
-    );
-    let refusal =
-        run_branch_ref_transaction(&probe, repo, common, &transaction, cancellation).await?;
-    let unknown = || {
-        Error::new(
-            ErrorCode::Unknown,
-            "exact local branch retirement could not be confirmed",
-        )
-    };
-    let branch_after = cleanup_ref_oid(&probe, repo, common, &branch_ref, None)
-        .await
-        .map_err(|_| unknown())?;
-    let archive_after = cleanup_ref_oid(&probe, repo, common, &archive_ref, None)
-        .await
-        .map_err(|_| unknown())?;
-    if archive_after.as_deref() == Some(tip) && branch_after.is_none() {
-        return Ok(BranchRetirement::Deleted);
-    }
-    if let Some(refusal) = refusal
-        && branch_after == state.branch
-        && archive_after == state.archive
-    {
-        // Git is run with LC_ALL=C. This D/F conflict includes the
-        // blocking ref and the exact archive ref Git tried to create.
-        let conflict = format!("' exists; cannot create '{archive_ref}'");
-        if let Some((before, _)) = refusal.split_once(&conflict)
-            && let Some((_, blocking_ref)) = before.rsplit_once(": '")
-        {
-            return Err(Error::new(
-                ErrorCode::ArchiveCollision,
-                format!("Git could not create the archive because {blocking_ref} already exists"),
-            ));
-        }
-        return Err(Error::new(ErrorCode::BranchDeleteRefused, refusal));
-    }
-    Err(unknown())
 }
 
 /// An archive is often the only surviving copy of a pre-squash commit.
@@ -331,71 +213,6 @@ pub(crate) async fn ensure_task_tip_held(
         .map_err(|_| unreadable())?;
     if archived.as_deref() != Some(row.oid.as_str()) {
         return Err(unreadable());
-    }
-    Ok(())
-}
-
-async fn ensure_branch_detached(
-    probe: &crate::git_monitor::GitProbe,
-    repo: &str,
-    common: &Path,
-    branch: &str,
-) -> Result<()> {
-    let binding = GitBinding {
-        git_dir: common,
-        common_dir: common,
-    };
-    let worktrees = probe
-        .workspace_command_bound(
-            Path::new(repo),
-            &["worktree", "list", "--porcelain", "-z"],
-            binding,
-            None,
-        )
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::BranchReadFailed,
-                "worktree attachments are unreadable",
-            )
-        })?;
-    if worktrees.code != 0 {
-        return Err(Error::new(
-            ErrorCode::BranchReadFailed,
-            "worktree attachments are unreadable",
-        ));
-    }
-    let attached = format!("branch refs/heads/{branch}");
-    if worktrees
-        .stdout
-        .split(|byte| *byte == 0)
-        .any(|field| field == attached.as_bytes())
-    {
-        return Err(Error::new(
-            ErrorCode::BranchCheckedOut,
-            "branch is checked out in a live worktree",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) async fn confirm_retirement(git: &CleanupGitBinding, oid: &str) -> Result<()> {
-    let probe = crate::git_monitor::GitProbe::new()?;
-    let common = Path::new(&git.common);
-    let branch = format!("refs/heads/{}", git.branch);
-    let archive = format!("refs/eliot/archive/{}", git.branch);
-    if cleanup_ref_oid(&probe, &git.repo, common, &branch, None)
-        .await?
-        .is_some()
-        || cleanup_ref_oid(&probe, &git.repo, common, &archive, None)
-            .await?
-            .as_deref()
-            != Some(oid)
-    {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Local branch retirement is not confirmed",
-        ));
     }
     Ok(())
 }

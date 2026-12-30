@@ -13,7 +13,6 @@
 
 use eliot_core::ErrorCode;
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,11 +24,10 @@ use eliot_core::api::auth_login::{
 };
 use eliot_core::api::{
     AgentResultRequest, AgentResultResponse, ArchivedFilter, ChatOrganizationRequest,
-    ChatOrganizationResponse, Checked, CleanupApplyRequest, CleanupApplyResponse, CleanupJobState,
-    CleanupJobStatus, CleanupPlan, CleanupPlanRequest, CleanupStatusRequest, CommandGetRequest,
-    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, EventsBoundsRequest, EventsFilter,
-    EventsReadRequest, EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse,
-    GenerationBoundary, LaunchQueueListRequest, LaunchQueueView, OrgGroupView,
+    ChatOrganizationResponse, Checked, CommandGetRequest, DaemonStatusRequest,
+    DaemonStatusResponse, DiagnoseRequest, EventsBoundsRequest, EventsFilter, EventsReadRequest,
+    EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary,
+    LaunchQueueListRequest, LaunchQueueView, OrgGroupView,
 };
 use eliot_core::{Command, Error, Result};
 use futures_util::StreamExt;
@@ -41,7 +39,6 @@ use crate::chat::{CHAT_KINDS, InputText, bound_text};
 pub const MAX_CONCURRENT_READS: usize = 4;
 /// Server-side scan bound per `events.read` call.
 const EVENT_SCAN_ROWS: usize = 1_000;
-const CLEANUP_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Resolve the daemon data directory with the same environment, saved-selection,
 /// and platform-default precedence as the CLI.
@@ -139,95 +136,6 @@ pub fn check_text(text: &str, max_bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Follow progress pages until there is a review the caller can show or use.
-pub async fn cleanup_plan_page(
-    data_dir: &Path,
-    mut request: CleanupPlanRequest,
-    accept: impl Fn(&CleanupPlan) -> bool,
-) -> Result<CleanupPlan> {
-    let mut cursors: HashSet<_> = request.continuation.iter().cloned().collect();
-    loop {
-        let page: CleanupPlan =
-            eliot_client::client_call_typed(data_dir, "cleanup.plan", &request).await?;
-        let Some(next) = page.continuation.as_ref().filter(|_| !accept(&page)) else {
-            return Ok(page);
-        };
-        if !cursors.insert(next.clone()) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Cleanup review did not advance",
-            ));
-        }
-        request.continuation = Some(next.clone());
-    }
-}
-
-/// Apply one reviewed cleanup page and, when the daemon reports an async job,
-/// wait for its terminal status under the original mutation ID.
-pub async fn cleanup_apply_and_wait(
-    data_dir: &Path,
-    request: &CleanupApplyRequest,
-) -> Result<(CleanupApplyResponse, Option<String>)> {
-    let initial: CleanupApplyResponse =
-        eliot_client::client_call_typed(data_dir, "cleanup.apply", request).await?;
-    let Some(initial_state) = initial.state.as_ref() else {
-        // An older daemon returned only the settled response fields.
-        return Ok((initial, None));
-    };
-
-    let status_request = CleanupStatusRequest {
-        id: request.id.clone(),
-    };
-    let mut wait = matches!(initial_state, CleanupJobState::Running);
-    loop {
-        if wait {
-            tokio::time::sleep_until(tokio::time::Instant::now() + CLEANUP_STATUS_POLL_INTERVAL)
-                .await;
-        }
-        let status: CleanupJobStatus =
-            eliot_client::client_call_typed(data_dir, "cleanup.status", &status_request)
-                .await
-                .map_err(|error| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!("cleanup status unavailable: {}", error.user_message()),
-                    )
-                })?;
-        if status.id != request.id {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "cleanup status returned a different job ID",
-            ));
-        }
-        if status.state == CleanupJobState::Running {
-            wait = true;
-            continue;
-        }
-        let mut apply = status
-            .apply
-            .filter(|apply| apply.plan_id == request.plan_id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "terminal cleanup job has no matching plan result",
-                )
-            })?;
-        apply.state = Some(status.state);
-        let notice = match status.state {
-            CleanupJobState::Failed => Some("Cleanup failed"),
-            CleanupJobState::Interrupted => Some("Cleanup interrupted"),
-            _ => None,
-        };
-        return Ok((
-            apply,
-            notice.map(|notice| match status.reason {
-                Some(reason) => format!("{notice} ({reason})"),
-                None => notice.to_owned(),
-            }),
-        ));
-    }
 }
 
 /// A validated daemon status snapshot for the Worktrees cleanup surface.

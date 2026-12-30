@@ -1196,7 +1196,6 @@ fn admit_worktree_remove_tx(
     payload_digest: &[u8],
     now: i64,
     events: &mut Vec<Event>,
-    manager_cleanup: Option<(&str, &str)>,
 ) -> Result<()> {
     let target = request
         .target
@@ -1212,9 +1211,10 @@ fn admit_worktree_remove_tx(
         )
     })?;
     let expected_tip = args.get("expected_tip");
+    let discard = args.get("discard");
     let observe_missing = args.get("observe_missing");
     let refused_launch = args.get("refused_launch_command");
-    let cleanup_mode = args.get("cleanup_mode");
+
     if request.request_id.is_some()
         || request.expected_turn_id.is_some()
         || request
@@ -1223,25 +1223,20 @@ fn admit_worktree_remove_tx(
         || args.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "expected_tip" | "observe_missing" | "refused_launch_command" | "cleanup_mode"
+                "discard" | "expected_tip" | "observe_missing" | "refused_launch_command"
             )
         })
-        || observe_missing.is_some_and(|value| {
-            value != &Value::Bool(true) || (principal != "owner" && manager_cleanup.is_none())
-        })
+        || observe_missing.is_some_and(|value| value != &Value::Bool(true) || principal != "owner")
         || refused_launch.is_some_and(|value| {
             !value.is_string() || principal != "owner" || observe_missing.is_some()
         })
-        || expected_tip.is_some_and(|tip| !tip.as_str().is_some_and(eliot_core::api::is_git_oid))
-        || cleanup_mode.is_some_and(|mode| {
-            !matches!(mode.as_str(), Some("automatic" | "automatic_early"))
+        || discard.is_some_and(|v| {
+            v != &Value::Bool(true)
                 || principal != "owner"
                 || request.expected_generation != Some(agent.generation)
-                || expected_tip.is_none()
                 || observe_missing.is_some()
-                || refused_launch.is_some()
-                || (mode == "automatic_early" && agent.state != AgentState::Stopped)
         })
+        || expected_tip.is_some_and(|tip| !tip.as_str().is_some_and(eliot_core::api::is_git_oid))
     {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1296,6 +1291,9 @@ fn admit_worktree_remove_tx(
         observe_missing.is_some(),
     )?;
     let mut args = json!({"target_generation": workspace.target_generation});
+    if discard.is_some() {
+        args["discard"] = json!(true);
+    }
     if let Some(tip) = expected_tip {
         args["expected_tip"] = tip.clone();
     }
@@ -1305,12 +1303,7 @@ fn admit_worktree_remove_tx(
     if let Some(command_id) = refused_launch {
         args["refused_launch_command"] = command_id.clone();
     }
-    if let Some(mode) = cleanup_mode {
-        args["cleanup_mode"] = mode.clone();
-    }
-    if let Some((apply_id, artifact_id)) = manager_cleanup {
-        args["manager_cleanup"] = json!({"apply_id": apply_id, "artifact_id": artifact_id});
-    }
+
     events.push(admit_command(
         tx,
         &CommandInsert {
@@ -1345,7 +1338,6 @@ pub(super) fn require_resume_admission_tx(
         ));
     }
     handoff::require_not_handed_off(tx, agent_num)?;
-    cleanup::require_no_cleanup_attempt(tx, agent)?;
     if let Some(path) = &agent.workspace {
         workspace::require_managed_path_ready(tx, path)?;
     }
@@ -2326,15 +2318,7 @@ fn submit_tx_mode(
             None
         }
         WorktreeRemove => {
-            admit_worktree_remove_tx(
-                tx,
-                principal,
-                &request,
-                &payload_digest,
-                now,
-                &mut events,
-                None,
-            )?;
+            admit_worktree_remove_tx(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
         }
         Resume => admit_resume_tx(
@@ -2451,41 +2435,6 @@ fn submit_tx_mode(
     Ok(Admission {
         command,
         linked_command,
-        events,
-        is_new: true,
-    })
-}
-
-/// Admit the derived removal once Store has verified the manager's exact
-/// cleanup job and selected artifact. Public command admission still checks
-/// ordinary Agent command scope.
-pub(super) fn submit_manager_worktree_cleanup_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    binding: (&str, &str),
-    now: i64,
-) -> Result<Admission> {
-    let (digest, replay) = submit_head_tx(tx, principal, request, false, now)?;
-    if let Some(admission) = replay {
-        return Ok(admission);
-    }
-    submit_target_guards_tx(tx, request, &None)?;
-    let mut events = Vec::new();
-    admit_worktree_remove_tx(
-        tx,
-        principal,
-        request,
-        &digest,
-        now,
-        &mut events,
-        Some(binding),
-    )?;
-    let command = load_command(tx, &request.id)?
-        .ok_or_else(|| Error::new(ErrorCode::Internal, "new cleanup command was not visible"))?;
-    Ok(Admission {
-        command,
-        linked_command: None,
         events,
         is_new: true,
     })

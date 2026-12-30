@@ -1,4 +1,4 @@
-//! Reclamation of Runtime scratch and retirement of covered journal chains.
+//! Reclamation of old Runtime temporary directories and covered journal chains.
 use super::*;
 use crate::{
     platform::data_dir::{OperatorLock, lock_retention},
@@ -15,10 +15,8 @@ const MAX_RESTORE_POINTS: usize = 16;
 const MAX_JOURNAL_PROOF_BYTES: u64 = 512 * 1024 * 1024;
 type PartIdentity = (PathBuf, eliot_plugin::FileIdentity, u64, SystemTime);
 
-#[cfg(windows)]
-use eliot_store::{ScratchArtifact, ScratchOutcome, ScratchOwner};
-
 pub(crate) const RUNTIME_TEMP_VARIABLES: [&str; 3] = ["TEMP", "TMP", "TMPDIR"];
+const RUNTIME_TEMP_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(crate) fn apply_runtime_temp_environment(
     environment: &mut serde_json::Map<String, Value>,
@@ -36,128 +34,21 @@ pub(crate) fn apply_runtime_temp_environment(
     }
 }
 
-/// Create scratch before passing its path to a child. An unknown directory at
-/// this name is never adopted, even if its name matches the binding.
-pub(crate) async fn prepare_runtime_temp(
-    root: &Path,
-    binding: &Binding,
-    store: &StoreHandle,
-) -> Result<Option<String>> {
+/// Give each Runtime launch an ordinary private temp directory.
+pub(crate) fn prepare_runtime_temp(root: &Path, owner: &str) -> Result<Option<String>> {
     #[cfg(not(windows))]
     {
-        let _ = (root, binding, store);
+        let _ = (root, owner);
         Ok(None)
     }
     #[cfg(windows)]
     {
-        use crate::platform::script_file::Directory;
         let plugins = crate::platform::data_dir::ensure_private_data_dir(root.join("plugins"))?;
-        let parent = Directory::open(&plugins)?;
-        let owner = runtime_owner(binding);
-        // Check only this start. A missing marker after maintenance retired it
-        // implies the import is already visible to the following Store read.
-        let journal = binding.path(&parent.path)?;
-        let name = journal
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| restore_gap("Runtime journal name is invalid"))?;
-        let marker = format!("{name}{LEGACY_SCRATCH_SUFFIX}");
-        let pending = existing_store_file(&parent.path.join(&marker))?;
-        let mut active = store.read(|snapshot| snapshot.active_scratch(&owner))?;
-        if pending && active.is_none() {
-            let import = async {
-                let mut file = parent.pinned_file(&marker)?;
-                let bytes = crate::platform::script_file::read(&mut file)?;
-                import_legacy_receipt(&parent, name, &bytes, store, Some(binding)).await
-            }
-            .await;
-            // Maintenance may have committed and retired the marker between
-            // the lookup and open. Never allocate a second path on a miss.
-            active = store.read(|snapshot| snapshot.active_scratch(&owner))?;
-            if active.is_none() {
-                import?;
-                return Err(restore_gap(
-                    "legacy Runtime scratch import lost its binding",
-                ));
-            }
-        }
-        let path = if let Some(row) = active {
-            let leaf = runtime_leaf(&parent.path, &row)?;
-            if row.artifact.state != "live"
-                || Directory::open(&parent.path.join(leaf))?.creation_identity()?
-                    != row.artifact.identity
-            {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "Runtime scratch changed",
-                ));
-            }
-            row.artifact.path
-        } else {
-            let leaf = format!("temp-{}", ulid::Ulid::generate());
-            let row = store
-                .reserve_scratch(owner, &parent.path.join(&leaf))
-                .await?;
-            let created = parent
-                .create_directory(&leaf)
-                .and_then(|dir| dir.creation_identity());
-            let identity = match created {
-                Ok(identity) => identity,
-                Err(error) => {
-                    store
-                        .settle_scratch(
-                            &row,
-                            ScratchOutcome::Orphan(
-                                "Runtime creation did not establish directory identity.",
-                            ),
-                        )
-                        .await?;
-                    return Err(error);
-                }
-            };
-            store.bind_scratch(&row, &identity).await?;
-            row.artifact.path
-        };
-        Ok(Some(eliot_core::display_path(&path)))
+        let path = crate::platform::data_dir::ensure_private_data_dir(
+            plugins.join(format!("temp-{owner}")),
+        )?;
+        Ok(Some(eliot_core::display_path(&path.to_string_lossy())))
     }
-}
-
-#[cfg(windows)]
-pub(super) fn runtime_owner(binding: &Binding) -> ScratchOwner {
-    ScratchOwner::Runtime {
-        scope: binding.scope.clone(),
-        start_op_id: binding.start_op_id.clone(),
-        start_rev: binding.start_rev,
-    }
-}
-
-#[cfg(windows)]
-pub(super) fn runtime_directory_name(name: &str) -> bool {
-    name.strip_prefix("temp-").is_some_and(|id| {
-        id.parse::<ulid::Ulid>()
-            .is_ok_and(|parsed| parsed.to_string() == id)
-    })
-}
-
-#[cfg(windows)]
-fn runtime_leaf<'a>(parent: &Path, row: &'a ScratchArtifact) -> Result<&'a str> {
-    let path = Path::new(&row.artifact.path);
-    let leaf = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|name| runtime_directory_name(name))
-        .ok_or_else(|| Error::new(ErrorCode::IdentityChanged, "Runtime scratch path changed"))?;
-    let same_parent = match (path.parent().and_then(Path::to_str), parent.to_str()) {
-        (Some(actual), Some(expected)) => eliot_core::workspace_paths_equal(actual, expected),
-        _ => path.parent() == Some(parent),
-    };
-    if !same_parent {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "Runtime scratch path changed",
-        ));
-    }
-    Ok(leaf)
 }
 
 #[derive(PartialEq, serde::Deserialize, serde::Serialize)]
@@ -192,11 +83,6 @@ impl RetentionStore<'_> {
         self.commit(self.writer.apply(RetentionWait(name, wait)))
     }
 
-    #[cfg(windows)]
-    fn settle_scratch(&self, row: &ScratchArtifact, outcome: ScratchOutcome<'_>) -> Result<()> {
-        self.commit(self.writer.settle_scratch(row, outcome))
-    }
-
     fn commit(&self, write: impl std::future::Future<Output = Result<()>>) -> Result<()> {
         tokio::runtime::Handle::current()
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), write).await })
@@ -220,14 +106,8 @@ pub(crate) fn sweep_runtime_retention(
         .readers
         .read(|s| s.next_runtime_retention_wait(after))?
         .filter(|name| runtime_journal_name(name));
-    #[cfg(windows)]
-    let scratch = store.readers.read(|snapshot| {
-        snapshot.scratch_inventory(eliot_core::api::ArtifactKind::RuntimeScratch)
-    })?;
     let plugins = root.join("plugins");
     let needs_directory = pending.is_some();
-    #[cfg(windows)]
-    let needs_directory = needs_directory || !scratch.is_empty();
     if !needs_directory
         && !plugins
             .try_exists()
@@ -236,40 +116,7 @@ pub(crate) fn sweep_runtime_retention(
         return Ok(());
     }
     let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
-    // Discovery only selects candidates. Recheck custody under a fresh transition
-    // lock for each unit, leaving the operator free between removals.
-    #[cfg(windows)]
-    for mut row in scratch {
-        if let Err(error) = reclaim_runtime_scratch(root, &plugins, store, &mut row) {
-            if error.code == ErrorCode::OperatorBusy {
-                continue;
-            }
-            crate::logging::record(
-                policy,
-                "daemon.runtime_retention_failed",
-                &[("artifact", &row.artifact.id)],
-                Some(&error),
-            );
-            let outcome = match error.code {
-                ErrorCode::IdentityChanged | ErrorCode::SourceIntegrity | ErrorCode::NotAllowed => {
-                    ScratchOutcome::Orphan("Runtime ownership could not be verified.")
-                }
-                ErrorCode::ProtectedContent => {
-                    ScratchOutcome::Retained("Runtime scratch contains protected content.")
-                }
-                _ => ScratchOutcome::Retained("Runtime scratch removal is incomplete."),
-            };
-            if let Err(error) = store.settle_scratch(&row, outcome) {
-                crate::logging::record(
-                    policy,
-                    "daemon.runtime_retention_failed",
-                    &[("artifact", &row.artifact.id)],
-                    Some(&error),
-                );
-            }
-        }
-    }
-    // Scratch follows process retirement. Only journal retention is age-based.
+    sweep_old_runtime_temps(&plugins, &store.readers, policy);
     let entries = retention_entries(&plugins, after, pending)?;
     if let Some((name, last_part)) = entries.journal {
         if let Err(error) = settle_journal_retention(
@@ -298,122 +145,47 @@ pub(crate) fn sweep_runtime_retention(
     Ok(())
 }
 
-#[cfg(windows)]
-fn reclaim_runtime_scratch(
-    root: &Path,
+fn sweep_old_runtime_temps(
     plugins: &Path,
-    store: &RetentionStore<'_>,
-    row: &mut ScratchArtifact,
-) -> Result<()> {
-    use crate::platform::script_file::{Directory, cleanup};
-    let ScratchOwner::Runtime {
-        scope,
-        start_op_id,
-        start_rev,
-    } = &row.owner
-    else {
-        return Err(restore_gap("Runtime scratch owner is invalid"));
+    readers: &ProjectionReaders,
+    policy: &eliot_core::SecretPolicy,
+) {
+    let Ok(entries) = fs::read_dir(plugins) else {
+        return;
     };
-    let binding = Binding {
-        scope: scope.clone(),
-        start_op_id: start_op_id.clone(),
-        start_rev: *start_rev,
-    };
-    let journal = binding.path(plugins)?;
-    let name = journal
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| restore_gap("Runtime journal name is invalid"))?;
-    let parent = Directory::open(plugins)?;
-    let leaf = runtime_leaf(&parent.path, row)?.to_owned();
-    // Preserve the evidence needed to replay a committed legacy import.
-    if existing_store_file(&parent.path.join(format!("{name}{LEGACY_SCRATCH_SUFFIX}")))? {
-        return Ok(());
-    }
-    let operator = lock_retention(root)?;
-    if !store
-        .readers
-        .read(|snapshot| runtime_temp_is_closed(snapshot, &binding, name))?
-    {
-        return Ok(());
-    }
-    // Never queue for the writer under the operator lock. The exact row and
-    // its creation identity fence retries after a partial walk or lost reply.
-    let Ok(plan) = store.writer.try_apply(crate::rpc_latency::PlanScratch(row)) else {
-        return Ok(());
-    };
-    *row = plan?;
-    let data = crate::platform::data_dir::DataDir::open_existing(root)?;
-    cleanup::remove_runtime_temp(&parent, &leaf, &row.artifact.identity, || {
-        crate::platform::data_dir::transition_entry(&data).map(drop)
-    })?;
-    drop(operator);
-    store.settle_scratch(row, ScratchOutcome::Removed)
-}
-
-#[cfg(windows)]
-fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Result<bool> {
-    if let ExecutionScope::AgentGeneration {
-        agent_id,
-        generation,
-    } = &binding.scope
-    {
-        use eliot_core::CommandState;
-        let Some(agent) = store.get_agent(agent_id)? else {
-            // Only an imported receipt can outlive its Agent. Its Runtime
-            // scope is closed, but workspace helpers must still be settled.
-            return store.workspace_start_temp_quiescent(agent_id, *generation);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
         };
-        if agent.generation < *generation
-            || (agent.generation == *generation && !agent.state.is_terminal())
-            || !store.workspace_start_temp_quiescent(agent_id, *generation)?
+        let Some(owner) = name.strip_prefix("temp-") else {
+            continue;
+        };
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_dir()
+            || metadata.modified().ok().is_none_or(|modified| {
+                modified.elapsed().unwrap_or_default() < RUNTIME_TEMP_RETENTION
+            })
         {
-            return Ok(false);
+            continue;
         }
-        if let Some(start) = store.get_command(&binding.start_op_id)? {
-            if matches!(start.state, CommandState::Accepted | CommandState::Queued) {
-                return Ok(false);
-            }
-            // A terminal workspace receipt is committed before a native Runtime
-            // could launch. Only the separate workspace helper custody applies.
-            if matches!(start.state, CommandState::Failed | CommandState::Cancelled)
-                && start.target.as_deref() == Some(agent_id)
-                && matches!(start.verb.as_str(), "launch" | "resume")
-                && start.outcome.as_ref().is_some_and(|outcome| {
-                    outcome["stage"] == "workspace"
-                        && outcome["target_generation"].as_i64() == Some(*generation)
-                })
-            {
-                return Ok(true);
-            }
+        if !matches!(
+            readers.read(|store| store.runtime_temp_unused(owner)),
+            Ok(true)
+        ) {
+            continue;
+        }
+        if let Err(error) = crate::platform::script_file::cleanup::remove_dir_all(plugins, &path) {
+            crate::logging::record(
+                policy,
+                "daemon.runtime_retention_failed",
+                &[("runtime_temp", &name)],
+                Some(&io_error("remove old Runtime temp directory", error)),
+            );
         }
     }
-    let (start, closed) = restore_runtime_binding(store, binding, name)?;
-    if !closed {
-        return Ok(false);
-    }
-    // A parked or lost Attempt can resume only while its Task is nonterminal.
-    // Publication can settle the Task without rewriting the parked executor.
-    let Some(scope) = start else {
-        return Ok(true);
-    };
-    use eliot_core::api::TaskStatus;
-    let stopped = store.task_runtime_intent(&scope)?.is_some_and(|intent| {
-        intent.attempt.status == AttemptStatus::Stopped
-            // A refused start that never recorded a process will never use
-            // its temp again; a replacement start reserves its own.
-            || (intent.process_identity.is_none()
-                && matches!(
-                    intent.dispatch_state,
-                    eliot_store::TaskDispatchState::Refused
-                        | eliot_store::TaskDispatchState::Superseded
-                ))
-    });
-    Ok(stopped
-        || matches!(
-            store.task_definition(&scope.task)?.0.status,
-            TaskStatus::Done | TaskStatus::Cancelled
-        ))
 }
 
 fn settle_journal_retention(

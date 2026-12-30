@@ -887,7 +887,7 @@ pub(crate) async fn execute(
             Some("git_integrate_custody_unavailable"),
         );
     };
-    let Ok(reservation) = store.reserve_integration_custody(&record).await else {
+    if store.reserve_integration_custody(&record).await.is_err() {
         return execution(
             frozen,
             CommandState::Rejected,
@@ -901,7 +901,7 @@ pub(crate) async fn execute(
         cancellation: &cancellation,
         lease: &lease,
     };
-    let mut settled = match Scratch::allocate(data_root, &record, store, &reservation).await {
+    let mut settled = match Scratch::allocate(data_root, &record).await {
         Ok(scratch) => execute_in_scratch(&git, frozen, &check.argv, &scratch, run).await,
         Err(_) => execution(
             frozen,
@@ -910,7 +910,7 @@ pub(crate) async fn execute(
             Some("git_integrate_scratch_unavailable"),
         ),
     };
-    match reconcile(store, data_root, command_id, &secret_policy).await {
+    match reconcile(store, data_root, command_id).await {
         Ok(true) => return settled,
         Ok(false) => {}
         Err(error) => crate::logging::record(

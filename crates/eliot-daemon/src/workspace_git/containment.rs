@@ -182,29 +182,3 @@ fn content_not_at_tip() -> Error {
         "branch changes are absent from the current upstream default tip",
     )
 }
-
-pub(crate) async fn branch_rev_parse(
-    probe: &crate::git_monitor::GitProbe,
-    repo: &Path,
-    reference: &str,
-    missing_code: ErrorCode,
-    deadline: impl Into<Option<Instant>>,
-) -> Result<String> {
-    let parsed = probe
-        .workspace_command(repo, &["rev-parse", "--verify", reference], deadline)
-        .await
-        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch tip is unreadable"))?;
-    if parsed.code != 0 {
-        return Err(Error::new(missing_code, "branch reference is absent"));
-    }
-    let oid = String::from_utf8(parsed.stdout)
-        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch tip is not Unicode"))?;
-    let oid = oid.trim().to_owned();
-    if !eliot_core::api::is_git_oid(&oid) {
-        return Err(Error::new(
-            ErrorCode::BranchReadFailed,
-            "branch tip is not an object id",
-        ));
-    }
-    Ok(oid)
-}

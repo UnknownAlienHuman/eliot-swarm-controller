@@ -639,10 +639,7 @@ impl Router {
             eliot_store::Store::ended_provider_probes,
             |agent_id| async move {
                 if let Err(error) = self.cleanup_ended_provider_probe(&agent_id).await
-                    && !matches!(
-                        error.code,
-                        ErrorCode::NativeDeleteRefused | ErrorCode::ProviderProbeArtifactUnknown
-                    )
+                    && !matches!(error.code, ErrorCode::NativeDeleteRefused)
                 {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -795,23 +792,14 @@ impl Router {
                         .await?;
                     self.publish_locked(&events);
                 }
-                let path = self.inner.data_root.join("eliot.db");
-                let id = request.id.clone();
-                let agent = agent.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    eliot_store::Store::inspect_provider_probe_delete(&path, &id, &agent, now_ms())
-                })
-                .await
-                .map_err(|_| Error::new(ErrorCode::Internal, "probe delete inspection failed"))?
+                self.inner
+                    .store
+                    .inspect_agent_delete(&request.id, agent, request.native_subtree_generation)
+                    .await
             }
             .await;
             match inspected {
                 Ok(tree) => break tree,
-                // The shared native custody scan owns readback for probes too.
-                // Do not start a second reader from the deletion retry loop.
-                Err(error) if error.code == ErrorCode::ProviderProbeArtifactUnknown => {
-                    return Err(error);
-                }
                 Err(error)
                     if error.code == ErrorCode::Busy && tokio::time::Instant::now() < deadline =>
                 {
@@ -824,20 +812,7 @@ impl Router {
                 Err(error) => return Err(error),
             }
         };
-        let agents = match tree {
-            Some(agents) => agents,
-            None => {
-                // Only the writer can finish a pending receipt.
-                let (replay, agents) = self
-                    .inspect_agent_delete(&request.id, agent, request.native_subtree_generation)
-                    .await?;
-                if replay.is_some() {
-                    return Ok(());
-                }
-                agents
-            }
-        };
-        self.delete_inspected_agents(request, agents).await?;
+        self.delete_inspected_agents(request, tree).await?;
         Ok(())
     }
 

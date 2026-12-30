@@ -182,8 +182,6 @@ pub(crate) async fn run_sweep(
         };
         let mut history = true;
         let mut history_limit = 16;
-        let mut plans = RetentionDrain::new(RetentionFamily::CleanupPlans);
-        let mut tombstones = RetentionDrain::new(RetentionFamily::ArtifactTombstones);
         let mut writes = RetentionDrain::new(RetentionFamily::Writes);
         let mut cursor = match retention.commands_days {
             Some(days) => Some(store.begin_command_retention(days, now).await?),
@@ -196,57 +194,37 @@ pub(crate) async fn run_sweep(
             }
             // Always give manual maintenance its first ordinary-history pass.
             // Once closing, do not start another producer batch.
-            if first_visit || !manual_limit_reached(&total) {
-                plans.step(store, readers, policy, now, &mut total).await?;
-                if stop_requested() {
-                    return Ok(total);
-                }
-                if history {
-                    let pass = run_history_pass(
-                        store,
-                        readers,
-                        retention,
-                        &mut cursor,
-                        policy,
-                        now,
-                        &mut history_limit,
-                    )
-                    .await?;
-                    history =
-                        pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
-                    total.pruned_through = total.pruned_through.max(pass.pruned_through);
-                    total.command_scan_more = pass.command_scan_more;
-                    total.process_scan_more = pass.process_scan_more;
-                    total.events_deleted += pass.events_deleted;
-                    total.commands_deleted += pass.commands_deleted;
-                    total.mail_deleted += pass.mail_deleted;
-                    total.processes_deleted += pass.processes_deleted;
-                    total.processes_examined += pass.processes_examined;
-                }
+            if history && (first_visit || !manual_limit_reached(&total)) {
+                let pass = run_history_pass(
+                    store,
+                    readers,
+                    retention,
+                    &mut cursor,
+                    policy,
+                    now,
+                    &mut history_limit,
+                )
+                .await?;
+                history =
+                    pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
+                total.pruned_through = total.pruned_through.max(pass.pruned_through);
+                total.command_scan_more = pass.command_scan_more;
+                total.process_scan_more = pass.process_scan_more;
+                total.events_deleted += pass.events_deleted;
+                total.commands_deleted += pass.commands_deleted;
+                total.mail_deleted += pass.mail_deleted;
+                total.processes_deleted += pass.processes_deleted;
+                total.processes_examined += pass.processes_examined;
             }
             first_visit = false;
             let closing = manual_limit_reached(&total);
             if stop_requested() {
                 return Ok(total);
             }
-            // Retiring a plan releases only its plan/item protections. Visit
-            // tombstones after that drain, not on every productive plan page.
-            // On a bounded owner request, give downstream families one
-            // opportunity before returning even if the releaser has more.
-            if !plans.pending || closing {
-                tombstones
-                    .step(store, readers, policy, now, &mut total)
-                    .await?;
-            }
-            if stop_requested() {
-                return Ok(total);
-            }
-            // Plan, command, and mail retirement can release receipt pins.
-            // The receipt owner visits its due rows after these producers.
-            if !(plans.pending || history) || closing {
+            if !history || closing {
                 writes.step(store, readers, policy, now, &mut total).await?;
             }
-            let pending = plans.pending || history || tombstones.pending || writes.pending;
+            let pending = history || writes.pending;
             if !pending || closing {
                 break pending;
             }
@@ -352,8 +330,6 @@ fn record_sweep(policy: &SecretPolicy, report: &RetentionReport, incomplete: boo
                 writes: report.writes_deleted.max(0) as u64,
                 mail: report.mail_deleted.max(0) as u64,
                 processes: report.processes_deleted.max(0) as u64,
-                cleanup_plans_deleted: report.cleanup_plans_deleted.max(0) as u64,
-                artifact_tombstones_deleted: report.artifact_tombstones_deleted.max(0) as u64,
                 sweep_incomplete: u64::from(incomplete),
                 pages_reclaimed: report.pages_reclaimed.max(0) as u64,
                 freelist_pages: report.freelist_pages.max(0) as u64,
@@ -406,8 +382,6 @@ impl RetentionDrain {
         // Another sweep can invalidate all prepared keys. Later keys
         // remain durable and are reconsidered on the next wake.
         self.pending = report.rows_deleted() > 0;
-        total.cleanup_plans_deleted += report.cleanup_plans_deleted;
-        total.artifact_tombstones_deleted += report.artifact_tombstones_deleted;
         total.writes_deleted += report.writes_deleted;
         Ok(())
     }
@@ -575,97 +549,6 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         .sum();
     assert_eq!(idle_acquisitions, 2, "{idle_holds:?}");
 
-    // Exercise the real Store owner and writer from an idle history with
-    // several cleanup pages. More plan pages must not multiply history work.
-    let empty_plan = |plan_id: String| eliot_core::api::CleanupPlan {
-        plan_id,
-        created_at: 10,
-        items: Vec::new(),
-        worktree_caches: Vec::new(),
-        held_worktrees: Vec::new(),
-        inventory_issues: Vec::new(),
-        truncated: false,
-        continuation: None,
-    };
-    for n in 0..13_u128 {
-        // Old ULID ids match the old created_at below: the settled/stale
-        // discovery seeks p.id below the cutoff ULID first.
-        let plan = empty_plan(ulid::Ulid::from_parts(10, n).to_string());
-        store
-            .admission()
-            .await
-            .retain_cleanup_plan("owner", &plan)
-            .unwrap();
-    }
-    let before_drain = holds();
-    let drained = run_sweep(
-        &store,
-        store.readers(),
-        &root,
-        &retention,
-        &policy,
-        100_000_000,
-        false,
-        || false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(drained.cleanup_plans_deleted, 13);
-    assert_eq!(drained.rows_deleted(), 13);
-    let after = holds();
-    // The drained pass deleted rows, so it alone takes the single
-    // bounded-vacuum hold the idle pass skips; history holds repeat exactly.
-    let mut vacuum_extra = 0;
-    for (site, idle_count) in &idle_holds {
-        let idle_delta = idle_count - before_idle.get(site).unwrap_or(&0);
-        let drained_delta = after[site] - before_drain[site];
-        if drained_delta == idle_delta {
-            continue;
-        }
-        assert_eq!(drained_delta, idle_delta + 1, "{site}");
-        vacuum_extra += 1;
-    }
-    assert_eq!(vacuum_extra, 1, "{after:?}");
-    assert!((1..=4).contains(&drained.pages_reclaimed), "{drained:?}");
-    let cleanup_holds: u64 = after
-        .iter()
-        .filter(|(site, _)| !idle_holds.contains_key(*site))
-        .map(|(site, count)| count - before_drain.get(site).unwrap_or(&0))
-        .sum();
-    assert!(cleanup_holds > 1, "{after:?}");
-
-    // The first several settled plan pages protect only recent receipts. The
-    // last page frees the first expired receipt; a premature empty probe
-    // must not make this same bounded owner request miss it.
-    for n in (0_u128..13).rev() {
-        let plan = empty_plan(ulid::Ulid::from_parts(10, n).to_string());
-        let applied_at = if n == 12 { 10 } else { 1_000_000_000 };
-        let request = eliot_core::api::CleanupApplyRequest {
-            id: ulid::Ulid::from_parts(applied_at, n + 20).to_string(),
-            plan_id: plan.plan_id.clone(),
-            delete_remote: false,
-            artifacts: None,
-        };
-        let mut writer = store.admission().await;
-        writer.retain_cleanup_plan("owner", &plan).unwrap();
-        writer
-            .begin_cleanup_apply("owner", &request, applied_at as i64, false)
-            .unwrap();
-    }
-    let manual = run_sweep(
-        &store,
-        store.readers(),
-        &root,
-        &retention,
-        &policy,
-        1_000_000_005,
-        true,
-        || false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(manual.cleanup_plans_deleted, 13);
-    assert_eq!(manual.writes_deleted, 1);
     drop(store);
     dir.close().unwrap();
 }

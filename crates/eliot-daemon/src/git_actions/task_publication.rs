@@ -4,17 +4,7 @@ use super::*;
 use crate::common::MANAGED_LAUNCH_DEFAULT_GOAL;
 use crate::git_integration::IntegrationLease;
 use crate::git_monitor::endpoint::validate_approved_endpoint;
-#[cfg(any(windows, target_os = "linux"))]
-use crate::platform::script_file::cleanup::CLEANUP_PLAN_MAX_PREFLIGHT;
-#[cfg(windows)]
-use crate::platform::script_file::{
-    CleanupTree, directory_identity, measurement::disk_directory_bytes,
-};
 use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
-#[cfg(target_os = "linux")]
-use crate::platform::script_file::{
-    cleanup::remove_check_cache, measurement::check_cache_directory_bytes,
-};
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, TASK_BASE_ENV, local_process_command,
     run_check_process, run_integration_process_with_input,
@@ -32,8 +22,6 @@ use std::{
 };
 
 const MAIN: &str = "refs/heads/main";
-#[cfg(any(windows, target_os = "linux"))]
-const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
 const PUBLIC_TITLE_MAX_CHARS: usize = 72;
 
@@ -242,11 +230,8 @@ mod stack;
 pub(crate) use stack::Merge;
 
 mod check_cache;
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) use check_cache::CheckCargoTargets;
 pub(crate) use check_cache::{
-    check_cargo_target, cleanup_check_checkout, maintain_check_cargo_target,
-    prepare_check_cargo_target,
+    check_cargo_target, cleanup_check_checkout, prepare_check_cargo_target,
 };
 
 pub(crate) fn target(registration: &ProjectRegistrationView) -> Result<PublicationTarget> {
@@ -875,10 +860,17 @@ impl PublicationGit {
     }
 
     pub(crate) async fn fetch(&self, oid: &str) -> Result<()> {
-        self.require_success(&fetch_args(&self.endpoint, oid))
-            .await
-            .map(drop)
-            .map_err(origin_read_error)
+        self.require_success(&[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            &self.endpoint,
+            oid,
+        ])
+        .await
+        .map(drop)
+        .map_err(origin_read_error)
     }
 
     pub(crate) async fn push(

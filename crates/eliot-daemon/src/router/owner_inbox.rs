@@ -151,6 +151,25 @@ impl Router {
             }
         };
         let method = action.method.as_str();
+        if method == "task.workspace.discard" {
+            let binding = OwnerDecisionBinding {
+                item: request.item,
+                action_id: id,
+            };
+            self.read_routed_task(move |s| binding.check(s)).await?;
+            let step = action.args["step"]
+                .as_str()
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "missing cleanup step"))?;
+            self.inner
+                .workspaces
+                .finish_checkout(
+                    step.to_owned(),
+                    true,
+                    self.operation_cancellation_receiver(),
+                )
+                .await?;
+            return decision_reply(false, Some(json!({"discarded":true})));
+        }
         let registered = registered_method(method);
         let read_only = registered.is_some_and(|entry| !entry.mutates)
             && matches!(
@@ -176,7 +195,7 @@ impl Router {
             "command.submit"
                 if matches!(
                     action.args["verb"].as_str(),
-                    Some("approve" | "deny" | "answer" | "resume" | "stop")
+                    Some("approve" | "deny" | "answer" | "resume" | "stop" | "worktree.remove")
                 ) =>
             {
                 Some(DispatchTarget::InboxSubmit)
@@ -195,7 +214,6 @@ impl Router {
                         | "task.stop"
                         | "task.resume"
                         | "provider.clear_hold"
-                        | "artifact.reconcile"
                 ) =>
             {
                 registered.map(|entry| DispatchTarget::Registered(entry.handler))

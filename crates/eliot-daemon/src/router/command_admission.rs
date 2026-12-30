@@ -1036,7 +1036,7 @@ impl Router {
                             ));
                         }
                     };
-                    let stand_parent_identity = if chat {
+                    if chat {
                         require_owner(principal)?;
                         if ["workspace", "worktree", "base", "parent", "project"]
                             .iter()
@@ -1056,38 +1056,27 @@ impl Router {
                         // and the start share one check and one repair.
                         // Report before propagating: a repair must not be
                         // lost to a later refusal.
-                        let mut chat_removed = Vec::new();
-                        let prepared = cleanup::prepare_chat_root(
-                            &self.inner.data_root,
-                            &root,
-                            configured.chats_root.is_none(),
-                            &mut chat_removed,
-                        );
+                        let (root, removed) = cleanup::private_chat_root(&root)?;
                         self.report_acl_repairs(
                             &self.secret_policy_snapshot(),
                             &self.inner.data_root,
-                            chat_removed,
+                            removed,
                         )
                         .await;
-                        let (root, stand_parent_identity) = prepared?;
                         let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
                             Error::new(ErrorCode::Unavailable, "data root unavailable")
                         })?;
-                        if root.starts_with(&data) || data.starts_with(&root) {
+                        if (root.starts_with(&data) || data.starts_with(&root))
+                            && crate::config::stand_store_root(&data)?.is_none()
+                        {
                             return Err(Error::new(
                                 ErrorCode::Invalid,
                                 "chats_root must be outside the daemon data directory",
                             ));
                         }
                         request.args["workspace"] = json!(root.to_string_lossy());
-                        stand_parent_identity
-                    } else {
-                        None
-                    };
-                    normalize_launch(&mut request, principal)?;
-                    if let Some(identity) = stand_parent_identity {
-                        request.args[eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG] = json!(identity);
                     }
+                    normalize_launch(&mut request, principal)?;
                     let parent_workspace = {
                         let store = self.inner.store.readers().snapshot()?;
                         hierarchy::inherit_launch_project_scope(&store, &mut request)?

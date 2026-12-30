@@ -108,7 +108,6 @@ fn is_metadata_read(args: &[&str]) -> bool {
 enum Gitlinks<'a> {
     Reject,
     RequireUnpopulated(&'a Path),
-    NamesOnly,
 }
 
 fn sorted_unique_paths(paths: Vec<String>) -> Vec<String> {
@@ -634,17 +633,6 @@ impl GitProbe {
         .await?;
         require_git_success(code, "Git index readback failed")?;
         Ok(index)
-    }
-
-    pub(crate) async fn cached_index_paths(
-        &self,
-        root: &Path,
-        deadline: Instant,
-    ) -> Result<BTreeSet<String>> {
-        let (_, index) = self
-            .index_snapshot(root, &[], Some(deadline), Gitlinks::NamesOnly)
-            .await?;
-        Ok(index.into_keys().collect())
     }
 
     async fn filter_attributes(
@@ -1557,65 +1545,6 @@ impl GitProbe {
         Ok(())
     }
 
-    /// Read a complete NUL-delimited path listing under the shared listing
-    /// bounds. Each path is validated before it is retained for cleanup.
-    pub(crate) async fn workspace_path_listing(
-        &self,
-        root: &Path,
-        args: &[&str],
-        deadline: Instant,
-    ) -> Result<BTreeSet<String>> {
-        if args.first() != Some(&"ls-files") || !args.contains(&"-z") {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "workspace path listing requires git ls-files -z",
-            ));
-        }
-        self.read_path_listing(root, args, None, deadline).await
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn tracked_workspace_paths(
-        &self,
-        root: &Path,
-        binding: GitBinding<'_>,
-        head: &str,
-        deadline: Instant,
-    ) -> Result<BTreeSet<String>> {
-        let mut tracked = self
-            .read_path_listing(
-                root,
-                &["ls-files", "--cached", "-z"],
-                Some(binding),
-                deadline,
-            )
-            .await?;
-        tracked.extend(
-            self.read_path_listing(
-                root,
-                &["ls-tree", "-r", "--name-only", "-z", head],
-                Some(binding),
-                deadline,
-            )
-            .await?,
-        );
-        Ok(tracked)
-    }
-
-    async fn read_path_listing(
-        &self,
-        root: &Path,
-        args: &[&str],
-        binding: Option<GitBinding<'_>>,
-        deadline: Instant,
-    ) -> Result<BTreeSet<String>> {
-        let overrides = self.safe_overrides(root, deadline).await?;
-        let command = self.build_command(root, args, &overrides, binding)?;
-        let (code, paths) = Self::capture_git(command, &[], deadline, read_path_listing).await?;
-        require_git_success(code, "Git path listing failed")?;
-        Ok(paths)
-    }
-
     /// Run one local plumbing command that reads `input` on stdin.
     pub(crate) async fn workspace_input_command(
         &self,
@@ -2286,18 +2215,6 @@ async fn read_index(
     Ok((digest, index))
 }
 
-async fn read_path_listing(stdout: GitStdout) -> Result<BTreeSet<String>> {
-    let mut paths = BTreeSet::new();
-    read_nul_records(stdout, |record| {
-        let path = std::str::from_utf8(record)
-            .map_err(|_| unavailable("Git path listing contains non-UTF-8 data"))?;
-        paths.insert(git_path(path)?);
-        Ok(())
-    })
-    .await?;
-    Ok(paths)
-}
-
 /// Stream NUL records into a caller-owned reducer. Bounds are shared by index
 /// and workspace path listings; the digest covers the exact raw byte stream.
 async fn read_nul_records(
@@ -2395,7 +2312,6 @@ fn add_index_record(
             Gitlinks::RequireUnpopulated(root) => {
                 require_unpopulated_gitlink(root, Path::new(&path))?
             }
-            Gitlinks::NamesOnly => {}
         }
     }
     let clean_eligible = fields[0] == "H" && fields[3] == "0";

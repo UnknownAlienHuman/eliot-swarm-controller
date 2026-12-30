@@ -43,11 +43,7 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     projects::validate_project_command_dispatch_tx(tx, command)?;
     if command.command.principal.starts_with("agent:") {
         let caller = hierarchy::parse_caller(tx, &command.command.principal)?;
-        if command.command.verb == "worktree.remove"
-            && let Some(binding) = command.command.args.get("manager_cleanup")
-        {
-            cleanup::require_manager_cleanup_dispatch(tx, &command.command, binding)?;
-        } else if command.command.verb != "launch" {
+        if command.command.verb != "launch" {
             hierarchy::caller_may_command(tx, &caller, &agent)?;
         }
     }
@@ -177,9 +173,6 @@ fn dispatch_launch_tx(
             eliot_core::api::GenerationReason::Launch
         },
     )?;
-    if agent.chat {
-        db!(cleanup::start_chat_directory_artifact_tx(tx, agent_num));
-    }
     install_initial_source_plan(tx, agent_num, 1, now)?;
     update_command_state(tx, id, CommandState::Dispatched, None, Some(1), now)?;
     events.push(insert_daemon_event_for_command(
@@ -264,10 +257,6 @@ fn dispatch_resume_tx(
 ) -> Result<()> {
     let old_generation = command_generation;
     let restart_resume = super::result_page::is_restart_resume_intent_tx(tx, id)?;
-    cleanup::require_no_cleanup_attempt(tx, agent)?;
-    if let Some(path) = agent.workspace.as_deref() {
-        cleanup::require_workspace_unreserved(tx, path)?;
-    }
     if !matches!(command.state, CommandState::Accepted | CommandState::Queued)
         || command_generation != agent.generation
         || command
@@ -428,20 +417,6 @@ fn dispatch_resume_tx(
         restart_fresh_native,
         owner_rules,
     )?;
-    if agent.chat
-        && let Some(workspace) = agent.workspace.as_deref()
-    {
-        db!(cleanup::resume_chat_directory_artifact_tx(
-            tx,
-            cleanup::ChatDirectoryResume {
-                generation: next_generation,
-                agent: agent_num,
-                old_generation,
-                workspace,
-                agent_id: &agent.id,
-            },
-        ));
-    }
     coordination::sync_owner_wait_tx(
         tx,
         &format!("handoff:agent:{}:{old_generation}", agent.id),

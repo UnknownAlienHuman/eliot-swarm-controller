@@ -70,19 +70,5 @@ CREATE INDEX messages_prune_legacy_advisory_unread
           OR text GLOB ('Eliot attention recovery for Agent a' || recipient || ' generation *. Incident *'))
      AND text GLOB '*See the structured x.user.agent.attention event for details.';
 
-ALTER TABLE child_cleanup RENAME TO old_child_cleanup;
-CREATE TABLE child_cleanup (
-    child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    child_generation INTEGER NOT NULL, parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    parent_generation INTEGER NOT NULL, stop_id TEXT NOT NULL, not_before INTEGER NOT NULL,
-    state TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT, plan_id TEXT, apply_id TEXT,
-    PRIMARY KEY(child,child_generation)
-) WITHOUT ROWID;
-INSERT INTO child_cleanup
-SELECT child,child_generation,parent,parent_generation,stop_id,not_before,state,reason,detail,plan_id,apply_id
-FROM old_child_cleanup;
-DROP TABLE old_child_cleanup;
-CREATE INDEX child_cleanup_due ON child_cleanup(not_before,child,child_generation) WHERE state='pending';
-
 DROP INDEX pending_var_writes;
 DELETE FROM writes WHERE method IN ('mail.send','mail.ack','hook.event','claim.set','claim.release','var.set','var.set.rejected','var.set.pending');

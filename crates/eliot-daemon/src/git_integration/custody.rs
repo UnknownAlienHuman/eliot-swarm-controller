@@ -2,7 +2,7 @@ use super::{GitProbe, WorkspaceGit, path_text, unavailable, worktree_registered}
 use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_store::{IntegrationCustody, ScratchArtifact, ScratchOutcome};
+use eliot_store::IntegrationCustody;
 use std::{
     fs,
     io::{ErrorKind, Read},
@@ -41,20 +41,7 @@ impl Scratch {
         })
     }
 
-    fn identity(&self) -> Result<String> {
-        let dir = Directory::open(&self.root)?;
-        #[cfg(windows)]
-        return dir.creation_identity();
-        #[cfg(not(windows))]
-        dir.identity()
-    }
-
-    pub(super) async fn allocate(
-        data_root: &Path,
-        record: &IntegrationCustody,
-        store: &crate::rpc_latency::StoreHandle,
-        reservation: &ScratchArtifact,
-    ) -> Result<Self> {
+    pub(super) async fn allocate(data_root: &Path, record: &IntegrationCustody) -> Result<Self> {
         let scratch = Self::paths(data_root, record)?;
         if directory_present(&scratch.registration)? {
             return Err(unavailable(
@@ -69,8 +56,6 @@ impl Scratch {
         #[cfg(not(unix))]
         let create = fs::create_dir(&scratch.root);
         create.map_err(|_| unavailable("integration scratch directory cannot be created"))?;
-        let identity = scratch.identity()?;
-        store.bind_scratch(reservation, &identity).await?;
         Ok(scratch)
     }
 }
@@ -210,62 +195,25 @@ pub(crate) async fn reconcile(
     store: &crate::rpc_latency::StoreHandle,
     data_root: &Path,
     command_id: &str,
-    policy: &eliot_core::SecretPolicy,
 ) -> Result<bool> {
-    let retained = store.integration_cleanup(command_id).await;
-    let (record, mut row) = match retained {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return Ok(true),
-        Err(error) => {
-            store
-                .retain_integration_cleanup(command_id, &error.sanitized(policy))
-                .await?;
-            return Ok(false);
-        }
+    let Some(record) = store.integration_cleanup(command_id).await? else {
+        return Ok(true);
     };
-    if row.artifact.state == "orphan" {
+    if remove_scratch(data_root, &record).await.is_err() {
         return Ok(false);
     }
-    // Yield the daemon worker during synchronous filesystem checks and
-    // recursive deletion without detaching removal from its custody guard.
-    let removal = remove_scratch(store, data_root, &record, &mut row);
-    let cleanup =
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(removal));
-    if let Err(error) = cleanup {
-        let error = error.sanitized(policy);
-        let reason = error.to_string();
-        let outcome = match error.code {
-            ErrorCode::IdentityChanged | ErrorCode::NotAllowed | ErrorCode::SourceIntegrity => {
-                ScratchOutcome::Orphan(&reason)
-            }
-            _ => ScratchOutcome::Retained(&reason),
-        };
-        store.settle_scratch(&row, outcome).await?;
-        return Ok(false);
-    }
-    store.complete_integration_cleanup(&row).await?;
+    store.complete_integration_cleanup(command_id).await?;
     Ok(true)
 }
 
 /// Remove only this checkout and its unique Git registration. A repository-wide
 /// prune could discard another checkout whose disk is temporarily unavailable.
-async fn remove_scratch(
-    store: &crate::rpc_latency::StoreHandle,
-    data_root: &Path,
-    record: &IntegrationCustody,
-    row: &mut ScratchArtifact,
-) -> Result<()> {
+async fn remove_scratch(data_root: &Path, record: &IntegrationCustody) -> Result<()> {
     let scratch = Scratch::paths(data_root, record)?;
     if !process_closed(record)? {
         return Err(Error::new(
             ErrorCode::Busy,
             "integration process custody is still open",
-        ));
-    }
-    if Path::new(&row.artifact.path) != scratch.root {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "integration scratch path changed",
         ));
     }
     let (checkout, common_dir) = WorkspaceGit::new()?
@@ -295,21 +243,8 @@ async fn remove_scratch(
     if registered {
         verify_registration_link(&scratch)?;
     }
-    if row.artifact.identity.is_empty() && (registered || directory_present(&scratch.root)?) {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "integration scratch has no creation receipt",
-        ));
-    }
-    *row = store.apply(crate::rpc_latency::PlanScratch(row)).await?;
     if directory_present(&scratch.root)? {
         let parent = Directory::open(Path::new(&record.data_root))?;
-        if scratch.identity()? != row.artifact.identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "integration scratch was replaced",
-            ));
-        }
         remove_dir_all(&parent, &scratch.root).map_err(|_| {
             unavailable("integration checkout or private index removal is incomplete")
         })?;

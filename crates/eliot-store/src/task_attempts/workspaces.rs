@@ -37,124 +37,6 @@ impl Store {
         Ok(watches)
     }
 
-    /// Page retained Task workspaces in stable Task/generation/Attempt order.
-    /// The cursor is a custody identity so callers can resume across Tasks.
-    pub fn task_cache_workspace_page(
-        &self,
-        after: Option<(&str, i64, &str)>,
-        project: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
-        self.ensure_committed_reads()?;
-        task_workspace_custody_page_on(&self.connection, after, project, limit)
-    }
-
-    pub(crate) fn task_workspace_cache_identity(
-        &self,
-        task: &str,
-        generation: i64,
-        attempt: &str,
-        path: &str,
-    ) -> Result<Option<String>> {
-        let encoded: Option<String> = db!(
-                self.connection.query_row(
-                    "SELECT workspace_json FROM task_custody_with_workspace
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
-                    params![task, generation, attempt],
-                    |row| row.get(0),
-                ).optional()
-            );
-        let Some(encoded) = encoded else {
-            return Ok(None);
-        };
-        let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&encoded)?;
-        Ok(workspace
-            .worktree_identity
-            .filter(|_| workspace.preparation.worktree_path == path))
-    }
-
-    /// Revalidate current Store custody before a cache reclamation may act.
-    /// Git cleanliness, branch state and archived/gate state are deliberately
-    /// irrelevant: only exact stopped-process and workspace ownership matter.
-    pub fn task_cache_workspace_quiescent(&self, row: &TaskWorkspaceCustodyRow) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let scope = &row.scope;
-        if scope.validate().is_err()
-            || row.custody.scope != *scope
-            || row.custody.project_id != row.project_id
-            || !scope_matches_attempt(scope, &row.custody.attempt)
-            || !matches!(
-                row.attempt_status,
-                AttemptStatus::Stopped | AttemptStatus::Parked
-            )
-        {
-            return Ok(false);
-        }
-
-        // Ready custody is committed after the workspace mutator has drained.
-        // Its retained process identity is part of creation readback.
-        let (custody, _, cleanup_quiescent) = task_cleanup_workspace_on(&self.connection, scope)?;
-        if !cleanup_quiescent
-            || custody != row.custody
-            || !(matches!(
-                (&custody.stop_proof, &row.process_identity),
-                (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) if identity == recorded
-            ) || matches!(
-                (&custody.stop_proof, &row.process_identity),
-                (Some(TaskStopProof::ConfirmedAbsent { .. }), None)
-            ))
-        {
-            return Ok(false);
-        }
-
-        let (project_id, ended): (String, bool) = db!(self.connection.query_row(
-            "SELECT project_id, status IN ('done','cancelled') OR EXISTS (
-                   SELECT 1 FROM task_attempts a WHERE a.task_id=tasks.id AND a.gen>?2)
-                 FROM tasks WHERE id=?1",
-            params![scope.task, scope.r#gen],
-            |record| Ok((record.get(0)?, record.get(1)?)),
-        ));
-        if project_id != row.project_id || (!ended && row.attempt_status != AttemptStatus::Stopped)
-        {
-            return Ok(false);
-        }
-
-        let unresolved: bool = db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND kind IN ('start','resume','stop','readback','revision_changed')
-                   AND state IN ('planned','sending','unknown'))
-                 OR EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
-                   AND kind='cleanup' AND state IN ('sending','unknown'))",
-            params![scope.task, scope.r#gen, scope.attempt_id],
-            |record| record.get(0),
-        ));
-        if unresolved {
-            return Ok(false);
-        }
-
-        let Some(preparation) = custody.preparation.as_ref() else {
-            return Ok(false);
-        };
-        let path = &preparation.worktree_path;
-        if workspace::assignment_overlaps_workspace(&self.connection, path)?
-            || workspace::workspace_has_writers(
-                &self.connection,
-                None,
-                path,
-                workspace::workspace_paths_overlap,
-            )?
-        {
-            return Ok(false);
-        }
-        Ok(!workspace::overlaps_task_workspace(
-            &self.connection,
-            path,
-            Some(&scope.attempt_id),
-        )?)
-    }
-
     pub fn task_workspace_predecessor(
         &self,
         scope: &CommandScope,
@@ -636,13 +518,6 @@ fn planned_workspace_intent(
 ) -> Result<TaskRuntimeIntent> {
     scope.validate()?;
     let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
-    if let Some(preparation) = intent
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.preparation.as_ref())
-    {
-        crate::cleanup::require_workspace_unreserved(conn, &preparation.worktree_path)?;
-    }
     let state = conn
         .query_row(
                 "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
@@ -899,4 +774,31 @@ pub struct TaskWorkspaceCustodyRow {
     pub attempt_status: AttemptStatus,
     pub custody: TaskWorkspaceCustody,
     pub process_identity: Option<ProcessIdentity>,
+}
+
+impl Store {
+    pub fn task_workspace_cache_identity(
+        &self,
+        task: &str,
+        generation: i64,
+        attempt: &str,
+        path: &str,
+    ) -> Result<Option<String>> {
+        let encoded: Option<String> = db!(
+                self.connection.query_row(
+                    "SELECT workspace_json FROM task_custody_with_workspace
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
+                    params![task, generation, attempt],
+                    |row| row.get(0),
+                ).optional()
+            );
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&encoded)?;
+        Ok(workspace
+            .worktree_identity
+            .filter(|_| workspace.preparation.worktree_path == path))
+    }
 }

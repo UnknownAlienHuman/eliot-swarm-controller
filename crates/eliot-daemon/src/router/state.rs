@@ -71,7 +71,6 @@ pub(super) struct RouterInner {
     /// restart logs each missing registration once more.
     worker_registration_missing_logged: Mutex<HashSet<String>>,
     pub(super) automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
-    pub(super) cleanup_worker: Mutex<Option<String>>,
     pub(super) mode: Arc<AtomicU8>,
     pub(super) restart_lease: Arc<Mutex<Option<RestartLease>>>,
     pub(super) restart_writes: RwLock<()>,
@@ -215,7 +214,6 @@ impl Router {
                 ),
                 worker_registration_missing_logged: Mutex::new(HashSet::new()),
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
-                cleanup_worker: Mutex::new(None),
                 mode: Arc::new(AtomicU8::new(MODE_OPEN)),
                 restart_lease: Arc::default(),
                 restart_writes: RwLock::new(()),

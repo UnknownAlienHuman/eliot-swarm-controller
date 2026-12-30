@@ -642,6 +642,13 @@ pub(crate) async fn delete_thread(
             .await
         {
             Ok(body) if body.as_object().is_some_and(|body| body.is_empty()) => {}
+            // The verified store has no thread left to emit a deletion notice.
+            Err(error)
+                if error.code == ErrorCode::NativeRejected
+                    && error.message.starts_with("no rollout found") =>
+            {
+                return Ok(true);
+            }
             // The reply may be lost after the effect. Reconcile only from
             // this request's pinned notification stream, never a second delete.
             Err(error) if error.code == ErrorCode::Unknown => {}
@@ -665,10 +672,17 @@ pub(crate) async fn delete_thread(
             notices.wait_for(|state| state.invalid || state.ids.contains(&thread_id)),
         )
         .await;
-        Ok(())
+        Ok(false)
     }
     .await;
     let cleanup = finish_reader(&mut probe, Some(drainer)).await;
+    if matches!(result, Ok(true)) {
+        cleanup?;
+        return Ok(eliot_plugin::protocol::NativeDeleteEvidence {
+            deleted: true,
+            deleted_native_refs: vec![thread_id],
+        });
+    }
     let evidence = notices.borrow();
     if evidence.invalid || (result.is_err() && !evidence.ids.is_empty()) {
         return Err(delete_unknown());

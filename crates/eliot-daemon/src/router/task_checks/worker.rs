@@ -10,6 +10,7 @@ use crate::platform::unix::supervisor::spawn_detached;
 use crate::platform::windows::{Job, runtime::spawn_detached};
 use crate::scripts::process::local_process_command;
 use eliot_core::{SecretPolicy, limits::MAX_FRAME_BYTES};
+use eliot_plugin::sync::LockExt;
 use std::{path::Path, process::Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;

@@ -124,7 +124,6 @@ impl Router {
                     &router.inner.store,
                     &router.inner.data_root,
                     &id,
-                    &policy,
                 )
                 .await
                 {
@@ -343,13 +342,6 @@ impl Router {
                     }
                     let _ = self.settle(id, CommandState::Failed, Some(value)).await;
                 } else {
-                    let artifact_snapshot = self
-                        .inner
-                        .store
-                        .read(|snapshot| snapshot.get_agent(&artifact_agent));
-                    if let Ok(Some(agent)) = artifact_snapshot {
-                        let _ = self.record_agent_artifacts(&agent).await;
-                    }
                     let _ = self
                         .settle(id, CommandState::Applied, Some(json!({"state": "ready"})))
                         .await;

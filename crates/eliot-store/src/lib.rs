@@ -27,11 +27,8 @@ use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
-pub use cleanup::scratch::{ScratchArtifact, ScratchOutcome, ScratchOwner};
 pub use cleanup::{
-    CleanupInventoryPage, CleanupJobReceipt, DueGitResourceHead, GitParkReason, GitRemovalOutcome,
-    GitResource, ModelCatalogueArtifact, ModelCatalogueSettlement, OriginSweepInput,
-    RegisteredBranches, WorktreeScratchBinding, cleanup_worktree_command_id,
+    DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, OriginSweepInput,
 };
 mod git_integration_custody;
 mod projects;
@@ -105,8 +102,6 @@ mod admission;
 mod attention_lookup;
 pub use attention_lookup::AttentionVersionReader;
 mod attribution;
-mod child_cleanup;
-pub use child_cleanup::{ChildCleanupJob, ChildCleanupOutcome, ChildCleanupState};
 mod command_children;
 mod config_overlay;
 mod context;

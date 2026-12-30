@@ -345,7 +345,7 @@ fn pr_config(conn: &Connection, step: &TaskIntegrationStep) -> Result<ProjectGit
 // its own PR. Deletion can finish later.
 fn verify_prior_pr_closed(conn: &Connection, scope: &CommandScope) -> Result<()> {
     if db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE agent IS NULL AND json_valid(body) AND generation<?2
+        "SELECT EXISTS(SELECT 1 FROM git_resources WHERE json_valid(body) AND generation<?2
            AND json_extract(body,'$.task')=?1 AND json_extract(body,'$.kind')='pull_request'
            AND cleanup_state IN ('live','removing','retained'))",
         params![scope.task, scope.r#gen],

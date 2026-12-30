@@ -235,8 +235,8 @@ impl Store {
             .connection
             .prepare(
                 "SELECT DISTINCT json_extract(a.body,'$.reference'), json_extract(a.body,'$.oid')
-             FROM artifacts a JOIN tasks t ON t.id=json_extract(a.body,'$.task')
-             WHERE a.agent IS NULL AND json_extract(a.body,'$.kind')='archive_ref'
+             FROM git_resources a JOIN tasks t ON t.id=json_extract(a.body,'$.task')
+             WHERE json_extract(a.body,'$.kind')='archive_ref'
                AND json_extract(a.body,'$.state')='retained'
                AND json_extract(a.body,'$.reference') GLOB 'refs/swarm/archive/?*'
                AND t.project_id=?1 AND json_extract(a.body,'$.common')=?2

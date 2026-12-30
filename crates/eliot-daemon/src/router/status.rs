@@ -568,9 +568,6 @@ impl Router {
         write_faulted: bool,
     ) -> Vec<StatusBlocker> {
         let mut blockers = Vec::new();
-        if let Some(id) = self.inner.cleanup_worker.lock_recover().clone() {
-            blockers.push(StatusBlocker::CleanupActive { id });
-        }
         if self.inner.workspaces.has_owned_processes() || facts.live_owners_total > 0 {
             blockers.push(StatusBlocker::WorkspaceProcesses);
         }

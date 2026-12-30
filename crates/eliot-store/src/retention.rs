@@ -88,8 +88,6 @@ pub struct RetentionReport {
     pub command_scan_more: bool,
     pub writes_deleted: i64,
     pub mail_deleted: i64,
-    pub artifact_tombstones_deleted: i64,
-    pub cleanup_plans_deleted: i64,
     pub processes_deleted: i64,
     pub processes_examined: i64,
     pub process_scan_more: bool,
@@ -107,8 +105,6 @@ impl RetentionReport {
             + self.commands_deleted
             + self.writes_deleted
             + self.mail_deleted
-            + self.artifact_tombstones_deleted
-            + self.cleanup_plans_deleted
             + self.processes_deleted
     }
 
@@ -125,8 +121,6 @@ impl RetentionReport {
         self.command_scan_more = batch.command_scan_more;
         self.writes_deleted += batch.writes_deleted;
         self.mail_deleted += batch.mail_deleted;
-        self.artifact_tombstones_deleted += batch.artifact_tombstones_deleted;
-        self.cleanup_plans_deleted += batch.cleanup_plans_deleted;
         self.processes_deleted += batch.processes_deleted;
         self.processes_examined += batch.processes_examined;
         self.process_scan_more = batch.process_scan_more;
@@ -147,8 +141,6 @@ pub struct RetentionBatch<'a>(RetentionOperation<'a>, i64);
 /// Independent Store-owned retention families between history passes.
 #[derive(Clone, Copy)]
 pub enum RetentionFamily {
-    CleanupPlans,
-    ArtifactTombstones,
     Writes,
 }
 
@@ -158,7 +150,6 @@ enum RetentionOperation<'a> {
         end: Option<i64>,
         released: String,
     },
-    CleanupMetadata(cleanup::CleanupPrune),
     Commands(&'a mut CommandRetention),
     Writes(WriteRetentionBatch),
     Mail {
@@ -269,10 +260,6 @@ impl Store {
         let _snapshot = self.begin_projection()?;
         let conn = &self.connection;
         let op = match family {
-            CleanupPlans => cleanup::CleanupPrune::prepare_plans(conn, now, limit)?
-                .map(RetentionOperation::CleanupMetadata),
-            ArtifactTombstones => cleanup::CleanupPrune::prepare_tombstones(conn)?
-                .map(RetentionOperation::CleanupMetadata),
             Writes => {
                 let cutoff = now.saturating_sub(EXTERNAL_CALL_RETENTION_MS);
                 let writes = WriteRetentionBatch::prepare(conn, cutoff, limit)?;
@@ -309,12 +296,6 @@ impl RetentionBatch<'_> {
                         &released,
                         limit.min(RETENTION_EVENT_BATCH_ENTRIES),
                     )?;
-                }
-                RetentionOperation::CleanupMetadata(batch) => {
-                    (
-                        report.cleanup_plans_deleted,
-                        report.artifact_tombstones_deleted,
-                    ) = store.prune_cleanup_metadata(batch, limit)?;
                 }
                 RetentionOperation::Commands(plan) => {
                     (report.commands_deleted, report.command_scan_more) =
@@ -1508,11 +1489,11 @@ const WRITE_INCLUDED: &str = "effect_id IS NOT NULL";
 
 /// Each effect owner exposes the IDs it still needs.
 /// An unfinished outer receipt also protects its nested operation.
-pub(super) fn prune_write_select(plans: &str) -> String {
-    write_candidates(plans, false)
+pub(super) fn prune_write_select() -> String {
+    write_candidates(false)
 }
 
-pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
+pub(super) fn write_candidates(recheck: bool) -> String {
     let keys = if recheck {
         "id IN (SELECT value FROM json_each(:candidates)) AND"
     } else {
@@ -1527,7 +1508,6 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
                UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
-               UNION ALL SELECT 1 FROM {plans} p WHERE p.apply_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
                UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id
                  AND EXISTS (

@@ -285,69 +285,6 @@ fn populate_private_object_view(view: &Path, common: &Path, sha256: bool) -> Res
     )
 }
 
-/// Use the advertised commit, not a possibly stale tracking branch.
-pub(crate) async fn prove_remote_cleanup_ancestry(
-    checkout: &str,
-    common: &Path,
-    endpoint: &str,
-    (branch, advertised): (&str, &str),
-    tip: &str,
-    deadline: Instant,
-) -> Result<()> {
-    let unavailable = || {
-        Error::new(
-            ErrorCode::MergeProofUnavailable,
-            "remote merge proof is unavailable",
-        )
-    };
-    if !valid_cleanup_branch(branch)
-        || !is_git_oid(advertised)
-        || !is_git_oid(tip)
-        || tip.len() != advertised.len()
-    {
-        return Err(unavailable());
-    }
-    let common = common.to_str().ok_or_else(unavailable)?;
-    let repo = repository_binding(checkout, common).await?;
-    let git = GitProbe::new()?;
-    let ancestry = ["merge-base", "--is-ancestor", tip, advertised];
-    let mut proof = git
-        .workspace_command(&repo.root, &ancestry, deadline)
-        .await?;
-    if !matches!(proof.code, 0 | 1) {
-        let process = GitProcessContext::new(endpoint_protocol(endpoint)?)?;
-        let native = native_endpoint_argument(endpoint)?;
-        let args = fetch_args(&native, advertised);
-        let fetched = run_owned_git(&process, &repo.root, &args, &[], None).await?;
-        if !fetched.quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
-            return Err(unavailable());
-        }
-        proof = git
-            .workspace_command(&repo.root, &ancestry, deadline)
-            .await?;
-    }
-    match proof.code {
-        0 => Ok(()),
-        1 => Err(Error::new(
-            ErrorCode::Unmerged,
-            "worktree tip is outside the remote default branch",
-        )),
-        _ => Err(unavailable()),
-    }
-}
-
-// Fetch the exact object observed by ls-remote without touching shared FETCH_HEAD.
-fn fetch_args<'a>(endpoint: &'a str, oid: &'a str) -> [&'a str; 6] {
-    [
-        "fetch",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--no-recurse-submodules",
-        endpoint,
-        oid,
-    ]
-}
-
 fn native_endpoint_argument(endpoint: &str) -> Result<String> {
     if Path::new(endpoint).is_absolute() {
         return git_path_argument(Path::new(endpoint));
@@ -840,8 +777,6 @@ fn valid_cleanup_remote(remote: &str) -> bool {
 
 /// One network git operation for cleanup branch verification and deletion.
 pub(crate) enum CleanupTransportOp {
-    /// Update remote-tracking refs for every head, pruning deleted ones.
-    FetchPrune,
     /// Read the upstream HEAD symref and its object id.
     ListSymrefHead,
     /// List remote heads: the named branch when given, every head otherwise.
@@ -874,18 +809,7 @@ pub(crate) async fn run_cleanup_transport(
     let native = native_endpoint_argument(endpoint)?;
     let checkout = canonical_root(checkout)?;
     let process = GitProcessContext::new(protocol)?;
-    let refspec;
     let args: &[&str] = match op {
-        CleanupTransportOp::FetchPrune => {
-            refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
-            &[
-                "fetch",
-                "--prune",
-                "--no-write-fetch-head",
-                &native,
-                &refspec,
-            ]
-        }
         CleanupTransportOp::ListSymrefHead => &["ls-remote", "--symref", &native, "HEAD"],
         CleanupTransportOp::ListHeads => match branch {
             Some(branch) => &["ls-remote", "--heads", "--refs", &native, branch],

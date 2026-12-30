@@ -271,7 +271,7 @@ pub struct ProfileStoreParams {
 /// of a terminal Swarm-created Agent through a dedicated reader instance
 /// with no turn and no inference. The daemon owns cleanup policy; the plugin
 /// only maps the harness's documented native call (Codex `thread/archive`,
-/// OpenCode `DELETE /api/session/{id}`). Raw store files are never touched.
+/// OpenCode ACP `session/delete`). Raw store files are never touched.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeArchiveParams {
@@ -285,12 +285,6 @@ pub struct NativeArchiveParams {
     /// authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_descendants: Option<Vec<String>>,
-    /// Evidence already settled by this apply. A reappearing ID is a conflict.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub confirmed_absent: Vec<String>,
-    /// Read-only verification of an already retired, empty legacy store.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub verify_retired_store: bool,
     /// Prepared environment for a workspace-bound reader or retained store
     /// selectors for a store-bound reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,13 +302,6 @@ pub struct NativeArchiveParams {
     /// to (OpenCode). Absent for harnesses without a directory-bound server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RetiredNativeStore {
-    pub path: std::path::PathBuf,
-    pub shared: bool,
 }
 
 /// `native.delete` targets one retained session of a terminal Swarm-created
@@ -345,8 +332,7 @@ pub struct NativeDeleteParams {
     pub workspace: Option<String>,
 }
 
-/// Witnessed native delete effects. A partial result keeps the root
-/// unsettled while preserving individually confirmed retained references.
+/// A partial result does not confirm deletion of the root.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeDeleteEvidence {

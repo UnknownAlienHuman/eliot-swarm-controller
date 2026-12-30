@@ -11,13 +11,12 @@ use crate::{
     scripts::process::GitProcess,
     setup,
     workspace_git::{
-        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch, WorkspaceGit,
-        WorktreeRetirement, confirm_worktree_absence, frozen_worktree_repository_absent,
-        observe_worktree_absence,
+        MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, confirm_worktree_absence,
+        frozen_worktree_repository_absent, observe_worktree_absence,
     },
 };
 use eliot_core::ErrorCode;
-use eliot_core::api::{AutomaticCleanupPolicy, CommandResolveRequest, CommandResolveResponse};
+use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
 use eliot_core::is_start_verb;
 use eliot_core::{
     Agent, Command as CoreCommand, CommandState, Error, ProcessSample, ProcessSnapshot,
@@ -29,10 +28,10 @@ use eliot_plugin::sync::LockExt;
 use eliot_store::{WorkspaceGitReservation, WorkspaceLaunchCleanup};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -58,12 +57,6 @@ const GIT_TIME: Duration = Duration::from_secs(60);
 const PAGE_SIZE: usize = 100;
 
 use crate::rpc_latency::{StoreHandle, command_submissions::check_binding};
-
-pub(crate) struct RemovalPreflight {
-    pub(crate) tip: String,
-    scratch: Vec<String>,
-    files: Vec<PathBuf>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -169,7 +162,6 @@ enum CheckoutOwner<'a> {
 
 enum WorkspaceRun<'a> {
     Ordinary,
-    Retirement(&'a str),
     Removal {
         preparation: &'a WorkspacePreparation,
         launch_tip: &'a str,
@@ -382,10 +374,7 @@ impl WorkspaceManager {
                     ));
                 }
                 let git = WorkspaceGit::new()?;
-                let artifact = self.worktree_artifact(preparation)?;
-                let outcome = git
-                    .verify_absent_removal(preparation, artifact.as_ref())
-                    .await?;
+                let outcome = git.verify_absent_removal(preparation).await?;
                 let mut store = self.inner.store.admission().await;
                 check_binding(&store)?;
                 let change = store.resolve_command_with_absent_removal(
@@ -463,15 +452,6 @@ impl WorkspaceManager {
         result
     }
 
-    fn worktree_artifact(
-        &self,
-        preparation: &WorkspacePreparation,
-    ) -> Result<Option<eliot_core::api::ArtifactView>> {
-        self.inner
-            .store
-            .read(|snapshot| snapshot.known_artifact_path(&preparation.worktree_path))
-    }
-
     pub(crate) async fn reconcile_no_write_removal(
         &self,
         command: &CoreCommand,
@@ -487,9 +467,8 @@ impl WorkspaceManager {
                 return Ok(false);
             }
             let expected_tip = command.args["expected_tip"].as_str();
-            let artifact = self.worktree_artifact(preparation)?;
             let proof = WorkspaceGit::new()?
-                .reconcile_unwritten_removal(preparation, expected_tip, artifact.as_ref())
+                .reconcile_unwritten_removal(preparation, expected_tip)
                 .await;
             let Some(proof) = (match proof {
                 // A retained registration needs a path/owner event, not a
@@ -765,20 +744,10 @@ impl WorkspaceManager {
                         }
                     }
                     // No Store lock is held while reading/verifying frozen files.
-                    let binding = eliot_plugin::peer::journal::Binding {
-                        scope: eliot_core::ExecutionScope::AgentGeneration {
-                            agent_id: current.agent.clone(),
-                            generation: current.target_generation,
-                        },
-                        start_op_id: command_id.to_owned(),
-                        start_rev: None,
-                    };
                     let verified = crate::update_backup::prepare_runtime_temp(
                         &self.inner.data_root,
-                        &binding,
-                        &self.inner.store,
+                        &format!("{}-{}", current.agent, current.target_generation),
                     )
-                    .await
                     .and_then(|temp| {
                         build_setup_environment(
                             &agent.profile_snapshot,
@@ -975,12 +944,9 @@ impl WorkspaceManager {
                 outcome => return Ok(Some((outcome, false))),
             }
         }
-        // Command construction has no Git write. Register the stand worktree
-        // before either owner can dispatch the mutator.
-        let command = match git.prepare_create(current).await.and_then(|command| {
-            crate::stand_cleanup::record_stand_worktree(&self.inner.data_root, current)?;
-            Ok(command)
-        }) {
+        // Command construction has no Git write; the manager remains the
+        // sole owner that dispatches the worktree mutator.
+        let command = match git.prepare_create(current).await {
             Ok(command) => command,
             Err(error) => {
                 let CheckoutOwner::Agent(slot) = owner else {
@@ -1269,213 +1235,6 @@ impl WorkspaceManager {
         }
     }
 
-    pub(crate) async fn removal_candidates(
-        &self,
-        git: &WorkspaceGit,
-        preparation: &WorkspacePreparation,
-        profile: &Value,
-        expected_tip: Option<&str>,
-        deadline: Instant,
-    ) -> Result<RemovalPreflight> {
-        let scratch = frozen_scratch(profile)?;
-        let (tip, candidates) = git
-            .removal_candidates(preparation, &scratch, expected_tip, deadline)
-            .await?;
-        let mut files = Vec::with_capacity(candidates.len());
-        let mut seen = HashSet::new();
-        for candidate in candidates {
-            if Instant::now() >= deadline {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "scratch path verification deadline elapsed",
-                ));
-            }
-            let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
-            if !seen.insert(file.clone()) {
-                return Err(problem(
-                    ErrorCode::NotAllowed,
-                    "duplicate scratch file identity",
-                ));
-            }
-            files.push(file);
-        }
-        Ok(RemovalPreflight {
-            tip,
-            scratch,
-            files,
-        })
-    }
-
-    /// Remove only frozen-profile scratch directories from a terminal worktree.
-    #[cfg(windows)]
-    pub(crate) async fn reclaim_terminal_scratch(
-        &self,
-        preparation: &WorkspacePreparation,
-        on_reclaim: impl Fn(),
-    ) -> Result<Option<u64>> {
-        use crate::platform::script_file::{CleanupTree, Directory};
-
-        require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
-        let slot = self.register_slot(preparation).await?;
-        let _operation = slot.operation.lock().await;
-        if !workspace_git_effect_quiescent(&slot) {
-            return Ok(None);
-        }
-        let scope = eliot_core::ExecutionScope::AgentGeneration {
-            agent_id: preparation.agent.clone(),
-            generation: preparation.target_generation,
-        };
-        // Discovery grants no custody. Recheck both facts under the writer
-        // when reserving each directory below.
-        let candidate = preparation.clone();
-        let Some((profile, binding)) =
-            crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
-                let Some(profile) = Self::scratch_reclaim_profile(store, &candidate)? else {
-                    return Ok(None);
-                };
-                Ok(store
-                    .worktree_scratch_binding(&candidate)?
-                    .map(|binding| (profile, binding)))
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        let scratch = frozen_scratch(&profile)?;
-        if scratch.is_empty() {
-            return Ok(Some(0));
-        }
-        let git = WorkspaceGit::new()?;
-        let scan = git
-            .scratch_reclaim_scan(preparation, &scratch, &binding, Instant::now() + GIT_TIME)
-            .await?;
-        let mut reclaimed = 0_u64;
-        let mut first_error = None;
-        let policy = SecretPolicy::new(
-            self.inner
-                .secrets
-                .lock_recover()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        // Each removal needs the same checkout reservation and exclusive Git
-        // locks. Independent worktrees run concurrently in the sweep.
-        for directory in &scan.directories {
-            if self.inner.startup_closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let path = policy.redact_bounded(&directory.to_string_lossy(), 4096);
-            let directory = directory.clone();
-            let deadline = Instant::now() + GIT_TIME;
-            git.confirm_scratch_reclaim(preparation, &scan, deadline)
-                .await?;
-            let reservation = {
-                let _gate = slot.gate.clone().lock_owned().await;
-                let _startup = self.inner.startup_gate.lock().await;
-                if self.inner.startup_closed.load(Ordering::SeqCst) {
-                    return Ok(None);
-                }
-                let store = self.inner.store.admission().await;
-                if Self::scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
-                    return Ok(None);
-                }
-                let Some(reservation) = store.reserve_worktree_scratch(preparation, &binding)?
-                else {
-                    return Ok(None);
-                };
-                reservation
-            };
-            let tree = tokio::task::spawn_blocking(move || {
-                let identity = Directory::open(&directory)?.identity()?;
-                let parent = directory.parent().ok_or_else(|| {
-                    problem(ErrorCode::NotAllowed, "scratch directory has no parent")
-                })?;
-                let parent = Arc::new(Directory::open(parent)?);
-                let tree = CleanupTree::open(parent, &directory, deadline.into_std(), true)?;
-                if tree.identity != identity || tree.contains_daemon_lock {
-                    return Err(problem(
-                        ErrorCode::IdentityChanged,
-                        "scratch directory changed or contains daemon custody",
-                    ));
-                }
-                Ok(tree)
-            })
-            .await
-            .map_err(|_| problem(ErrorCode::Unavailable, "scratch scan worker did not settle"))?;
-            let tree = match tree {
-                Ok(tree) => tree,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            let git = Arc::clone(&scan.git);
-            let binding = binding.clone();
-            let removed = tokio::task::spawn_blocking(move || {
-                let _reservation = reservation;
-                let _git_locks = git.lock_for_removal()?;
-                git.require_scratch_binding(&binding)?;
-                tree.remove(|| Instant::now() >= deadline)
-            })
-            .await
-            .map_err(|_| {
-                problem(
-                    ErrorCode::Unavailable,
-                    "scratch cleanup worker did not settle",
-                )
-            })?;
-            match removed {
-                Ok(bytes) => {
-                    if bytes > 0 {
-                        on_reclaim();
-                    }
-                    let item = eliot_core::api::CleanupWorktreeCache {
-                        owner: scope.clone(),
-                        worktree: policy.redact_bounded(&preparation.worktree_path, 4096),
-                        path,
-                        bytes: Some(bytes),
-                    };
-
-                    let event = self
-                        .inner
-                        .store
-                        .record_automatic_cache_cleanup(&[item])
-                        .await?;
-                    self.publish(&[event]);
-                    reclaimed = reclaimed.saturating_add(bytes);
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        first_error.map_or(Ok(Some(reclaimed)), Err)
-    }
-
-    #[cfg(not(windows))]
-    pub(crate) async fn reclaim_terminal_scratch(
-        &self,
-        _preparation: &WorkspacePreparation,
-        _on_reclaim: impl Fn(),
-    ) -> Result<Option<u64>> {
-        Ok(None)
-    }
-
-    #[cfg(windows)]
-    fn scratch_reclaim_profile(
-        store: &impl crate::rpc_latency::StoreChecks,
-        preparation: &WorkspacePreparation,
-    ) -> Result<Option<Value>> {
-        if store.has_open_git_sources_within(&preparation.worktree_path)? {
-            return Ok(None);
-        }
-        let agent = store
-            .get_agent(&preparation.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
-        Ok(Some(agent.profile_snapshot))
-    }
-
     async fn remove_workspace(
         &self,
         command: &CoreCommand,
@@ -1495,7 +1254,7 @@ impl WorkspaceManager {
             Err(error) => removal_preflight_error(&error, "git_probe"),
         };
         let _gate = slot.gate.clone().lock_owned().await;
-        let outcome = if matches!(&outcome, WorkspaceRemovalOutcome::Failed { .. })
+        let outcome = if matches!(&outcome, WorkspaceRemovalOutcome::Failed { code,.. } if code!="dirty")
             && (slot.removal_may_have_begun(&command.id, preparation)
                 || self
                     .require_failed_removal(preparation, command)
@@ -1619,19 +1378,11 @@ impl WorkspaceManager {
                     .await;
             }
             Ok(Some(MissingWorktreeRemoval { parent, branch_tip })) => {
-                let admin = match self.worktree_artifact(preparation).and_then(|artifact| {
-                    AbsentWorktreeAdmin::observe(preparation, artifact.as_ref())
-                }) {
-                    Ok(admin) => admin,
-                    Err(error) => return removal_preflight_error(&error, "missing_path"),
-                };
                 let branch = branch_tip
                     .as_deref()
                     .map_or(RemovalBranch::Absent, RemovalBranch::At);
                 let outcome = git.inspect_removal(preparation, branch).await;
-                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent)
-                    .and_then(|()| admin.confirm())
-                {
+                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent) {
                     return removal_preflight_error(&error, "missing_path");
                 }
                 outcome
@@ -1657,85 +1408,20 @@ impl WorkspaceManager {
         deadline: Instant,
     ) -> WorkspaceRemovalOutcome {
         let path = Path::new(&preparation.worktree_path);
-        let parent = path
-            .parent()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no parent"))
-            .and_then(crate::platform::script_file::Directory::open);
-        let _parent = match parent {
-            Ok(parent) => parent,
-            Err(error) => return removal_preflight_error(&error, "path_custody"),
-        };
-        if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path) {
-            return removal_preflight_error(&error, "path_custody");
-        }
-        if let Err(error) = reject_links(path) {
-            return removal_preflight_error(&error, "path");
-        }
-        if let Err(error) = require_worktree_removal_support() {
-            return removal_preflight_error(&error, "custody");
+        if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path)
+            .and_then(|()| reject_links(path))
+            .and_then(|()| require_present_worktree_identity(preparation))
+        {
+            return removal_preflight_error(&error, "preflight");
         }
         if !workspace_git_effect_quiescent(slot) {
             return removal_unknown("workspace_git_custody_unknown");
         }
-        if let Err(error) = require_present_worktree_identity(preparation) {
-            return removal_preflight_error(&error, "creation_identity");
-        }
-        let profile = {
-            let _gate = slot.gate.clone().lock_owned().await;
-            if self.inner.startup_closed.load(Ordering::SeqCst) {
-                return removal_refused(
-                    "daemon_stopping",
-                    "daemon shutdown closed the worktree write gate",
-                    "preflight",
-                );
-            }
-            let Ok(owner) = self.require_removing(preparation, command).await else {
-                return removal_unknown("workspace_removal_marker_changed");
-            };
-            if command.args.get("refused_launch_command").is_some() {
-                json!({"scratch": []})
-            } else {
-                owner.profile_snapshot
-            }
+        let tip = match verified_checkout(&git.inspect_retained(preparation).await) {
+            Ok((tip, _)) => tip.to_owned(),
+            Err(error) => return removal_preflight_error(&error, "worktree_identity"),
         };
-        let expected_tip = command.args.get("expected_tip").and_then(Value::as_str);
-        let verified_tip = if let Some(tip) = cleanup_plan_tip(command) {
-            tip.to_owned()
-        } else {
-            let preflight = match timeout_at(
-                deadline,
-                self.removal_candidates(git, preparation, &profile, expected_tip, deadline),
-            )
-            .await
-            {
-                Ok(Ok(candidates)) => candidates,
-                Ok(Err(error)) => return removal_preflight_error(&error, "cleanliness"),
-                Err(_) => return removal_unknown("workspace_scratch_deadline"),
-            };
-            if command.principal.starts_with("agent:")
-                && !preflight.files.is_empty()
-                && let Err(error) = git
-                    .require_automatic_removal_merge(preparation, &preflight.tip, deadline)
-                    .await
-            {
-                return removal_preflight_error(&error, "merge_proof");
-            }
-            if let Err(outcome) = self
-                .remove_scratch_files(
-                    command,
-                    preparation,
-                    slot,
-                    &preflight.scratch,
-                    preflight.files,
-                    deadline,
-                )
-                .await
-            {
-                return outcome;
-            }
-            preflight.tip
-        };
-        self.run_removal_mutator(command, preparation, slot, git, &verified_tip, deadline)
+        self.run_removal_mutator(command, preparation, slot, git, &tip, deadline)
             .await
     }
 
@@ -1748,229 +1434,26 @@ impl WorkspaceManager {
         expected_tip: &str,
         deadline: Instant,
     ) -> WorkspaceRemovalOutcome {
-        let mut gate = slot.gate.clone().lock_owned().await;
-        if self.require_removing(preparation, command).await.is_err() {
+        let gate = slot.gate.clone().lock_owned().await;
+        if self.inner.startup_closed.load(Ordering::SeqCst)
+            || self.require_removing(preparation, command).await.is_err()
+        {
             return removal_unknown("workspace_removal_marker_changed");
         }
-        if Instant::now() >= deadline {
-            return removal_unknown("workspace_remove_deadline");
-        }
-        let manager_removing_present = command.principal.starts_with("agent:")
-            && command.args.get("observe_missing").and_then(Value::as_bool) != Some(true);
-        let cleanup_mode = command.args["cleanup_mode"].as_str();
-        let early_reclaim = cleanup_mode == Some("automatic_early");
-        let automatic = matches!(cleanup_mode, Some("automatic" | "automatic_early"));
-        if early_reclaim {
-            if let Err(error) = crate::git_actions::containment::require_early_reclaim_merge(
-                git,
+        let mutator = match timeout_at(
+            deadline,
+            git.prepare_remove(
                 preparation,
                 expected_tip,
+                command.args["discard"] == true,
                 deadline,
-            )
-            .await
-            {
-                return removal_preflight_error(&error, "merge_proof");
-            }
-        } else if manager_removing_present
-            && cleanup_plan_tip(command).is_none()
-            && let Err(error) = git
-                .require_automatic_removal_merge(preparation, expected_tip, deadline)
-                .await
+            ),
+        )
+        .await
         {
-            return removal_preflight_error(&error, "merge_proof");
-        }
-        if automatic {
-            match crate::config::load_automation_config(&self.inner.data_root) {
-                Ok(config) if config.auto_cleanup_policy() == AutomaticCleanupPolicy::Enabled => {}
-                Ok(_) => {
-                    return removal_refused(
-                        "owner_hold",
-                        "the Owner paused automatic cleanup",
-                        "owner_read",
-                    );
-                }
-                Err(error) => return removal_preflight_error(&error, "owner_read"),
-            }
-        }
-        let (mutator, launch_tip) = if cleanup_plan_tip(command).is_some() {
-            let prepared = match git
-                .prepare_terminal_cleanup(preparation, expected_tip, deadline)
-                .await
-            {
-                Ok(prepared) => prepared,
-                Err(error) => return removal_preflight_error(&error, "content_proof"),
-            };
-            #[cfg(windows)]
-            if let Some(caches) = prepared.caches {
-                if let Err(error) = require_present_worktree_identity(preparation) {
-                    return removal_preflight_error(&error, "creation_identity");
-                }
-                if let Err(error) = Self::remove_terminal_tagged_caches(caches, deadline).await {
-                    return removal_preflight_error(&error, "tagged_caches");
-                }
-            }
-            (Some(prepared.command), prepared.launch_tip)
-        } else {
-            (None, expected_tip.to_owned())
-        };
-        // Dispatch already reserves the repository. Only starting native
-        // removal needs the crash marker. Ref transactions are additive and
-        // can be repeated after a restart without changing the checkout.
-        if early_reclaim {
-            match git
-                .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    let reference = format!("refs/eliot/archive/{}", preparation.requested_branch);
-                    if let Err(error) = self
-                        .inner
-                        .store
-                        .record_retirement_refs(
-                            preparation,
-                            &command.id,
-                            [(reference, launch_tip.clone())].to_vec(),
-                        )
-                        .await
-                    {
-                        return removal_preflight_error(&error, "archive_ref");
-                    }
-                    let archive = match git
-                        .prepare_early_reclaim_archive(preparation, &launch_tip, deadline)
-                        .await
-                    {
-                        Ok(archive) => archive,
-                        Err(error) => return removal_preflight_error(&error, "archive_ref"),
-                    };
-                    let result = self
-                        .run_owned(
-                            slot,
-                            archive,
-                            deadline,
-                            gate,
-                            WorkspaceProcessContext::new(
-                                preparation,
-                                &command.id,
-                                "workspace_archive",
-                                None,
-                            ),
-                            WorkspaceRun::Ordinary,
-                        )
-                        .await;
-                    if !result.quiescent {
-                        return removal_unknown(result.code);
-                    }
-                    gate = slot.gate.clone().lock_owned().await;
-                    if self.require_removing(preparation, command).await.is_err() {
-                        return removal_unknown("workspace_removal_marker_changed");
-                    }
-                    match git
-                        .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return removal_refused(
-                                "archive_ref_unwritten",
-                                "the worktree archive ref was not written",
-                                "archive_ref",
-                            );
-                        }
-                        Err(error) => return removal_preflight_error(&error, "archive_ref"),
-                    }
-                }
-                Err(error) => return removal_preflight_error(&error, "archive_ref"),
-            }
-        }
-        // Drop retirement evidence before starting the separate removal process.
-        {
-            let WorktreeRetirement {
-                command: retire,
-                input,
-                commits,
-                new_refs,
-            } = match git
-                .prepare_retirement(preparation, expected_tip, deadline)
-                .await
-            {
-                Ok(retirement) => retirement,
-                Err(error) => return removal_preflight_error(&error, "retirement_refs"),
-            };
-            if let Err(error) = self
-                .inner
-                .store
-                .record_retirement_refs(preparation, &command.id, new_refs)
-                .await
-            {
-                return removal_preflight_error(&error, "retirement_refs");
-            }
-            let result = self
-                .run_owned(
-                    slot,
-                    retire,
-                    deadline,
-                    gate,
-                    WorkspaceProcessContext::new(
-                        preparation,
-                        &command.id,
-                        "workspace_archive",
-                        None,
-                    ),
-                    WorkspaceRun::Retirement(&input),
-                )
-                .await;
-            if !result.quiescent {
-                return removal_unknown(result.code);
-            }
-            if !matches!(result.state, RunState::Exited(0)) {
-                return removal_refused(
-                    "archive_ref_unwritten",
-                    "Git did not confirm the worktree retirement refs",
-                    "retirement_refs",
-                );
-            }
-            gate = slot.gate.clone().lock_owned().await;
-            if self.require_removing(preparation, command).await.is_err() {
-                return removal_unknown("workspace_removal_marker_changed");
-            }
-            if cleanup_plan_tip(command).is_some()
-                && let Err(error) = git
-                    .confirm_reserved_terminal_cleanup(
-                        preparation,
-                        expected_tip,
-                        &launch_tip,
-                        deadline,
-                    )
-                    .await
-            {
-                return removal_preflight_error(&error, "reserved_content_proof");
-            }
-            if let Err(error) = git
-                .confirm_retired_history(preparation, expected_tip, &commits, deadline)
-                .await
-            {
-                return removal_preflight_error(&error, "retirement_refs");
-            }
-        }
-        let mutator = if let Some(mutator) = mutator {
-            mutator
-        } else {
-            // Recheck tracked, untracked and ignored contents under the
-            // existing fence, after the additive retirement ref writes.
-            match timeout_at(
-                deadline,
-                git.prepare_remove(preparation, &launch_tip, deadline),
-            )
-            .await
-            {
-                Ok(Ok(mutator)) => mutator,
-                Ok(Err(_)) if slot.removal_may_have_begun(&command.id, preparation) => {
-                    return removal_unknown("workspace_removal_may_have_begun");
-                }
-                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
-                Err(_) => return removal_unknown("workspace_remove_deadline"),
-            }
+            Ok(Ok(mutator)) => mutator,
+            Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
+            Err(_) => return removal_unknown("workspace_remove_deadline"),
         };
         let result = self
             .run_owned(
@@ -1981,172 +1464,33 @@ impl WorkspaceManager {
                 WorkspaceProcessContext::new(preparation, &command.id, "workspace_remove", None),
                 WorkspaceRun::Removal {
                     preparation,
-                    launch_tip: &launch_tip,
+                    launch_tip: expected_tip,
                 },
             )
             .await;
-        if result.code == "workspace_process_not_started" {
-            return slot.refuse_removal(
-                &command.id,
-                preparation,
-                "workspace_process_not_started",
-                "the owned Git worktree removal process did not start",
-                "git_spawn",
-            );
-        }
-        if result.code == "workspace_remove_repository_busy" {
-            return removal_refused(
-                "repository_busy",
-                "another Git operation holds the repository write fence",
-                "git_reservation",
-            );
-        }
-        if result.code == "workspace_remove_overlapping_agent" {
-            return slot.refuse_removal(
-                &command.id,
-                preparation,
-                "overlapping_agent",
-                "an Agent with an overlapping Workspace may still write there",
-                "git_reservation",
-            );
-        }
-        let creation_error = match result.code {
-            "workspace_remove_creation_identity_changed" => Some((
-                ErrorCode::IdentityChanged,
-                "directory is not the originally created worktree",
-            )),
-            "workspace_remove_creation_identity_unconfirmed" => Some((
-                ErrorCode::Unavailable,
-                "the original worktree directory could not be verified before native removal",
-            )),
-            _ => None,
-        };
-        if let Some((code, message)) = creation_error {
-            return slot.refuse_removal(
-                &command.id,
-                preparation,
-                code.as_str(),
-                message,
-                "creation_identity",
-            );
-        }
-        if result.code == "workspace_removal_marker_changed" {
-            return removal_unknown(result.code);
-        }
         if !result.quiescent {
             return removal_unknown(result.code);
         }
-        // A nonzero Git exit never proves no destructive effect. Only exact
-        // absence and retained-branch readback can establish successful removal.
+        if matches!(result.state, RunState::Exited(_))
+            && let Err(error) = git
+                .finish_removed_directory(&self.inner.data_root, preparation)
+                .await
+        {
+            if error.code == ErrorCode::Dirty {
+                return removal_refused("dirty", &error.message, "git_remove");
+            }
+            return WorkspaceRemovalOutcome::Unknown {
+                code: error.code.as_str().to_owned(),
+                message: *error.message,
+            };
+        }
         timeout_at(
             deadline,
-            git.inspect_removal(preparation, RemovalBranch::At(&launch_tip)),
+            git.inspect_removal(preparation, RemovalBranch::At(expected_tip)),
         )
         .await
         .unwrap_or_else(|_| removal_unknown("workspace_removal_unconfirmed"))
     }
-
-    async fn remove_scratch_files(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-        slot: &Arc<Slot>,
-        scratch: &[String],
-        files: Vec<PathBuf>,
-        deadline: Instant,
-    ) -> std::result::Result<(), WorkspaceRemovalOutcome> {
-        for file in files {
-            let _gate = slot.gate.clone().lock_owned().await;
-            let _startup = self.inner.startup_gate.lock().await;
-            if self.inner.startup_closed.load(Ordering::SeqCst) {
-                return Err(slot.refuse_removal(
-                    &command.id,
-                    preparation,
-                    "daemon_stopping",
-                    "daemon shutdown closed the worktree write gate",
-                    "scratch",
-                ));
-            }
-            if self.require_removing(preparation, command).await.is_err() {
-                return Err(removal_unknown("workspace_removal_marker_changed"));
-            }
-            if Instant::now() >= deadline {
-                return Err(removal_unknown("workspace_scratch_deadline"));
-            }
-            // Recheck the root and the declared scratch path under the cleanup gate.
-            require_present_worktree_identity(preparation)
-                .map_err(|_| removal_unknown("workspace_scratch_path_changed"))?;
-            let file = self
-                .checked_scratch_file(preparation, scratch, &file)
-                .map_err(|_| removal_unknown("workspace_scratch_path_changed"))?;
-            slot.note_removal_effect(&command.id);
-            fs::remove_file(&file)
-                .map_err(|_| removal_unknown("workspace_scratch_delete_unknown"))?;
-            if Instant::now() >= deadline {
-                return Err(removal_unknown("workspace_scratch_deadline"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Only nonignored caches need a separate removal before Git's ordinary
-    /// cleanliness check. Hold the slot gate and index protections used by cache GC.
-    #[cfg(windows)]
-    async fn remove_terminal_tagged_caches(
-        caches: crate::workspace_git::TerminalCleanupCaches,
-        deadline: Instant,
-    ) -> Result<()> {
-        use crate::platform::script_file::{CleanupTree, Directory};
-        tokio::task::spawn_blocking(move || {
-            let _locks = caches.git.lock_for_removal()?;
-            for (directory, identity) in caches.directories {
-                let (parent, path) = Directory::open(&directory)?.into_parent()?;
-                let tree = CleanupTree::open_cache(Arc::new(parent), &path, deadline.into_std())?;
-                if tree.identity != identity || tree.contains_daemon_lock {
-                    return Err(problem(
-                        ErrorCode::IdentityChanged,
-                        "tagged cache changed or contains protected custody",
-                    ));
-                }
-                tree.remove_cache(|| Instant::now() >= deadline)
-                    .map_err(|(error, _)| *error)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| {
-            problem(
-                ErrorCode::Unavailable,
-                "tagged cache cleanup did not settle",
-            )
-        })?
-    }
-
-    /// Task cleanup deletes only the cache entries identified during its
-    /// final content preflight. The later tree scan pins current entries and
-    /// refuses a move-in before the first delete in that cache.
-    #[cfg(windows)]
-    async fn remove_task_tagged_caches(
-        caches: crate::workspace_git::TaskCleanupCaches,
-        deadline: Instant,
-    ) -> Result<()> {
-        use crate::platform::script_file::{CleanupTree, Directory};
-        tokio::task::spawn_blocking(move || {
-            let _locks = caches.git.lock_for_removal()?;
-            for (directory, identity, snapshot) in caches.directories {
-                let (parent, path) = Directory::open(&directory)?.into_parent()?;
-                let tree =
-                    CleanupTree::open_task_cache(Arc::new(parent), &path, deadline.into_std())?;
-                tree.require_task_cache_snapshot(&identity, &snapshot)?;
-                tree.remove_cache(|| Instant::now() >= deadline)
-                    .map_err(|(error, _)| *error)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| problem(ErrorCode::Unavailable, "Task cache cleanup did not settle"))?
-    }
-
     async fn wait_git_sources_closed(
         &self,
         preparation: &WorkspacePreparation,
@@ -2244,66 +1588,6 @@ impl WorkspaceManager {
             ));
         }
         Ok(())
-    }
-
-    fn checked_scratch_file(
-        &self,
-        preparation: &WorkspacePreparation,
-        scratch: &[String],
-        candidate: &Path,
-    ) -> Result<PathBuf> {
-        let managed = self.inner.data_root.join("worktrees");
-        let managed =
-            canonical_root(managed.to_str().ok_or_else(|| {
-                problem(ErrorCode::Invalid, "managed workspace root is not UTF-8")
-            })?)?;
-        let workspace = canonical_root(&preparation.worktree_path)?;
-        let source = canonical_root(&preparation.repo_path)?;
-        if workspace == managed
-            || !workspace.starts_with(&managed)
-            || workspace == source
-            || !candidate.is_absolute()
-        {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "scratch file is outside its managed worktree",
-            ));
-        }
-        reject_path_components(candidate)?;
-        reject_links(candidate)?;
-        let metadata = fs::symlink_metadata(candidate)
-            .map_err(|_| problem(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
-        if !metadata.file_type().is_file() {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "scratch candidate is not a regular file",
-            ));
-        }
-        let file = fs::canonicalize(candidate)
-            .map_err(|_| problem(ErrorCode::Unknown, "scratch file cannot be resolved"))?;
-        if !file.starts_with(&workspace) || file == workspace {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "scratch file escaped its worktree",
-            ));
-        }
-        for directory in scratch {
-            let path = workspace.join(directory);
-            reject_links(&path)?;
-            let Some(text) = path.to_str() else { continue };
-            if let Ok(root) = canonical_root(text)
-                && root != workspace
-                && root.starts_with(&workspace)
-                && file != root
-                && file.starts_with(&root)
-            {
-                return Ok(file);
-            }
-        }
-        Err(problem(
-            ErrorCode::Invalid,
-            "file is outside admitted scratch directories",
-        ))
     }
 
     // Caller holds the spawn gate. The former daemon was the sole holder of
@@ -3199,10 +2483,6 @@ impl WorkspaceManager {
             drop(gate);
             return result;
         }
-        let input = match run {
-            WorkspaceRun::Retirement(input) => Some(input),
-            _ => None,
-        };
 
         if let WorkspaceRun::Removal {
             preparation,
@@ -3254,7 +2534,7 @@ impl WorkspaceManager {
             }
             slot.note_removal_effect(&context.command_id);
         }
-        let mut child = match GitProcess::start(command, true, input.map(str::as_bytes)) {
+        let mut child = match GitProcess::start(command, true, None) {
             Ok(child) => child,
             Err(_) => {
                 let _ = self
@@ -3449,66 +2729,6 @@ fn build_setup_environment(
         .collect()
 }
 
-fn frozen_scratch(profile: &Value) -> Result<Vec<String>> {
-    let directories = match profile.get("scratch") {
-        None => return Ok(vec!["target/".to_owned(), "node_modules/".to_owned()]),
-        Some(Value::Array(values)) if values.len() <= 64 => values,
-        _ => {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "frozen scratch directories are invalid",
-            ));
-        }
-    };
-    let mut scratch = Vec::with_capacity(directories.len());
-    for directory in directories {
-        let directory = directory
-            .as_str()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "frozen scratch directory is not text"))?;
-        let relative = directory.trim_end_matches('/');
-        if relative.is_empty()
-            || directory.len() > 4096
-            || directory.contains(['\\', ':', '\0'])
-            || relative.split('/').any(|part| {
-                part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git")
-            })
-        {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "frozen scratch directory is not a safe relative path",
-            ));
-        }
-        scratch.push(directory.to_owned());
-    }
-    Ok(scratch)
-}
-
-fn reject_path_components(path: &Path) -> Result<()> {
-    for component in path.components() {
-        match component {
-            Component::ParentDir | Component::CurDir => {
-                return Err(problem(
-                    ErrorCode::Invalid,
-                    "scratch path contains traversal",
-                ));
-            }
-            Component::Normal(part) => {
-                let part = part
-                    .to_str()
-                    .ok_or_else(|| problem(ErrorCode::Invalid, "scratch path is not UTF-8"))?;
-                if part.contains([':', '\0']) || part.eq_ignore_ascii_case(".git") {
-                    return Err(problem(
-                        ErrorCode::Invalid,
-                        "scratch path contains Git metadata or an alternate stream",
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn removal_refused(code: &str, message: &str, location: &str) -> WorkspaceRemovalOutcome {
     WorkspaceRemovalOutcome::Failed {
         code: code.to_owned(),
@@ -3526,15 +2746,13 @@ fn require_present_worktree_identity(preparation: &WorkspacePreparation) -> Resu
     #[cfg(not(windows))]
     let _ = preparation;
     #[cfg(windows)]
-    if let Some(expected) = retained_worktree_identity(preparation) {
-        let path =
-            crate::platform::script_file::CleanupPath::open(Path::new(&preparation.worktree_path))?;
-        if path.creation_identity()? != expected {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "directory is not the originally created worktree",
-            ));
-        }
+    if let Some(expected) = retained_worktree_identity(preparation)
+        && crate::workspace_git::worktree_directory_identity(preparation)? != expected
+    {
+        return Err(problem(
+            ErrorCode::IdentityChanged,
+            "directory is not the originally created worktree",
+        ));
     }
     Ok(())
 }
@@ -3549,21 +2767,18 @@ fn native_removal_may_have_begun(preparation: &WorkspacePreparation) -> bool {
     preparation.marker().native_git_write_dispatched != Some(false)
 }
 
-/// Only Windows currently has both exact Job custody and a retained
-/// directory creation identity. Missing-path readback needs neither.
-pub(crate) fn require_worktree_removal_support() -> Result<()> {
-    if !cfg!(windows) {
-        return Err(problem(
-            ErrorCode::Unsupported,
-            "worktree cleanup requires exact process custody and directory identity",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Result<()> {
-    let path = crate::platform::script_file::CleanupPath::open(path)?;
-    if !path.in_root(&data_root.join("worktrees"))? {
+    let path = canonical_root(
+        path.to_str()
+            .ok_or_else(|| problem(ErrorCode::Invalid, "workspace path is not UTF-8"))?,
+    )?;
+    let root = canonical_root(
+        data_root
+            .join("worktrees")
+            .to_str()
+            .ok_or_else(|| problem(ErrorCode::Invalid, "managed workspace root is not UTF-8"))?,
+    )?;
+    if path == root || !path.starts_with(&root) {
         return Err(problem(
             ErrorCode::WorktreeRootForeign,
             "worktree is outside this daemon's managed root",
@@ -3588,15 +2803,6 @@ fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOut
             )),
         }
     }
-}
-
-fn cleanup_plan_tip(command: &CoreCommand) -> Option<&str> {
-    // Manual and automatic plans both pin a checkout tip. Launch-refusal
-    // cleanup also pins a tip but must keep its frozen creation check.
-    if command.args.get("refused_launch_command").is_some() {
-        return None;
-    }
-    command.args["expected_tip"].as_str()
 }
 
 fn creation_rollback_failed(

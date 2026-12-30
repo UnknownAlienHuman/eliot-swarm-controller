@@ -27,12 +27,8 @@ impl OwnerInboxItemSink for Vec<OwnerInboxItem> {
     }
 }
 
-/// An unknown artifact fences an ended provider probe's deletion. The
-/// startup recovery attempt already establishes the wait, so the inbox
-/// reports it without a second liveness sample.
-pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
-const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
+
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
@@ -71,60 +67,6 @@ fn queued_sends_blocked_by(
         return Ok(Vec::new());
     }
     Ok(sends)
-}
-
-fn cleanup_worktrees_item(
-    connection: &Connection,
-    now: i64,
-) -> eliot_core::Result<Option<OwnerInboxItem>> {
-    use std::fmt::Write;
-    let Some((seq, finished_at, mut data)) =
-        super::cleanup::latest_cleanup_sweep_decisions(connection)?
-    else {
-        return Ok(None);
-    };
-    let total = data["total"].as_u64().unwrap_or_default();
-    if total == 0 {
-        return Ok(None);
-    }
-    let worktrees: Vec<(String, i64, String)> = serde_json::from_value(data["worktrees"].take())
-        .map_err(|_| {
-            eliot_core::Error::new(
-                ErrorCode::SourceIntegrity,
-                "invalid cleanup sweep decisions",
-            )
-        })?;
-    let mut instructions = String::from(
-        "Commit or stash tracked edits, preserve untracked files, or merge unmerged work. The next sweep checks again. To remove a clean worktree now while retaining its branch:\n",
-    );
-    for (agent, generation, reason) in &worktrees {
-        let _ = writeln!(
-            instructions,
-            "{agent} generation {generation} ({reason})\n  swarm worktree remove {agent} --generation {generation}"
-        );
-    }
-    if total > worktrees.len() as u64 {
-        let _ = writeln!(
-            instructions,
-            "{} more worktrees. Browse cleanup inventory with swarm cleanup plan --scope all.",
-            total - worktrees.len() as u64
-        );
-    }
-    let mut pending = item(
-        OwnerInboxKind::CleanupWorktrees,
-        CLEANUP_WORKTREES_SUBJECT.to_owned(),
-        seq.to_string(),
-        now,
-        finished_at,
-        "worktrees_awaiting_owner_decision",
-        None,
-        Vec::new(),
-    );
-    pending.detail = Some(format!(
-        "Swarm kept {total} working folders to protect your changes. Save or merge the changes to let cleanup continue."
-    ));
-    pending.instructions = Some(instructions);
-    Ok(Some(pending))
 }
 
 pub(crate) fn project(
@@ -167,11 +109,6 @@ pub(super) fn project_into(
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
-    project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
-    if let Some(item) = cleanup_worktrees_item(connection, now)? {
-        items.push(item);
-    }
-
     Ok(liveness)
 }
 
@@ -235,13 +172,7 @@ pub(crate) fn project_item(
             project_trigger_waits(db, now, &mut items, Some(subject))?;
             return Ok(items.pop());
         }
-        OwnerInboxKind::CleanupWorktrees => {
-            return if subject == CLEANUP_WORKTREES_SUBJECT {
-                cleanup_worktrees_item(db, now)
-            } else {
-                Ok(None)
-            };
-        }
+        OwnerInboxKind::CleanupWorktrees => (project_work_not_in_git, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
         OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
@@ -262,9 +193,6 @@ pub(crate) fn project_item(
                 (project_unknown_commands, id)
             }
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
-            Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
-                (project_probe_recovery_artifacts, id)
-            }
             Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
                 (project_restart_capacity, key)
             }
@@ -294,8 +222,8 @@ pub(crate) fn project_item(
         kind.as_str()
     };
     match key_kind {
-        "restart-capacity" | "work_not_in_git" | "worktree-removal" | "harness_request"
-        | "unknown_turn" => {
+        "restart-capacity" | "cleanup_worktrees" | "work_not_in_git" | "worktree-removal"
+        | "harness_request" | "unknown_turn" => {
             let Some((agent, tail)) = key.split_once(":g") else {
                 return Ok(None);
             };
@@ -346,8 +274,6 @@ impl crate::Store {
                  AND json_extract(w.outcome,'$.result.branch_retained')=0
                  AND json_extract(w.outcome,'$.result.directory_absent_before_remove')=1
                  AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL
-             UNION ALL SELECT 'orphan_scratch', count(*) FROM artifacts
-               WHERE scratch IS NOT NULL AND cleanup_state='orphan'
              UNION ALL SELECT 'retained_runtime_journals', count(*) FROM supervisor_waits WHERE subject GLOB 'runtime-journal:retention:*'"
         ).map_err(sql_error!())?;
         let rows = stmt
@@ -563,6 +489,28 @@ fn project_task_scoped_waits(
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
         let mut binding = raw;
         let mut detail = None;
+        if wait.reason == "task_cleanup_dirty_workspace"
+            && let Some(attempt) = subject.strip_prefix("task-cleanup:")
+        {
+            let row:Option<(String,String)>=db.query_row(
+                "SELECT s.id,w.worktree_path FROM integration_steps s JOIN task_attempt_custody c
+                 ON c.task_id=s.task_id AND c.gen=s.gen AND c.attempt_id=?2
+                 JOIN workspaces w ON w.id=c.workspace_id
+                 WHERE s.task_id=?1 AND s.kind='cleanup' AND s.state='planned'
+                   AND s.outcome='dirty_workspace' AND json_extract(s.input,'$.scope.attempt_id')=?2",
+                params![task,attempt],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql_error!())?;
+            if let Some((step, path)) = row {
+                detail = Some(format!("Uncommitted changes: {path}"));
+                choices = worktree_choices(
+                    action(
+                        "discard",
+                        "task.workspace.discard",
+                        json!({"task_id":task,"step":step}),
+                    ),
+                    &path,
+                );
+            }
+        }
         if wait.reason == "task_cleanup_gate"
             && let Some(workspace) = subject.strip_prefix("task-cleanup:")
             && let Some(gate) =
@@ -689,8 +637,8 @@ fn project_supervisor_waits(
                    SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
                      AND j.command_id=substr(subject,length('git-integration:')+1))))
          UNION ALL
-         SELECT 'git:retention:'||json_extract(body,'$.op_id'),min(coalesce(json_extract(body,'$.wait_since'),cleanup_created,0)),json_extract(body,'$.wait')
-         FROM artifacts WHERE agent IS NULL AND json_valid(body) AND cleanup_state<>'removed'
+         SELECT 'git:retention:'||json_extract(body,'$.op_id'),min(coalesce(json_extract(body,'$.wait_since'),json_extract(body,'$.created_at'),0)),json_extract(body,'$.wait')
+         FROM git_resources WHERE json_valid(body) AND cleanup_state<>'removed'
            AND json_type(body,'$.wait.owner_action')='text' AND json_type(body,'$.op_id')='text'
            AND (?1 IS NULL OR 'git:retention:'||json_extract(body,'$.op_id')=?1)
          GROUP BY json_extract(body,'$.op_id')",
@@ -2024,6 +1972,11 @@ fn project_work_not_in_git(
     project_worktree_receipts(db, now, items, bindings)
 }
 
+fn worktree_choices(mut discard: OwnerAction, path: &str) -> Vec<OwnerAction> {
+    discard.confirmation = Some(format!("Discard all uncommitted changes in {path}?"));
+    vec![action("keep", "snooze", json!({})), discard]
+}
+
 fn project_worktree_receipts(
     db: &Connection,
     now: i64,
@@ -2050,10 +2003,7 @@ fn project_worktree_receipts(
                             json_extract(w.outcome,'$.last_available_git_observation.head')))))
             OR (w.phase = 'ready' AND json_valid(w.outcome)
                 AND json_extract(w.outcome,'$.stage') = 'removal'
-                AND json_extract(w.outcome,'$.result.state') = 'failed'
-                AND EXISTS (SELECT 1 FROM artifacts art
-                    WHERE art.agent=w.agent AND art.path=w.worktree_path
-                      AND art.cleanup_rank=1 AND art.cleanup_state='registered')))",
+                AND json_extract(w.outcome,'$.result.state') = 'failed'))",
         "w.agent = ?1 AND w.target_generation = ?2",
         bindings,
     )?;
@@ -2071,6 +2021,29 @@ fn project_worktree_receipts(
         let failed_start: Option<String> = db!(row.get(9));
         let outcome: Value = super::decode_json(&outcome)?;
         if let Some(start) = failed_start {
+            if outcome["result"]["code"] == "dirty" {
+                let target = format!("a{agent}");
+                let discard = action(
+                    "discard",
+                    "command.submit",
+                    json!({
+                        "verb":"worktree.remove","target":target,"expected_generation":generation,"args":{"discard":true}
+                    }),
+                );
+                let mut held = item(
+                    OwnerInboxKind::CleanupWorktrees,
+                    format!("{target}:g{generation}"),
+                    outcome["command_id"].as_str().unwrap_or(&start).to_owned(),
+                    now,
+                    since,
+                    "dirty_workspace",
+                    None,
+                    worktree_choices(discard, &worktree),
+                );
+                held.detail = Some(format!("Uncommitted changes: {worktree}"));
+                items.push(held);
+                continue;
+            }
             let id = match crate::Store::failed_worktree_removal_on(
                 db, agent, generation, &start, &outcome,
             )? {
@@ -2159,7 +2132,7 @@ fn project_worktree_receipts(
 fn archived_worktree_keeps_its_fenced_removal_visible() {
     crate::store_regression_tests::register_test_harness_metadata();
     let path = std::env::temp_dir().join(format!("swarm-removal-{}.db", ulid::Ulid::generate()));
-    let store = crate::Store::open(&path).unwrap();
+    let mut store = crate::Store::open(&path).unwrap();
     let db = &store.connection;
     // A legacy removal lacks start_command_id and generation on the marker.
     db.execute_batch(
@@ -2176,10 +2149,7 @@ fn archived_worktree_keeps_its_fenced_removal_visible() {
            INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,repo_common_dir,
                requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at,outcome)
            SELECT 'agent:1',1,2,'start','fixture','repo','common','branch','base','path','[]','ready',20,outcome
-           FROM commands WHERE id='remove';
-           INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
-           VALUES('tree',1,2,'path','{"kind":"worktree","state":"registered"}',1,
-               (SELECT namespace FROM custody_binding WHERE singleton=1));"#,
+           FROM commands WHERE id='remove';"#,
     ).unwrap();
     let read = || {
         let workspace = store.get_workspace("a1").unwrap().unwrap();
@@ -2231,6 +2201,28 @@ fn archived_worktree_keeps_its_fenced_removal_visible() {
     assert!(items.is_empty());
     db.execute("UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('true')) WHERE id='remove'",[]).unwrap();
     assert!(matches!(read(), (Some(_), Some(_))));
+    db.execute_batch(
+        "UPDATE commands SET outcome=json_set(outcome,'$.result.code','dirty') WHERE id='remove';
+         UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1;"
+    ).unwrap();
+    let dirty = project_item(db, OwnerInboxKind::CleanupWorktrees, "a1:g2", 30)
+        .unwrap()
+        .unwrap();
+    assert!(dirty.detail.unwrap().contains("path"));
+    assert_eq!(dirty.choices[0].choice, "keep");
+    assert_eq!(dirty.choices[1].choice, "discard");
+    for archived in [false, true] {
+        store
+            .archive_agent_tree(
+                &ulid::Ulid::from_parts(30, u128::from(archived)).to_string(),
+                "a1",
+                archived,
+                30,
+            )
+            .unwrap();
+        assert_eq!(store.get_agent("a1").unwrap().unwrap().archived, archived);
+        assert!(store.get_workspace("a1").unwrap().is_some());
+    }
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
@@ -2437,101 +2429,6 @@ fn project_holds(
             apply_owner_wait(&mut projected, wait);
             items.push(projected);
         }
-    }
-    Ok(())
-}
-
-/// An unknown artifact fences deletion of its ended maintenance probe.
-/// Keep the Owner fallback visible until readback proves the exact outcome.
-fn project_probe_recovery_artifacts(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(
-        db,
-        "SELECT art.id, art.agent, art.generation,
-                json_extract(art.body, '$.kind'),
-                json_extract(art.body, '$.created_at'),
-                a.updated_at, json_extract(art.body,'$.identity')
-         FROM artifacts art INDEXED BY artifacts_unknown_agent
-         JOIN agents a ON a.id = art.agent
-         WHERE json_valid(art.body) AND json_extract(art.body, '$.state') = 'unknown'
-           AND a.chat = 1 AND a.parent IS NULL AND a.observe_only = 0 AND a.project = ''
-           AND a.state IN ('stopped', 'failed', 'lost')
-           AND json_extract(a.profile_snapshot, '$._provider_probe') = 1",
-        "art.id = ?1",
-        bindings,
-    )?;
-    let mut rows = db!(stmt.query(bindings));
-    while let Some(row) = db!(rows.next()) {
-        let artifact_id: String = db!(row.get(0));
-        let agent: i64 = db!(row.get(1));
-        let generation: i64 = db!(row.get(2));
-        let kind: Option<String> = db!(row.get(3));
-        let created_at: Option<i64> = db!(row.get(4));
-        let since: i64 = db!(row.get(5));
-        let scope: Option<String> = db!(row.get(6));
-        let native_session = kind.as_deref() == Some("native_session");
-        let reconcile = if native_session {
-            action(
-                "reconcile",
-                "artifact.reconcile",
-                json!({"artifact": artifact_id.clone(), "release_custody": Value::Null}),
-            )
-        } else {
-            action(
-                "reconcile",
-                "artifact.reconcile",
-                json!({"artifact": artifact_id.clone()}),
-            )
-        };
-        let inspect_agent = action(
-            "inspect_agent",
-            "agent.get",
-            json!({"id": format!("a{agent}")}),
-        );
-        let choices = vec![reconcile.clone(), inspect_agent];
-        let mut projected = item(
-            OwnerInboxKind::Stuck,
-            format!("artifact:{artifact_id}"),
-            format!("a{agent}:g{generation}:unknown"),
-            now,
-            created_at.unwrap_or(since),
-            PROBE_RECOVERY_NEEDS_OWNER,
-            Some(reconcile),
-            choices,
-        );
-        projected.outcome_unknown = true;
-        if native_session
-            && let Some(scope) = scope
-            && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
-        {
-            projected.group = Some(eliot_core::api::OwnerInboxGroup {
-                id: format!("probe:{}", eliot_core::api::sha256_hex(scope.as_bytes())),
-                affected: 1,
-            });
-        }
-        projected.detail = Some("Swarm could not verify cleanup after a provider check. The check has ended, but cleanup is paused to protect the remaining data.".to_owned());
-        projected.instructions = Some(if native_session {
-            format!(
-                "Restore access to the original session so Swarm can check it again. To keep a session outside cleanup, use `swarm artifact reconcile {artifact_id} --release-custody \"<reason>\"` only if no deletion is pending."
-            )
-        } else {
-            format!(
-                "Re-read the retained path with `swarm artifact reconcile {artifact_id}`. Probe cleanup retries automatically."
-            )
-        });
-        tally(
-            stats,
-            &Mover::Asked {
-                reason: PROBE_RECOVERY_NEEDS_OWNER,
-                item: OwnerInboxKind::Stuck,
-            },
-        );
-        items.push(projected);
     }
     Ok(())
 }

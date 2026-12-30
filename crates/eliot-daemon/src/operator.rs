@@ -2,9 +2,7 @@
 
 use crate::platform::data_dir::{DataDir, sync_directory, validate_private_file};
 use eliot_core::ErrorCode;
-use eliot_core::api::{
-    AgentListRequest, AgentListResponse, AgentListRow, ArtifactKind, SWARM_STAND_ARTIFACT_PURPOSE,
-};
+use eliot_core::api::{AgentListRequest, AgentListResponse, AgentListRow};
 use eliot_core::{Error, Result};
 use eliot_store::{AgentListFilter, ProjectionReaders, Store};
 use std::fs;
@@ -17,18 +15,8 @@ pub use crate::platform::data_dir::{
     lock_stand_removal, lock_transition, lock_update_transition, repair_startup_data_root,
     validate_stand_directory, write_stand_record,
 };
-pub use crate::stand_cleanup::{
-    LocatedRegistration, STAND_MARKER, StandBranchOutcome, StandEntry, StandExternalCleanupReport,
-    StandMarker, StandRegistration, StandRegistryScan, StandWorktreeOutcome,
-    UnusableStandRegistration, bind_stand_owner_token, check_nested_roots, cleanup_stand_chats,
-    cleanup_stand_external_git, discard_unstarted_stand, ensure_registry_is_external,
-    list_stand_registrations, locate_stand_registration, parse_stand_ttl_ms,
-    read_stand_registration, refuse_issuing_root, registry_name, remove_offline_stand_root,
-    remove_stand_registration, stand_base, stand_key_root, stand_now_ms, stand_registry,
-    stand_root_identity, target_is_protected_from_stand_owner_auth, verify_stand_marker,
-    verify_stand_owner_binding, verify_stand_target, verify_unpublished_stand,
-    write_stand_registration,
-};
+pub use crate::platform::script_file::STAND_MARKER;
+pub use crate::stand_cleanup::{check_stand, remove_stand};
 pub use crate::update_backup::{
     STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup,
     check_update_store_copy, copy_rollback_store_for_update_check, discard_update_backup,
@@ -115,51 +103,6 @@ pub fn stand_removal_parent() -> Result<Option<PathBuf>> {
     ))
 }
 
-pub fn verify_stand_registrant(
-    registration: &StandRegistration,
-    parent: &Path,
-    agent: &str,
-    generation: i64,
-) -> Result<()> {
-    let missing = || {
-        Error::new(
-            ErrorCode::StandOwnerUnknown,
-            "stand lacks a matching artifact ownership record",
-        )
-    };
-    let artifact_id = registration.artifact_id.as_deref().ok_or_else(missing)?;
-    let issuing = registration
-        .parent_data_dir
-        .as_deref()
-        .ok_or_else(missing)?;
-    let identity = registration.root_identity.as_deref().ok_or_else(missing)?;
-    let not_owned = || {
-        Error::new(
-            ErrorCode::StandNotOwned,
-            "stand was registered by another principal",
-        )
-    };
-    if !data_dirs_match(issuing, parent) {
-        return Err(not_owned());
-    }
-    let store = Store::open_read_only(&parent.join("eliot.db"))?;
-    let path = registration.marker.root.to_str().ok_or_else(missing)?;
-    let artifact = store
-        .known_artifact_path(path)?
-        .filter(|artifact| {
-            artifact.id == artifact_id
-                && artifact.identity == identity
-                && artifact.kind == ArtifactKind::DataDir
-                && artifact.purpose == SWARM_STAND_ARTIFACT_PURPOSE
-                && artifact.state == "registered"
-        })
-        .ok_or_else(missing)?;
-    if artifact.agent != agent || artifact.generation != generation {
-        return Err(not_owned());
-    }
-    Ok(())
-}
-
 /// Checks whether `candidate` matches `expected` data directory identity.
 pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
     eliot_client::identity_data_dirs_equal(left, right)
@@ -168,8 +111,6 @@ pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
     DataDir::open_existing(path)?.acquire_offline_daemon_lock()
 }
-
-pub use crate::stand_cleanup::resume_empty_stand_removal;
 
 pub fn validate_stand_profiles(source: &[u8]) -> Result<()> {
     let format_error = || {
@@ -827,4 +768,8 @@ pub fn read_update_health_decision(path: &Path, restart_id: &str) -> Result<serd
     )?;
     serde_json::from_slice(&bytes)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid update health decision"))
+}
+
+pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
+    crate::common::parse_positive_duration_ms(value)
 }

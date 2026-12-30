@@ -137,20 +137,6 @@ pub(crate) fn linked_watch_admin(root: &Path, common: &Path) -> Option<PathBuf> 
     .then_some(admin)
 }
 
-/// The Git directories a checkout's `.git` pointer names, read without
-/// starting Git: the worktree gitdir and the common directory it records.
-/// A checkout whose `.git` is a directory keeps its Git data inside itself.
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn checkout_git_dirs(root: &Path) -> Vec<PathBuf> {
-    let Some(admin) = gitfile_target(root) else {
-        return Vec::new();
-    };
-    let common = metadata_line(&admin.join("commondir"))
-        .ok()
-        .and_then(|pointer| pointer_path(&admin, &pointer));
-    std::iter::once(admin).chain(common).collect()
-}
-
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn project_watcher(
     common: &str,

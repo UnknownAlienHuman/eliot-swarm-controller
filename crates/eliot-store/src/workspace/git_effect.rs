@@ -110,7 +110,6 @@ impl Store {
                 "workspace preparation changed before native Git reservation",
             ));
         }
-        cleanup::require_workspace_unreserved(&tx, &workspace.worktree_path)?;
         let command = load_command_record(&tx, command_id)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "workspace Git command was not found")
         })?;
@@ -157,24 +156,6 @@ impl Store {
                 ));
             }
             require_no_unsettled_workspace_writer(&tx, &agent)?;
-            let cleanup_mode = command.command.args["cleanup_mode"].as_str();
-            if cleanup_mode == Some("automatic_early") && agent.state != AgentState::Stopped {
-                return Err(Error::new(
-                    ErrorCode::AgentNotTerminal,
-                    "early reclaim requires a stopped Agent generation",
-                ));
-            }
-            if cleanup_mode == Some("automatic_early") && crate::has_unknown_gate(&tx, agent_num)? {
-                return Err(Error::new(
-                    ErrorCode::AgentNotQuiescent,
-                    "early reclaim found an unresolved command or turn",
-                ));
-            }
-            if matches!(cleanup_mode, Some("automatic" | "automatic_early")) {
-                crate::child_cleanup::require_automatic_removal_tx(
-                    &tx, &agent, &workspace, command_id, now,
-                )?;
-            }
         } else {
             if preparation_command(&tx, &workspace)?.0.command.id != command_id {
                 return Err(Error::new(
@@ -223,10 +204,7 @@ impl Store {
 
         // Planned cleanup may have already retired tagged caches. This
         // last-chance no-write veto is for the ordinary removal path.
-        if removal_identity
-            && command.command.args["cleanup_mode"].is_null()
-            && command.command.args["expected_tip"].is_null()
-        {
+        if removal_identity && command.command.args["expected_tip"].is_null() {
             match crate::work_truth::require_workspace_agents_idle(
                 &tx,
                 &workspace.worktree_path,

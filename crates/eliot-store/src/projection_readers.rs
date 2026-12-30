@@ -25,30 +25,6 @@ impl std::ops::Deref for Projection<'_> {
 }
 
 impl Projection<'_> {
-    /// The SQLite progress handler requires mutable connection access. Keep
-    /// it local to a read-only checkout, never the live writer.
-    pub fn cleanup_manual_inventory(
-        mut self,
-        principal: &str,
-        request: &core::api::CleanupPlanRequest,
-        page: &core::api::PlanContinuation,
-        limit: usize,
-        deadline: std::time::Instant,
-    ) -> Result<CleanupInventoryPage> {
-        let result = self
-            .reader
-            .as_mut()
-            .expect("live projection")
-            .cleanup_manual_inventory(principal, request, page, limit, deadline);
-        if result.is_err() {
-            // The handler may have failed to detach. Discard this checkout.
-            self.reader.take();
-        } else {
-            self.release()?;
-        }
-        result
-    }
-
     fn release(&mut self) -> Result<()> {
         if let Some(reader) = self.reader.take() {
             *reader.snapshot_agent.borrow_mut() = None;

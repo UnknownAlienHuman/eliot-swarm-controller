@@ -474,10 +474,6 @@ async fn run_agent_startup(
         {
             if value["state"] == "start_failure" {
                 let evidence = decode_start_failure(actor, &value);
-                let custody_error = match &evidence {
-                    Ok(fact) => record_start_failure_custody(actor, fact).await.err(),
-                    Err(_) => None,
-                };
                 let no_effect = evidence
                     .as_ref()
                     .is_ok_and(|fact| is_proven_no_effect(fact.point));
@@ -491,10 +487,7 @@ async fn run_agent_startup(
                     } else {
                         "unknown"
                     });
-                    if let Some(error) = custody_error {
-                        value["cause"] = json!("startup_native_custody_unrecorded");
-                        value["custody_error"] = json!(error.code);
-                    } else if !exit_proved {
+                    if !exit_proved {
                         value["cause"] = json!("startup_custody_exit_unconfirmed");
                     } else if !no_effect {
                         value["cause"] = json!("native_start_effect_unknown");
@@ -590,51 +583,6 @@ fn decode_start_failure(actor: &AgentActorConfig, value: &Value) -> Result<Start
     Ok(fact)
 }
 
-async fn record_start_failure_custody(
-    actor: &AgentActorConfig,
-    fact: &StartFailureFact,
-) -> Result<()> {
-    let Some(subject) = &fact.native_subject else {
-        return Ok(());
-    };
-    let state = actor.state.upgrade().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Unavailable,
-            "daemon stopped before retaining startup custody",
-        )
-    })?;
-    let artifact = crate::router::cleanup::native_session_custody(
-        &actor.agent,
-        &subject.native_scope,
-        &subject.native_ref,
-    );
-    let result = state
-        .store
-        .record_startup_native_session(&actor.start_command.id, artifact)
-        .await;
-    if let Err(error) = &result {
-        // The command outcome remains the primary readback. Keep the exact
-        // binding in the existing daemon log if the Store writer also fails.
-        let generation = actor.agent.generation.to_string();
-        crate::logging::record(
-            &eliot_core::SecretPolicy::new(actor.source_credentials.iter()),
-            "agent.start_custody_failed",
-            &[
-                ("agent_id", &actor.agent.id),
-                ("generation", &generation),
-                ("command_id", &actor.start_command.id),
-                ("native_scope", &subject.native_scope),
-                ("native_ref", &subject.native_ref),
-                ("error_code", error.code.as_str()),
-            ],
-            None,
-        );
-    }
-    result
-}
-
-/// The actor owns one recovery decision for this dispatched Resume. Neither
-/// an uncertain restore nor a second refusal can trigger another native write.
 async fn start_with_archive_recovery(
     actor: &AgentActorConfig,
     client: &PluginClient,

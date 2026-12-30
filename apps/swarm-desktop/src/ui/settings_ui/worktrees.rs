@@ -1,11 +1,11 @@
 use super::*;
-use eliot_core::api::{ArtifactKind, CLEANUP_DISCOVERY_PENDING};
+use eliot_core::api::ArtifactKind;
 
 impl DesktopApp {
     /// The cleanup review under its row: the plan by kind (a checkbox per
     /// group that has something to remove, each item with its size and its
     /// keep or remove reason), Remove with one inline confirmation, then the
-    /// result: removed, kept with why, and unknown.
+    /// result: removed and kept with why.
     fn cleanup_review(&self, context: &mut ViewContext<Self>) -> View {
         let state = &self.settings;
         // A task title when Swarm knows one (else the item keeps its id).
@@ -80,16 +80,6 @@ impl DesktopApp {
             ));
         }
         if let Some(plan) = &state.cleanup_plan {
-            if let Some(issue) = plan
-                .inventory_issues
-                .iter()
-                .find(|issue| issue.reason == CLEANUP_DISCOVERY_PENDING)
-            {
-                parts.push(KeyedView::new(
-                    "discovery-pending",
-                    controls::secondary(issue.detail.clone()).text_wrapping(TextWrapping::Wrap),
-                ));
-            }
             let groups = crate::worktrees::cleanup_groups(plan);
             if groups.is_empty() {
                 parts.push(KeyedView::new(
@@ -253,33 +243,6 @@ impl DesktopApp {
                     ),
                 ));
             }
-            if plan.truncated && plan.continuation.is_none() {
-                parts.push(KeyedView::new(
-                    "truncated",
-                    controls::secondary(
-                        "The review stopped at its bound; review again after this cleanup for the rest.",
-                    )
-                    .text_wrapping(TextWrapping::Wrap),
-                ));
-            }
-        }
-        let page = state
-            .cleanup_plan
-            .as_ref()
-            .or_else(|| state.cleanup_result.as_ref().map(|(plan, _)| plan));
-        if let Some(continuation) = page.and_then(|plan| plan.continuation.clone()) {
-            parts.push(KeyedView::new(
-                "next-page",
-                controls::outlined()
-                    .automation_name("Next cleanup page")
-                    .is_enabled(!state.cleanup_busy)
-                    .on_click(
-                        context.message(Message::Settings(SettingsMsg::CleanupPlan(Some(
-                            continuation,
-                        )))),
-                    )
-                    .content(controls::label("Next page")),
-            ));
         }
         StackPanel::new()
             .spacing(tokens::spacing::SM)
@@ -394,9 +357,7 @@ impl DesktopApp {
                         controls::outlined()
                             .automation_name("Review cleanup")
                             .is_enabled(!self.settings.cleanup_busy)
-                            .on_click(
-                                context.message(Message::Settings(SettingsMsg::CleanupPlan(None))),
-                            )
+                            .on_click(context.message(Message::Settings(SettingsMsg::CleanupPlan)))
                             .content(controls::label(if self.settings.cleanup_plan.is_some() {
                                 "Review again"
                             } else {

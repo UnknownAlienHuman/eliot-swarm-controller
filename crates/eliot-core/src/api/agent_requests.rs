@@ -390,15 +390,11 @@ impl AgentListRequest {
                 "must be present exactly when observations were requested",
             ));
         }
-        // The default list keeps an archived ended Agent while its custody is
-        // unresolved (core.md); custody is not on the row.
         match self.archived {
-            super::ArchivedFilter::Exclude
-                if row.summary.archived && !row.summary.state.is_terminal() =>
-            {
+            super::ArchivedFilter::Exclude if row.summary.archived => {
                 return Err(fail(
                     "archived",
-                    "an archived nonterminal Agent must not appear in the default list",
+                    "an archived Agent must not appear in the default list",
                 ));
             }
             super::ArchivedFilter::Only if !row.summary.archived => {

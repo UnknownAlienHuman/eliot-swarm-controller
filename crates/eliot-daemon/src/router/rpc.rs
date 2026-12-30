@@ -295,11 +295,6 @@ impl Router {
             .archive_agent_tree(&request.id, &request.agent, request.archived)
             .await?;
         self.publish_locked(&change.events);
-        // The archive transaction need not emit an event. Archived idle
-        // Agents can release Cargo caches without ever stopping.
-        if change.value.affected != 0 {
-            self.cleanup_wake().notify_one();
-        }
         RpcReply::encode_internal(change.value, "Agent tree result encoding failed")
     }
 
