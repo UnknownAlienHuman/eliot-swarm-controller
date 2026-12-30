@@ -1,6 +1,6 @@
 # Muse Code
 
-Implemented and selected L6 adapter (selected by the owner 2026-11-03, roadmap L6.4).
+Implemented and selected L6 adapter (selected by the owner 2026-11-03, formerly roadmap L6.4).
 The adapter uses handwritten MSP DTOs over the shared Rust stdio transport.
 The official Rust SDK is a source for the native contract; it is not currently
 the transport dependency or an additional owner of the Muse host.

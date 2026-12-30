@@ -22,7 +22,7 @@ worker cleans that Agent's build, temp and managed-worktree artifacts with
 Owner authority and retained receipts. It is not a second executor.
 
 Implement the single global Codex profile first. Project overlays, external plugins,
-services, mail and automation settings appear only with their owning roadmap layer;
+services, mail and automation settings appear only with their owning backlog stage;
 this page is the final configuration contract, not an L1 checklist.
 
 ## Private data directory
@@ -2107,7 +2107,7 @@ This is a current dependency to remove under the remote-failure boundary in
 [the target architecture](../swarm/ARCHITECTURE.md), not an offline-start guarantee.
 Source: `workspaces/task.rs::prepare_task_workspace` and `fetch_task_base` on
 main `f0814bc8`.
-All persisted fields and frames are bounded. The roadmap determines when each section
+All persisted fields and frames are bounded. The backlog determines when each section
 becomes implemented; absent later features return `unsupported`, not a hidden substitute.
 
 ### Daemon autostart

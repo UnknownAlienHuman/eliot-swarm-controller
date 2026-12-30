@@ -29,7 +29,7 @@ The first L3 process caller adds private `process.put` for the Codex app-server 
 It registers a process with the host monitor, without adding a native stream family.
 
 Add discovery, control takeover, transcript handoff, shared services, children and hooks
-with their roadmap caller. System-level context injection uses the existing command and
+with their caller in the backlog. System-level context injection uses the existing command and
 authenticated plugin-channel paths described below. A missing native application point
 returns `unsupported`; do not create empty handlers, tables or generic frameworks to
 anticipate it.

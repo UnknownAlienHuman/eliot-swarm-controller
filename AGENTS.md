@@ -21,7 +21,7 @@
 4. Добавляешь зависимость, таблицу, модуль или сущность — сверься с [docs/swarm/GRAPH.md](docs/swarm/GRAPH.md).
 5. Эксплуатация и разработка — навыки в [.agents/skills/](.agents/skills/): `swarm-operate` (запуск моделей, управление Agents), `swarm-automate` (Task, routes, triggers, workflow), `swarm-repair` (диагностика и ремонт), `swarm-build-test` (сборка, проверки, стенд, релиз).
 
-Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает текущий код до миграции. Им можно пользоваться, чтобы понять нынешнее поведение; где оно расходится с `docs/swarm/`, права `docs/swarm/`. Отменённые решения помечены в [docs/decisions.md](docs/decisions.md). Контракт desktop — [Fluent](docs/design/fluent-design-system.md), он действует.
+Остальное в `docs/` вне `docs/swarm/` (vision, architecture, decisions, spec, harnesses, reference) описывает текущий код до миграции. Им можно пользоваться, чтобы понять нынешнее поведение; где оно расходится с `docs/swarm/`, права `docs/swarm/`. Отменённые решения помечены в [docs/decisions.md](docs/decisions.md). Контракт desktop — [Fluent](docs/design/fluent-design-system.md), он действует.
 
 ## Язык реализации
 

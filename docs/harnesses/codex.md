@@ -1,6 +1,6 @@
 # Codex app-server
 
-Current harness; see [L2](../roadmap.md#l2--first-useful-harness-codex-with-luna).
+Current harness; see L2.
 Use `plugins/codex`, Rust/built-in, with one plugin/app-server process per controlled
 Agent generation.
 
@@ -34,7 +34,7 @@ All three ended with the Agent stopped, daemon exited and sources closed/healthy
 (`closed`/`ok`), with zero gaps, duplicate native IDs or workspace files.
 File-change approval was not live exercised; file-change requests carrying `grantRoot`
 remain unsupported. Full L7 qualification remains pending.
-[Roadmap](../roadmap.md) owns milestone status.
+[Backlog](../swarm/backlog.md) owns milestone status.
 
 In that 0.161.0 verification, a stopped test thread with no turns returned
 `thread not loaded` from `thread/read` and `thread/turns/list`; a retained thread with

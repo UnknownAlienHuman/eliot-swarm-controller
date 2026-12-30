@@ -383,22 +383,30 @@ and can explicitly request a [managed child worktree](coordination.md#claims-and
 
 ```sql
 CREATE TABLE workspaces (
-  agent INTEGER PRIMARY KEY REFERENCES agents(id),
-  start_command_id TEXT NOT NULL,
-  target_generation INTEGER NOT NULL,
-  project TEXT NOT NULL,
-  repo_path TEXT NOT NULL,
-  repo_common_dir TEXT NOT NULL,
-  requested_branch TEXT NOT NULL,
-  base_ref TEXT,
-  base_oid TEXT NOT NULL,
-  worktree_path TEXT NOT NULL UNIQUE,
-  frozen_setup TEXT NOT NULL,
-  phase TEXT NOT NULL,       -- creating|setup_ready|setup_running|ready|unknown|failed|removing|removed
-  setup_index INTEGER NOT NULL DEFAULT 0,
-  outcome TEXT,
-  updated_at INTEGER NOT NULL
-);
+                 id TEXT PRIMARY KEY NOT NULL,
+                 agent INTEGER UNIQUE REFERENCES agents(id),
+                 target_generation INTEGER NOT NULL CHECK(target_generation >= 0),
+                 start_command_id TEXT REFERENCES commands(id),
+                 project TEXT NOT NULL, repo_path TEXT NOT NULL, repo_common_dir TEXT NOT NULL,
+                 requested_branch TEXT NOT NULL, base_ref TEXT, base_oid TEXT NOT NULL,
+                 worktree_path TEXT NOT NULL, frozen_setup TEXT NOT NULL,
+                 phase TEXT NOT NULL CHECK(phase IN ('creating','setup_ready','setup_running','ready','unknown','failed','removing','removed')),
+                 setup_index INTEGER NOT NULL DEFAULT 0 CHECK(setup_index >= 0),
+                 outcome TEXT, updated_at INTEGER NOT NULL, original_preparation TEXT,
+                 branch_reservation INTEGER NOT NULL DEFAULT 1 CHECK(branch_reservation IN (0,1)),
+                 process_json TEXT CHECK(process_json IS NULL OR json_valid(process_json)),
+                 archive_oid TEXT,
+                 CHECK ((agent IS NOT NULL AND target_generation>0 AND start_command_id IS NOT NULL)
+                     OR (agent IS NULL AND start_command_id IS NULL AND id LIKE 'task:%'
+                         AND phase IN ('creating','ready','unknown','removed')))
+             );
+CREATE INDEX workspaces_git_repo ON workspaces(repo_common_dir);
+CREATE INDEX workspaces_start_command ON workspaces(start_command_id);
+CREATE UNIQUE INDEX workspaces_agent_path ON workspaces(worktree_path) WHERE agent IS NOT NULL;
+CREATE UNIQUE INDEX workspaces_live_path ON workspaces(worktree_path) WHERE phase<>'removed';
+CREATE UNIQUE INDEX workspaces_live_branch_reservation
+                 ON workspaces(repo_common_dir, requested_branch)
+                 WHERE phase <> 'removed' AND branch_reservation = 1;
 ```
 
 The row belongs to the generation that the pending launch/resume will dispatch, while
@@ -596,13 +604,12 @@ Cleanup checks tracked state and separately streams the untracked and ignored
 path inventories under the Git listing limits. When scratch is present, it
 rechecks the inventories and worktree identity before authorizing deletion.
 
-Once an exclusive filesystem write guard is established, apply rechecks Git,
-deletes approved scratch files and runs ordinary non-force `git worktree remove`
-with its final clean check. The existing Git mutation path sanitizes the effective
-configuration of the source checkout and the target. A host that cannot establish
-the write guard keeps the checkout. On Windows the existing removal row retains
-the original directory permissions before the guard changes them. Recovery
-restores those permissions for remaining directories using their retained identities.
+Removal rechecks Git, deletes approved scratch files and runs ordinary
+non-force `git worktree remove` with its final clean check. No exclusive
+filesystem write guard is established and no directory permissions are
+changed or restored: custody and the Git checks above are the whole gate,
+and when they fail — a dirty tree or a live writer holding the checkout —
+removal is refused and the checkout is kept.
 Exact path and registration absence plus the retained branch settle `removed`.
 Before dispatching Git removal, Swarm records the branch tip and requires the
 same tip in the final readback, including after restart.

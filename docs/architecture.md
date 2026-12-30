@@ -3,7 +3,7 @@
 > **Текущий продукт, не целевая архитектура.** Этот документ описывает код до миграции. Целевая архитектура — [docs/swarm/ARCHITECTURE.md](swarm/ARCHITECTURE.md) (v2.6, 27.11.2026); где они расходятся, права она.
 
 Eliot is a local controller around existing coding-agent harnesses, not another harness
-or workflow platform. [Vision](vision.md) owns requirements; [roadmap](roadmap.md) owns
+or workflow platform. [Vision](vision.md) owns requirements; [backlog](swarm/backlog.md) owns
 build order. Specs describe the final contract, but a layer implements only what it uses.
 
 ## One command path, one event path
@@ -45,7 +45,7 @@ authority. The vendor handles credentials, and the desktop executes Agent
 work through the daemon API.
 
 Inside `eliot-daemon`, keep monitoring, workspaces, automation and coordination as clear
-logical modules when their roadmap layer starts. A module need not have a matching
+logical modules when their backlog stage starts. A module need not have a matching
 directory: the current implementation may keep cohesive modules in flat files such as
 `monitor.rs` and `workspaces.rs`. Split files when a real ownership boundary needs it,
 not to satisfy a path convention. Each feature owns its logic; SQL queries and migrations
@@ -111,7 +111,7 @@ L3 through L6 are implemented (monitoring, worktrees and the proxy route; automa
 scripts; agent communication; the five harnesses with worker MCP and the `eliot-swarm`
 skill; the cloud MCP caller; diagnosis and notification), and queue assignment runs as an
 automation timer plus a completion rule, not a task engine. Remaining implementation
-and qualification belong to [roadmap](roadmap.md), the only project status list. Neither mail nor timers
+and qualification belong to the [backlog](swarm/backlog.md), the only project status list. Neither mail nor timers
 require a second vendor. Unimplemented features are not advertised.
 
 ## Cloud MCP caller and agent-health diagnosis

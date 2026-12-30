@@ -1,6 +1,6 @@
 # Client API and CLI
 
-Implement only the current [roadmap](../roadmap.md) surface. The first client supports
+Implement only the current [backlog](../swarm/backlog.md) surface. The first client supports
 core Agent commands/events; coordination, automation and service methods are added with
 their modules. Do not advertise unimplemented commands.
 
@@ -827,7 +827,7 @@ an incomplete list. Use `api.help` to inspect the full DTO. MCP error forwarding
 transport concern.
 
 The method inventory includes later-layer methods. Later methods identified
-in the Purpose column or by the roadmap are target APIs only and are not registered
+in the Purpose column or by the backlog are target APIs only and are not registered
 by the current Router; calling one now returns `unsupported`. Their semantics below
 preserve the intended future contract, but do not imply current availability.
 Native hook callbacks are private plugin-protocol traffic over the authenticated

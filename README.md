@@ -16,7 +16,7 @@ builtin fake profile and no fallback after dispatch; an explicit profile bypasse
 Native-store selectors are frozen into the profile snapshot at admission and
 never reselected from ambient state.
 
-Requests carrying `grantRoot` are unsupported. [Roadmap](docs/roadmap.md) owns milestone
+Requests carrying `grantRoot` are unsupported. [Backlog](docs/swarm/backlog.md) owns milestone
 status.
 
 `processes AGENT` pages OS-verified process identities and lifecycle records.
@@ -82,7 +82,7 @@ The owner can also admit a brief with `swarm triggers folder-intake`.
 
 The optional Windows desktop uses native Fluent controls through WinUI 3 and Reactor.
 [The Fluent design contract](docs/design/fluent-design-system.md) owns its UI;
-[roadmap D12](docs/roadmap.md#desktop-companion-optional-winui-3-client) owns current work.
+[D12 in the backlog](docs/swarm/backlog.md) owns current work.
 Material is frozen until full native support and an explicit Owner decision reopen it.
 
 ## Quick start

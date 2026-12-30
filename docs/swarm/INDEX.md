@@ -10,7 +10,7 @@
 4. Добавляешь зависимость, таблицу или модуль — [GRAPH.md](GRAPH.md). Опираешься на механизм — метка в [STATUS.md](STATUS.md). Словарь целевых сущностей — [core.md](implementation/core.md#состояние-и-его-владельцы).
 5. Причины решений, Pure Rust и бюджет — [PLAN.md](PLAN.md). Следующая задача реализации — первый допустимый незакрытый пункт [текущей очереди backlog](backlog.md#текущий-порядок-работ) с выполненными зависимостями; там же владельцы, удаляемые пути и приёмка. P1–P10 выполняются внутри явно открытого этапа 12; исторические результаты не сбрасываются. Трогаешь старый код — его судьба и этап в [code-map.toml](code-map.toml). Откуда правило работы агента — [RULES.md](RULES.md) (трассировка agent-development-automation).
 6. [archive/](archive/HISTORY.md) — история версий, доноры, инвентаризация старой документации, полный текст спецификации v2.6 ([archive/spec-v2.6.md](archive/spec-v2.6.md)). Исполнителю не нужен.
-7. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
+7. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
 
 ## Рецепт контекста задачи
 

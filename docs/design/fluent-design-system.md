@@ -55,7 +55,7 @@
 
 ### 1.2. Короткий порядок чтения для агента
 
-Сначала прочитать текущий пункт D12, разделы 1–2 и owning spec изменяемого сценария. Затем — соответствующий экран, компонент и связанные требования к данным/вводу. Раздел 22 нужен при изменении Reactor/WinUI integration, раздел 23 — для приёмки этапа; источники из раздела 24 открывать по конкретному вопросу. Статус вести в `docs/roadmap.md`, результаты проверок — в PR. [R1], [R2], [R3], [R10]
+Сначала прочитать текущий пункт D12, разделы 1–2 и owning spec изменяемого сценария. Затем — соответствующий экран, компонент и связанные требования к данным/вводу. Раздел 22 нужен при изменении Reactor/WinUI integration, раздел 23 — для приёмки этапа; источники из раздела 24 открывать по конкретному вопросу. Статус вести в `docs/swarm/backlog.md`, результаты проверок — в PR. [R1], [R2], [R3], [R10]
 
 ### 1.3. Что изменено относительно каркаса
 
@@ -667,10 +667,10 @@ Settings заменяет обычную навигацию на список к
 | Accounts & proxies | Provider auth/status, Sign in; разрешённые endpoints/proxy configuration | Credentials обслуживает vendor/native flow. Secrets не выводятся в diagnostic copy. |
 | Cloud MCP | Remote owner connection/configuration и состояние | Не притворяется локальным Agent/PID. |
 | Daemon | Версия/связь, data directory, restart policy continue/hold, log level, chats folder, Stop Swarm | Stop/drain/force имеют разные последствия и результат. |
-| Retention & storage | Поддерживаемые retention settings, размер/состав по запросу, cleanup | В проверенном roadmap нагрузочная qualification retention ещё не подтверждена; дизайн не закрывает этот пункт. |
+| Retention & storage | Поддерживаемые retention settings, размер/состав по запросу, cleanup | В проверенном backlog нагрузочная qualification retention ещё не подтверждена; дизайн не закрывает этот пункт. |
 | Advanced | Config revision/history, TOML view/edit/validation, diagnostics | Один `<data_dir>/config.toml`; typed forms и TOML не расходятся. |
 
-Ряд названий здесь объединяет существующие разделы ради понятной навигации. Это не разрешение выдумать поля, которых нет в DTO. Поле без backend support не показывать как рабочее: сначала добавить bounded typed configuration и save/read либо оставить capability вне текущей поставки с точным статусом в roadmap. [R4], [C16]
+Ряд названий здесь объединяет существующие разделы ради понятной навигации. Это не разрешение выдумать поля, которых нет в DTO. Поле без backend support не показывать как рабочее: сначала добавить bounded typed configuration и save/read либо оставить capability вне текущей поставки с точным статусом в backlog. [R4], [C16]
 
 ### 15.3. Preset и routing
 
@@ -913,7 +913,7 @@ Display names, favorites/recent и имеющиеся preferences использ
 
 ## 21. Матрица функций и готовности API
 
-Это срез исходников на указанном commit, **не live-приёмка**. «Есть UI» означает, что найден существующий путь в коде, а не что он уже безупречно работает. Текущую готовность этапов после изменений отмечать только в roadmap/PR.
+Это срез исходников на указанном commit, **не live-приёмка**. «Есть UI» означает, что найден существующий путь в коде, а не что он уже безупречно работает. Текущую готовность этапов после изменений отмечать только в backlog/PR.
 
 | Функция | Что подтверждено | Задание Fluent |
 |---|---|---|
@@ -984,7 +984,7 @@ WinUI Gallery snapshot использует `2.6.6-experimental` в `standalone.
 
 ### 22.4. Текущая база и оставшиеся UI gaps
 
-Текущий Fluent desktop уже использует `TextBlock::font_family`, ScrollView metrics/requests и native Flyout/MenuFlyout bridge в `views.rs`, `flyout.rs` и `menu_ui.rs`; предмет оставшейся проверки — реальные Windows focus, scroll, accessibility и deployment scenarios. §21 остаётся единственной картой продуктовых UI gaps: различать готовый backend contract и отсутствующий desktop caller, например для `agent.diff`. Не создавать задачи на миграцию отсутствующих Material modules/resources и не объявлять roadmap Goal increment A12 реализованным по наличию Goal UI. [C29], [C35], [C39]
+Текущий Fluent desktop уже использует `TextBlock::font_family`, ScrollView metrics/requests и native Flyout/MenuFlyout bridge в `views.rs`, `flyout.rs` и `menu_ui.rs`; предмет оставшейся проверки — реальные Windows focus, scroll, accessibility и deployment scenarios. §21 остаётся единственной картой продуктовых UI gaps: различать готовый backend contract и отсутствующий desktop caller, например для `agent.diff`. Не создавать задачи на миграцию отсутствующих Material modules/resources и не объявлять пункт A12 из backlog реализованным по наличию Goal UI. [C29], [C35], [C39]
 
 ### 22.5. Legacy theme values
 
@@ -992,13 +992,13 @@ WinUI Gallery snapshot использует `2.6.6-experimental` в `standalone.
 
 ### 22.6. Заморозка Material
 
-Сохранить доступный Git commit/историю предыдущей реализации и пометить направление как frozen в существующем roadmap. Не вести рядом второй renderer, набор feature flags, theme dictionaries или двойной визуальный regression suite.
+Сохранить доступный Git commit/историю предыдущей реализации и пометить направление как frozen в существующем backlog. Не вести рядом второй renderer, набор feature flags, theme dictionaries или двойной визуальный regression suite.
 
 Возврат возможен отдельным будущим решением, когда выбранные native APIs позволяют полноценно оформить необходимые controls, states, typography, scrolling, accessibility и motion без глобальных опасных подмен. До этого любые улучшения делают Fluent-клиент лучше; они не обязаны готовить скрытую Material-совместимость.
 
 ## 23. Приёмка
 
-Порядок реализации и статус принадлежат [roadmap](../roadmap.md). Этот документ задаёт требования к дизайну и приёмке, а не параллельный этапный план. Windows review должна охватить Home, длинную беседу, blocking decision, Changes, Project и Settings; фиксировать только реально наблюдённые результаты. Gallery служит источником поведения controls, не заменой проверки приложения.
+Порядок реализации и статус принадлежат [backlog](../swarm/backlog.md). Этот документ задаёт требования к дизайну и приёмке, а не параллельный этапный план. Windows review должна охватить Home, длинную беседу, blocking decision, Changes, Project и Settings; фиксировать только реально наблюдённые результаты. Gallery служит источником поведения controls, не заменой проверки приложения.
 
 ### 23.1. Чек-лист сдачи
 
@@ -1013,7 +1013,7 @@ WinUI Gallery snapshot использует `2.6.6-experimental` в `standalone.
 | Data correctness | Никакого auto-replay unknown mutation; точные generation/request bindings; config conflict сохраняет draft. |
 | Performance | Release measurements по §20; long transcript и repeated navigation без concrete regressions. |
 | Deployment | Задокументированный runtime, нормальный запуск/закрытие, clean-machine check принятой модели установки. |
-| Source hygiene | Неиспользуемые M3 assets/deps удалены, source pins/license notes корректны, roadmap и owning specs отражают изменения. |
+| Source hygiene | Неиспользуемые M3 assets/deps удалены, source pins/license notes корректны, backlog и owning specs отражают изменения. |
 
 Build gates брать из актуального `AGENTS.md`: scoped `cargo fmt --check`, locked build и применимый clippy с предупреждениями как ошибками. Не возвращать удалённый test suite, не строить fake harness и не добавлять новый общий verification framework. Успешная сборка подтверждает типы/линковку, а не scrolling, focus, glyphs или удобство. [R3]
 

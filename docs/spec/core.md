@@ -3,7 +3,7 @@
 `eliot-core` owns pure data/reduction; `eliot-store` owns allocation, SQLite and queries.
 Wire names are snake_case; timestamps are UTC Unix milliseconds; stored integers fit
 signed 64-bit. This is the target contract: add later fields/projections with their
-first roadmap caller, not as empty L1 subsystems.
+first caller in the backlog, not as empty L1 subsystems.
 
 ## Identifiers
 
@@ -1154,7 +1154,7 @@ receipt until settlement. An interrupt acknowledgement remains available while
 its command is unresolved. Once released and expired, it can be pruned below
 the existing replay floor with the usual replay coverage and consumer pins.
 
-The [physical retention increment](../roadmap.md#l7--qualification-repair-and-release)
+The physical retention increment
 is implemented by daemon maintenance through the existing Store writer. The following
 is its contract; bounded read pages alone do not bound stored history.
 

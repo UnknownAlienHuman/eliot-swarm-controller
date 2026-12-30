@@ -1,6 +1,6 @@
 # Harnesses
 
-The [roadmap](../roadmap.md) owns build order: useful direct Codex first; monitoring,
+The [backlog](../swarm/backlog.md) owns build order: useful direct Codex first; monitoring,
 automation and coordination on Codex next; Claude/OpenCode and selected optional adapters
 in L6. A catalogue entry is not a requirement to build that adapter before L2 works.
 

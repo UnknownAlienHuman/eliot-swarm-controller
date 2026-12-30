@@ -5,14 +5,14 @@
 Документы ниже описывают текущий код до миграции.
 
 Start with [vision](vision.md), [architecture](architecture.md) and the next task in
-[roadmap](roadmap.md). Then read only its owning spec and donor entry. The final product
+[backlog](swarm/backlog.md). Then read only its owning spec and donor entry. The final product
 contract is not a requirement to implement every feature in the first layer.
 
 | Page | Owns |
 | --- | --- |
 | [vision](vision.md) | Owner statement and product requirements |
 | [architecture](architecture.md) | Modules, dependency direction and single command/event paths |
-| [roadmap](roadmap.md) | Build order, current checkboxes and deferred qualification |
+| [backlog](swarm/backlog.md) | Build order, current checkboxes and deferred qualification |
 | [decisions](decisions.md) | Short rationale for choices, not another specification |
 | [core](spec/core.md) | Identities, states, commands, events and Store projections |
 | [API](spec/api.md) | IPC, caller identity, admission, wait/readback and CLI |
@@ -27,7 +27,7 @@ contract is not a requirement to implement every feature in the first layer.
 | [donors](reference/donors.md) | Dependency/extract/pattern map with source and target paths |
 
 Core/bus, direct Codex/Luna and the subsequent automation/adapter layers are implemented;
-the roadmap owns remaining implementation and qualification. Material is frozen until
+the backlog owns remaining implementation and qualification. Material is frozen until
 Reactor/WinUI fully support it and the Owner reopens that direction. A dependency update
 does not change the current Fluent contract. Update the page that owns a changed contract; do not create
 reports, addenda, proof packets or another status registry.

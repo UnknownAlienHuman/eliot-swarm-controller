@@ -7,7 +7,7 @@ owning specs; do not reproduce them in every page. Existing IDs remain stable fo
 
 | ID | Decision | Reason / owning contract |
 | --- | --- | --- |
-| D-01 | Fresh v2; archive v1 at `dc6f70aa` before removing it. | v1 is a narrow code donor, not the refactor base. [Roadmap](roadmap.md) |
+| D-01 | Fresh v2; archive v1 at `dc6f70aa` before removing it. | v1 is a narrow code donor, not the refactor base. [Backlog](swarm/backlog.md) |
 | D-02 | One `eliot` binary, separate plugin processes. | Simple installation and process isolation; no artifact-distribution platform. |
 | D-03 | Start with per-Agent plugins. Shared services come only with demonstrated session/environment/stop isolation. | [Plugin protocol](spec/plugin-protocol.md) |
 | D-04 | One SQLite WAL database, one writer, ordinary numbered migrations. | No database server, schema hashes or event-sourcing framework. |
@@ -21,7 +21,7 @@ owning specs; do not reproduce them in every page. Existing IDs remain stable fo
 | ~~D-12~~ отменено v2.6 | Claims are advisory, never file locks. | Unrestricted native shells are not sandboxed by Eliot. |
 | D-13 | Direct Codex/Luna is the first useful path; optional OpenCodex follows in L3. | Do not wait for proxies or more adapters before one real harness works. |
 | ~~D-14~~ отменено v2.6 | Never automatically replay an uncertain native/external effect. | Exact readback or explicit resolution; unsuccessful execution can also have partial effects. [Core](spec/core.md#commands-and-narrow-gates) |
-| D-15 | One current spec per topic and one roadmap. | No audit/readiness/status hierarchies. |
+| D-15 | One current spec per topic and one backlog. | No audit/readiness/status hierarchies. |
 | D-16 | Docs in English; original owner statement remains verbatim Russian. | Later explicit owner clarifications can change delivery order without rewriting the historical quote. |
 | D-17 | Report versions; negotiate actual available fields/capabilities. | Version equality alone is not semantic compatibility. |
 | ~~D-18~~ отменено v2.6 | Early stdio sessions are owned; service continuity is a later concrete feature. | No detached ambiguous process lifetime. |
@@ -47,10 +47,10 @@ owning specs; do not reproduce them in every page. Existing IDs remain stable fo
 | D-38 | M1 uses one scoped Memory text profile through fresh tool-free Claude print mode, with native retries disabled. | Owner brought #199 into scope on 2026-11-14. Claude 2.1.325 exposes explicit tool/session/retry controls. The Codex Agent adapter is not an inference adapter. [API](spec/api.md#memory-one-shot-inference-m1-199) |
 | D-39 | Memory credentials use random private files plus Store version/hash, with exact idempotent staged rotation and retirement. | Recoverable publication needs no key hierarchy. Stable client owns calls across rotation. M1.2 fences old hashes before file cleanup after current-credential old-call read/release and restart; Memory owns backup dependency assertions for bounded release/retention. |
 | D-40 | Use Jiff for civil and zoned time. Keep the existing elapsed-duration grammar in Swarm. | Jiff replaces the direct dependencies flagged by RUSTSEC-2026-0543, RUSTSEC-2026-0555 and RUSTSEC-2026-0542. Croner searches civil time with its Jiff backend. Swarm keeps control of gap and fold handling, fixed elapsed units and whole-millisecond validation. |
-| D-41 | Native Windows Fluent is the current desktop contract (Owner, 2026-11-25/26). | Material is frozen on `freeze/material-ui` until Reactor/WinUI fully support its required controls and interactions and the Owner reopens it. A dependency update alone does not resume Material. [Fluent design](design/fluent-design-system.md), roadmap D12. |
+| D-41 | Native Windows Fluent is the current desktop contract (Owner, 2026-11-25/26). | Material is frozen until Reactor/WinUI fully support its required controls and interactions and the Owner reopens it. A dependency update alone does not resume Material. [Fluent design](design/fluent-design-system.md); D12 status in the [backlog](swarm/backlog.md). |
 
 ## Defaults
 
 Direct Codex first; configured native model only. Optional vendors do not block the
 selected release. Git identity is per Agent unless `git_identity="inherit"`. Native
-children without isolated environment have no independent CLI principal. Owner cloud MCP is current L6.7; Memory one-shot inference is the bounded M1 increment. Multi-host service continuity remains later; the optional desktop companion is tracked in the roadmap.
+children without isolated environment have no independent CLI principal. Owner cloud MCP is current L6.7; Memory one-shot inference is the bounded M1 increment. Multi-host service continuity remains later; the optional desktop companion is tracked in the backlog.

@@ -26,7 +26,7 @@ order. No architecture document may silently remove a requirement.
 
 On 2026-10-27 the owner clarified the immediate sequence: core/bus, one useful harness
 (Codex with Luna), then automation/scripts/agent communication and additional harnesses.
-[Roadmap](roadmap.md) is the single current schedule. A first usable Codex path must not
+The [backlog](swarm/backlog.md) is the single current schedule. A first usable Codex path must not
 wait for the complete adapter catalogue or automation architecture.
 
 On 2026-11-07 the owner additionally clarified that a cloud Dot/MuseAgent must be able to
@@ -77,7 +77,7 @@ desktop preferences and bounded history of human and machine edits. First use di
 installed harnesses, creates editable native-default profiles and registers the opened
 Git checkout. Policy selects a profile before admission and records its choice; uncertain
 external effects are never retried on another route. Assignment uses existing rules and
-timers, not a Task engine. The S1-S4 increments in the roadmap own delivery order.
+timers, not a Task engine. The S1-S4 increments are delivered; the backlog owns delivery order.
 
 A small local Rust controller that launches vendor coding harnesses, observes native/
 process/Git facts and exposes one CLI/API for control, bounded automation and direct
@@ -140,8 +140,8 @@ The complete selected local product must demonstrate on the owner's Windows mach
    Windows force-stop verifies its owned Job, and Unix reports its actual weaker custody.
 
 These are final qualification goals, not conditions that must all be implemented before
-one useful Codex session runs. [L7](roadmap.md#l7--qualification-repair-and-release)
+one useful Codex session runs. L7
 qualifies the connected product; compilation or documentation review alone does not.
 
 The cloud MCP caller contour and the stalled/unhealthy-agent diagnosis and notification
-contour are required product contours, tracked as roadmap increments, not Later.
+contour are required product contours, tracked as backlog items, not Later.
