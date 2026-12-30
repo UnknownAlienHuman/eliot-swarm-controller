@@ -94,6 +94,8 @@ impl Events {
                         Tool {
                             name: name.into(),
                             path,
+                            read_offset: input["offset"].as_u64(),
+                            read_limit: input["limit"].as_u64(),
                             cwd: None,
                         },
                     );
@@ -121,6 +123,43 @@ impl Events {
                         session::attach_native_error(&mut data, output, policy);
                     } else {
                         data["status"] = json!("completed");
+                        if tool.name == "Read"
+                            && let Some(ContextEditPath::Relative { path }) = &tool.path
+                        {
+                            let result = &r["tool_use_result"];
+                            let file = &result["file"];
+                            let output = b["content"]
+                                .as_str()
+                                .or_else(|| b["content"][0]["text"].as_str());
+                            let intact = result["truncated"] != true
+                                && file["truncated"] != true
+                                && !output.is_some_and(|s| s.contains("<persisted-output>"));
+                            let mut read = json!({"path":path, "complete":false,
+                                "offset":tool.read_offset, "limit":tool.read_limit});
+                            if intact {
+                                if let (Some(lines), Some(total)) =
+                                    (file["numLines"].as_u64(), file["totalLines"].as_u64())
+                                {
+                                    let start = file["startLine"]
+                                        .as_u64()
+                                        .or(tool.read_offset)
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    let end = start.saturating_add(lines);
+                                    read["complete"] = json!(start == 0 && end == total);
+                                    read["line_start"] = json!(start);
+                                    read["line_end"] = json!(end);
+                                    read["eof"] = json!(end == total);
+                                } else {
+                                    read["complete"] = json!(
+                                        tool.read_offset.is_none()
+                                            && tool.read_limit.is_none()
+                                            && output.is_some()
+                                    );
+                                }
+                            }
+                            data["file_reads"] = json!([read]);
+                        }
                         if matches!(
                             tool.name.as_str(),
                             "Write" | "Edit" | "MultiEdit" | "NotebookEdit"

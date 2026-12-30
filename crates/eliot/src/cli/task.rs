@@ -25,11 +25,9 @@ use tokio::io::AsyncReadExt;
 use tokio::time::{Instant, timeout_at};
 
 /// Codex gives the managed Stop hook a two-second deadline, and PowerShell
-/// startup before this process spends part of it. The daemon call, including
-/// the turn fingerprint, must finish well inside the rest.
+/// startup before this process spends part of it.
 const STOP_HOOK_BUDGET: Duration = Duration::from_millis(1_000);
 const STOP_HOOK_RETRY: Duration = Duration::from_millis(100);
-const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
 
 /// Codex runs the managed Task Stop hook once per Stop execution, in its own
 /// process, and never retries a command hook. This process therefore mints
@@ -39,19 +37,13 @@ const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
 /// tools see it masked, so without it there is nothing to decide.
 pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> {
     let until = Instant::now() + STOP_HOOK_BUDGET;
-    let Some(stop_secret) = std::env::var("ELIOT_TASK_STOP_SECRET")
-        .ok()
-        .filter(|secret| eliot_core::is_task_stop_secret(secret))
-    else {
-        return Ok(0);
-    };
-    let id = ulid::Ulid::generate().to_string();
     let deadline_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|now| i64::try_from((now + STOP_HOOK_BUDGET).as_millis()).ok());
     let mut input = Vec::new();
-    let mut stdin = tokio::io::stdin().take(STOP_HOOK_INPUT_LIMIT);
+    let mut stdin =
+        tokio::io::stdin().take(eliot_core::limits::MAX_NATIVE_INBOUND_FRAME_BYTES as u64);
     if !matches!(
         timeout_at(until, stdin.read_to_end(&mut input)).await,
         Ok(Ok(_))
@@ -59,6 +51,24 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
         return Ok(0);
     }
     let Ok(input) = serde_json::from_slice::<serde_json::Value>(&input) else {
+        return Ok(0);
+    };
+    if input["hook_event_name"] == "PostToolUse" {
+        let whole = input["tool_response"].as_str().is_some_and(|s| {
+            !s.is_empty() && !s.starts_with("Warning: truncated output (original token count:")
+        });
+        let marker = if whole {
+            "swarm-read:whole"
+        } else {
+            "swarm-read:cut"
+        };
+        println!("{}", serde_json::json!({"systemMessage":marker}));
+        return Ok(0);
+    }
+    let Some(stop_secret) = std::env::var("ELIOT_TASK_STOP_SECRET")
+        .ok()
+        .filter(|secret| eliot_core::is_task_stop_secret(secret))
+    else {
         return Ok(0);
     };
     let (Some(session_id), Some(turn_id), Some(deadline_ms)) = (
@@ -72,7 +82,7 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
         return Ok(0);
     }
     let request = TaskStopCallbackRequest {
-        id,
+        id: ulid::Ulid::generate().to_string(),
         session_id: session_id.to_owned(),
         turn_id: turn_id.to_owned(),
         deadline_ms,
@@ -89,7 +99,7 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
         .await;
         match reply {
             Ok(Ok(value)) => {
-                if let Ok(TaskStopCallbackResponse::Block { reason, .. }) =
+                if let Ok(TaskStopCallbackResponse::Block { reason }) =
                     serde_json::from_value(value)
                 {
                     // PowerShell re-encodes native output with its console
@@ -165,7 +175,7 @@ async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
 async fn submit_fact(
     data_dir: &std::path::Path,
     json_output: bool,
-    kind: TaskFactKind,
+    kind: TaskFactKind<'_>,
     request: TaskFactRequest,
 ) -> Result<u8, Failure> {
     request.validate(kind).map_err(Failure::for_mutation)?;

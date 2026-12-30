@@ -441,10 +441,17 @@ impl Router {
                 let binding = &attempt.route_binding;
                 let profile = self.task_process_profile(binding).await?;
                 let profile = self.resolve_task_profile(binding, profile).await?;
+                let architecture = attempt.role == AttemptRole::Executor
+                    && Path::new(&workspace)
+                        .join(eliot_core::api::TaskDefinition::ARCHITECTURE)
+                        .is_file();
                 (
                     "launch",
-                    json!({"project":project.checkout,"registered_project":project.id,"workspace":workspace,
-               "profile":binding.process_profile_id,"harness":binding.harness,"profile_snapshot":profile,"text":initial_input}),
+                    json!({
+                        "project":project.checkout,"registered_project":project.id,"workspace":workspace,
+                        "task_architecture":architecture, "profile":binding.process_profile_id,
+                        "harness":binding.harness,"profile_snapshot":profile,"text":initial_input
+                    }),
                 )
             }
         };

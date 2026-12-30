@@ -181,8 +181,17 @@ pub(in crate::task_attempts) fn admit_independent_attempt_tx(
     let mut retry = None;
     let mut repeats = Vec::new();
     let mut waiting: Option<core::api::OwnerWait> = None;
+    let unread_documents = review.is_none()
+        && db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1
+         AND closed_at IS NULL AND json_extract(evidence,'$.stop.reason')='unread_documents')",
+            [&scope.task],
+            |row| row.get::<_, bool>(0)
+        ));
     for choice in choices {
-        if !eligible_independence(choice.independence, review.is_some(), &workflow) {
+        if (unread_documents && choice.independence == RouteIndependence::SameModel)
+            || !eligible_independence(choice.independence, review.is_some(), &workflow)
+        {
             continue;
         }
         let Some(route) = routes.definition.as_ref().and_then(|definition| {

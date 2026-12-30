@@ -142,22 +142,30 @@ pub struct TaskFactRequest {
 pub struct TaskFactReceipt {
     pub scope: CommandScope,
     pub seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TaskStopCallbackResponse>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskFactKind {
+pub enum TaskFactKind<'a> {
     Done,
     Note,
     Blocked,
+    Stop {
+        session: &'a str,
+        turn: &'a str,
+        deadline_ms: i64,
+    },
 }
 
-impl TaskFactKind {
+impl TaskFactKind<'_> {
     pub const fn method(self) -> &'static str {
         use crate::api::discovery::MethodHandler;
         match self {
             Self::Done => MethodHandler::TaskDone.name(),
             Self::Note => MethodHandler::TaskNote.name(),
             Self::Blocked => MethodHandler::TaskBlocked.name(),
+            Self::Stop { .. } => MethodHandler::TaskStopCallback.name(),
         }
     }
 
@@ -166,6 +174,7 @@ impl TaskFactKind {
             Self::Done => "task.done_submitted",
             Self::Note => "task.note_submitted",
             Self::Blocked => "task.blocked_submitted",
+            Self::Stop { .. } => "task.stop",
         }
     }
 }
@@ -183,7 +192,7 @@ impl TaskFactRequest {
             .text
             .as_deref()
             .is_none_or(|text| text.trim().is_empty())
-            && (kind != TaskFactKind::Done || self.no_change)
+            && (matches!(kind, TaskFactKind::Note | TaskFactKind::Blocked) || self.no_change)
         {
             return Err(Error::invalid_field("text", "nonblank Task submission"));
         }
@@ -249,10 +258,7 @@ impl TaskStopCallbackRequest {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskStopCallbackResponse {
     Continue,
-    Block {
-        check_run_id: String,
-        reason: String,
-    },
+    Block { reason: String },
 }
 
 /// A native batch from an owned Task runtime. Transport custody supplies the
@@ -366,19 +372,10 @@ pub enum TaskDetectorAction {
 }
 
 impl TaskDetectorCounters {
-    pub fn observe_stop_progress(
-        &mut self,
-        previous: Option<&TaskTurnSnapshot>,
-        current: &TaskTurnSnapshot,
-    ) {
-        if previous.is_some_and(|previous| {
-            previous.fingerprint != current.fingerprint && previous.check_key != current.check_key
-        }) {
+    pub fn commit_stop_block(&mut self, previous: Option<i64>, unread: i64) -> bool {
+        if previous.is_none_or(|count| count > unread) {
             self.stop_blocks = 0;
         }
-    }
-
-    pub fn commit_stop_block(&mut self) -> bool {
         if self.stop_blocks >= 3 {
             return false;
         }

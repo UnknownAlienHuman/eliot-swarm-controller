@@ -697,9 +697,29 @@ impl Router {
         event: &Event,
     ) -> Result<()> {
         let policy = self.secret_policy_snapshot();
-        if let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
-            && let Some(text) = super::task_card::read_task_card(store, agent, generation, &policy)?
-        {
+        let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
+            return Ok(());
+        };
+        let scope = self
+            .inner
+            .store
+            .read(|s| s.agent_task_scope(eliot_core::parse_agent_id(agent)?))?;
+        let text = if let Some(scope) = scope {
+            let (task, definition) = store.task_definition(&scope.task)?;
+            if task.rev != scope.rev {
+                return Ok(());
+            }
+            Some(crate::work_truth::render_task_input_context(
+                &scope,
+                &definition,
+                store.task_request_history(&scope.task, scope.rev)?.as_ref(),
+                store.task_result(&scope.task)?.as_ref(),
+                &policy,
+            )?)
+        } else {
+            super::task_card::read_task_card(store, agent, generation, &policy)?
+        };
+        if let Some(text) = text {
             self.publish_fact_note(store.queue_fact_note(
                 event,
                 "task_card",

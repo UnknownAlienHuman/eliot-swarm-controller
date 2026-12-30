@@ -93,6 +93,20 @@ pub(super) fn render_card(
         text.push_str(criterion);
         text.push('\n');
     }
+    text.push_str("\n# Required reading (required_sources)\nRead each document in full before submitting. After context compaction, read them again.\n");
+    for path in &definition.required_sources {
+        text.push_str(&format!("- `{path}`\n"));
+    }
+    let architecture = TaskDefinition::ARCHITECTURE;
+    if !definition
+        .required_sources
+        .iter()
+        .any(|p| p == architecture)
+    {
+        text.push_str(&format!(
+            "- `{architecture}` if present in this workspace\n"
+        ));
+    }
     // Bounded input packets must prefer the current revision over history.
     if changed && let Some(original) = original {
         text.push_str("\n# Original request\n");

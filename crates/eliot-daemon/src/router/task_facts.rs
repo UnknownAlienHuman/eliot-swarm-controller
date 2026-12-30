@@ -70,6 +70,15 @@ impl Router {
         })?;
         self.publish_locked(&change.events);
         drop(store);
+        if let Some(stop) = change.value.stop {
+            let reason = match stop {
+                eliot_core::TaskStopCallbackResponse::Block { reason } => reason,
+                eliot_core::TaskStopCallbackResponse::Continue => {
+                    "Required documents still unread; Task sent for independent analysis.".into()
+                }
+            };
+            return Err(Error::new(ErrorCode::Invalid, reason));
+        }
         RpcReply::encode_internal(change.value, "Task submission receipt could not be encoded")
     }
 
@@ -139,7 +148,7 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::TaskStopCallbackResponse>> {
         use eliot_core::TaskStopCallbackResponse as Reply;
 
-        let Principal::Attempt(scope, _) = principal else {
+        let Principal::Attempt(scope, credential) = principal else {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "Task Stop callback requires an Attempt",
@@ -158,7 +167,45 @@ impl Router {
                 "Invalid Task stop hook secret",
             ));
         }
-        // Required checks run on the submitted result, after the Agent stops.
-        encode(Reply::Continue)
+        let mut store = self.inner.store.admission().await;
+        if request.deadline_ms <= now_ms() {
+            return encode(Reply::Continue);
+        }
+        let change = store.submit_task_fact(
+            scope,
+            credential,
+            eliot_core::TaskFactKind::Stop {
+                session: &request.session_id,
+                turn: &request.turn_id,
+                deadline_ms: request.deadline_ms,
+            },
+            &eliot_core::TaskFactRequest {
+                id: request.id,
+                rev: Some(scope.rev),
+                text: None,
+                no_change: false,
+            },
+            Ok(()),
+            now_ms(),
+        );
+        let change = match change {
+            Err(e)
+                if matches!(
+                    e.code,
+                    ErrorCode::StaleGeneration | ErrorCode::StaleRevision
+                ) =>
+            {
+                return encode(Reply::Continue);
+            }
+            result => result?,
+        };
+        self.publish_locked(&change.events);
+        encode(
+            change
+                .value
+                .stop
+                .filter(|_| now_ms() < request.deadline_ms)
+                .unwrap_or(Reply::Continue),
+        )
     }
 }

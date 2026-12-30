@@ -26,7 +26,7 @@ const MAX_SOURCE_PATH_BYTES: usize = 1024;
 /// beyond its JSON-quoted path (digest, sizes and the completeness phrase).
 const BLOCK_HEADER_BYTES: usize = 256;
 const SECTION_HEADER_BYTES: usize = 160;
-const BLOCK_HEADER: &str = "Required sources (delivered by Swarm with path, file identity and completeness; read them here instead of reopening the files):";
+const BLOCK_HEADER: &str = eliot_core::api::TaskDefinition::SOURCE_HEADER;
 const LEGACY_BLOCK_HEADER: &str = "Required sources (delivered by Swarm with path, content digest and completeness; read them here instead of reopening the files):";
 /// Larger files are refused rather than read just to be cut.
 const MAX_SOURCE_FILE_BYTES: u64 = 8 * 1024 * 1024;

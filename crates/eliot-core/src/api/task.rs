@@ -115,6 +115,9 @@ fn valid_criterion_id(id: &str) -> bool {
 }
 
 impl TaskDefinition {
+    pub const ARCHITECTURE: &'static str = "docs/swarm/ARCHITECTURE.md";
+    pub const SOURCE_HEADER: &'static str = "Required sources (delivered by Swarm with path, file identity and completeness; read them here instead of reopening the files):";
+
     pub fn validate(&self) -> Result<()> {
         if !valid_text(&self.project_id) || self.project_id.len() > 256 {
             return Err(Error::invalid_field(

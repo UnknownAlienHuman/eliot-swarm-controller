@@ -63,8 +63,33 @@ impl Store {
         request.validate(kind)?;
         validate_ulid(&request.id)?;
         let method = kind.method();
-        let digest = task_fact_digest(scope, method, request)?;
+        let digest = match kind {
+            TaskFactKind::Stop {
+                session,
+                turn,
+                deadline_ms,
+            } => canonical::digest(&json!([
+                method,
+                scope,
+                request.id,
+                session,
+                turn,
+                deadline_ms
+            ]))?,
+            _ => task_fact_digest(scope, method, request)?,
+        };
         self.task_write(|tx| {
+            let agent = if kind != TaskFactKind::Note {
+                task_agent_on(tx, &scope.attempt_id)?
+            } else {
+                None
+            };
+            if let TaskFactKind::Stop { session, turn, deadline_ms } = kind
+                && (now >= deadline_ms || agent.as_ref().is_none_or(|a|
+                    a.native_ref.as_deref() != Some(session) || a.active_turn.as_deref() != Some(turn)))
+            {
+                return Err(Error::new(ErrorCode::StaleGeneration, "Task Stop no longer applies"));
+            }
             // A committed fact is read back under its original authenticated scope.
             // Only a new fact must carry the presently acknowledged revision.
             if Self::task_fact_replay_scope_on(tx, credential_digest, method, request)?.as_ref()
@@ -133,6 +158,22 @@ impl Store {
                 ));
             }
             validate_id_age(&request.id, now)?;
+            let receipt_scope = CommandScope {
+                op_id: request.id.clone(),
+                ..scope.clone()
+            };
+            if let Some(agent) = &agent
+                && (kind == TaskFactKind::Done || !detector::pending_done(tx, &scope.task)?)
+                && let Some(attempt) = load_task_execution_state_on(tx, &scope.task)?.current_attempt
+                && attempt.role == AttemptRole::Executor && attempt.status == AttemptStatus::Running
+                && let Some(stop) = detector::document_stop_tx(
+                    tx, scope, agent, agent.active_turn.as_deref().unwrap_or_default(), false, now,
+                )?
+            {
+                let value = TaskFactReceipt { scope: receipt_scope, seq: stop.events[0].seq, stop: Some(stop.value) };
+                insert_task_admission_tx(tx, &request.id, "task-runtime", method, &digest, &scope.task, &value, now)?;
+                return Ok(Change { value, events: stop.events });
+            }
             let mut events = Vec::new();
             if kind == TaskFactKind::Done {
                 committed_diff?;
@@ -140,18 +181,17 @@ impl Store {
                     tx, &scope.task, &request.id, now,
                 )?);
             }
-            let receipt_scope = CommandScope {
-                op_id: request.id.clone(),
-                ..scope.clone()
-            };
             // Earlier daemons deserialize the nested request with a strict DTO.
             let event_request = TaskFactRequest { rev: None, ..request.clone() };
             let mut data = json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev});
             if kind == TaskFactKind::Blocked {
                 detector::bind_blocker_turn(tx, scope, &mut data)?;
             }
+            if let TaskFactKind::Stop { turn, .. } = kind {
+                data = json!({"scope":receipt_scope,"turn_id":turn,"action":"continue"});
+            }
             let event = insert_task_event(tx, now, kind.event(), &scope.task, data)?;
-            let value = TaskFactReceipt { scope: receipt_scope, seq: event.seq };
+            let value = TaskFactReceipt { scope: receipt_scope, seq: event.seq, stop: None };
             super::tasks::insert_task_admission_tx(
                 tx,
                 &request.id,

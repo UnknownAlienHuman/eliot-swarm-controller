@@ -407,7 +407,7 @@ pub(crate) enum AcpUpdate {
         title: String,
         tool_kind: Option<String>,
         tool_name: Option<String>,
-        diff_paths: ToolDiffPaths,
+        files: ToolFiles,
         status: Option<String>,
     },
     /// A tool call state change.
@@ -416,7 +416,7 @@ pub(crate) enum AcpUpdate {
         title: Option<String>,
         tool_kind: Option<String>,
         tool_name: Option<String>,
-        diff_paths: ToolDiffPaths,
+        files: ToolFiles,
         status: Option<String>,
     },
     /// Context occupancy and cumulative session cost from `usage_update`:
@@ -442,15 +442,19 @@ pub(crate) enum AcpUpdate {
 /// Bounded exact paths from ACP's structured file-diff content. Raw output and
 /// prose are intentionally not inspected for path-like strings.
 const MAX_TOOL_DIFF_PATHS: usize = 32;
-const MAX_TOOL_DIFF_PATH_BYTES: usize = 4096;
+const MAX_TOOL_PATH_BYTES: usize = 4096;
 
+/// ACP often sends the path on tool_call and the output on a later update.
 #[derive(Debug, Default)]
-pub(crate) struct ToolDiffPaths {
+pub(crate) struct ToolFiles {
     pub paths: Vec<String>,
     pub overflowed: bool,
+    pub read_path: Option<String>,
+    pub partial: bool,
+    pub output: bool,
 }
 
-impl ToolDiffPaths {
+impl ToolFiles {
     pub fn insert(&mut self, path: &str) {
         if self.paths.iter().any(|known| known == path) {
             return;
@@ -463,8 +467,48 @@ impl ToolDiffPaths {
     }
 }
 
-fn tool_diff_paths(update: &Value) -> ToolDiffPaths {
-    let mut paths = ToolDiffPaths::default();
+fn tool_path(path: &str) -> Option<&str> {
+    // AGY can use the file-URI path spelling for both reads and diffs.
+    #[cfg(windows)]
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[1..],
+        _ => path,
+    };
+    (!path.trim().is_empty() && path.len() <= MAX_TOOL_PATH_BYTES && !path.contains('\0'))
+        .then_some(path)
+}
+
+fn tool_files(update: &Value) -> ToolFiles {
+    let input = &update["rawInput"];
+    let output = &update["rawOutput"];
+    let path = ["filePath", "file_path", "path", "Path"]
+        .iter()
+        .find_map(|k| input[k].as_str().and_then(tool_path))
+        .or_else(|| update["locations"][0]["path"].as_str().and_then(tool_path));
+    let mut paths = ToolFiles {
+        read_path: path.map(str::to_owned),
+        partial: [
+            "offset",
+            "limit",
+            "startLine",
+            "endLine",
+            "start_line",
+            "end_line",
+            "StartLine",
+            "EndLine",
+            "ByteOffset",
+        ]
+        .iter()
+        .any(|k| !input[k].is_null())
+            || output["truncated"] == true
+            || output["metadata"]["truncated"] == true
+            || output["isTruncated"] == true,
+        output: !output.is_null()
+            || update["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["content"]["text"].is_string())),
+        ..Default::default()
+    };
     let Some(content) = update.get("content").and_then(Value::as_array) else {
         return paths;
     };
@@ -472,18 +516,9 @@ fn tool_diff_paths(update: &Value) -> ToolDiffPaths {
         if block.get("type").and_then(Value::as_str) != Some("diff") {
             continue;
         }
-        let Some(path) = block.get("path").and_then(Value::as_str) else {
+        let Some(path) = block["path"].as_str().and_then(tool_path) else {
             continue;
         };
-        // AGY's Windows ACP diff location can use the file-URI path spelling.
-        #[cfg(windows)]
-        let path = match path.as_bytes() {
-            [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[1..],
-            _ => path,
-        };
-        if path.trim().is_empty() || path.len() > MAX_TOOL_DIFF_PATH_BYTES || path.contains('\0') {
-            continue;
-        }
         paths.insert(path);
         if paths.overflowed {
             break;
@@ -594,7 +629,7 @@ pub(crate) fn classify_update(params: &Value) -> Option<(String, AcpUpdate)> {
                     .to_owned(),
                 tool_kind: tool_kind(update),
                 tool_name: tool_name(update),
-                diff_paths: tool_diff_paths(update),
+                files: tool_files(update),
                 status: update
                     .get("status")
                     .and_then(Value::as_str)
@@ -608,7 +643,7 @@ pub(crate) fn classify_update(params: &Value) -> Option<(String, AcpUpdate)> {
                     .map(str::to_owned),
                 tool_kind: tool_kind(update),
                 tool_name: tool_name(update),
-                diff_paths: tool_diff_paths(update),
+                files: tool_files(update),
                 status: update
                     .get("status")
                     .and_then(Value::as_str)

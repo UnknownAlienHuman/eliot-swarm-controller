@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::OsStr;
 
 pub(super) struct TargetEnvironment {
     pub(super) variables: Vec<(OsString, OsString)>,
@@ -99,6 +100,7 @@ pub(super) struct ValidatedStartPlan {
     pub data_dir: PathBuf,
     pub mcp_server_name: String,
     pub agent_mcp_url: Option<String>,
+    pub task_stop: Option<(OsString, Value)>,
 }
 pub(super) fn validate_start_plan(
     params: &AgentStartParams,
@@ -141,6 +143,16 @@ pub(super) fn validate_start_plan(
         .and_then(|env| env["ELIOT_HOME"].as_str())
         .map(PathBuf::from)
         .ok_or_else(|| local_start_plan_profile_error("Missing Agent data directory"))?;
+    // Keep the hook secret out of the discovery probe and the MCP server.
+    let task_stop = worker
+        .target
+        .variables
+        .iter()
+        .position(|(name, _)| name == OsStr::new("ELIOT_TASK_STOP_SECRET"))
+        .and_then(|index| {
+            let (_, secret) = worker.target.variables.remove(index);
+            crate::task_hooks::stop_hook(&worker.executable, &data_dir).map(|hook| (secret, hook))
+        });
     let mcp_server_name = format!("eliot_swarm_{}", params.command_id.to_ascii_lowercase());
     Ok(ValidatedStartPlan {
         worker,
@@ -148,6 +160,7 @@ pub(super) fn validate_start_plan(
         data_dir,
         mcp_server_name,
         agent_mcp_url,
+        task_stop,
     })
 }
 pub(super) fn local_start_plan_profile_error(message: impl Into<String>) -> Error {

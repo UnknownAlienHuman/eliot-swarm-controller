@@ -28,7 +28,6 @@ pub(super) async fn serve_task_facts(
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
     source: std::sync::Arc<TaskFactSink>,
-    mut hooks: Option<TaskHooks>,
 ) -> Result<()> {
     let mut child_usage = events::TaskChildUsageTracker::default();
     let mut facts = None;
@@ -124,22 +123,10 @@ pub(super) async fn serve_task_facts(
             let peer = source.attachment.peer.borrow().clone();
             progress.pulse(peer, &turn_id, &source.credential, Some(json!(scope)));
         }
-        if let Some(hooks) = hooks.as_mut() {
-            if method == "hook/completed" {
-                hooks.observe(&params, &turn_id);
-            }
-            if method == "item/completed" && params["item"]["type"] == "contextCompaction" {
-                hooks.compacted();
-            }
-        }
-        if let Some(mut event) =
+        if let Some(event) =
             state.observe(&method, &params, &turn_id, started_at, &source.secrets)?
         {
             let terminal = event.kind == "turn.completed";
-            if terminal && let Some(hooks) = hooks.as_mut() {
-                event.data["task_hook_diagnostics"] =
-                    hooks.finish_turn(event.data["native_status"] == "completed");
-            }
             source.retain(&scope, event).await?;
             if terminal {
                 source.completed_turn.send_replace(Some(turn_id));

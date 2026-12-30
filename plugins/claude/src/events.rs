@@ -163,6 +163,8 @@ pub(crate) struct Turn {
 struct Tool {
     name: String,
     path: Option<ContextEditPath>,
+    read_offset: Option<u64>,
+    read_limit: Option<u64>,
     cwd: Option<String>,
 }
 

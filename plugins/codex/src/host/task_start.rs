@@ -131,9 +131,6 @@ impl CodexPlugin {
                 .starts_with("ELIOT_")
         });
         worker.target.secrets.push(params.task_credential.clone());
-        if !params.task_stop_secret.is_empty() {
-            worker.target.secrets.push(params.task_stop_secret.clone());
-        }
         let server = format!(
             "eliot_task_{}",
             params.scope.attempt_id.to_ascii_lowercase()
@@ -149,27 +146,12 @@ impl CodexPlugin {
                 json!(worker.executable)
             ),
         );
-        push_override(&mut args, "notify", "[]".into());
-        push_override(
-            &mut args,
-            "shell_environment_policy.set.ELIOT_TASK_STOP_SECRET",
-            r#""""#.into(),
-        );
         launch.args.splice(..0, args);
-        let hook_config = cfg!(windows).then(HookConfig::candidate);
-        // An observation-only thread must not be able to use
-        // a callback even if a resumed or user-supplied hook invokes it.
-        let stop_secret = if hook_config.as_ref().is_some_and(HookConfig::can_block) {
-            params.task_stop_secret.as_str()
-        } else {
-            ""
-        };
         for (name, value) in [
             ("ELIOT_TASK_ID", params.scope.task.as_str()),
             ("ELIOT_TASK_OP_ID", params.scope.op_id.as_str()),
             ("ELIOT_TASK_ATTEMPT_ID", params.scope.attempt_id.as_str()),
             ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
-            ("ELIOT_TASK_STOP_SECRET", stop_secret),
             ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
             ("ELIOT_HOME", params.task_data_root.as_str()),
         ] {
@@ -211,27 +193,19 @@ impl CodexPlugin {
         } else {
             None
         };
-        let (thread_method, mut thread_params) = fields.thread_params(
+        let (thread_method, thread_params) = fields.thread_params(
             &route,
             &workspace,
             &selected,
             Some(&developer_instructions),
             resume,
         );
-        if let Some(config) = &hook_config {
-            config.configure(&mut thread_params);
-        }
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
             .await?;
 
         let thread = fields.check_thread(&response, &selected, &route, &workspace, resume)?;
         let native_ref = &thread.thread.id;
-        let hooks = if let Some(config) = &hook_config {
-            Some(TaskHooks::read(&client, native_ref, config).await)
-        } else {
-            None
-        };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
         // Concurrent launches can leave the stdio bridge starting for several
@@ -289,7 +263,6 @@ impl CodexPlugin {
             native_ref.clone(),
             turns,
             fact_sink.clone(),
-            hooks,
         );
         let event_actor = Some(tokio::spawn(async move {
             tokio::select! {

@@ -2,6 +2,11 @@ use super::*;
 
 impl EventProcessor {
     pub(super) async fn close_open_tools(&mut self, turn_id: &str, command_id: &str) -> Result<()> {
+        while let Some((_, (native_id, data))) =
+            self.pending_reads.as_mut().and_then(BTreeMap::pop_first)
+        {
+            self.finish_read(native_id, data, false).await?;
+        }
         while let Some((item_id, tool)) = self.open_tools.first_key_value() {
             let item_id = item_id.clone();
             let native_id = event_id(

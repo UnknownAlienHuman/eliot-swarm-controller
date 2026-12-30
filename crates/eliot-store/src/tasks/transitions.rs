@@ -695,7 +695,7 @@ pub(crate) fn apply_task_execution_state_tx(
                  AND json_extract(gate_wait,'$.subject.kind')='merge' THEN NULL ELSE gate_wait END,
              queue_ticket=CASE WHEN ?4 OR ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
              counters=CASE WHEN gen<>?3 THEN json_set(counters,
-                 '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
+                 '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0,'$.stop_blocks',0)
                  ELSE counters END,held_reason=?5,
              prev_status=CASE WHEN ?5='infra' AND status<>'held'
                         THEN CASE status WHEN 'claimed' THEN 'ready' ELSE status END ELSE prev_status END,

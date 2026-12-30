@@ -326,6 +326,26 @@ impl PluginHost {
             &target_environment,
             &instance_dir,
         )?;
+        if HarnessCapabilities::of(&agent.harness).agent_identity_env
+            && let Some(scope) = self.state.store.read(|store| {
+                let Some(scope) = store.agent_task_scope(eliot_core::parse_agent_id(&agent.id)?)?
+                else {
+                    return Ok(None);
+                };
+                Ok(store
+                    .task_execution_projection(&scope.task)?
+                    .0
+                    .filter(|a| {
+                        a.id == scope.attempt_id && a.role == eliot_core::AttemptRole::Executor
+                    })
+                    .map(|_| scope))
+            })?
+        {
+            let secret = crate::common::task_stop_secret(&self.state.owner_token, &scope)?;
+            target_environment["ELIOT_TASK_STOP_SECRET"] = Value::String(secret);
+            target_environment[eliot_client::AGENT_DATA_SCOPE_ENV] =
+                Value::String(eliot_client::identity_data_scope(&self.state.data_root));
+        }
         let mut cleanup_error = |error| {
             drop(prepared_mcp.take());
             remove_empty_instance_dir(&instance_dir);

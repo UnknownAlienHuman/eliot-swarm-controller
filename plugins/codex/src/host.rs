@@ -22,7 +22,6 @@ use crate::{
         },
     },
     route::CodexRoute,
-    task_hooks::{HookConfig, TaskHooks},
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};

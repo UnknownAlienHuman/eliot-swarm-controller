@@ -76,7 +76,8 @@ pub(crate) fn task_stop_secret(
     owner_token: &str,
     runtime: &eliot_core::CommandScope,
 ) -> eliot_core::Result<String> {
-    let scope = serde_json::to_vec(runtime).or_json_error(
+    // Edits change the authorized revision, not the running process.
+    let scope = serde_json::to_vec(&(runtime.execution_scope(), &runtime.op_id)).or_json_error(
         ErrorCode::Internal,
         "Task Runtime scope could not be encoded",
     )?;

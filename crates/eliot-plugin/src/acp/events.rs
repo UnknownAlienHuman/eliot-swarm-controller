@@ -40,7 +40,7 @@ use super::{
     },
     native::{
         AcpChannel, AcpFrame, AcpUpdate, FencedGuard, FencedKind, PermissionAsk, PermissionOption,
-        PermissionOptionKind, PromptResult, PromptTerminalStatus, ToolDiffPaths, classify_update,
+        PermissionOptionKind, PromptResult, PromptTerminalStatus, ToolFiles, classify_update,
         default_permission_option, parse_elicitation, parse_permission_request,
         permission_option_grants, prompt_turn_usage, session_usage_from_update,
     },
@@ -114,7 +114,8 @@ struct NativeToolState {
     status: ToolStatus,
     native_file_edit_tool: Option<bool>,
     edit_kind: bool,
-    diff_paths: ToolDiffPaths,
+    read_kind: bool,
+    files: ToolFiles,
 }
 
 pub(crate) type LoadOutcome = (String, Result<Value>);
@@ -1646,7 +1647,7 @@ impl State {
                 if known_tool { None } else { Some("pending") },
                 ask.tool_kind.as_deref(),
                 ask.tool_name.as_deref(),
-                &ToolDiffPaths::default(),
+                &ToolFiles::default(),
             );
         } else {
             self.record_unattributed_tool().await?;
@@ -2638,7 +2639,7 @@ impl State {
                 title,
                 tool_kind,
                 tool_name,
-                diff_paths,
+                files,
                 status,
             } => {
                 let turn = &self.pending.as_ref().expect("prepared tool call").turn;
@@ -2657,7 +2658,7 @@ impl State {
                     status.as_deref().or(Some("missing")),
                     tool_kind.as_deref(),
                     tool_name.as_deref(),
-                    &diff_paths,
+                    &files,
                 );
                 self.publish_tool_status(&tool_call_id).await
             }
@@ -2666,7 +2667,7 @@ impl State {
                 title,
                 tool_kind,
                 tool_name,
-                diff_paths,
+                files,
                 status,
             } => {
                 if tool_call_id.trim().is_empty() {
@@ -2706,7 +2707,7 @@ impl State {
                     status.as_deref(),
                     tool_kind.as_deref(),
                     tool_name.as_deref(),
-                    &diff_paths,
+                    &files,
                 );
                 self.publish_tool_status(&tool_call_id).await
             }
@@ -2994,7 +2995,7 @@ impl State {
         status: Option<&str>,
         tool_kind: Option<&str>,
         tool_name: Option<&str>,
-        diff_paths: &ToolDiffPaths,
+        files: &ToolFiles,
     ) {
         let known = self
             .tools
@@ -3004,7 +3005,8 @@ impl State {
                 status: ToolStatus::Unknown,
                 native_file_edit_tool: None,
                 edit_kind: false,
-                diff_paths: ToolDiffPaths::default(),
+                read_kind: false,
+                files: ToolFiles::default(),
             });
         if !title.is_empty() {
             known.title = self.policy.redact_bounded(title, MAX_TOOL_TITLE_BYTES);
@@ -3022,13 +3024,23 @@ impl State {
                 known.native_file_edit_tool.unwrap_or(true)
                     && super::vendor::vendor().file_edit_tools.contains(&name),
             );
+            known.read_kind |= matches!(
+                name.to_ascii_lowercase().as_str(),
+                "read" | "read_file" | "readfile"
+            );
         }
         if let Some(tool_kind) = tool_kind {
             known.edit_kind = tool_kind == "edit";
+            known.read_kind |= tool_kind == "read";
         }
-        known.diff_paths.overflowed |= diff_paths.overflowed;
-        for path in &diff_paths.paths {
-            known.diff_paths.insert(path);
+        known.files.partial |= files.partial;
+        known.files.output |= files.output;
+        if files.read_path.is_some() {
+            known.files.read_path.clone_from(&files.read_path);
+        }
+        known.files.overflowed |= files.overflowed;
+        for path in &files.paths {
+            known.files.insert(path);
         }
     }
 
@@ -3075,6 +3087,17 @@ impl State {
             .unwrap_or_default();
         let mut data = json!({"turn_id": turn,
             "item_id": item, "tool": title, "status": status});
+        if kind == "tool.completed"
+            && status == "completed"
+            && let Some(tool) = self.tools.get(tool_call_id)
+            && tool.read_kind
+            && let Some(raw) = &tool.files.read_path
+            && let Some(eliot_core::ContextEditPath::Relative { path }) =
+                crate::edit_path::evidence(&self.workspace, raw, &self.policy)
+        {
+            data["file_reads"] =
+                json!([{"path":path, "complete":tool.files.output && !tool.files.partial}]);
+        }
         if let Some(command) = command.as_deref() {
             data["command_id"] = json!(command);
         }
@@ -3108,8 +3131,8 @@ impl State {
         };
         let command = pending.command.clone();
         let turn = pending.turn.clone();
-        let diff_paths = tool.diff_paths.paths.clone();
-        if tool.diff_paths.overflowed && !self.tool_edit_gap_reported {
+        let diff_paths = tool.files.paths.clone();
+        if tool.files.overflowed && !self.tool_edit_gap_reported {
             self.record_coverage_gap(
                 &format!(
                     "{} native edit paths overflowed the per-tool bound",

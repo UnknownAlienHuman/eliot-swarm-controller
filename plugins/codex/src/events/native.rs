@@ -168,6 +168,135 @@ pub(super) fn command_text(item: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Only direct line slices. Return the operand, lines skipped and whether
+/// the command runs to EOF. Count delivered lines, not the requested limit.
+fn read_page(line: &str) -> Option<(&str, u32, bool)> {
+    let words = line.split_ascii_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["sed", "-n", range, path] => {
+            let (first, last) = range
+                .trim_matches('\'')
+                .strip_suffix('p')?
+                .split_once(',')?;
+            let skip = first.parse::<u32>().ok()?.checked_sub(1)?;
+            if last != "$" && last.parse::<u32>().ok()? <= skip {
+                return None;
+            }
+            Some((path, skip, last == "$"))
+        }
+        [cmd, rest @ ..] if cmd.eq_ignore_ascii_case("Get-Content") => {
+            let args = match rest {
+                [flag, encoding, args @ ..]
+                    if flag.eq_ignore_ascii_case("-encoding")
+                        && encoding.eq_ignore_ascii_case("utf8") =>
+                {
+                    args
+                }
+                _ => rest,
+            };
+            let [path, "|", "Select-Object", "-Skip", skip, tail @ ..] = args else {
+                return None;
+            };
+            let eof = match tail {
+                [] => true,
+                ["-First", count] if count.parse::<u32>().is_ok() => false,
+                _ => return None,
+            };
+            Some((path, skip.parse().ok()?, eof))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn file_reads(item: &Value, policy: &SecretPolicy) -> Vec<Value> {
+    let Some(cwd) = item["cwd"].as_str() else {
+        return Vec::new();
+    };
+    let output = item["aggregatedOutput"].as_str().unwrap_or_default();
+    let piped = item["command"]
+        .as_str()
+        .is_some_and(|cmd| cmd.contains('|'));
+    let mut reads = Vec::new();
+    let mut bytes = 0;
+    let actions = item["commandActions"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .map_or_else(|| std::slice::from_ref(item), Vec::as_slice);
+    for action in actions {
+        let Some(line) = action["command"]
+            .as_str()
+            .filter(|s| s.len() <= MAX_TOOL_COMMAND_BYTES)
+        else {
+            continue;
+        };
+        let page = if actions.len() == 1 && (!piped || line.contains('|')) {
+            read_page(line)
+        } else {
+            None
+        };
+        let mut args = line.split_ascii_whitespace();
+        let Some(program) = args.next() else { continue };
+        let dump = program == "cat"
+            || cfg!(windows)
+                && matches!(
+                    program.to_ascii_lowercase().as_str(),
+                    "cat" | "get-content" | "gc" | "type"
+                );
+        let mut paths = Vec::new();
+        let mut complete = !output.is_empty()
+            && !piped
+            && dump
+            && !line.contains(['|', ';', '&', '<', '>', '$', '`', '(', ')']);
+        if let Some((path, _, _)) = page {
+            paths.push(path);
+        } else if action["type"] == "read"
+            && let Some(path) = action["path"].as_str()
+        {
+            // Prefer Codex's operand, including spaces and Windows drive letters.
+            complete &= !args.any(|arg| {
+                matches!(
+                    arg.to_ascii_lowercase().as_str(),
+                    "-totalcount" | "-head" | "-tail" | "-first" | "-last"
+                )
+            });
+            paths.push(path);
+        } else if dump {
+            while let Some(arg) = args.next() {
+                match arg.to_ascii_lowercase().as_str() {
+                    "--" | "-raw" | "-path" | "-literalpath" => continue,
+                    "-encoding" => {
+                        args.next();
+                    }
+                    _ if arg.starts_with('-') => complete = false,
+                    _ if cfg!(windows) => paths.extend(arg.split(',').filter(|p| !p.is_empty())),
+                    _ => paths.push(arg),
+                }
+            }
+        }
+        for path in paths {
+            let path = std::path::Path::new(cwd).join(path.trim_matches(['\'', '"']));
+            let path = path.to_string_lossy();
+            if path.len() <= 4096 && !policy.contains_native_secret(&path) {
+                let mut fact = json!({"path":path,"complete":complete});
+                if !output.is_empty()
+                    && let Some((_, start, eof)) = page
+                    && let Some(end) = start.checked_add(output.lines().count() as u32)
+                {
+                    fact["line_start"] = json!(start);
+                    fact["line_end"] = json!(end);
+                    fact["eof"] = json!(eof);
+                }
+                bytes += fact.to_string().len() + 1;
+                if bytes > MAX_EVENT_BYTES / 2 {
+                    return reads;
+                }
+                reads.push(fact);
+            }
+        }
+    }
+    reads
+}
+
 /// Recognize only one simple switch parsed by Codex from its native
 /// `commandActions`. The raw shell wrapper is deliberately not interpreted.
 pub(super) fn simple_git_switch_branch(item: &Value) -> Option<String> {

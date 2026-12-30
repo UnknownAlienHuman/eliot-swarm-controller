@@ -131,6 +131,19 @@ impl CodexPlugin {
         peer: &PeerClient,
     ) -> Result<AgentSession> {
         let mut launch = plan.worker.launch(&plan.mcp_server_name).await?;
+        if let Some((secret, _)) = &plan.task_stop {
+            launch
+                .environment
+                .push(("ELIOT_TASK_STOP_SECRET".into(), secret.clone()));
+            let mut args = Vec::new();
+            crate::route::push_override(&mut args, "notify", "[]".into());
+            crate::route::push_override(
+                &mut args,
+                "shell_environment_policy.set.ELIOT_TASK_STOP_SECRET",
+                r#""""#.into(),
+            );
+            launch.args.splice(..0, args);
+        }
         let credential = &self.initialized.as_ref().expect("initialized").credential;
         launch.args.splice(
             ..0,
@@ -161,6 +174,7 @@ impl CodexPlugin {
             native_client.clone(),
             peer.clone(),
             EventConfig {
+                read_hook: plan.task_stop.is_some(),
                 credential: credential.clone(),
                 agent_id: params.agent_id.clone(),
                 generation: params.generation,
@@ -241,6 +255,13 @@ impl CodexPlugin {
                 "ELIOT_HOME":"exclude","ELIOT_AGENT_DATA_DIR":"exclude","ELIOT_AGENT_DATA_SCOPE":"exclude",
                 "ELIOT_AGENT_ID":"exclude","ELIOT_AGENT_GENERATION":"exclude","ELIOT_AGENT_TOKEN":"exclude"
             }});
+        }
+        if let Some((_, hooks)) = &plan.task_stop {
+            request["config"]["hooks"] = hooks.clone();
+            if params.pass_agent_identity_to_shell == Some(false) {
+                request["config"]["shell_environment_policy"]["set"]["ELIOT_TASK_STOP_SECRET"] =
+                    json!("");
+            }
         }
         // thread/resume can emit usage for the retained thread before its reply.
         // Bind the thread before the event reader consumes those notifications.

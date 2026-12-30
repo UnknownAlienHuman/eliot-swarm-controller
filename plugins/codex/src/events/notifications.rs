@@ -121,6 +121,28 @@ impl EventProcessor {
 
         match method {
             "turn/started" => {}
+            "hook/completed" => {
+                let run = &params["run"];
+                if let Some(pending) = &mut self.pending_reads
+                    && params["turnId"].as_str() == self.status.active_turn_id.as_deref()
+                    && let Some(id) = run["id"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("post-tool-use:"))
+                    && let Some((_, item)) = id.split_once("config.toml:")
+                    && let Some(whole) = run["entries"].as_array().and_then(|entries| {
+                        entries
+                            .iter()
+                            .find_map(|entry| match entry["text"].as_str()? {
+                                "swarm-read:whole" => Some(true),
+                                "swarm-read:cut" => Some(false),
+                                _ => None,
+                            })
+                    })
+                    && let Some((native_id, data)) = pending.remove(item)
+                {
+                    self.finish_read(native_id, data, whole).await?;
+                }
+            }
             "item/started" | "item/completed" => {
                 self.item(&params, method == "item/completed").await?
             }
@@ -243,6 +265,12 @@ impl EventProcessor {
                 if item["exitCode"].is_i64() {
                     data["exit_code"] = item["exitCode"].clone();
                 }
+                if item["status"] == "completed" && item["exitCode"] == 0 {
+                    let reads = super::native::file_reads(item, &policy);
+                    if !reads.is_empty() {
+                        data["file_reads"] = Value::Array(reads);
+                    }
+                }
                 if item["status"] == "completed"
                     && item["exitCode"] == 0
                     && let Some(branch) = simple_git_switch_branch(item)
@@ -279,7 +307,30 @@ impl EventProcessor {
                 data["changed_paths_truncated"] = json!(truncated);
             }
         }
-        self.commit_event(kind, event_id(thread, turn, id, kind)?, data)
-            .await
+        let native_id = event_id(thread, turn, id, kind)?;
+        if data["file_reads"].is_array() {
+            // The app-server reports the original output before PostToolUse
+            // sees the per-call cut. Retain only the candidate metadata.
+            if let Some(pending) = &mut self.pending_reads {
+                pending.insert(id.to_owned(), (native_id, data));
+                return Ok(());
+            }
+            return self.finish_read(native_id, data, false).await;
+        }
+        self.commit_event(kind, native_id, data).await
+    }
+
+    pub(super) async fn finish_read(
+        &mut self,
+        native_id: String,
+        mut data: Value,
+        whole: bool,
+    ) -> Result<()> {
+        if !whole && let Some(reads) = data["file_reads"].as_array_mut() {
+            for read in reads {
+                *read = json!({"path":read["path"],"complete":false});
+            }
+        }
+        self.commit_event("tool.completed", native_id, data).await
     }
 }
