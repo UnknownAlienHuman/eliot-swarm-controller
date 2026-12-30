@@ -143,6 +143,12 @@ const UPGRADES: &[&str] = &[
     include_str!("../migrations/250.sql"),
     // 251: unknown command and turn outcomes are terminal interruptions.
     include_str!("../migrations/251.sql"),
+    // 252: the automatic-handoff poll looks up the two provider refusal
+    // kinds on an Agent's latest turn. Without an index for those kinds it
+    // walked the Agent's whole event history through events_agent, for
+    // every candidate Agent, every five seconds.
+    "CREATE INDEX events_handoff_refusals ON events(agent, generation, seq)
+     WHERE kind IN ('provider.response_withheld', 'provider.cyber_policy_refused');",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
