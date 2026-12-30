@@ -1,6 +1,4 @@
-use super::super::check_runs::{
-    reserve_local_secret_scan_retry_tx, retry_task_checks_tx, supersede_stale_task_checks_tx,
-};
+use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
     enum_text, is_owner_stop, supersede_owner_pauses_tx, task_has_open_integration_tx,
@@ -406,16 +404,6 @@ fn resume_tx(
     pending.retain(|item| !is_owner_stop(item));
     if pending.len() != count {
         update_task_pending_tx(tx, task, &pending, now)?;
-    }
-    if state.held_reason.as_deref() == Some("blocked:secret_scan") {
-        reserve_local_secret_scan_retry_tx(tx, &state, "blocked:secret_scan", &request.id)?;
-        return outcome(
-            state,
-            &request.id,
-            "task.secret_scan_retry_requested",
-            true,
-            Vec::new(),
-        );
     }
     if state
         .held_reason

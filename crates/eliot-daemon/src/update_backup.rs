@@ -909,8 +909,6 @@ pub(crate) fn recover_runtime_restore(
             ));
         }
     };
-    // The snapshot cannot tell whether a reserved scan started after the backup.
-    store.quarantine_restored_local_scans()?;
     store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
     fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
     sync_directory(root)?;

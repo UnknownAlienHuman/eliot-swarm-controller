@@ -3047,7 +3047,7 @@ impl Store {
             now,
         ) {
             Ok((value, events)) => Ok(Change { value, events }),
-            // A full inbox must not roll back a negative scan receipt.
+            // Keep the checkpoint refusal visible even when the inbox is full.
             Err(error) if error.code == ErrorCode::MailboxFull => {
                 Ok(Change::without_events(MailSendResponse {
                     deliveries: Vec::new(),

@@ -24,10 +24,9 @@ use merge_gate::{MERGE_HOLD, supersede_gate_tx};
 use super::check_runs::{
     ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
     TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
-    clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
-    passing_external_ci_on, prepare_external_ci_tx, publication_check_receipts_on,
-    retry_frozen_check_tx, settle_external_ci_tx, settle_integration_check_tx,
-    supersede_integration_checks_tx,
+    enqueue_integration_checks, integration_check_work_on, passing_external_ci_on,
+    prepare_external_ci_tx, publication_check_receipts_on, retry_frozen_check_tx,
+    settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
@@ -39,8 +38,8 @@ use super::tasks::{
 use super::*;
 use eliot_core::api::{
     ExternalCiCheck, ProjectGitHubCliView, ProjectGitPublicationView, PublicationTarget,
-    SecretScanKey, TaskControlResponse, TaskDefinition, TaskPublicationMode, TaskResult,
-    TaskStatus, TaskVerdictSubject,
+    TaskControlResponse, TaskDefinition, TaskPublicationMode, TaskResult, TaskStatus,
+    TaskVerdictSubject,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, IntegrationTaskOutcome, ProcessIdentity, TaskExecutionEvent,
@@ -707,7 +706,7 @@ impl Store {
         })
     }
 
-    /// The Step already owns the repository. A scan does not change its phase.
+    /// The Step already owns the repository.
     /// Check admission and completion still validate under the writer.
     pub fn verify_integration_rebuild(&self, id: &str) -> Result<()> {
         let step = self.integration_step(id)?;
@@ -800,18 +799,12 @@ impl Store {
     pub fn finish_integration_rebuild(
         &mut self,
         id: &str,
-        scan: &SecretScanKey,
         now: i64,
     ) -> Result<(Vec<Event>, Option<String>)> {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let rebuild = require_rebuild(&step)?;
             let scope = rebuild_scope(&step);
-            if scan.base != rebuild.base || scan.tree != rebuild.tree || scan.tip != rebuild.commit
-                || clean_secret_scan_receipt_on(tx, scan)?.is_none()
-            {
-                return Err(stale("Rebuilt candidate has no exact clean scan"));
-            }
             let checked = publication_check_receipts_on(tx, &scope, step.candidate.workflow_rev, &step.rebuild_checks)?;
             if integration_control_pending(tx, &scope.task)? {
                 advance(tx, StepFrom::LocalSending, "done", "outcome='rebased',updated_at=?2", params![id, now])?;
@@ -850,7 +843,6 @@ impl Store {
                 scope: scope.clone(), base: rebuild.base.clone(), tree: rebuild.tree.clone(),
                 commit: rebuild.commit.clone(), workflow_rev: step.candidate.workflow_rev,
                 check_run_ids: Some(admission.check_runs), check_run_id: None,
-                secret_scan: Some(Box::new(scan.clone())),
             }))?;
             let mut events = Vec::new();
             if carries && !review {
@@ -909,27 +901,10 @@ impl Store {
         })
     }
 
-    pub fn integration_scan_scope(&self, id: &str) -> Result<CommandScope> {
-        self.ensure_committed_reads()?;
-        let step = read_step(&self.connection, id)?;
-        let state = load_task_execution_state_on(&self.connection, &step.candidate.author.task)?;
-        let attempt = state
-            .current_attempt
-            .ok_or_else(|| stale("Task Attempt is unavailable"))?;
-        Ok(CommandScope {
-            op_id: id.to_owned(),
-            task: attempt.task,
-            rev: state.rev,
-            r#gen: attempt.r#gen,
-            attempt_id: attempt.id,
-        })
-    }
-
     pub fn begin_integration_push(
         &mut self,
         id: &str,
         qualified: TaskPushTarget<'_>,
-        scan: &SecretScanKey,
         sender_boot: &str,
         ci_observed_at: Option<i64>,
         now: i64,
@@ -939,16 +914,13 @@ impl Store {
             if step.phase != IntegrationPhase::PushPlanned
                 || &step.transport != qualified.transport
                 || step.candidate.base != qualified.old_oid
-                || step.new_oid.as_deref() != Some(scan.tip.as_str())
-                || step.candidate.base != scan.base
-                || step.candidate.tree != scan.tree
             {
                 return Err(stale(
-                    "Target qualification or secret scan does not match the prepared publication",
+                    "Target qualification does not match the prepared publication",
                 ));
             }
             let task = &step.candidate.author.task;
-            let mut admissions = push_evidence(tx, &step, scan, ci_observed_at, now)?;
+            let mut admissions = push_evidence(tx, &step, ci_observed_at, now)?;
             let mut events = Vec::new();
             admissions["target_read"] = json!({
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
@@ -1612,11 +1584,6 @@ impl Store {
             .connection
             .query_row(
                 "SELECT CASE WHEN json_extract(admissions,'$.phase')='pin_failed' THEN outcome
-                         WHEN json_extract(admissions,'$.reason')='scan_finding' THEN coalesce((
-                           SELECT r.findings FROM check_runs r WHERE r.task_id=s.task_id AND r.rev=s.rev AND r.gen=s.gen
-                             AND r.check_id='secret_scan' AND r.status='failed' AND r.reason='secret_found'
-                             AND json_extract(r.command,'$.tip')=s.new_oid
-                           ORDER BY r.finished_at DESC LIMIT 1),'scan_finding')
                          ELSE json_extract(admissions,'$.reason') END
              FROM integration_steps s WHERE task_id=?1 AND rev=?2 AND gen=?3
                AND kind='checkpoint_branch' AND state IN ('failed','cancelled','done')
@@ -1780,12 +1747,11 @@ impl Store {
     }
 
     /// Retain a refused checkpoint, or index paths for an existing tip or
-    /// a scanned fast-forward. None of these transitions arms a sender.
+    /// a fast-forward. None of these transitions arms a sender.
     pub fn prepare_task_checkpoint_send(
         &mut self,
         id: &str,
         expected_old: Option<&str>,
-        scan_key: &SecretScanKey,
         paths: &[String],
         limits: core::api::MailLimits,
         now: i64,
@@ -1796,40 +1762,15 @@ impl Store {
                 || expected_old.is_some_and(|old| !core::api::is_git_oid(old)
                     || old.len() != step.tip.len()
                     || old.bytes().all(|byte| byte == b'0'))
-                || !checkpoint_scan_matches(&step, scan_key)
                 || !checkpoint_authorized(tx, &step.input, &step.transport)?
-                || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
             {
                 return Ok(None);
             }
-            // The exact negative receipt is immutable and takes precedence
-            // over any shared pass. No remote observation is needed to retain it.
-            let scope = &step.input.scope;
-            if let Some(detail) = db!(tx.query_row(
-                "SELECT findings FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
-                  AND check_id='secret_scan' AND command=?5 AND subject_key=?6 AND status='failed'
-                  ORDER BY attempt_n DESC LIMIT 1",
-                params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,encode_json(scan_key)?,crate::check_runs::secret_scan_subject_key(scan_key)?],
-                |row| row.get::<_,Option<String>>(0),
-            ).optional()) {
-                let phase = TaskCheckpointPhase::Retained { reason: TaskCheckpointDisposition::ScanFinding };
-                let mut mail = Self::checkpoint_finding_tx(tx, scope, detail.as_deref()
-                    .unwrap_or("Remove the secret from the outgoing range before resubmitting."), limits, now)?;
-                mail.events.extend(retain_checkpoint_tx(tx, &step, None, "failed", "checkpoint_retained", &phase, now)?);
-                return Ok(Some(mail));
-            }
-            // Git proves the fast-forward and leases this exact OID. Only
-            // final publication (which may replace history) needs ownership.
-            let Some(scan_receipt) = clean_secret_scan_receipt_on(tx, scan_key)? else {
-                return Ok(None);
-            };
             let changed = if expected_old == Some(step.tip.as_str()) {
                 checkpoint_tip_saved_tx(tx, &step, true, now)?
             } else {
                 let phase = TaskCheckpointPhase::Send {
                     expected_old: expected_old.map(str::to_owned),
-                    scan_key: scan_key.clone(),
-                    scan_receipt,
                 };
                 db!(tx.execute(
                     "UPDATE integration_steps SET admissions=?2,sender_started=0,updated_at=?3
@@ -1846,39 +1787,54 @@ impl Store {
         })
     }
 
-    /// Revalidate the registered authority and the same passed scan receipt at
-    /// the exact native send boundary. A readback does not call this again.
-    pub fn arm_task_checkpoint_send(
+    /// Retain the pin and tell the live executor why publication was refused.
+    pub fn reject_task_checkpoint(
         &mut self,
-        id: &str,
-        boot: &str,
-        installed_scan_key: &SecretScanKey,
+        expected: &TaskCheckpointStep,
+        detail: &str,
+        limits: core::api::MailLimits,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Change<core::api::MailSendResponse>> {
+        self.task_write(|tx| {
+            if checkpoint_step_on(tx, &expected.input.scope.op_id)?.as_ref() != Some(expected)
+                || !matches!(expected.phase, TaskCheckpointPhase::Send { .. })
+                || expected.sender_started
+                || expected.sender_armed
+            {
+                return Err(stale("Checkpoint is no longer awaiting its pre-send scan"));
+            }
+            let mut mail =
+                Self::checkpoint_finding_tx(tx, &expected.input.scope, detail, limits, now)?;
+            let phase = TaskCheckpointPhase::Retained {
+                reason: detail.to_owned(),
+            };
+            mail.events.extend(retain_checkpoint_tx(
+                tx,
+                expected,
+                None,
+                "failed",
+                "checkpoint_retained",
+                &phase,
+                now,
+            )?);
+            Ok(mail)
+        })
+    }
+
+    /// Revalidate registered authority at the exact native send boundary.
+    /// A readback does not call this again.
+    pub fn arm_task_checkpoint_send(&mut self, id: &str, boot: &str, now: i64) -> Result<bool> {
         require_nonempty(boot, "checkpoint sender boot")?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else {
                 return Ok(false);
             };
-            let TaskCheckpointPhase::Send {
-                scan_key,
-                scan_receipt,
-                ..
-            } = &step.phase
-            else {
+            let TaskCheckpointPhase::Send { .. } = &step.phase else {
                 return Ok(false);
             };
             if step.sender_started
                 || step.lease_rejected
-                || scan_key != installed_scan_key
                 || !checkpoint_authorized(tx, &step.input, &step.transport)?
-                || !checkpoint_scan_matches(&step, scan_key)
-                || !db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM check_runs
-                     WHERE id=?1 AND check_id='secret_scan' AND status='passed' AND command=?2)",
-                    params![scan_receipt, encode_json(scan_key)?],
-                    |row| row.get::<_, bool>(0),
-                ))
             {
                 return Ok(false);
             }
@@ -1941,7 +1897,7 @@ impl Store {
         })
     }
 
-    /// Git proved a new prefix of this same scanned chain. Only the lease
+    /// Git proved a new prefix of this same checkpoint chain. Only the lease
     /// changes; do not repeat the original checkpoint admission.
     pub fn refresh_task_checkpoint_lease(
         &mut self,
@@ -2013,10 +1969,7 @@ impl Store {
             let Some(step) = checkpoint_step_on(tx, id)? else {
                 return Ok(false);
             };
-            if !matches!(step.phase, TaskCheckpointPhase::Release { .. })
-                || step.sender_started
-                || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
-            {
+            if !matches!(step.phase, TaskCheckpointPhase::Release { .. }) || step.sender_started {
                 return Ok(false);
             }
             arm_checkpoint_effect(tx, &step, boot, now)
@@ -2064,9 +2017,6 @@ impl Store {
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
             let TaskCheckpointPhase::Release { observed_tip } = &step.phase else { return Ok(false); };
-            if crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)? {
-                return Ok(false);
-            }
             let phase = TaskCheckpointPhase::Released { observed_tip: observed_tip.clone() };
             Ok(db!(tx.execute(
                 "UPDATE integration_steps SET state='done',admissions=?4,outcome=coalesce(outcome,'checkpoint_published'),
@@ -2118,7 +2068,9 @@ impl Store {
             | TaskCheckpointPhase::Send { .. } => (
                 "failed",
                 "checkpoint_retained",
-                TaskCheckpointPhase::Retained { reason },
+                TaskCheckpointPhase::Retained {
+                    reason: crate::tasks::enum_text(reason)?,
+                },
             ),
             TaskCheckpointPhase::Release { observed_tip } => (
                 "done",
@@ -2132,9 +2084,7 @@ impl Store {
         };
         self.task_write(|tx| {
             let id = &expected.input.scope.op_id;
-            if checkpoint_step_on(tx, id)?.as_ref() != Some(expected)
-                || crate::check_runs::local_scan_custody_open_on(tx, &expected.input.scope)?
-            {
+            if checkpoint_step_on(tx, id)?.as_ref() != Some(expected) {
                 return Ok(Vec::new());
             }
             retain_checkpoint_tx(tx, expected, closed_sender, state, outcome, &phase, now)
@@ -2181,8 +2131,8 @@ fn retain_checkpoint_tx(
         "UPDATE integration_steps SET state=?2,outcome=coalesce(outcome,?3),admissions=?4,updated_at=?5,
             sender_boot=NULL,sender_process=NULL,sender_armed=0
          WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('planned','sending','unknown')
-           AND admissions=?6 AND sender_boot IS ?7 AND sender_process IS ?8",
-        params![id,state,outcome,encode_json(phase)?,now,encode_json(&expected.phase)?,
+           AND sender_boot IS ?6 AND sender_process IS ?7",
+        params![id,state,outcome,encode_json(phase)?,now,
             expected.sender_boot,closed_sender.map(encode_json).transpose()?],
     ));
     if changed == 0 {
@@ -2279,9 +2229,9 @@ fn arm_checkpoint_effect(
     Ok(db!(conn.execute(
         "UPDATE integration_steps SET state='sending',sender_boot=?2,
             sender_armed=1,sender_started=1,updated_at=?3
-         WHERE id=?1 AND kind='checkpoint_branch' AND state='planned' AND admissions=?4
+         WHERE id=?1 AND kind='checkpoint_branch' AND state='planned'
            AND sender_boot IS NULL AND sender_armed=0 AND sender_started=0 AND sender_process IS NULL",
-        params![step.input.scope.op_id,boot,now,encode_json(&step.phase)?],
+        params![step.input.scope.op_id,boot,now],
     )) == 1)
 }
 
@@ -2294,12 +2244,6 @@ fn checkpoint_repository_busy_on(conn: &Connection, repository: &str) -> Result<
         |row| row.get::<_, bool>(0),
     ));
     Ok(active || publication_ready_head_on(conn, repository, None)?.is_some())
-}
-
-fn checkpoint_scan_matches(step: &TaskCheckpointStep, key: &SecretScanKey) -> bool {
-    key.base == step.input.workspace.comparison_base
-        && key.tree == step.input.tree
-        && key.tip == step.tip
 }
 
 /// Only a closed checkpoint with its exact publication receipt can prove

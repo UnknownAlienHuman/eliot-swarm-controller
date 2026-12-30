@@ -5,7 +5,6 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-        previous: &mut PublicationScan,
     ) -> Result<()> {
         let new_oid = outgoing_oid(step)?;
         let ci_observed_at = match self
@@ -29,24 +28,6 @@ impl Router {
                 return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         };
-        let text = match previous.text(&git, step).await {
-            Ok(text) => text,
-            Err(error) => {
-                return self.defer_unsent_publication(step, error, &shutdown).await;
-            }
-        };
-        let scan = self
-            .scan_integration_range(
-                step,
-                [old_oid, &step.candidate.tree, new_oid],
-                Some(&text),
-                previous,
-                shutdown.clone(),
-            )
-            .await?;
-        let Some(scan) = scan else {
-            return Ok(());
-        };
         match git.ancestor(old_oid, new_oid).await {
             Ok(true) => {}
             Ok(false) => {
@@ -67,6 +48,15 @@ impl Router {
             Ok(tree) => tree,
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
+        let text = git.frozen_publication_text(step).await?;
+        git.scan_outgoing(
+            &step.transport.common_dir,
+            old_oid,
+            Some((new_oid, None)),
+            Some(&text),
+            self.secret_policy_snapshot(),
+        )
+        .await?;
         let sender_boot = boot_id()?;
         let committed = {
             let mut store = self.inner.store.admission().await;
@@ -80,7 +70,6 @@ impl Router {
                     old_oid: &before,
                     origin_tree: &origin_tree,
                 },
-                &scan,
                 &sender_boot,
                 ci_observed_at,
                 now_ms(),
@@ -179,7 +168,6 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-        previous: &mut PublicationScan,
     ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::BranchPlanned) {
             let TaskForgeIntent::Branch { head_ref, .. } =
@@ -223,36 +211,6 @@ impl Router {
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
-        let text = match previous.text(&git, step).await {
-            Ok(text) => text,
-            Err(error) => {
-                return self
-                    .defer_unsent_publication(step, error, &shutdown)
-                    .await
-                    .map(|()| PublicationProgress::Idle);
-            }
-        };
-        let scan = match self
-            .scan_integration_range(
-                step,
-                [&step.candidate.base, &step.candidate.tree, &new_oid],
-                Some(&text),
-                previous,
-                shutdown.clone(),
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                return self
-                    .defer_unsent_publication(step, error, &shutdown)
-                    .await
-                    .map(|()| PublicationProgress::Idle);
-            }
-        };
-        let Some(scan) = scan else {
-            return Ok(PublicationProgress::Idle);
-        };
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
             Err(error) => {
@@ -276,6 +234,17 @@ impl Router {
             Ok(tip) => tip,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
+        if expected_old.as_deref() != Some(&new_oid) {
+            let text = git.frozen_publication_text(step).await?;
+            git.scan_outgoing(
+                &step.transport.common_dir,
+                &observed_main,
+                Some((&new_oid, expected_old.as_deref())),
+                Some(&text),
+                self.secret_policy_snapshot(),
+            )
+            .await?;
+        }
         let intent = TaskForgeIntent::Branch {
             head_ref: head_ref.clone(),
             old_oid: expected_old.clone(),
@@ -284,7 +253,7 @@ impl Router {
         let committed = self
             .inner
             .store
-            .begin_integration_forge(&step.id, &intent, &observed_main, &scan, &sender_boot)
+            .begin_integration_forge(&step.id, &intent, &observed_main, &sender_boot)
             .await;
         if let Err(error) = committed {
             if error.code == ErrorCode::Conflict {
@@ -362,7 +331,6 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-        previous: &mut PublicationScan,
     ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::PrPlanned) {
             let TaskForgeIntent::PullRequest { github, intent } =
@@ -401,36 +369,15 @@ impl Router {
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
-        let text = match previous.text(&git, step).await {
-            Ok(text) => text,
-            Err(error) => {
-                return self
-                    .defer_unsent_publication(step, error, &shutdown)
-                    .await
-                    .map(|()| PublicationProgress::Idle);
-            }
-        };
-        let scan = match self
-            .scan_integration_range(
-                step,
-                [&step.candidate.base, &step.candidate.tree, &new_oid],
-                Some(&text),
-                previous,
-                shutdown.clone(),
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                return self
-                    .defer_unsent_publication(step, error, &shutdown)
-                    .await
-                    .map(|()| PublicationProgress::Idle);
-            }
-        };
-        let Some(scan) = scan else {
-            return Ok(PublicationProgress::Idle);
-        };
+        let text = git.frozen_publication_text(step).await?;
+        git.scan_outgoing(
+            &step.transport.common_dir,
+            &observed_main,
+            None,
+            Some(&text),
+            self.secret_policy_snapshot(),
+        )
+        .await?;
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
             Err(error) => {
@@ -514,7 +461,7 @@ impl Router {
         let committed = self
             .inner
             .store
-            .begin_integration_forge(&step.id, &forge_intent, &observed_main, &scan, &sender_boot)
+            .begin_integration_forge(&step.id, &forge_intent, &observed_main, &sender_boot)
             .await;
         if let Err(error) = committed {
             return self

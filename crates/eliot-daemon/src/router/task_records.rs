@@ -3,7 +3,7 @@ use super::*;
 use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
+    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
     TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
     TaskEditGetRequest, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
     TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
@@ -14,12 +14,9 @@ use eliot_core::api::{
     task_plan_section,
 };
 use eliot_store::{
-    LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckOutcome,
-    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskTurnAdmission,
+    Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
-mod secret_scan;
 
 /// The parts of a launch that an ordinary Task definition cannot express.
 struct GoalLaunch<'a> {
@@ -33,11 +30,6 @@ struct GoalLaunch<'a> {
 enum TurnControl<'a> {
     Steer(&'a TaskSteerRequest),
     Interrupt(&'a TaskInterruptRequest),
-}
-
-enum TaskSecretScan {
-    Passed(SecretScanKey),
-    Refused(SecretScanOutcome, Option<String>),
 }
 
 // Hide the previous hold in public replies, not in retained receipts.
@@ -1510,51 +1502,16 @@ impl Router {
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
-        let (scan_writer, superseded, submission, work, retry) = {
+        let (superseded, submission, work) = {
             let mut store = self.inner.store.admission().await;
             store.supersede_stale_task_checks(task_id, now_ms())?;
             (
-                store.retained_local_scan_writer(task_id)?,
                 store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id, now_ms())?,
                 store.task_check_work(task_id)?,
-                store.local_secret_scan_retry(task_id)?,
             )
         };
-        if scan_writer.is_some() {
-            let _active = self.scan_lane(task_id).lock_owned().await;
-            let Some(writer) = self
-                .inner
-                .store
-                .admission()
-                .await
-                .retained_local_scan_writer(task_id)?
-            else {
-                return Ok(true);
-            };
-            // A restored image can predate the arming write. In that
-            // case the old unarmed bit is not absence proof.
-            let mut receipt = writer.receipt.clone();
-            receipt.armed |= writer.restored_unknown;
-            let stopped = self.check_writer_stopped(&receipt, None).await;
-            if !matches!(stopped, Ok(true)) {
-                self.inner
-                    .store
-                    .set_check_custody_wait(&writer.id, true)
-                    .await?;
-                stopped?;
-                return Err(Error::new(
-                    ErrorCode::CustodyUnproven,
-                    "Scanner process custody is unresolved",
-                ));
-            }
-            let events = self
-                .inner
-                .store
-                .settle_interrupted_local_scan(&writer)
-                .await?;
-            self.publish_locked(&events);
-        } else if let Some(run) = superseded {
+        if let Some(run) = superseded {
             if self.recover_frozen_check(&run).await?.is_none() {
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
@@ -1583,8 +1540,6 @@ impl Router {
             self.publish_locked(&events);
         } else if let Some(work) = work {
             self.drive_task_check(task_id, work, shutdown).await?;
-        } else if let Some(retry) = retry {
-            self.drive_local_secret_scan_retry(retry, shutdown).await?;
         }
         Ok(true)
     }
@@ -1597,174 +1552,6 @@ impl Router {
     ) -> Result<()> {
         let detail = format!("{}: {}", error.code, self.safe_task_check_error(error));
         self.inner.store.defer_task_done(task, seq, &detail).await
-    }
-
-    async fn drive_local_secret_scan_retry(
-        &self,
-        retry: LocalSecretScanRetry,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<()> {
-        let TaskResult::Change {
-            scope,
-            base,
-            tree,
-            commit,
-            ..
-        } = &retry.result
-        else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Scanner retry has no frozen change",
-            ));
-        };
-        let lane = self
-            .inner
-            .workspaces
-            .check_lock(&retry.input.repo_common_dir);
-        let _scan = lane.lock().await;
-        let _active = self.scan_lane(&scope.task).lock_owned().await;
-        if *shutdown.borrow()
-            || !self
-                .inner
-                .store
-                .admission()
-                .await
-                .local_secret_scan_retry(&scope.task)?
-                .is_some_and(|current| current == retry)
-        {
-            return Ok(());
-        }
-        let prepared = match crate::git_integration::prepare_secret_scan_bound(
-            &retry.input.worktree_path,
-            Some(&retry.input.repo_common_dir),
-            base,
-            tree,
-            commit,
-        )
-        .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let detail = self.safe_task_check_error(&error);
-                let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
-                let events = self
-                    .inner
-                    .store
-                    .settle_local_secret_scan_retry(
-                        &retry,
-                        None,
-                        SecretScanOutcome::Unavailable,
-                        Some((error.code.as_str(), &detail)),
-                    )
-                    .await?;
-                self.publish_locked(&events);
-                return Ok(());
-            }
-        };
-        let now = now_ms();
-        let receipt = crate::git_integration::PreparedSecretScan::receipt(now)?;
-        if *shutdown.borrow()
-            || !self
-                .inner
-                .store
-                .begin_local_secret_scan_retry(&retry, &prepared.key, &receipt, now)
-                .await?
-        {
-            return Ok(());
-        }
-        let lease = self.check_process_lease(prepared.check_owner(
-            eliot_store::ScanLaunch::Retry(Box::new(retry.clone())),
-            receipt,
-        ));
-        let (cancel, cancellation) = tokio::sync::watch::channel(*shutdown.borrow());
-        let execution =
-            prepared.run_with_custody(self.secret_policy_snapshot(), cancellation, Some(lease));
-        tokio::pin!(execution);
-        let outcome = tokio::select! {
-            outcome = &mut execution => outcome,
-            () = self.watch_check_authority(shutdown, |store| {
-                store.local_scan_retry_is_current(&retry, &prepared.key)
-            }) => {
-                cancel.send_replace(true);
-                // The process owner still drains; cancellation alone is
-                // never proof the scanner stopped.
-                execution.await
-            }
-        };
-        let Some(mut outcome) = outcome else {
-            return Err(Error::new(
-                ErrorCode::CustodyUnproven,
-                "The secret scanner did not confirm process exit; retry remains held",
-            ));
-        };
-        let diagnostic = if outcome == SecretScanOutcome::Passed
-            && crate::git_integration::secret_scan_repository(
-                &retry.input.worktree_path,
-                Some(&retry.input.repo_common_dir),
-            )
-            .await
-            .is_err()
-        {
-            outcome = SecretScanOutcome::Unavailable;
-            Some((
-                "identity_changed",
-                "The live secret scan Workspace or its repository changed",
-            ))
-        } else {
-            None
-        };
-        let events = {
-            let mut store = self.inner.store.control_admission().await;
-            store.settle_local_secret_scan_retry(
-                &retry,
-                Some(&prepared.key),
-                outcome,
-                diagnostic,
-                now_ms(),
-            )?
-        };
-        self.publish_locked(&events);
-        Ok(())
-    }
-
-    /// Shared frozen-base admission rule for Task results: an ordinary result
-    /// must not carry main commits newer than its frozen base. Local
-    /// submission inspects the executor worktree holding the result commit.
-    async fn newer_main_result_rejection(
-        &self,
-        root: &std::path::Path,
-        base_oid: &str,
-        commit: &str,
-    ) -> Result<Option<String>> {
-        let Some(newer) = self
-            .inner
-            .workspaces
-            .task_result_newer_main_commits(root, base_oid, commit)
-            .await?
-        else {
-            return Ok(None);
-        };
-        // Reserve room for the event envelope, including cloud result metadata.
-        let commits = if let Some(history) = &newer.history
-            && history.len() <= eliot_core::limits::MAX_EVENT_BYTES * 3 / 4
-        {
-            history.lines().collect::<Vec<_>>().join(", ")
-        } else if let Some(history) = &newer.history
-            && let Ok(oid) =
-                crate::work_truth::retain_main_history(&self.inner.data_root, history).await
-        {
-            format!(
-                "{} ({} total, full OID list in work-truth.git blob {oid}, read from the daemon data directory with `git --git-dir=work-truth.git cat-file blob {oid}`)",
-                history.lines().take(3).collect::<Vec<_>>().join(", "),
-                history.lines().count(),
-            )
-        } else {
-            format!("{} (full list unavailable)", newer.tips.join(", "))
-        };
-        Ok(Some(format!(
-            "Task result includes newer main commits after its frozen base {base_oid}. \
-             Extra commits: {commits}. Reapply only the Task changes onto the frozen base before submitting done."
-        )))
     }
 
     async fn observe_task_done(
@@ -1806,9 +1593,7 @@ impl Router {
             &registration,
         )
         .await?;
-        // A worktree dirtied after the acceptance returns the submission to
-        // its executor with the reason instead of parking the Task for the
-        // owner: dirt is the only Conflict this inspection produces.
+        // Return a dirty checkout or missing required base to the executor.
         let workspace = match self
             .inner
             .workspaces
@@ -1839,28 +1624,11 @@ impl Router {
                 "Commit the changes in this worktree and submit task.done again.".to_owned(),
             ));
         }
-        if let Some(detail) = super::task_facts::task_base_finding(
-            &input,
-            &workspace.commit,
-            rework.as_ref(),
-            workspace.rework_complete,
-        )
-        .await?
-        {
-            return Ok(TaskDoneObservation::MissingChange(detail));
-        }
         if !submission.request.no_change && workspace.paths.is_empty() {
             return Ok(TaskDoneObservation::MissingChange(
                 "No committed diff against the Workspace base.".to_owned(),
             ));
         }
-        let newer_main = self
-            .newer_main_result_rejection(
-                std::path::Path::new(&input.worktree_path),
-                &input.base_oid,
-                &workspace.commit,
-            )
-            .await?;
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == registration.id)
@@ -1870,23 +1638,24 @@ impl Router {
                     "The Task project is no longer configured",
                 )
             })?;
-        let verification_rejection = newer_main
-            .or_else(|| {
-                super::task_scope::task_result_finding(
-                    &workspace.paths,
-                    &definition.scope,
-                    project.policy.as_ref(),
-                    frozen_check_inputs.as_deref(),
-                )
+        let verification_rejection = super::task_scope::task_result_finding(
+            &workspace.paths,
+            &definition.scope,
+            project.policy.as_ref(),
+            frozen_check_inputs.as_deref(),
+        )
+        .map(|finding| self.secret_policy_snapshot().redact_text(&finding))
+        .or_else(|| {
+            (submission.request.no_change && workspace.commit != input.base_oid).then(|| {
+                "No-change review requires the Workspace at its frozen base commit.".to_owned()
             })
-            .map(|finding| self.secret_policy_snapshot().redact_text(&finding))
-            .or_else(|| {
-                (submission.request.no_change && workspace.commit != input.base_oid).then(|| {
-                    "No-change review requires the Workspace at its frozen base commit.".to_owned()
-                })
-            });
+        });
         Ok(TaskDoneObservation::Change {
-            base: input.base_oid,
+            base: if submission.request.no_change {
+                input.base_oid
+            } else {
+                workspace.base
+            },
             detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
             tree: workspace.tree,
             commit: workspace.commit,
@@ -1900,9 +1669,7 @@ impl Router {
         mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        // Resolve retained custody before opening the workspace or waiting
-        // for the scanner. Only passing evidence requires a clean scan.
-        let recovered = match &work.step {
+        let completed = match &mut work.step {
             TaskCheckStep::Run(run) if run.running => {
                 let outcome = self.recover_frozen_check(run).await?.ok_or_else(|| {
                     Error::new(
@@ -1910,80 +1677,34 @@ impl Router {
                         "Task CheckRun custody is unresolved",
                     )
                 })?;
-                Some((run, outcome))
+                Some((&*run, outcome))
             }
-            _ => None,
-        };
-        if matches!(
-            work.step,
-            TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_)
-        ) || recovered
-            .as_ref()
-            .is_some_and(|(_, outcome)| !matches!(outcome, TaskCheckOutcome::Passed { .. }))
-        {
-            let events = self
-                .inner
-                .store
-                .settle_task_check(task_id, recovered, None)
-                .await?;
-            self.publish_locked(&events);
-            return Ok(());
-        }
-        let (input, base, tree, commit, scan) = match &work.result {
-            TaskResult::Change {
-                scope,
-                base,
-                tree,
-                commit,
-                ..
-            } => {
-                let input = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.task_result_workspace(scope))?;
-                if input.base_oid != *base {
-                    return Err(Error::new(
-                        ErrorCode::IdentityChanged,
-                        "Task scan Workspace base changed",
-                    ));
-                }
-                let Some(scan) = self
-                    .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
-                    .await?
-                else {
-                    return Ok(());
+            TaskCheckStep::Run(run) => {
+                let (scope, base, tree, commit) = match &work.result {
+                    TaskResult::Change {
+                        scope,
+                        base,
+                        tree,
+                        commit,
+                        ..
+                    } => (scope, base, tree, commit),
+                    TaskResult::NoChange {
+                        scope,
+                        base_oid,
+                        tree,
+                        ..
+                    } => (scope, base_oid, tree, base_oid),
+                    TaskResult::Report { .. } => {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "A report has no CheckRun",
+                        ));
+                    }
                 };
-                (input, base, tree, commit, Some(scan))
-            }
-            TaskResult::NoChange {
-                scope,
-                base_oid,
-                tree,
-                ..
-            } => {
                 let input = self
                     .inner
                     .store
                     .read(|snapshot| snapshot.task_result_workspace(scope))?;
-                if input.base_oid != *base_oid {
-                    return Err(Error::new(
-                        ErrorCode::IdentityChanged,
-                        "No-change check Workspace base changed",
-                    ));
-                }
-                (input, base_oid, tree, base_oid, None)
-            }
-            TaskResult::Report { .. } => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "A report has no CheckRun",
-                ));
-            }
-        };
-        let recovered = recovered.map(|(_, outcome)| outcome);
-        let completed = match (&mut work.step, recovered) {
-            (TaskCheckStep::Run(run), Some(outcome)) => Some((&*run, outcome)),
-            (TaskCheckStep::Run(run), None) => {
                 let Some(outcome) = self
                     .execute_frozen_check(
                         CheckPhase::Initial(task_id),
@@ -2016,7 +1737,7 @@ impl Router {
         let events = self
             .inner
             .store
-            .settle_task_check(task_id, completed, scan.as_ref())
+            .settle_task_check(task_id, completed)
             .await?;
         self.publish_locked(&events);
         Ok(())

@@ -22,29 +22,6 @@ pub(crate) fn analyst_report_repair_on(conn: &Connection, task: &str) -> Result<
         .optional()))
 }
 
-/// A policy check named secret_scan has a derived ID and a policy command.
-/// Unknown legacy rows must fence both a different key and a cached pass.
-pub(crate) fn unresolved_scanner_on(conn: &Connection, task: &str) -> Result<Option<String>> {
-    let mut running = db!(conn.prepare_cached(
-        "SELECT r.id,r.command FROM check_runs r JOIN tasks t ON t.id=r.task_id
-         WHERE r.check_id='secret_scan' AND t.id=?1 AND r.rev=t.rev AND r.gen=t.gen
-           AND r.attempt_id=t.current_attempt_id AND r.status='running'
-         ORDER BY r.started_at,r.id"
-    ));
-    let mut rows = db!(running.query([task]));
-    while let Some(row) = db!(rows.next()) {
-        let id: String = db!(row.get(0));
-        let command: String = db!(row.get(1));
-        let ordinary = id.ends_with("-secret_scan")
-            && serde_json::from_str::<eliot_core::api::ProjectPolicyCheck>(&command)
-                .is_ok_and(|check| check.argv.first().is_some_and(|arg| !arg.trim().is_empty()));
-        if !ordinary {
-            return Ok(Some(id));
-        }
-    }
-    Ok(None)
-}
-
 /// The Stop survives submission pruning. An edit can continue the same
 /// executor's cant series, but only current evidence belongs in its wait.
 pub(crate) fn blocker_text_on(
@@ -61,19 +38,6 @@ pub(crate) fn blocker_text_on(
             |row| row.get(0),
         )
         .optional()))
-}
-
-pub(crate) fn blocked_scan_finding_on(conn: &Connection, task: &str) -> Result<Option<String>> {
-    Ok(db!(conn.query_row(
-        "SELECT r.findings FROM tasks t JOIN check_runs r
-         ON r.task_id=t.id AND r.rev=t.rev AND r.gen=t.gen AND r.attempt_id=t.current_attempt_id
-         WHERE t.id=?1 AND r.check_id='secret_scan' AND r.status='failed' AND r.reason='secret_found'
-           AND r.findings IS NOT NULL
-           AND (json_extract(t.result,'$.commit') IS NULL
-             OR json_extract(t.result,'$.commit')=json_extract(r.command,'$.tip'))
-         ORDER BY r.finished_at DESC,r.id DESC LIMIT 1",
-        [task], |row| row.get(0)
-    ).optional()))
 }
 
 pub(crate) fn task_owner_wait_on(
@@ -126,20 +90,24 @@ pub(crate) fn task_owner_wait_on(
     if core::TaskExecutionState::publication_verdict(reason) {
         // Old verdicts have no diagnostic. Never borrow one from another
         // generation, revision or a previous refusal of the same Candidate.
-        let detail: Option<(Option<String>, bool)> = db!(conn.query_row(
-            "SELECT json_extract(e.data,'$.error_code') || ': ' || json_extract(e.data,'$.error_message'),
-                    json_extract(e.data,'$.error_where') IS 'publication.admission.secret_scan'
+        let detail: Option<String> = db!(conn
+            .query_row(
+                "SELECT json_extract(e.data,'$.error_message')
              FROM tasks t JOIN events e ON e.kind='task.publication_blocked' AND e.source='daemon'
              WHERE t.id=?1 AND json_extract(e.data,'$.task_id')=t.id
                AND json_extract(e.data,'$.rev')=t.rev AND json_extract(e.data,'$.gen')=t.gen
                AND json_extract(e.data,'$.reason')=?2
              ORDER BY e.seq DESC LIMIT 1",
-            params![task, reason], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional());
-        if let Some((Some(detail), scan)) = detail {
-            wait.next_step = format!("{detail}\n\n{}", wait.next_step);
-            if scan {
-                wait.owner_action = Some("Edit the Task to correct the goal or request clean commits and publication text. Do not resume the unchanged Candidate.".into());
+                params![task, reason],
+                |row| row.get(0),
+            )
+            .optional())
+        .flatten();
+        if let Some(detail) = detail {
+            if reason == "integration_preflight" {
+                wait.owner_action = Some(detail);
+            } else {
+                wait.next_step = format!("{detail}\n\n{}", wait.next_step);
             }
         }
         return Ok(wait);
@@ -227,81 +195,6 @@ pub(crate) fn task_owner_wait_on(
             "Resolve the blocker and resume the Task, or edit the Task to provide new instructions.".into()
         );
         return Ok(wait);
-    }
-    if (matches!(
-        reason,
-        "blocked:secret_scan" | "infra:secret_scan" | "gate:merge"
-    ) || reason.starts_with("integration_"))
-        && let Some(id) = unresolved_scanner_on(conn, task)?
-    {
-        wait.next_step = format!(
-            "Scanner CheckRun {id} has no confirmed exit. Swarm will keep the block and will not repeat the scan."
-        );
-        wait.owner_action = None;
-        return Ok(wait);
-    }
-    if matches!(reason, "blocked:secret_scan" | "infra:secret_scan") {
-        let method = if reason == "blocked:secret_scan" {
-            "task.resume"
-        } else {
-            TASK_INFRA_FIXED_METHOD
-        };
-        let retry: Option<(String, Option<String>)> = db!(conn.query_row(
-            "SELECT r.status,coalesce(r.findings,r.reason) FROM tasks t JOIN check_runs r
-               ON r.task_id=t.id AND r.rev=t.rev AND r.gen=t.gen AND r.attempt_id=t.current_attempt_id
-             JOIN task_admissions a ON a.task_id=t.id AND r.id='secret-scan-retry-'||a.id
-             WHERE t.id=?1 AND r.check_id='secret_scan' AND a.method=?2 AND a.principal='owner'
-               AND NOT EXISTS (SELECT 1 FROM task_admissions m WHERE m.id='task-manager-attribution/'||a.id)
-               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='remote.mutation' AND json_extract(e.data,'$.request_id')=a.id)
-               AND NOT EXISTS (SELECT 1 FROM task_admissions later WHERE later.task_id=t.id
-                   AND (later.created_at,later.id)>(a.created_at,a.id) AND later.method IN ('task.stop','task.cancel','task.edit'))
-             ORDER BY r.attempt_n DESC LIMIT 1",
-            params![task,method], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional());
-        match retry
-            .as_ref()
-            .map(|(status, detail)| (status.as_str(), detail.as_deref()))
-        {
-            Some(("queued", _)) => {
-                wait.next_step =
-                    "An Owner-requested scan of the exact result is queued.".to_owned();
-                wait.owner_action = None;
-            }
-            Some(("error", Some(detail))) => {
-                wait.next_step = format!(
-                    "The scan retry could not complete: {detail}. {}",
-                    wait.next_step
-                );
-                wait.owner_action =
-                    Some("After repairing the scanner, request another retry.".to_owned());
-            }
-            Some(("failed", detail)) => {
-                wait.next_step = format!(
-                    "The result remains held. {}",
-                    detail.unwrap_or("Correct the frozen Git range.")
-                );
-            }
-            None if reason == "blocked:secret_scan" => {
-                if let Some(detail) = blocked_scan_finding_on(conn, task)? {
-                    wait.next_step = detail;
-                    wait.owner_action = Some("Edit the Task to request a corrected result. Resume only to recheck the same frozen range.".into());
-                }
-            }
-            None if reason == "infra:secret_scan" => {
-                let detail: Option<String> = db!(conn.query_row(
-                    "SELECT r.reason FROM check_runs r JOIN tasks t ON t.id=r.task_id
-                     WHERE t.id=?1 AND t.rev=r.rev AND t.gen=r.gen AND t.current_attempt_id=r.attempt_id
-                       AND r.id GLOB 'secret-scan-*' AND r.check_id='secret_scan'
-                       AND r.status='error' AND r.reason IS NOT NULL
-                     ORDER BY r.finished_at DESC,r.id DESC LIMIT 1",
-                    [task], |row| row.get(0)
-                ).optional());
-                if let Some(detail) = detail {
-                    wait.next_step = format!("Scan incomplete ({detail}). {}", wait.next_step);
-                }
-            }
-            _ => {}
-        }
     }
     if core::TaskRouteWait::from_reason(reason).is_some() {
         let (route, profile, rev): (String, String, i64) = db!(conn.query_row(

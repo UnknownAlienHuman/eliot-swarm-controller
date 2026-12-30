@@ -574,7 +574,7 @@ pub struct TaskControlResponse {
     pub rev: i64,
     pub status: TaskStatus,
     pub held_reason: Option<String>,
-    /// True while an admitted control awaits integration or secret scan settlement.
+    /// True while an admitted control awaits integration settlement.
     pub pending: bool,
     /// Live Stop readback, independent of the retained admission receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2090,9 +2090,6 @@ impl TaskAttemptHistoryView {
                     || !super::is_git_oid(&stop.commit_oid)
                     || stop.parent_oid == stop.commit_oid
                     || stop.reference != format!("refs/swarm/wip/{}", stop.commit_oid)
-                    || stop.scan.tip != stop.commit_oid
-                    || !super::is_git_oid(&stop.scan.base)
-                    || !super::is_git_oid(&stop.scan.tree)
                     || !stops.insert(&stop.scope.op_id)
                 {
                     return Err(invalid_reply());
@@ -2154,7 +2151,25 @@ pub struct TaskStopWipReceipt {
     pub parent_oid: String,
     pub commit_oid: String,
     pub reference: String,
-    pub scan: SecretScanKey,
+    /// Older stop records include this range in the desktop history.
+    #[serde(default, skip_serializing_if = "TaskWipScanHistory::is_empty")]
+    pub scan: TaskWipScanHistory,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskWipScanHistory {
+    pub base: String,
+    pub tree: String,
+    pub tip: String,
+    pub command_digest: String,
+    pub environment_digest: String,
+    pub rules_digest: String,
+}
+
+impl TaskWipScanHistory {
+    fn is_empty(&self) -> bool {
+        self.tip.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -2238,7 +2253,7 @@ impl TaskReportScope {
 
 /// The verified result and its original submission fence.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskResult {
     Change {
         scope: crate::CommandScope,
@@ -2251,8 +2266,6 @@ pub enum TaskResult {
         check_run_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        secret_scan: Option<Box<SecretScanKey>>,
     },
     NoChange {
         scope: crate::CommandScope,
@@ -2268,18 +2281,6 @@ pub enum TaskResult {
         artifact: String,
         payload_digest: String,
     },
-}
-
-/// Immutable input to a local secret scan of the exact base..tip range.
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecretScanKey {
-    pub base: String,
-    pub tree: String,
-    pub tip: String,
-    pub command_digest: String,
-    pub environment_digest: String,
-    pub rules_digest: String,
 }
 
 impl TaskGetRequest {

@@ -441,7 +441,6 @@ impl Router {
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
-            // Resolve retained outcomes before publication admission or a new scan.
             let run = match &mut work {
                 TaskCheckStep::Run(run) => Some(run),
                 TaskCheckStep::Empty => None,
@@ -481,18 +480,6 @@ impl Router {
                 let id = step.id.clone();
                 self.read_snapshot(move |store| store.verify_integration_rebuild(&id))
                     .await?;
-                let Some(scan) = self
-                    .scan_integration_range(
-                        step,
-                        [&rebuild.base, &rebuild.tree, &rebuild.commit],
-                        None,
-                        &mut PublicationScan::default(),
-                        shutdown.clone(),
-                    )
-                    .await?
-                else {
-                    return Ok(PublicationProgress::Idle);
-                };
                 match run {
                     Some(run) => {
                         let Some(outcome) = self
@@ -527,7 +514,7 @@ impl Router {
                             .store
                             .control_admission()
                             .await
-                            .finish_integration_rebuild(&step.id, &scan, now_ms())?;
+                            .finish_integration_rebuild(&step.id, now_ms())?;
                         let rebuilt_ready = events.iter().any(|event| {
                             committed_rebuild_for(
                                 event,

@@ -300,7 +300,6 @@ pub(super) fn settle_integration_tx(
 pub(super) fn push_evidence(
     conn: &Connection,
     step: &TaskIntegrationStep,
-    scan: &SecretScanKey,
     observed_at: Option<i64>,
     now: i64,
 ) -> Result<Value> {
@@ -328,9 +327,5 @@ pub(super) fn push_evidence(
             json!(checks.iter().map(|check| &check.id).collect::<Vec<_>>());
         admissions["merge_ci_receipts"] = json!(checks);
     }
-    admissions["secret_scan"] = json!({
-        "key":scan, "receipt":clean_secret_scan_receipt_on(conn, scan)?
-            .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
-    });
     Ok(admissions)
 }

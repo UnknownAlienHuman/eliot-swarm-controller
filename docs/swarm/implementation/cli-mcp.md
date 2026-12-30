@@ -282,7 +282,7 @@ The only Agent Goal method is the Owner read `goal.get`. Desktop uses it for his
 
 Ordinary Agent edits and completed turns do not run project checks. On upgrade, Store removes retired check items from saved Owner batches. If this empties a batch, Store removes its ID from the queue. Mixed batches keep their queue status, original request digest and the order and IDs of remaining decisions.
 
-Owner cancel/stop/resume используют SQLite admission из [store.md](store.md). Для подтверждённого локального secret-scan hold `task.resume` или `task.infra_fixed` успешный ответ с `status=held` подтверждает допуск повторной проверки, а не восстановление. `task.resume` возвращает `pending=true`; тот же ID команды не создаёт ещё одну проверку. Для чтения результата см. текущий Task/CheckRun. Универсального wire-метода task.unblock сейчас нет; восстановление конкретных причин описано в [task-controller.md](task-controller.md). Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Owner cancel/stop/resume используют SQLite admission из [store.md](store.md). Универсального wire-метода task.unblock сейчас нет; восстановление конкретных причин описано в [task-controller.md](task-controller.md). Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Subcommand index
 

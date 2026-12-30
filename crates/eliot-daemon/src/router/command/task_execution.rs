@@ -152,7 +152,7 @@ impl TaskDispatch {
 }
 
 impl Router {
-    // Selection precedes routing and sometimes a scan. Keep the existing
+    // Selection precedes routing. Keep the existing
     // mode fence through the actual claim, never through preparation.
     async fn task_claim_admission(&self) -> Option<crate::rpc_latency::StoreAdmission<'_>> {
         let admission = self.inner.store.admission().await;
@@ -258,7 +258,7 @@ impl Router {
         Ok(())
     }
 
-    async fn claim_task_analyst(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
+    async fn claim_task_analyst(&self, task: &str) -> Result<()> {
         let admission = {
             let store = self.inner.store.readers().snapshot()?;
             let Some(subject) = store.task_analysis_subject(task)? else {
@@ -271,34 +271,6 @@ impl Router {
         };
         self.ensure_disk_reserve_for_new_claim(&admission.route.project_id)
             .await?;
-        let scope = CommandScope {
-            op_id: operation_id(),
-            ..admission.scan_scope
-        };
-        let (tree, tip) = if let Some(range) = admission.frozen_range {
-            range
-        } else {
-            let frozen = self
-                .inner
-                .workspaces
-                .inspect_task_workspace_result(
-                    &admission.source_scope,
-                    admission.source_role,
-                    &admission.workspace,
-                    false,
-                    None,
-                )
-                .await?;
-            (frozen.tree, frozen.commit)
-        };
-        // The analyst gets a separate Workspace and the retained stop packet.
-        // Uncommitted executor content is outside this input.
-        let Some(scan) = self
-            .ensure_task_secret_scan(&scope, &admission.workspace, &tree, &tip, shutdown)
-            .await?
-        else {
-            return Ok(());
-        };
         let choices = self.task_independent_route_choices(
             &admission.route.project_id,
             &admission.route.executor,
@@ -310,7 +282,6 @@ impl Router {
         };
         let change = store.admit_task_analyst(
             &admission.route.subject,
-            &scan,
             &choices,
             &operation_id(),
             &operation_id(),
@@ -1932,7 +1903,7 @@ impl Router {
             let packet = json!({"subject":subject,"evidence":evidence});
             crate::work_truth::check_record(&packet, &self.secret_policy_snapshot())?;
             format!(
-                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. The Task Workspace and required checks use its frozen base; do not advise merging or rebasing onto newer main unless the packet records an integration rework with a required publication base. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
+                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
         } else if let Some(continuation) = intent.continuation {
             continuation

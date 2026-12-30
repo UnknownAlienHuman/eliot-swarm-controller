@@ -12,8 +12,7 @@ pub enum TaskBlocker {
 }
 
 impl TaskBlocker {
-    /// Task facts carry text. Untyped explanations need Owner input. Never
-    /// let submitted text name a controller-owned hold such as secret_scan.
+    /// Task facts carry text. Untyped explanations need Owner input.
     pub fn parse(text: &str) -> (Self, &str) {
         let text = text.trim();
         let (tag, detail) = text.split_once(':').unwrap_or((text, ""));

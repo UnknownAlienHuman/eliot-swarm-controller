@@ -328,8 +328,6 @@ mod writer {
         // SQL on a pooled autocommit reader and fence both sides of the read.
         ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
         ($s:ident, check_task_turn_dispatch, $($arg:ident),*) => { $s.checked_read(|reader| reader.check_task_turn_dispatch($($arg),*)) };
-        ($s:ident, retained_local_scan_writer, $($arg:ident),*) => { $s.checked_read(|reader| reader.retained_local_scan_writer($($arg),*)) };
-        ($s:ident, local_secret_scan_retry, $($arg:ident),*) => { $s.checked_read(|reader| reader.local_secret_scan_retry($($arg),*)) };
         ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
         ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
         ($s:ident, $name:ident $(, $arg:ident)*) => { $s.snapshot()?.$name($($arg),*) };
@@ -420,7 +418,6 @@ mod writer {
             list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
             local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
             task_check_is_current(run: &TaskCheckRun) -> Result<bool>;
-            local_secret_scan_retry(task: &str) -> Result<Option<LocalSecretScanRetry>>;
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
             next_task_done_submission(task: &str, now: i64) -> Result<Option<TaskDoneSubmission>>;
@@ -450,7 +447,6 @@ mod writer {
             restart_exited_agents(owned: &[(String, i64)]) -> Result<Vec<(String, i64)>>;
             restart_send_parked(id: &str) -> Result<bool>;
             restore_agent_source_ack(prepared: &PreparedSourceBatch, native_producer: Option<(&str, i64)>) -> Result<Option<BatchAck>>;
-            retained_local_scan_writer(task: &str) -> Result<Option<LocalScanWriter>>;
             retained_owner_pause_for_stop(scope: &CommandScope, rev: i64) -> Result<bool>;
             prove_task_stop_turn(scope: &CommandScope) -> Result<()>;
             session_ready_event(agent: &str, generation: i64) -> Result<Option<Event>>;
@@ -774,7 +770,7 @@ mod writer {
             admit_launch_intent(intent: &PendingLaunch, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, now: i64) -> Result<Admission>;
             admit_provider_attention_notices(now: i64, policy: &eliot_core::SecretPolicy) -> Result<Vec<eliot_store::Admission>>;
             admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Vec<Event>>;
-            admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Change<bool>>;
+            admit_task_analyst(subject: &eliot_core::AnalysisSubject, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Change<bool>>;
             admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute], now: i64) -> Result<Vec<Event>>;
             adopt_external_task(principal: &str, request: &TaskAdoptRequest, claim: &TaskClaimInput, accepted_project: &ProjectRegistrationView, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskAdoptResponse>>;
             advance_context_notes_cursor(seq: i64) -> Result<()>;
@@ -788,11 +784,9 @@ mod writer {
             begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest, now: i64, job: bool) -> Result<ReservedCleanup>;
             reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: &mut TaskCheckReceipt, now: i64) -> Result<Option<String>>;
-            begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
+            begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             #[cfg(any(windows, target_os = "linux"))]
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
-            arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
-            begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
             begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
@@ -852,9 +846,10 @@ mod writer {
             pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
             begin_integration_preparation(id: &str, now: i64) -> Result<()>;
             cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
-            finish_integration_rebuild(id: &str, scan: &SecretScanKey, now: i64) -> Result<(Vec<Event>, Option<String>)>;
+            finish_integration_rebuild(id: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             plan_task_checkpoint(input: &eliot_store::TaskCheckpointInput, transport: &PublicationTarget, tip: &str, now: i64) -> Result<bool>;
-            prepare_task_checkpoint_send(id: &str, expected_old: Option<&str>, scan_key: &SecretScanKey, paths: &[String], limits: MailLimits, now: i64) -> Result<Option<Change<MailSendResponse>>>;
+            prepare_task_checkpoint_send(id: &str, expected_old: Option<&str>, paths: &[String], limits: MailLimits, now: i64) -> Result<Option<Change<MailSendResponse>>>;
+            reject_task_checkpoint(expected: &eliot_store::TaskCheckpointStep, detail: &str, limits: MailLimits, now: i64) -> Result<Change<MailSendResponse>>;
             plan_task_integration(id: &str, candidate: &TaskPublicationCandidate, transport: &PublicationTarget, wake_ticket: Option<i64>, now: i64) -> Result<Option<Event>>;
             recheck_publication_inputs(task: &str, now: i64) -> Result<Vec<Event>>;
             record_integration_current_base(id: &str, next: &str, observed: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
@@ -934,12 +929,10 @@ mod writer {
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> Result<()>;
             settle_pending_aux_report(task_id: &str, now: i64) -> Result<Vec<Event>>;
             settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
-            settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>, now: i64) -> Result<Vec<Event>>;
             settle_native_session_readback(observed: &ArtifactView, present: bool, now: i64) -> Result<()>;
             settle_missing_generation_directory(observed: &ArtifactView, now: i64) -> Result<ArtifactView>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
-            settle_secret_scan(scope: &CommandScope, key: &SecretScanKey, id: &str, outcome: SecretScanOutcome, now: i64) -> Result<(bool, Vec<Event>)>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
             settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
@@ -997,7 +990,6 @@ mod writer {
             // Only Store can resolve an Inbox choice (including a recommendation) to a Stop.
             admit_owner_decision(request: &OwnerDecideRequest, action_id: String; confirmed: &StuckStates) -> OwnerDecisionAdmission;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
-            record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
         }
         writes! { ordinary;
             begin_command_retention(days: i64, now: i64) -> eliot_store::CommandRetention;
@@ -1041,7 +1033,7 @@ mod writer {
             record_checkpoint_lease_rejection(expected: &eliot_store::TaskCheckpointStep;) -> bool;
             refresh_task_checkpoint_lease(expected: &eliot_store::TaskCheckpointStep, prefix: &str;) -> bool;
             settle_task_checkpoint_tip(expected: &eliot_store::TaskCheckpointStep, observed_tip: &str, already_present: bool;) -> bool;
-            arm_task_checkpoint_send(id: &str, boot: &str, installed_scan_key: &eliot_core::api::SecretScanKey;) -> bool;
+            arm_task_checkpoint_send(id: &str, boot: &str;) -> bool;
             record_task_checkpoint_send_process(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
             reset_unspawned_task_checkpoint_send(id: &str, boot: &str;) -> bool;
             arm_integration_process(id: &str) -> ();
@@ -1065,8 +1057,7 @@ mod writer {
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> bool;
             background_wake_prune(now: i64, limit: usize) -> usize;
             begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest; job: bool) -> ReservedCleanup;
-            begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, scan: &SecretScanKey, sender_boot: &str;) -> ();
-            begin_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> bool;
+            begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, sender_boot: &str;) -> ();
             begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str; update_accepted: bool) -> Change<bool>;
             begin_task_stop(scope: &CommandScope;) -> Option<CommandState>;
             begin_git_removal(row: &GitResource, op: &str, boot: &str) -> ();
@@ -1112,7 +1103,6 @@ mod writer {
             finish_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<AgentTreeResponse>;
             finish_child_cleanup(child: &str, generation: i64, outcome: ChildCleanupOutcome, reason: &str, detail: Option<&str>) -> ();
             finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
-            hold_task_secret_scan(scope: &CommandScope, outcome: SecretScanOutcome, preparation_error: Option<&str>;) -> Vec<Event>;
             hold_trigger_event_gap(checkpoint: &TriggerCheckpointView;) -> ();
             inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
@@ -1194,9 +1184,7 @@ mod writer {
             settle_git_removal(row: &GitResource, outcome: &GitRemovalOutcome;) -> Option<Event>;
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
-            settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;
-            settle_local_secret_scan_retry(retry: &LocalSecretScanRetry, key: Option<&SecretScanKey>, outcome: SecretScanOutcome, diagnostic: Option<(&str, &str)>;) -> Vec<Event>;
-            settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>, scan: Option<&SecretScanKey>;) -> Vec<Event>;
+            settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>;) -> Vec<Event>;
             settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
             settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
             settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;

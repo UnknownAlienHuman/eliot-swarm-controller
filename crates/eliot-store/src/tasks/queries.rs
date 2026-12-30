@@ -28,8 +28,6 @@ pub(crate) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.st
 
 // Result selection and its custody deadline must agree on the prior writer.
 pub(crate) const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
-    AND r.id NOT GLOB 'secret-scan-retry-*'
-    AND r.id NOT GLOB 'secret-scan-first-*'
     AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
         OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
 

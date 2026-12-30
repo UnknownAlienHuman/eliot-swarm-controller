@@ -1160,7 +1160,6 @@ mod rebuild_fifo_tests {
             workflow_rev: 1,
             check_run_ids: Some(admission.check_runs.clone()),
             check_run_id: None,
-            secret_scan: None,
         };
         db.execute(
             "INSERT INTO tasks VALUES ('task','project',1,1,'queued',7,?1,

@@ -2,9 +2,9 @@
 
 use super::*;
 use eliot_core::api::{
-    SecretScanKey, TaskAnalysisEdit, TaskGateDecisionRequest, TaskGateState, TaskGateSubject,
-    TaskGateView, TaskReportScope, TaskResult, TaskVerdictDecision, TaskVerdictKind,
-    TaskVerdictRequest, TaskVerdictSubject,
+    TaskAnalysisEdit, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
+    TaskReportScope, TaskResult, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest,
+    TaskVerdictSubject,
 };
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, CommandScope, NativeWorkEvidence,
@@ -19,9 +19,9 @@ use admission::{
     admit_independent_attempt_tx, analysis_admission_on, review_author_route,
     review_slot_available, reviewer_is_other_family_on, stop_proved_on,
 };
+use review::require_assigned_review_input;
 pub(crate) use review::{accepted_code_review_on, apply_review_gate_tx};
 pub(super) use review::{record_review_assignment_tx, resolve_review_stop_tx};
-use review::{require_assigned_review_input, require_review_acceptance_on};
 
 #[derive(Serialize, Deserialize)]
 struct RecordedVerdict {
@@ -70,17 +70,12 @@ pub struct TaskAnalysisAdmission {
     pub route: TaskRoleAdmission<AnalysisSubject>,
     pub source_scope: CommandScope,
     pub source_role: AttemptRole,
-    pub scan_scope: CommandScope,
-    pub workspace: core::WorkspacePreparationInput,
-    /// Tree and tip of a reviewed result, in the original executor's Workspace.
-    pub frozen_range: Option<(String, String)>,
 }
 
 struct ReviewInput {
     subject: TaskVerdictSubject,
     author: CommandScope,
     artifact: Option<String>,
-    clean_scan_key: Option<Box<SecretScanKey>>,
 }
 
 pub(super) const REVIEW_ASSIGNMENT: &str = "task.review.assign";
@@ -266,9 +261,6 @@ impl Store {
                         return Err(Error::new(ErrorCode::NotAllowed, "Review requires a reviewer from another family"));
                     }
                     let approved = request.verdict == TaskVerdictDecision::Accept;
-                    if approved {
-                        require_review_acceptance_on(tx, &review)?;
-                    }
                     let owner_gate = approved && workflow.gate.accept_review == "owner";
                     let code_candidate = matches!(review.subject, TaskVerdictSubject::CodeCandidate { .. });
                     let gate = owner_gate.then(|| "accept_review".to_owned());
@@ -334,74 +326,66 @@ impl Store {
         })
     }
 
-    /// Admit the first usable route after the caller reads the scan in this transaction.
-    pub(crate) fn admit_task_analyst_tx(
-        tx: &Transaction<'_>,
+    /// Admit the first usable route for the active analysis subject.
+    pub fn admit_task_analyst(
+        &mut self,
         subject: &AnalysisSubject,
-        (scan, scan_receipt): (&SecretScanKey, &str),
         choices: &[TaskAnalysisRoute],
         attempt_id: &str,
         start_op_id: &str,
         now: i64,
     ) -> Result<Change<bool>> {
-        let state = load_task_execution_state_on(tx, &subject.task_id)?;
-        let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
-            return Ok(Change::without_events(false));
-        };
-        if scan.base != admission.workspace.base_oid
-            || admission
-                .frozen_range
-                .as_ref()
-                .is_some_and(|(tree, tip)| &scan.tree != tree || &scan.tip != tip)
-        {
-            return Ok(Change::without_events(false));
-        }
-        let scope = CommandScope {
-            op_id: start_op_id.to_owned(),
-            task: subject.task_id.clone(),
-            rev: subject.rev,
-            r#gen: subject.r#gen,
-            attempt_id: attempt_id.to_owned(),
-        };
-        let admission = admit_independent_attempt_tx(
-            tx,
-            &state,
-            &admission.route.executor,
-            choices,
-            &scope,
-            None,
-            now,
-        )?;
-        let Some(independence) = admission.value else {
-            return Ok(Change::without_events(false));
-        };
-        let mut events = admission.events;
-        let mut start = intents::task_intent_reason_on(tx, start_op_id)?;
-        start.analysis_packet_digest = Some(subject.packet_digest.clone());
-        intents::write_task_intent_reason_tx(tx, start_op_id, &start)?;
-        let changed = db!(tx.execute(
-            "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
-             WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
-            params![attempt_id, subject.task_id, subject.packet_digest],
-        ));
-        if changed != 1 {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "analysis subject changed during admission",
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &subject.task_id)?;
+            let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
+                return Ok(Change::without_events(false));
+            };
+            let scope = CommandScope {
+                op_id: start_op_id.to_owned(),
+                task: subject.task_id.clone(),
+                rev: subject.rev,
+                r#gen: subject.r#gen,
+                attempt_id: attempt_id.to_owned(),
+            };
+            let admission = admit_independent_attempt_tx(
+                tx,
+                &state,
+                &admission.route.executor,
+                choices,
+                &scope,
+                None,
+                now,
+            )?;
+            let Some(independence) = admission.value else {
+                return Ok(Change::without_events(false));
+            };
+            let mut events = admission.events;
+            let mut start = intents::task_intent_reason_on(tx, start_op_id)?;
+            start.analysis_packet_digest = Some(subject.packet_digest.clone());
+            intents::write_task_intent_reason_tx(tx, start_op_id, &start)?;
+            let changed = db!(tx.execute(
+                "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
+                 WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
+                params![attempt_id, subject.task_id, subject.packet_digest],
             ));
-        }
-        events.push(super::super::insert_task_event(
-            tx,
-            now,
-            "task.analysis_admitted",
-            &subject.task_id,
-            json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
-                   "attempt_id": attempt_id, "independence": independence,
-                   "secret_scan_receipt": scan_receipt}),
-        )?);
-        Ok(Change {
-            value: true,
-            events,
+            if changed != 1 {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "analysis subject changed during admission",
+                ));
+            }
+            events.push(super::super::insert_task_event(
+                tx,
+                now,
+                "task.analysis_admitted",
+                &subject.task_id,
+                json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
+                       "attempt_id": attempt_id, "independence": independence}),
+            )?);
+            Ok(Change {
+                value: true,
+                events,
+            })
         })
     }
 }

@@ -35,12 +35,7 @@ pub(crate) fn workspace_card_guidance(
         eliot_core::api::TaskKind::Change => COMMIT_GUIDANCE,
         eliot_core::api::TaskKind::Report => "",
     };
-    format!(
-        "\n# Task branch\nFrozen base: `{base}`\n\n\
-         Do not merge newer main into this branch or rebase onto newer main. \
-         The integrator rebuilds the result on fresh main. If the integrator requests \
-         rework, integrate only the exact main commit it specifies.\n{CONTRACT_MAIL}{commits}"
-    )
+    format!("\n# Task branch\nFrozen base: `{base}`\n{CONTRACT_MAIL}{commits}")
 }
 
 pub(crate) fn matches_workspace_card(
@@ -179,53 +174,6 @@ async fn write_blob(
         deadline,
     )
     .await
-}
-
-/// Keep oversized refusal evidence reachable across private Git GC. A blob's
-/// name is its content identity, so repeated observations share one pin.
-pub(crate) async fn retain_main_history(data_root: &Path, history: &str) -> Result<String> {
-    let _lane = crate::work_truth_repo::write_lane().await;
-    let root = crate::work_truth_repo::open_without_workspace(data_root, true)
-        .await?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Task evidence repository is missing",
-            )
-        })?;
-    let git = GitProbe::new()?;
-    let deadline = Instant::now() + GIT_TIME;
-    let oid = write_blob(&git, &root, history.as_bytes(), deadline).await?;
-    if !eliot_core::api::is_git_oid(&oid) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Invalid Task evidence blob",
-        ));
-    }
-    let reference = format!("refs/eliot/main-history/{oid}");
-    let created = git
-        .workspace_command(
-            &root,
-            &["update-ref", "--no-deref", &reference, &oid, ""],
-            deadline,
-        )
-        .await;
-    if !created.is_ok_and(|output| output.code == 0)
-        && read_line(
-            &git,
-            &root,
-            &["show-ref", "--verify", "--hash", &reference],
-            Instant::now() + GIT_TIME,
-        )
-        .await?
-            != oid
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task evidence pin changed",
-        ));
-    }
-    Ok(oid)
 }
 
 async fn write_tree(

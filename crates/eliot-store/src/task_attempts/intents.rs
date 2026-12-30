@@ -99,18 +99,11 @@ fn advance(
     )))
 }
 
-/// Exact Git snapshot of a stopped Task writer. The start intent retains
-/// the scanned plan and the settled stop copies it into its receipt.
+/// Exact Git snapshot of a stopped Task writer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskWip {
     pub parent: String,
     pub commit: String,
-    pub scan: core::api::SecretScanKey,
-    // Only carried into the planning transaction. CheckRun owns the finding;
-    // keep the strict Stop and cleanup JSON readable by earlier releases.
-    #[serde(skip)]
-    pub finding: Option<String>,
 }
 
 impl TaskWip {
@@ -1353,30 +1346,21 @@ impl Store {
         let TaskWipPlan { wip, encoded } = plan;
         self.task_write(|tx| {
             let (latest, retained) = wip_start_on(tx, start)?;
-            let (process, workspace): (Option<String>, Option<String>) = db!(tx.query_row(
-                "SELECT c.process_identity_json,c.workspace_json FROM task_custody_with_workspace c
+            let process: Option<String> = db!(tx
+                .query_row(
+                    "SELECT c.process_identity_json FROM task_custody_with_workspace c
                  JOIN task_attempts a USING(task_id,gen,attempt_id)
                  WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3 AND a.role='executor'
                    AND c.workspace_ready AND c.workspace_state='ready'",
-                params![start.task, start.r#gen, start.attempt_id],
-                |row| Ok((row.get(0)?,row.get(1)?)),
-            ).optional())
+                    params![start.task, start.r#gen, start.attempt_id],
+                    |row| row.get(0),
+                )
+                .optional())
             .unwrap_or_default();
             let process: Option<ProcessIdentity> =
                 process.as_deref().map(decode_runtime_json).transpose()?;
-            let workspace: Option<TaskWorkspaceReadback> =
-                workspace.as_deref().map(decode_runtime_json).transpose()?;
             if latest != *start
                 || process.as_ref() != Some(identity)
-                || !workspace.is_some_and(|workspace| {
-                    workspace
-                        .handoff
-                        .as_ref()
-                        .map_or(&workspace.preparation.base_oid, |handoff| {
-                            &handoff.comparison_base
-                        })
-                        == &wip.scan.base
-                })
                 || retained.as_ref().is_some_and(|value| value != wip)
             {
                 return Err(Error::new(
@@ -1384,13 +1368,10 @@ impl Store {
                     "Task WIP plan no longer owns this writer",
                 ));
             }
-            let changed = db!(tx.execute(
+            db!(tx.execute(
                 "UPDATE task_runtime_intents SET wip_json=?2 WHERE op_id=?1 AND wip_json IS NULL",
                 params![start.op_id, encoded],
             ));
-            if changed == 1 {
-                check_runs::record_wip_finding_tx(tx, start, wip)?;
-            }
             Ok(())
         })
     }

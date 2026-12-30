@@ -350,32 +350,11 @@ fn current_merge_gate(conn: &Connection, task: &str) -> Result<Option<MergeGate>
 }
 
 fn write_gate_tx(tx: &Transaction<'_>, task: &str, gate: &MergeGate) -> Result<()> {
-    // A rollback reader expects Step evidence. Use the source scan, never
-    // invent an origin observation or a push digest. Encode Candidate workflow
-    // revisions in the negative range so it supersedes the Gate *before*
-    // looking up the producing operation as a (nonexistent) push Step.
-    let Some(TaskResult::Change {
-        secret_scan,
-        base,
-        tree,
-        commit,
-        ..
-    }) = task_result_on(tx, task)?
-    else {
-        return Err(stale("Merge Gate has no source Candidate"));
-    };
+    // Negative workflow revisions distinguish Candidate gates from push steps.
     let mut stored = json!(gate);
     stored["workflow_rev"] = json!(!gate.view.workflow_rev);
     stored["basis"] = json!("candidate");
     stored["origin_tree"] = json!("");
-    stored["scan"] = json!(secret_scan.unwrap_or_else(|| Box::new(SecretScanKey {
-        base,
-        tree,
-        tip: commit,
-        command_digest: String::new(),
-        environment_digest: String::new(),
-        rules_digest: String::new(),
-    })));
     set_task_merge_gate_tx(tx, task, Some(&encode_json(&stored)?))
 }
 

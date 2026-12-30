@@ -125,17 +125,14 @@ impl Store {
         id: &str,
         intent: &TaskForgeIntent,
         observed_main: &str,
-        scan: &SecretScanKey,
         sender_boot: &str,
         now: i64,
     ) -> Result<()> {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let task = &step.candidate.author.task;
-            if step.candidate.base != observed_main || step.new_oid.as_deref() != Some(&scan.tip)
-                || step.candidate.base != scan.base || step.candidate.tree != scan.tree
-            {
-                return Err(stale("Forge publication does not match its frozen outgoing range"));
+            if step.candidate.base != observed_main {
+                return Err(stale("Forge publication does not match its frozen base"));
             }
             match intent {
                 TaskForgeIntent::Branch { head_ref, old_oid } => {
@@ -165,10 +162,6 @@ impl Store {
             policy.insert("forge_gate".into(), json!({
                 "id": id, "mode": "auto", "candidate_digest": candidate_digest(&step.candidate)?,
                 "registration_revision":step.transport.registration_revision,"observed_main":observed_main,
-            }));
-            policy.insert("secret_scan".into(), json!({
-                "key": scan, "receipt": clean_secret_scan_receipt_on(tx, scan)?
-                    .ok_or_else(|| stale("Forge publication has no exact clean scan receipt"))?,
             }));
             let queue_ticket = db!(tx.query_row("SELECT queue_ticket FROM tasks WHERE id=?1", [task], |row| row.get(0)));
             let admission = ForgeAdmission { forge: intent.clone(), queue_ticket, pr_receipt: None, evidence: std::mem::take(policy) };

@@ -584,10 +584,7 @@ impl TaskExecutionState {
                             | "gate:analysis_verdict"
                     )
                 )
-                || (matches!(
-                    self.held_reason.as_deref(),
-                    Some("infra" | "blocked:secret_scan")
-                ) && result_rework))
+                || (self.held_reason.as_deref() == Some("infra") && result_rework))
     }
 }
 
@@ -663,9 +660,6 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         outcome: TaskCheckTransition,
         continuation: Option<TaskCheckContinuation>,
-    },
-    SecretScanRecovered {
-        scope: CommandScope,
     },
     ContinueFalseDone {
         scope: CommandScope,
@@ -842,8 +836,6 @@ pub enum TaskCheckTransition {
     Red,
     RepeatedRed,
     Error,
-    SecretFound,
-    SecretScannerUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -1065,9 +1057,6 @@ lifecycle_rules! {
         INFRA_RUNNING: [Held] "infra_fixed" ["infra_running"] => Some(TaskStatus::Running);
         INFRA_ANALYSIS: [Held] "infra_fixed" ["infra_analysis"] => None;
         INFRA_CHILDREN: [Held] "infra_fixed" ["infra_children"] => None;
-        CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
-        CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
-        CHECK_SECRET_RECOVERED: [Held] "secret_scan_recovered" ["qualified_scan_receipt"] => Some(TaskStatus::Checking);
         WORKFLOW_RECHECK: [Queued] "workflow_recheck" ["stale_workflow"] => Some(TaskStatus::Checking);
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
@@ -1380,8 +1369,6 @@ pub fn reduce_task_execution(
                 TaskCheckTransition::GreenQueue => CHECK_GREEN_QUEUE,
                 TaskCheckTransition::GreenReview => CHECK_GREEN_REVIEW,
                 TaskCheckTransition::Error => CHECK_ERROR,
-                TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
-                TaskCheckTransition::SecretScannerUnavailable => CHECK_SECRET_UNAVAILABLE,
                 TaskCheckTransition::Red if continuation.is_some() => CHECK_RED_RESUME,
                 TaskCheckTransition::Red => CHECK_RED_READY,
                 TaskCheckTransition::RepeatedRed => CHECK_RED_ANALYSIS,
@@ -1392,24 +1379,6 @@ pub fn reduce_task_execution(
             {
                 intents.push(check_continuation(&mut state, scope, continuation)?);
             }
-        }
-        TaskExecutionEvent::SecretScanRecovered { scope } => {
-            let attempt = validate_current_attempt(&state, scope)?;
-            if !matches!(
-                state.held_reason.as_deref(),
-                Some("blocked:secret_scan" | "infra:secret_scan")
-            ) || attempt.role != AttemptRole::Executor
-                || !matches!(
-                    attempt.status,
-                    AttemptStatus::Parked | AttemptStatus::Stopped
-                )
-            {
-                return Err(invalid_transition(
-                    "A recovered secret scan requires the exact held and drained result Attempt",
-                ));
-            }
-            CHECK_SECRET_RECOVERED.apply_task(&mut state)?;
-            state.held_reason = None;
         }
         TaskExecutionEvent::ContinueFalseDone {
             scope,
@@ -1599,9 +1568,7 @@ pub fn reduce_task_execution(
                         (false, Some("infra"), true) if *result_rework => EDIT_HELD_SCOPE_RESUME,
                         (false, Some("infra"), false) if *result_rework => EDIT_HELD_SCOPE_READY,
                         (false, Some(reason), retain)
-                            if reason == "analysis"
-                                || TaskBlocker::is_hold(reason)
-                                || (reason == "blocked:secret_scan" && *result_rework) =>
+                            if reason == "analysis" || TaskBlocker::is_hold(reason) =>
                         {
                             if retain {
                                 EDIT_HELD_RESUME

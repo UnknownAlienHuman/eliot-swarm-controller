@@ -59,16 +59,6 @@ impl Store {
                     "Reviewer admission differs from the frozen result",
                 ));
             }
-            if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {
-                let clean = match &review.clean_scan_key {
-                    Some(key) => check_runs::clean_secret_scan_receipt_on(tx, key)?.is_some(),
-                    None => false,
-                };
-                if !clean {
-                    tasks::sync_task_wait_tx(tx, &scope.task, Some("review_scan_pending"), now)?;
-                    return Ok(events);
-                }
-            }
             let author = review_author_route(tx, &review.author)?;
             let admission = admit_independent_attempt_tx(
                 tx,
@@ -325,12 +315,9 @@ fn review_result_on(conn: &Connection, state: &core::TaskExecutionState) -> Resu
             tree,
             commit,
             check_run_ids,
-            secret_scan,
             ..
         } => {
             verify_review_checks(conn, &scope, check_run_ids.as_deref())?;
-            let clean_scan_key =
-                secret_scan.filter(|key| key.base == base && key.tree == tree && key.tip == commit);
             Ok(ReviewInput {
                 subject: TaskVerdictSubject::CodeCandidate {
                     task_id,
@@ -342,7 +329,6 @@ fn review_result_on(conn: &Connection, state: &core::TaskExecutionState) -> Resu
                 },
                 author: scope,
                 artifact: None,
-                clean_scan_key,
             })
         }
         TaskResult::NoChange {
@@ -369,7 +355,6 @@ fn review_result_on(conn: &Connection, state: &core::TaskExecutionState) -> Resu
                 },
                 author: scope,
                 artifact: Some(explanation),
-                clean_scan_key: None,
             })
         }
         TaskResult::Report {
@@ -398,7 +383,6 @@ fn review_result_on(conn: &Connection, state: &core::TaskExecutionState) -> Resu
                 },
                 author,
                 artifact: Some(artifact),
-                clean_scan_key: None,
             })
         }
     }
@@ -409,21 +393,6 @@ fn verify_review_artifact(artifact: &str, digest: &str) -> Result<()> {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Review artifact does not match its frozen digest",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn require_review_acceptance_on(conn: &Connection, review: &ReviewInput) -> Result<()> {
-    if matches!(review.subject, TaskVerdictSubject::CodeCandidate { .. })
-        && match &review.clean_scan_key {
-            Some(key) => check_runs::clean_secret_scan_receipt_on(conn, key)?.is_none(),
-            None => true,
-        }
-    {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "Review requires the exact clean Candidate scan",
         ));
     }
     Ok(())
@@ -466,9 +435,6 @@ pub(crate) fn apply_review_gate_tx(
     if legacy_report {
         // Apply the canonical reducer transition to the verified legacy Gate.
         state.held_reason = Some("gate:accept_review".to_owned());
-    }
-    if request.reject.is_none() {
-        require_review_acceptance_on(tx, &review)?;
     }
     let summary = task_summary(tx, task)?;
     let aggregate = summary.mode == TaskMode::Aggregate;
@@ -656,7 +622,7 @@ fn verify_review_checks<'a>(
     let green: i64 =
         db!(conn.query_row(
         "SELECT COUNT(*) FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
-           AND check_id<>'secret_scan' AND status='passed'
+           AND status='passed'
            AND id IN (SELECT value FROM json_each(?5))",
         params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, encode_json(&checks)?],
         |row| row.get(0),
@@ -818,11 +784,8 @@ pub(crate) fn resolve_review_stop_tx(
             "Review rejection no longer refers to the current result",
         ));
     }
-    let current = match (&verdict.finding, &review.clean_scan_key) {
-        (Some(finding), Some(key))
-            if matches!(review.subject, TaskVerdictSubject::CodeCandidate { .. })
-                && check_runs::clean_secret_scan_receipt_on(tx, key)?.is_some() =>
-        {
+    let current = match &verdict.finding {
+        Some(finding) if matches!(review.subject, TaskVerdictSubject::CodeCandidate { .. }) => {
             Some(tasks::SettledReviewFinding {
                 subject: review.subject.clone(),
                 verdict_id: verdict_id.to_owned(),
@@ -1141,31 +1104,22 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                 attempt_id: executor.clone(),
                 op_id: id(),
             };
-            let scan = core::api::SecretScanKey {
-                base: "0".repeat(40),
-                tree: oid.repeat(40),
-                tip: oid.repeat(40),
-                command_digest: "1".repeat(64),
-                environment_digest: "2".repeat(64),
-                rules_digest: "3".repeat(64),
-            };
             let subject = TaskVerdictSubject::CodeCandidate {
                 task_id: task.clone(),
                 rev: 1,
                 r#gen: 1,
-                base: scan.base.clone(),
-                tree: scan.tree.clone(),
-                commit: scan.tip.clone(),
+                base: "0".repeat(40),
+                tree: oid.repeat(40),
+                commit: oid.repeat(40),
             };
             let result = TaskResult::Change {
                 scope: author,
-                base: scan.base.clone(),
-                tree: scan.tree.clone(),
-                commit: scan.tip.clone(),
+                base: "0".repeat(40),
+                tree: oid.repeat(40),
+                commit: oid.repeat(40),
                 workflow_rev: 1,
                 check_run_id: None,
                 check_run_ids: Some(vec![]),
-                secret_scan: Some(Box::new(scan.clone())),
             };
             let verdict = RecordedVerdict {
                 request: TaskVerdictRequest {
@@ -1223,12 +1177,6 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                 params![task, encode_json(&result).unwrap(), reviewer],
             )
             .unwrap();
-            let encoded_scan = encode_json(&scan).unwrap();
-            tx.execute(
-                "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,finished_at)
-                 VALUES (?1,?2,1,1,?3,?4,'secret_scan',?5,'passed',?6,?5)",
-                params![id(), task, executor, core::task_revision_digest(encoded_scan.as_bytes()), n, encoded_scan],
-            ).unwrap();
             tasks::record_review_decision_tx(&tx, &task, false, false, n).unwrap();
             tasks::insert_task_admission_tx(
                 &tx,

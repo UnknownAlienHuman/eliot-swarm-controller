@@ -143,7 +143,7 @@ Legacy Windows records without a sender marker require a boot estimate and proce
 
 Read the source first. If reboot proves exit but readback or WIP capture lacks evidence, settle the original Stop, retire the unresolved Start and release process capacity in one transaction. Record the loss and unknown native effect once; do not manufacture a terminal turn, ACK, or retry. An active executor waits for Owner reconciliation before resume. A cancelled Task stays cancelled; ordinary Workspace cleanup must still archive retained work or verify absence. Check on a private stand with a missing journal, missing checkout, dirty checkout and a Start without a PID; a daemon-only restart must not supply this proof.
 
-For an ended Task with a stopped or parked Attempt and committed Stop proof, a retry on an applied Start is history, not an Inbox wait. Keep the diagnostic and the Stop receipt naming the scanned WIP. A mismatch does not authorize removal: preserve the work under its verified archive or retain the checkout until it can be reconciled.
+For an ended Task with a stopped or parked Attempt and committed Stop proof, a retry on an applied Start is history, not an Inbox wait. Keep the diagnostic naming the captured WIP. A mismatch does not authorize removal: preserve the work under its verified archive or retain the checkout until it can be reconciled.
 
 A standalone Owner Agent Stop settles from committed process family exit and source drain for the exact generation. The unfinished turn stays unknown until there is evidence of its outcome. Restart uses the same proof to settle the original Stop without dispatching it again, including when capacity was already released.
 

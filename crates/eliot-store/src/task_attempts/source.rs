@@ -51,9 +51,6 @@ pub(super) fn decode_wip(raw: &str) -> Result<TaskWip> {
     if wip.parent == wip.commit
         || !core::api::is_git_oid(&wip.parent)
         || !core::api::is_git_oid(&wip.commit)
-        || wip.scan.tip != wip.commit
-        || !core::api::is_git_oid(&wip.scan.base)
-        || !core::api::is_git_oid(&wip.scan.tree)
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

@@ -264,26 +264,21 @@ impl Store {
         read_cleanup(&self.connection, id)
     }
 
-    /// Freeze the scanned WIP before creating its write-once ref. This is
+    /// Freeze the WIP before creating its write-once ref. This is
     /// still a planned removal and grants no permission to delete anything.
     pub fn plan_task_cleanup_wip(&mut self, id: &str, wip: TaskWip) -> Result<()> {
         self.task_write(|tx| {
             let mut step = read_cleanup(tx, id)?;
-            let workspace = &step.workspace;
             if !step.can_capture_removal_wip()
                 || step.tip != step.archive_tip
                 || step.tip.as_deref().map(|tip| step.branch_tip(tip)) != Some(&wip.parent)
-                || workspace.comparison_base() != Some(&wip.scan.base)
                 || !is_git_oid(&wip.commit)
-                || !is_git_oid(&wip.scan.tree)
-                || wip.scan.tip != wip.commit
                 || wip.parent == wip.commit
             {
                 return Err(cleanup_integrity());
             }
             require_cleanup_workspace_tx(tx, &step, false)?;
             require_cleanup_writers_closed(tx, &step)?;
-            crate::check_runs::record_wip_finding_tx(tx, &workspace.scope, &wip)?;
             step.admission.removal_wip = Some(wip);
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])
         })

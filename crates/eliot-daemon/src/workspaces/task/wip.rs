@@ -10,16 +10,11 @@ pub(crate) async fn prepare_task_wip(
     workspace: &TaskWorkspaceCustody,
     (expected_branch, bound): (String, bool),
     data_root: &Path,
-    policy: Arc<SecretPolicy>,
-    shutdown: watch::Receiver<bool>,
 ) -> Result<Option<eliot_store::TaskWip>> {
     let scope = &workspace.scope;
     let input = workspace
         .preparation
         .as_ref()
-        .ok_or_else(wip_identity_changed)?;
-    let scan_base = workspace
-        .comparison_base()
         .ok_or_else(wip_identity_changed)?;
     scope.validate()?;
     if input.requested_branch != expected_branch
@@ -31,7 +26,6 @@ pub(crate) async fn prepare_task_wip(
             bound,
         )
         || !is_git_oid(&input.base_oid)
-        || !is_git_oid(scan_base)
     {
         return Err(unavailable(
             "Task WIP Workspace does not match its frozen scope",
@@ -200,26 +194,9 @@ pub(crate) async fn prepare_task_wip(
     let commit = parse_oid(&commit.stdout, "Task WIP commit is invalid")?;
     verify_commit(&git, root, &commit, &head, &tree, scope, deadline).await?;
 
-    let prepared = crate::git_integration::prepare_secret_scan(
-        &input.worktree_path,
-        scan_base,
-        &tree,
-        &commit,
-    )
-    .await?;
-    let finding = match prepared.run(policy, shutdown).await {
-        eliot_store::SecretScanOutcome::Passed => None,
-        eliot_store::SecretScanOutcome::Finding(detail) => Some(detail),
-        eliot_store::SecretScanOutcome::Unavailable => {
-            return Err(unavailable("Task WIP commit secret scan is unavailable"));
-        }
-    };
-
     Ok(Some(eliot_store::TaskWip {
         parent: head,
         commit,
-        scan: prepared.key,
-        finding,
     }))
 }
 

@@ -538,7 +538,7 @@ fn project_task_scoped_waits(
            AND NOT (w.key GLOB 'task-check:*' AND EXISTS (
              SELECT 1 FROM check_runs c WHERE c.task_id=t.id
                AND c.id=substr(w.key,length('task-check:')+1)
-               AND c.status='superseded' AND c.id NOT GLOB 'secret-scan-*' AND NOT EXISTS (
+               AND c.status='superseded' AND NOT EXISTS (
                  SELECT 1 {superseded} AND r.id=c.id)))
            AND (w.key NOT GLOB 'task-dependency:*' OR t.pending_edit_id IS NOT NULL)
            -- The current Stop already projects its live retry. Detached
@@ -3442,7 +3442,7 @@ fn project_task_owner_wait(
             .as_deref()
             .map(super::tasks::decode::<OwnerWait>)
             .transpose()?;
-        // Held evidence (scanner, custody or probe) may change between
+        // Held evidence (custody or probe) may change between
         // transitions. Preserve a more specific wait recorded by its controller.
         let mut wait = match saved {
             Some(wait)
