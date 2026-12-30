@@ -102,6 +102,17 @@ pub(crate) fn persist_task_execution_transition_tx(
     }
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if matches!(
+        transition.state.status,
+        TaskStatus::Cancelled | TaskStatus::Done
+    ) {
+        analysis::supersede_task_analysis_tx(
+            tx,
+            &transition.state.task_id,
+            transition.state.rev,
+            now,
+        )?;
+    }
     if transition.state.status == TaskStatus::Cancelled {
         supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
     }

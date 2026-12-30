@@ -58,18 +58,26 @@ impl Store {
             )) {
                 continue;
             }
-            pending.push(match failure {
-                Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
-                None => format!("kind={kind} op_id={id}"),
-            });
+            let step = match kind {
+                "analysis" => "analysis",
+                "cleanup" => "workspace cleanup",
+                "infra_probe" => "the recovery check",
+                "result" => "result processing",
+                "runtime" => "the agent operation",
+                "steer" => "message delivery",
+                _ => "the next step",
+            };
+            let label = match failure {
+                Some(detail) => format!("{step}: {detail}"),
+                None => step.to_owned(),
+            };
+            if !pending.contains(&label) {
+                pending.push(label);
+            }
         }
         Ok((!pending.is_empty()).then(|| core::api::OwnerWait {
-            reason: format!(
-                "Task {task} dispatched without effect: {}",
-                pending.join(", ")
-            ),
-            next_step: "Swarm will recheck these operations on the next Store event for this Task."
-                .to_owned(),
+            reason: format!("Swarm could not confirm progress on {}", pending.join("; ")),
+            next_step: "Swarm will check again when the task changes.".to_owned(),
             next_at_ms: None,
             owner_action: None,
         }))
@@ -186,8 +194,9 @@ impl Store {
     pub fn task_controller_keys(&self, now: i64, cleanup_root: &str) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let ready = format!(
-            "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready' OR held_reason='gate:claim')
-             UNION SELECT t.id FROM tasks t WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor','blocked:route_missing','blocked:route_qualification')
+            "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready'
+               OR (status='held' AND held_reason IN ('gate:claim','provider','gate:replace_executor',
+                   'blocked:route_missing','blocked:route_qualification')))
              UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                WHERE t.status='review' AND (a.status IN ('parked','stopped')
                  OR (a.status='lost' AND a.native_work='confirmed_absent'))
@@ -203,7 +212,7 @@ impl Store {
              UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                AND {TASK_MANAGER_AUTO_DUE}
              UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
-               WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL"
+               WHERE t.status='held' AND t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL"
         );
         let sql = format!(
                 "{TASK_RUNTIME_DISPATCH}
@@ -217,7 +226,7 @@ impl Store {
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                       WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-                      WHERE t.held_reason='analysis' AND a.role='analyst'
+                      WHERE t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
                         AND a.status IN ('stopped','lost')
                  ORDER BY task_id",
                 crate::tasks::task_infra_retries()
@@ -446,7 +455,7 @@ impl Store {
                   OR (a.status='lost' AND a.native_work='confirmed_absent'))
                UNION ALL SELECT t.id,s.executor_attempt_id,0
                FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-               WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
+               WHERE t.status='held' AND t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
                UNION ALL SELECT t.id,t.split_by_attempt_id,1 FROM tasks t
                WHERE t.mode='aggregate' AND t.kind='report' AND t.plan_ready AND t.plan_pending_id IS NULL
                  AND t.current_attempt_id IS NULL AND (t.status='review' OR t.held_reason='children')

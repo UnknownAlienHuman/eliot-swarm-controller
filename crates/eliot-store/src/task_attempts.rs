@@ -42,7 +42,9 @@ mod usage_history;
 mod workspaces;
 
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute, verdict_assignment_unavailable};
-pub(crate) use analysis::{accepted_code_review_on, enter_task_analysis_tx};
+pub(crate) use analysis::{
+    accepted_code_review_on, close_terminal_analysis_tx, enter_task_analysis_tx,
+};
 pub use claim::{TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome};
 use claim_admission::*;
 pub use corrections::TaskCorrectionReadback;

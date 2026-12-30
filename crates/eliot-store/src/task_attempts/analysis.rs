@@ -1399,6 +1399,17 @@ fn decode_analysis_subject(raw: &str) -> Result<AnalysisSubject> {
     })
 }
 
+// A previous release could leave the subject open even after cancellation.
+pub(crate) fn close_terminal_analysis_tx(tx: &Transaction<'_>) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects AS s SET closed_at=t.updated_at
+         FROM tasks t WHERE t.id=s.task_id AND t.status IN ('done','cancelled')
+           AND s.closed_at IS NULL",
+        [],
+    ));
+    Ok(())
+}
+
 pub(super) fn supersede_task_analysis_tx(
     tx: &Transaction<'_>,
     task: &str,

@@ -574,7 +574,12 @@ fn project_task_scoped_waits(
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let subject: String = row.get(0).map_err(sql_error!())?;
         let raw: String = row.get(1).map_err(sql_error!())?;
-        let wait: OwnerWait = super::tasks::decode(&raw)?;
+        let mut wait: OwnerWait = super::tasks::decode(&raw)?;
+        // A previous release stored dispatch keys in the reason. Keep the
+        // original binding, but never display it while the controller rebuilds.
+        if subject.starts_with("task-dispatch:") && wait.reason.contains(" op_id=") {
+            wait.reason = "Swarm could not confirm progress on the next step".to_owned();
+        }
         if super::coordination::suppress_actionless_retained_wait(&subject, &wait) {
             continue;
         }
@@ -589,9 +594,7 @@ fn project_task_scoped_waits(
         let check_custody = wait.reason == "check_custody_unproven";
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
         let mut binding = delivery.clone().unwrap_or(raw);
-        let mut detail = subject.starts_with("task-dispatch:").then(||
-            "Swarm could not start the next step. Open the task to correct the blocker or cancel the work.".to_owned()
-        );
+        let mut detail = None;
         if wait.reason == "task_cleanup_gate"
             && let Some(workspace) = subject.strip_prefix("task-cleanup:")
             && let Some(gate) =

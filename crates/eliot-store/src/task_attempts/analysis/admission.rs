@@ -9,7 +9,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT s.subject FROM task_analysis_subjects s JOIN tasks t ON t.id=s.task_id
-             WHERE t.id=?1 AND t.rev=s.rev AND t.gen=s.gen AND t.held_reason='analysis'
+             WHERE t.id=?1 AND t.rev=s.rev AND t.gen=s.gen AND t.status='held' AND t.held_reason='analysis'
                AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL",
                 [task],
                 |row| row.get(0),

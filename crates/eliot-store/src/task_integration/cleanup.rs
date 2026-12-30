@@ -1226,10 +1226,20 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .is_some()
     );
     let mixed = store
-        .prepare_task_dispatch_wait("t", &[cleanup, ("runtime", "other", None)])
+        .prepare_task_dispatch_wait(
+            "t",
+            &[
+                cleanup,
+                ("runtime", "other", None),
+                ("runtime", "another", None),
+            ],
+        )
         .unwrap()
         .unwrap();
-    assert!(mixed.reason.contains("other") && mixed.reason.contains("step"));
+    assert_eq!(
+        mixed.reason,
+        "Swarm could not confirm progress on workspace cleanup; the agent operation"
+    );
     // A lagged controller must recover the same scoped wake as the live bus.
     let through = store.high_water().unwrap();
     let completed = |agent: Option<i64>, task: &str| {
@@ -1322,7 +1332,10 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
         .prepare_task_dispatch_wait("t", &[parked, ("runtime", "other", None)])
         .unwrap()
         .unwrap();
-    assert!(mixed.reason.contains("other") && !mixed.reason.contains("start"));
+    assert_eq!(
+        mixed.reason,
+        "Swarm could not confirm progress on the agent operation"
+    );
     assert!(
         store
             .prepare_task_dispatch_wait("t", &[("runtime", "start", Some("failed"))])

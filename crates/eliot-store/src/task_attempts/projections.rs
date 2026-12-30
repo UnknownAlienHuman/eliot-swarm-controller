@@ -97,9 +97,15 @@ pub(crate) fn owner_inbox_task_waits(
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
                      OR (ri.kind='revision_changed' AND ri.state='applied' AND ri.rev=t.rev)
-                     OR (ri.kind='start' AND ri.state='applied' AND (attempt.status='starting'
-                         OR CASE WHEN json_valid(ri.reason)
-                         THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
+                     -- A settled Attempt keeps the original Start diagnostic, not its retry.
+                     OR (ri.kind='start' AND ri.state='applied'
+                         AND NOT (t.status IN ('done','cancelled') AND attempt.status IN ('stopped','parked')
+                           AND EXISTS (SELECT 1 FROM task_attempt_custody c
+                             WHERE c.task_id=ri.task_id AND c.gen=ri.gen AND c.attempt_id=ri.attempt_id
+                               AND c.stop_proof_json IS NOT NULL))
+                         AND (attempt.status='starting'
+                           OR CASE WHEN json_valid(ri.reason)
+                              THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
                      ))
           )
           -- A parked start is already shown by its durable, unscheduled
