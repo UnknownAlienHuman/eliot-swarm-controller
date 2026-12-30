@@ -525,8 +525,6 @@ pub struct HarnessCapabilities {
     pub reader_executable_discovery: bool,
     /// Resumes with a command-scoped config overlay.
     pub resume_config: bool,
-    /// Resume preflight uses the newest retained turn across promptless generations.
-    pub resume_previous_turn: bool,
     /// Exact Store recovery closes retained tool starts when the stream cannot.
     pub reconcile_unfinished_tools: bool,
     /// A live commandless turn can accept and bind a newly dispatched SEND.

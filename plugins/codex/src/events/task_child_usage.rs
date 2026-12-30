@@ -72,9 +72,8 @@ impl TaskChildUsageTracker {
             "turn/completed" => {
                 child.outcome = Some(match p["turn"]["status"].as_str()? {
                     "completed" => "success",
-                    "interrupted" => "interrupted",
                     "failed" => "failure",
-                    _ => "unknown",
+                    _ => "interrupted",
                 })
             }
             "model/rerouted" => child.model = Some(p["toModel"].as_str()?.into()),

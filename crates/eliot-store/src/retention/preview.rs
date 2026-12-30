@@ -54,7 +54,7 @@ impl Store {
                 db,
                 "SELECT COUNT(*) FROM writes w WHERE w.created_at<=:write_cutoff
                  AND EXISTS (SELECT 1 FROM commands c WHERE c.id=w.effect_id
-                   AND c.state IN ('accepted','queued','dispatched','unknown'))",
+                   AND c.state IN ('accepted','queued','dispatched'))",
                 named_params! {":write_cutoff": cutoff},
             )?;
             let kept = old - write_row.would_delete - unresolved_commands;

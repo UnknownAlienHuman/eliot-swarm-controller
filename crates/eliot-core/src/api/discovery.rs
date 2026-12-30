@@ -884,12 +884,6 @@ macro_rules! swarm_methods {
             CommandChildren: "command.children", $crate::api::CommandChildrenRequest => $crate::api::CommandChildrenResponse,
                 false, [Owner, Agent], false, 30, direct command_children(request, principal),
                 checked, "Page the retained children of one command.", {"id":$crate::api::discovery::EXAMPLE_ID,"limit":20};
-            CommandResolve: "command.resolve", $crate::api::CommandResolveRequest => $crate::api::CommandResolveResponse,
-                true, [Owner], false, 30, direct command_resolve(request, principal),
-                checked, "Record an owner resolution of an uncertain command; never replay its effect.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"previous-command","as":"failed","reason":"Owner verified failure."};
-            CommandSettleStopped: "command.settle_stopped", $crate::api::SettleStoppedRequest => $crate::api::SettleStoppedResponse,
-                true, [Owner], false, 30, direct command_settle_stopped(request, principal),
-                "Preview or settle proven historical stops, their exact linked Owner interrupt fallbacks and exact native request-reply receipts.", {"id":$crate::api::discovery::EXAMPLE_ID};
             AgentCustodyResolve: "agent.custody.resolve", $crate::api::FailedCustodyResolveRequest => $crate::api::FailedCustodyResolveResponse,
                 true, [Owner], false, 30, direct failed_custody_resolve(request, principal),
                 "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."};
@@ -956,9 +950,6 @@ macro_rules! swarm_methods {
             TurnPreviewWatch: "turn.preview.watch", $crate::api::TurnPreviewWatchRequest => $crate::api::TurnPreviewWatchResponse,
                 false, [Owner, Agent], false, 30, direct turn_preview_watch(request, principal),
                 checked, "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
-            TurnResolve: "turn.resolve", $crate::api::TurnResolveRequest => $crate::api::TurnResolveResponse,
-                true, [Owner], false, 30, direct turn_resolve(request, principal),
-                checked, "Record an owner resolution for one uncertain exact turn.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":1,"turn_id":"turn-1","status":"completed","reason":"Owner verified completion."};
             Diagnose: "diagnose", $crate::api::DiagnoseRequest => $crate::api::DiagnoseResponse,
                 false, [Owner], false, 30, direct diagnose(request, principal),
                 checked, "Explain a failed command, Agent or agent:turn: origin, where, exits, stderr tail (Owner).", {"target":"a1"};

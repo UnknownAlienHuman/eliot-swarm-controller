@@ -78,7 +78,6 @@ impl LongPoll {
     }
 }
 
-/// A resolved bound turn carried through unknown-masking to encoding.
 struct BoundTurn {
     agent: String,
     generation: i64,
@@ -93,14 +92,7 @@ struct PendingEntry {
     id: String,
     leaf: String,
     bound: Option<usize>,
-    command_unknown: bool,
     branch: Result<Option<String>>,
-}
-
-/// In-memory unknown marks captured before a snapshot's Store guard.
-pub(super) struct UnknownMarks {
-    pub(super) causes: HashMap<String, String>,
-    pub(super) memory: Vec<String>,
 }
 
 impl Router {
@@ -203,7 +195,7 @@ impl Router {
     }
 
     /// Use one committed snapshot to authorize and read
-    /// each command and bound turn, mask unknown turns, then encode bounded
+    /// each command and bound turn, then encode bounded
     /// retained `final_text` for completed turns within the frame budget.
     /// `mailbox` names the calling Agent whose delivery watermark is read;
     /// the caller keeps the baseline across snapshots.
@@ -218,35 +210,10 @@ impl Router {
             principal.clone(),
             mailbox.map(str::to_owned),
         );
-        let router = self.clone();
         self.read_snapshot(move |store| {
-            let causes = router.inner.bus.unknown_causes();
-            let mut ids = router.inner.bus.unknown_ids();
-            router.clear_terminal_unknowns_on(store, &mut ids);
-            let memory = router.inner.bus.unknown_ids();
-            Self::wait_snapshot_locked(
-                store,
-                &request,
-                &principal,
-                mailbox.as_deref(),
-                &UnknownMarks { causes, memory },
-            )
+            Self::wait_snapshot_locked(store, &request, &principal, mailbox.as_deref())
         })
         .await
-    }
-
-    /// Capture the in-memory unknown marks before terminal-cache eviction:
-    /// an uncertainty check must still see a marker whose command already
-    /// settled, mirroring the old per-entry order (check first, evict while
-    /// masking). Masking uses the post-clear ids, also like before. Taken
-    /// before the snapshot's Store guard, so the guarded part never awaits.
-    pub(super) async fn wait_unknown_marks(&self) -> UnknownMarks {
-        let causes = self.inner.bus.unknown_causes();
-        self.clear_terminal_unknown_cache().await;
-        UnknownMarks {
-            causes,
-            memory: self.inner.bus.unknown_ids(),
-        }
     }
 
     fn wait_snapshot_locked(
@@ -254,9 +221,7 @@ impl Router {
         request: &SwarmWaitRequest,
         principal: &Principal,
         mailbox: Option<&str>,
-        marks: &UnknownMarks,
     ) -> Result<WaitSnapshot> {
-        let unknown_causes = &marks.causes;
         let mut pending: Vec<PendingEntry> = Vec::with_capacity(request.total());
         let mut bounds: Vec<BoundTurn> = Vec::new();
         let mut watch_agents: HashSet<String> = HashSet::new();
@@ -266,7 +231,6 @@ impl Router {
             id,
             leaf,
             bound: None,
-            command_unknown: false,
             branch: Ok(None),
         };
         for id in &request.commands {
@@ -297,11 +261,6 @@ impl Router {
             if let Some(target) = command.target.as_deref() {
                 watch_agents.insert(target.to_owned());
             }
-            // Uncertain commands are terminal unknown, never still running.
-            // This mirrors the command readback masking without mutating the
-            // row.
-            let command_unknown =
-                command.state == CommandState::Unknown || unknown_causes.contains_key(&command.id);
             if let (Some(target), Some(generation), Some(turn_id)) = (
                 command.target.as_deref(),
                 command.generation,
@@ -314,15 +273,7 @@ impl Router {
                     Some(generation),
                 ) {
                     if error.code == ErrorCode::NotAllowed {
-                        pending.push(leaf_entry(
-                            "command",
-                            id.clone(),
-                            if command_unknown {
-                                "unknown".to_owned()
-                            } else {
-                                "not_visible".to_owned()
-                            },
-                        ));
+                        pending.push(leaf_entry("command", id.clone(), "not_visible".to_owned()));
                         continue;
                     }
                     return Err(error);
@@ -341,33 +292,26 @@ impl Router {
                             id: id.clone(),
                             leaf: String::new(),
                             bound: Some(bounds.len() - 1),
-                            command_unknown,
                             branch: Ok(None),
                         });
                     }
-                    // A command bound to a missing turn reads unknown, never
-                    // still running.
-                    None => pending.push(leaf_entry("command", id.clone(), "unknown".to_owned())),
+                    None => pending.push(leaf_entry("command", id.clone(), "not_found".to_owned())),
                 }
                 continue;
             }
             let mut entry = leaf_entry(
                 "command",
                 id.clone(),
-                if command_unknown {
-                    "unknown".to_owned()
-                } else {
-                    match command.state {
-                        CommandState::Applied => "succeeded",
-                        CommandState::Rejected | CommandState::Failed => "failed",
-                        CommandState::Cancelled => "interrupted",
-                        CommandState::Unknown => "unknown",
-                        CommandState::Accepted
-                        | CommandState::Queued
-                        | CommandState::Dispatched => "still_running",
+                match command.state {
+                    CommandState::Applied => "succeeded",
+                    CommandState::Rejected | CommandState::Failed => "failed",
+                    CommandState::Cancelled => "interrupted",
+                    CommandState::Interrupted => "interrupted",
+                    CommandState::Accepted | CommandState::Queued | CommandState::Dispatched => {
+                        "still_running"
                     }
-                    .to_owned()
-                },
+                }
+                .to_owned(),
             );
             let generation = match command.verb.as_str() {
                 "launch" => Some(1),
@@ -410,33 +354,10 @@ impl Router {
                         id,
                         leaf: String::new(),
                         bound: Some(bounds.len() - 1),
-                        command_unknown: false,
                         branch: Ok(None),
                     });
                 }
                 None => pending.push(leaf_entry("turn", id, "not_found".to_owned())),
-            }
-        }
-        // Mask turns whose commands never proved native completion, in the
-        // same lock as the reads above.
-        let mut groups: HashMap<(String, i64), Vec<String>> = HashMap::new();
-        for bound in &bounds {
-            groups
-                .entry((bound.agent.clone(), bound.generation))
-                .or_default()
-                .push(bound.turn_id.clone());
-        }
-        for ((agent, generation), turn_ids) in &groups {
-            let masked =
-                store.turns_with_unknown_commands(agent, *generation, turn_ids, &marks.memory)?;
-            for bound in bounds.iter_mut() {
-                if bound.agent == *agent
-                    && bound.generation == *generation
-                    && masked.contains(&bound.turn_id)
-                {
-                    bound.turn.state = TurnState::Unknown;
-                    bound.turn.status = None;
-                }
             }
         }
         let mail_current = match mailbox {
@@ -457,15 +378,10 @@ impl Router {
                 continue;
             };
             let bound = &bounds[index];
-            let status = if entry.command_unknown {
-                "unknown".to_owned()
-            } else {
-                Self::turn_entry_status(&bound.turn).to_owned()
-            };
+            let status = Self::turn_entry_status(&bound.turn).to_owned();
             let mut result = WaitEntryResult::new(entry.kind, entry.id, status)
                 .with_turn(bound.agent.clone(), bound.generation, bound.turn_id.clone())
                 .with_branch(store.child_worktree_branch(&bound.agent, bound.generation));
-            result.resolution_source = bound.turn.resolution_source;
             if bound.turn.state == TurnState::Completed
                 && let Some(text) = bound.turn.final_text.as_deref()
             {
@@ -486,19 +402,14 @@ impl Router {
     pub(super) fn turn_entry_status(turn: &Turn) -> &'static str {
         match turn.state {
             TurnState::Running => "still_running",
-            TurnState::Unknown => "unknown",
             TurnState::Completed => {
                 let outcome = turn
                     .outcome
                     .unwrap_or_else(|| TurnOutcome::classify_legacy_status(turn.status.as_deref()));
-                match turn
-                    .resolution_source
-                    .map_or(outcome, |source| source.reported_outcome(outcome))
-                {
+                match outcome {
                     TurnOutcome::Success => "succeeded",
                     TurnOutcome::Failure => "failed",
                     TurnOutcome::Interrupted => "interrupted",
-                    TurnOutcome::Unknown => "unknown",
                 }
             }
         }

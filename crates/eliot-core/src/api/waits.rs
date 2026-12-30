@@ -9,7 +9,7 @@ use super::{
     reads::{generation, validate_generation, validate_identifier},
 };
 use crate::ErrorCode;
-use crate::{Error, Result, TurnResolutionSource};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of entries in one wait (commands plus turns).
@@ -362,13 +362,10 @@ pub struct WaitEntryResult {
     /// Command id, or `agent/generation/turn_id` for turn entries.
     #[schemars(description = "Command id, or agent/generation/turn_id for turn entries.")]
     pub id: String,
-    /// `succeeded`, `failed`, `interrupted`, `unknown`, `still_running`,
+    /// `succeeded`, `failed`, `interrupted`, `still_running`,
     /// `not_found` or `not_visible`.
     #[schemars(description = "Terminal outcome or wait state for this entry.")]
     pub status: String,
-    /// Provenance of a direct turn or a command's bound turn, when qualified.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolution_source: Option<TurnResolutionSource>,
     /// Bound turn agent, when the entry resolved to a turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -405,7 +402,6 @@ impl WaitEntryResult {
             kind: kind.into(),
             id: id.into(),
             status: status.into(),
-            resolution_source: None,
             agent: None,
             generation: None,
             branch: None,
@@ -463,7 +459,7 @@ impl WaitEntryResult {
             ));
         }
         match self.status.as_str() {
-            "succeeded" | "failed" | "interrupted" | "unknown" | "still_running" | "not_found"
+            "succeeded" | "failed" | "interrupted" | "still_running" | "not_found"
             | "not_visible" => Ok(()),
             _ => Err(Error::new(ErrorCode::Invalid, "unknown wait entry status")),
         }?;

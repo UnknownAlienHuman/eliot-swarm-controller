@@ -670,7 +670,7 @@ async fn stop_active_turns(
         }
     }
     let mut stops = stream::iter(drain_agents.stopped.iter())
-        .map(|candidate| read_update_stop(path, candidate, deadline, false))
+        .map(|candidate| read_update_stop(path, candidate, deadline))
         .buffer_unordered(UPDATE_READBACK_CONCURRENCY);
     while let Some(result) = stops.next().await {
         result?;
@@ -682,14 +682,11 @@ async fn read_update_stop(
     path: &Path,
     candidate: &StoppedAgent,
     deadline: Instant,
-    wait_unknown: bool,
 ) -> Result<bool, Failure> {
     let query = CommandGetRequest::new(&candidate.stop_id);
     let command = WaitClient::UpdateOwner(path)
         .command_readback(&query, deadline, |command| {
-            Ok((command.state.is_terminal()
-                || (!wait_unknown && command.state == CommandState::Unknown))
-                .then_some(command))
+            Ok(command.state.is_terminal().then_some(command))
         })
         .await
         .map_err(|error| {
@@ -804,16 +801,14 @@ async fn resume_interrupted(path: &Path, stopped: &[StoppedAgent]) -> (Vec<Value
     // Read every original Stop concurrently. Give resumptions a separate
     // deadline so a missing Stop acknowledgement cannot consume their budget.
     let deadline = Instant::now() + RESUME_WAIT;
-    let mut stops = stream::iter(stopped.iter())
-        .map(|candidate| async move {
-            (
-                candidate,
-                read_update_stop(path, candidate, deadline, true).await,
-            )
-        })
-        .buffer_unordered(UPDATE_READBACK_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+    let mut stops =
+        stream::iter(stopped.iter())
+            .map(|candidate| async move {
+                (candidate, read_update_stop(path, candidate, deadline).await)
+            })
+            .buffer_unordered(UPDATE_READBACK_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
     stops.sort_by_key(|(candidate, _)| candidate.agent.depth);
     let mut failed = BTreeSet::new();
     let mut results = Vec::new();

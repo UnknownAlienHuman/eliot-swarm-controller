@@ -1,20 +1,10 @@
 use super::PluginHost;
-use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::api::SourceState;
 use eliot_core::{Agent, Result, SecretPolicy, TurnOutcome};
 use eliot_plugin::sync::LockExt;
 use eliot_store::{ActiveTurnRecovery, RecoveredTurn};
 use serde_json::{Value, json};
-use std::time::Duration;
-
-const RETRY_DELAYS: [Duration; 4] = [
-    Duration::ZERO,
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
-
 fn can_recover_active_turn(agent: &Agent, sources: &[SourceState]) -> bool {
     // Every native adapter answers an exact-turn agent.snapshot with native
     // turn evidence when it has any; the policy below is harness-neutral.
@@ -32,100 +22,46 @@ fn can_recover_active_turn(agent: &Agent, sources: &[SourceState]) -> bool {
         })
 }
 
-/// A `busy` read (the Agent's one snapshot slot or its queue is occupied,
-/// possibly by a read waiting on this turn's own terminal write) proves
-/// nothing and spends no read: it defers to the next sweep while the turn
-/// has committed progress within the attention suspicion window. Past that
-/// window a busy read counts like any inconclusive one, so a source that
-/// stays busy still settles; its late terminal then resolves the turn.
-fn defers_busy_read(progress_basis_at: Option<i64>, suspicion_window: Duration) -> bool {
-    let window_ms = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
-    progress_basis_at.is_some_and(|at| now_ms().saturating_sub(at) < window_ms)
-}
-
 impl PluginHost {
     pub(crate) async fn read_active_turn_recovery(
         &self,
         agent: &Agent,
         sources: &[SourceState],
-        progress_basis_at: Option<i64>,
-        suspicion_window: Duration,
     ) -> Result<Option<(ActiveTurnRecovery, RecoveredTurn)>> {
         if !can_recover_active_turn(agent, sources) {
             return Ok(None);
         }
-        let mut binding = None;
-        for delay in RETRY_DELAYS {
-            if !delay.is_zero() {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "This bounded wait is owned by the surrounding operation."
-                )]
-                tokio::time::sleep(delay).await;
-            }
-            let current = {
-                let store = self.state.store.readers().snapshot()?;
-                let Some(current) = store.get_agent(&agent.id)? else {
-                    return Ok(None);
-                };
-                if current.generation != agent.generation
-                    || current.active_turn != agent.active_turn
-                    || current.native_scope != agent.native_scope
-                    || current.native_ref != agent.native_ref
-                {
-                    return Ok(None);
+        let Some(binding) = self
+            .state
+            .store
+            .read(|store| store.active_turn_recovery(agent))?
+        else {
+            return Ok(None);
+        };
+        let Some(command) = binding
+            .command_id
+            .clone()
+            .or_else(|| self.session_start_command(agent))
+        else {
+            return Ok(Some((binding, RecoveredTurn::Interrupted)));
+        };
+        let result = self
+            .probe_snapshot(agent, Some((&command, &binding.turn_id)))
+            .await;
+        let outcome = match result {
+            Err(error) if error.code == ErrorCode::Busy => return Ok(None),
+            Ok(snapshot) => match readback(agent, &command, &binding, &snapshot) {
+                Readback::Running => return Ok(None),
+                Readback::Terminal(mut data) => {
+                    SecretPolicy::new(self.state.secrets.lock_recover().iter())
+                        .redact_values(&mut data);
+                    RecoveredTurn::Terminal(data)
                 }
-                store.active_turn_recovery(&current)?
-            };
-            let Some(current) = current else {
-                return Ok(None);
-            };
-            if binding
-                .as_ref()
-                .is_some_and(|previous| previous != &current)
-            {
-                // A newer episode gets its own budget on the queued check/sweep.
-                return Ok(None);
-            }
-            let Some(command_id) = current
-                .command_id
-                .clone()
-                .or_else(|| self.session_start_command(agent))
-            else {
-                binding = Some(current);
-                continue;
-            };
-            let snapshot = self
-                .probe_snapshot(agent, Some((&command_id, &current.turn_id)))
-                .await;
-            match snapshot {
-                Ok(snapshot) => {
-                    match readback(agent, &command_id, &current, &snapshot) {
-                        Readback::Running => return Ok(None),
-                        Readback::Terminal(mut terminal) => {
-                            let policy =
-                                SecretPolicy::new(self.state.secrets.lock_recover().iter());
-                            policy.redact_values(&mut terminal);
-                            return Ok(Some((current, RecoveredTurn::Terminal(terminal))));
-                        }
-                        // No terminal can follow a drained exit: settle at once.
-                        Readback::Exited => {
-                            return Ok(Some((current, RecoveredTurn::NativeExited)));
-                        }
-                        Readback::Inconclusive => {}
-                    }
-                }
-                Err(error)
-                    if error.code == ErrorCode::Busy
-                        && defers_busy_read(progress_basis_at, suspicion_window) =>
-                {
-                    return Ok(None);
-                }
-                Err(_) => {}
-            }
-            binding = Some(current);
-        }
-        Ok(binding.map(|binding| (binding, RecoveredTurn::Inconclusive)))
+                Readback::Inconclusive => RecoveredTurn::Interrupted,
+            },
+            Err(_) => RecoveredTurn::Interrupted,
+        };
+        Ok(Some((binding, outcome)))
     }
 }
 
@@ -134,9 +70,6 @@ enum Readback {
     /// still being written by the adapter. Kept for the next sweep.
     Running,
     Terminal(Value),
-    /// The owned native process exited and its drained stream held no
-    /// terminal for the exact turn.
-    Exited,
     Inconclusive,
 }
 
@@ -184,13 +117,6 @@ fn readback(
         )
     {
         return Readback::Running;
-    }
-    if state == Some("lost")
-        && snapshot["process_exited"].as_bool() == Some(true)
-        && snapshot.get("active_turn") == Some(&Value::Null)
-        && turn["terminal"].as_bool() == Some(false)
-    {
-        return Readback::Exited;
     }
     // A session may await more native work after this exact turn ended.
     if !matches!(state, Some("idle" | "waiting" | "terminal"))

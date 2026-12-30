@@ -44,7 +44,7 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
 )";
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
-      AND state IN ('dispatched','unknown')
+      AND state IN ('dispatched')
 )";
 const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints";
 /// Process, command and write retention delete at most this many rows
@@ -922,7 +922,7 @@ impl Store {
     /// Delete one bounded batch of exited child rows older than the separate
     /// process cutoff, oldest change first, using the schema's partial index.
     /// Plugin and harness rows stay as owned-exit and restart-custody evidence;
-    /// live/unknown rows and generations holding capacity never match.
+    /// live rows and generations holding capacity never match.
     /// Deletion is silent and never replays a process.
     fn prune_exited_processes(&mut self, cutoff: i64, limit: i64) -> Result<(i64, i64, bool)> {
         let (after_time, after_row) = self
@@ -1090,12 +1090,7 @@ fn prunable_tree(members: &[SubtreeMember], cutoff: i64) -> bool {
 }
 
 fn command_set_protection(members: &[SubtreeMember], cutoff: i64) -> Option<&'static str> {
-    if members
-        .iter()
-        .any(|m| m.state == "unknown" || m.turn_state.as_deref() == Some("unknown"))
-    {
-        Some("unknown_outcome")
-    } else if members.iter().any(|m| m.workspace_ref) {
+    if members.iter().any(|m| m.workspace_ref) {
         Some("custody")
     } else if members
         .iter()
@@ -1111,10 +1106,7 @@ fn command_set_protection(members: &[SubtreeMember], cutoff: i64) -> Option<&'st
 
 impl SubtreeMember {
     fn is_open(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "accepted" | "queued" | "dispatched" | "unknown"
-        )
+        matches!(self.state.as_str(), "accepted" | "queued" | "dispatched")
     }
 }
 
@@ -1344,7 +1336,7 @@ fn command_tree_query(tree: &str) -> String {
                 (
                     SELECT state FROM turns t
                     WHERE t.agent = c.target AND t.generation = c.generation
-                      AND t.turn_id = c.turn_id AND t.state IN ('running', 'unknown')
+                      AND t.turn_id = c.turn_id AND t.state IN ('running')
                 ),
                 (EXISTS(SELECT 1 FROM workspaces w WHERE w.start_command_id = c.id)
                   OR (json_type(c.args, '$.{task_authority_arg}')='true'
@@ -1502,7 +1494,7 @@ pub(super) fn write_candidates(recheck: bool) -> String {
            AND settled_at <= :write_cutoff
            AND NOT EXISTS (
                SELECT 1 FROM commands c WHERE c.id=writes.effect_id
-                 AND c.state IN ('accepted','queued','dispatched','unknown')
+                 AND c.state IN ('accepted','queued','dispatched')
                UNION ALL SELECT 1 FROM writes w WHERE w.id=writes.effect_id AND w.method IN ('launch.enqueue','command.submit.launch') AND json_type(w.result,'$.queued')='object'
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id

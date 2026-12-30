@@ -2,7 +2,7 @@
 //! asked, it is stuck, or it has remained live in one state too long.
 
 use crate::api::{LaunchIntentState, OwnerInboxKind};
-use crate::{AgentState, CommandState, ProviderRestrictionKind, TurnState};
+use crate::{AgentState, CommandState, ProviderRestrictionKind};
 
 const HOUR_MS: i64 = 60 * 60 * 1_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -34,15 +34,8 @@ pub enum LivenessObject {
     Command {
         state: CommandState,
         since: i64,
-        owner_item: bool,
         dispatcher_active: bool,
         effect_active: bool,
-    },
-    Turn {
-        state: TurnState,
-        since: i64,
-        owner_item: bool,
-        executor_active: bool,
     },
     Hold {
         kind: ProviderRestrictionKind,
@@ -175,18 +168,12 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
         LivenessObject::Command {
             state,
             since,
-            owner_item,
             dispatcher_active,
             effect_active,
         } => match state {
             CommandState::Accepted | CommandState::Queued => {
                 if *dispatcher_active {
                     moving_or_long(*since, now, DAY_MS, "command_dispatch_queue", None)
-                } else if *owner_item {
-                    Mover::Asked {
-                        reason: "command_in_owner_inbox",
-                        item: OwnerInboxKind::UnknownCommand,
-                    }
                 } else {
                     Mover::Stuck {
                         reason: "command_without_dispatcher",
@@ -196,70 +183,18 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
             CommandState::Dispatched => {
                 if *effect_active {
                     moving_or_long(*since, now, DAY_MS, "command_effect_or_receipt", None)
-                } else if *owner_item {
-                    Mover::Asked {
-                        reason: "dispatched_command_owner_item",
-                        item: OwnerInboxKind::UnknownCommand,
-                    }
                 } else {
                     Mover::Stuck {
                         reason: "dispatched_without_effect_or_receipt",
                     }
                 }
             }
-            CommandState::Unknown => {
-                if *owner_item {
-                    Mover::Asked {
-                        reason: "unknown_command_in_owner_inbox",
-                        item: OwnerInboxKind::UnknownCommand,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "unknown_command_without_owner_item",
-                    }
-                }
-            }
             CommandState::Applied
             | CommandState::Rejected
             | CommandState::Failed
+            | CommandState::Interrupted
             | CommandState::Cancelled => Mover::Stuck {
                 reason: "terminal_command_in_liveness_input",
-            },
-        },
-        LivenessObject::Turn {
-            state,
-            since,
-            owner_item,
-            executor_active,
-        } => match state {
-            TurnState::Running => {
-                if *executor_active {
-                    moving_or_long(*since, now, 7 * DAY_MS, "turn_executor", None)
-                } else if *owner_item {
-                    Mover::Asked {
-                        reason: "running_turn_owner_item",
-                        item: OwnerInboxKind::UnknownTurn,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "running_turn_without_executor",
-                    }
-                }
-            }
-            TurnState::Unknown => {
-                if *owner_item {
-                    Mover::Asked {
-                        reason: "unknown_turn_in_owner_inbox",
-                        item: OwnerInboxKind::UnknownTurn,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "unknown_turn_without_owner_item",
-                    }
-                }
-            }
-            TurnState::Completed => Mover::Stuck {
-                reason: "terminal_turn_in_liveness_input",
             },
         },
         LivenessObject::Hold {

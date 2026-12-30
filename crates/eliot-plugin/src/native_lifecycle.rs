@@ -49,45 +49,10 @@ pub fn run_plugin_entry<F: Future>(entry: F) -> Result<F::Output> {
     result
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum StopProvenance {
-    Active,
-    Readback,
-}
-
-pub struct StopCandidate<'a> {
-    pub turn_id: &'a str,
-    pub opened_at: u64,
-}
-
-pub struct StopTarget {
-    pub turn_id: String,
-    pub provenance: StopProvenance,
-}
-
-pub fn bind_stop(
-    observed_at: u64,
-    active: Option<StopCandidate<'_>>,
-    unresolved: Option<StopCandidate<'_>>,
-) -> Option<StopTarget> {
-    [
-        (active, StopProvenance::Active),
-        (unresolved, StopProvenance::Readback),
-    ]
-    .into_iter()
-    .find_map(|(candidate, provenance)| {
-        let candidate = candidate.filter(|turn| observed_at > turn.opened_at)?;
-        Some(StopTarget {
-            turn_id: candidate.turn_id.to_owned(),
-            provenance,
-        })
-    })
-}
-
 /// Fence an observed native Stop to its exact turn and ordered readback.
 /// Runtime retirement still requires owned process exit and stream drain.
 pub struct OrderedStop<T> {
-    observed: Option<(StopTarget, T)>,
+    observed: Option<(String, T)>,
     barrier: Option<String>,
 }
 
@@ -109,21 +74,9 @@ impl<T> OrderedStop<T> {
         self.is_observed() && self.barrier.is_some()
     }
 
-    pub fn observe(&mut self, barrier: String, target: StopTarget, fact: T) {
+    pub fn observe(&mut self, barrier: String, target: String, fact: T) {
         self.observed = Some((target, fact));
         self.barrier = Some(barrier);
-    }
-
-    /// Timeout cannot promote a hook to a terminal. Its exact later
-    /// ordered acknowledgement may still reconcile an unknown turn.
-    pub fn mark_turn_unresolved(&mut self, turn_id: &str) -> bool {
-        if let Some((target, _)) = self.observed.as_mut() {
-            if target.turn_id != turn_id {
-                return false;
-            }
-            target.provenance = StopProvenance::Readback;
-        }
-        true
     }
 
     pub fn settle(
@@ -132,8 +85,7 @@ impl<T> OrderedStop<T> {
         request_id: &str,
         barrier: Result<()>,
         active: Option<&str>,
-        unresolved: Option<&str>,
-    ) -> Result<(StopTarget, T)> {
+    ) -> Result<(String, T)> {
         if self.barrier.as_deref() != Some(request_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -148,16 +100,10 @@ impl<T> OrderedStop<T> {
                 format!("{harness} Stop fact disappeared"),
             )
         })?;
-        let (bound, reason) = match target.provenance {
-            StopProvenance::Active => (active, "Stop does not match the exact self-started turn"),
-            StopProvenance::Readback => {
-                (unresolved, "Stop did not match the unsettled native turn")
-            }
-        };
-        if bound != Some(target.turn_id.as_str()) {
+        if active != Some(target.as_str()) {
             return Err(Error::new(
                 ErrorCode::StaleTurn,
-                format!("{harness} {reason}"),
+                format!("{harness} Stop does not match the active native turn"),
             ));
         }
         Ok((target, fact))

@@ -141,6 +141,8 @@ const UPGRADES: &[&str] = &[
     // 249: replace Task runtime intents and custody with Agent-backed state.
     include_str!("../migrations/249.sql"),
     include_str!("../migrations/250.sql"),
+    // 251: unknown command and turn outcomes are terminal interruptions.
+    include_str!("../migrations/251.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

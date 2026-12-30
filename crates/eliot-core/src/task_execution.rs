@@ -727,15 +727,6 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         stop_op_id: String,
     },
-    /// The reviewer's turn ended unknown: its harness answered with an
-    /// internal error that proves neither success nor failure. The
-    /// reviewer has no native effect outside its verdict, so the ordinary
-    /// Stop settles custody on process exit alone; a verdict that arrived
-    /// before the stop counts, one after it does not.
-    ReviewTurnUnknown {
-        scope: CommandScope,
-        stop_op_id: String,
-    },
     /// Mark an aggregate's non-empty child results ready for independent review.
     ///
     /// The Store proves the child evidence before applying this event.  The
@@ -1946,18 +1937,6 @@ pub fn reduce_task_execution(
                 ));
             }
             intents.push(request_stop(attempt, stop_op_id, "review_runtime_exited")?);
-        }
-        TaskExecutionEvent::ReviewTurnUnknown { scope, stop_op_id } => {
-            if state.status != TaskStatus::Review {
-                return Err(invalid_transition("Task is not awaiting review"));
-            }
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Reviewer || attempt.status != AttemptStatus::Running {
-                return Err(invalid_transition(
-                    "Unknown review turn requires the running reviewer",
-                ));
-            }
-            intents.push(request_stop(attempt, stop_op_id, "review_turn_unknown")?);
         }
         TaskExecutionEvent::AggregateChildrenDone => {
             if hold != Some("children") {

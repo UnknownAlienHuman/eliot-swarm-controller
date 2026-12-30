@@ -96,7 +96,7 @@ pub(super) fn choice_words(choice: &str) -> String {
     match choice {
         "pause_task" | "stop" => "Stop",
         "resume_task" => "Continue",
-        "cancel" | "cancel_task" | "failed" => "Discard",
+        "cancel" | "cancel_task" => "Discard",
         "edit_task_goal" => "Change the goal",
         "approve_removal" => "Remove the files",
         "keep_workspace" => "Keep the files",
@@ -104,8 +104,6 @@ pub(super) fn choice_words(choice: &str) -> String {
         "sign_in_provider" | "sign_in" => "Sign in",
         "resume" | "clear_hold" => "Try again",
         "release_checkout" => "Free the folder",
-        "applied" | "completed" => "It was done",
-        "interrupted" => "It was interrupted",
         "snooze" => "Not now",
         choice if choice.starts_with("approve") => "Approve",
         choice if choice.starts_with("reject") => "Ask for changes",
@@ -197,12 +195,6 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
             "The task waits for your approval. After it, the work goes on by itself."
         }
         (_, "cancel" | "cancel_task") => "This cannot go on by itself. Discard ends it.",
-        (_, "failed") => {
-            "It is not known whether the last message arrived. Discard it and send it again if the agent did not answer."
-        }
-        (_, "applied" | "completed") => {
-            "It is not known whether the last step was finished. Look into the chat: if its work is there, it was done."
-        }
         (Kind::Hold, _) => {
             "The maker refused to work. When the cause is fixed, let its agents try again."
         }
@@ -336,7 +328,7 @@ impl DesktopApp {
                 }
             }
         }
-        if !item.has_unknown_outcome() {
+        if !item.outcome_unknown {
             let snooze = OwnerAction {
                 choice: "snooze".to_owned(),
                 method: String::new(),

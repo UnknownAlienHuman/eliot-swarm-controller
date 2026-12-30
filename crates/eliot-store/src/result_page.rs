@@ -36,12 +36,11 @@ impl Store {
                     Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
                 })?;
             self.fill_turn_readback(agent, &mut turn)?;
-            let mask_growth = unknown_status_growth(&turn);
             response.turns.push(turn);
             response
                 .generation_boundaries
                 .push(self.generation_boundary(agent_num, generation)?);
-            ensure_result_budget(encode_json(&response)?.len() + mask_growth)?;
+            ensure_result_budget(encode_json(&response)?.len())?;
             return Ok(response);
         }
 
@@ -114,10 +113,8 @@ impl Store {
                 insertion_seq,
                 turn_id: turn.turn_id.clone(),
             });
-            let mut payload = bytes
-                + encode_json(&turn)?.len()
-                + usize::from(!response.turns.is_empty())
-                + unknown_status_growth(&turn);
+            let mut payload =
+                bytes + encode_json(&turn)?.len() + usize::from(!response.turns.is_empty());
             if let Some(boundary) = &boundary {
                 payload += encode_json(boundary)?.len()
                     + usize::from(!response.generation_boundaries.is_empty());
@@ -153,54 +150,6 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         Ok(boundary_with_reason(generation, reason.as_deref()))
-    }
-
-    /// Set-based unknown-turn mask for a result page spanning generations.
-    /// Generation stays part of each join key so reused turn IDs cannot mask
-    /// a different generation's result. A `steer` claimed at a turn safe point
-    /// keeps its own `unknown` without masking the turn's native outcome; a
-    /// direct-RPC steer carries no such claim and still masks its turn.
-    pub fn turns_with_unknown_commands_for_page(
-        &self,
-        agent: &str,
-        turns: &[(i64, String)],
-        memory_unknown: &[String],
-    ) -> Result<HashSet<(i64, String)>> {
-        if turns.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let agent_num = parse_agent_id(agent)?;
-        let turn_keys = serde_json::to_string(turns)
-            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode unknown turn keys"))?;
-        let memory_unknown = serde_json::to_string(memory_unknown)
-            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode unknown command keys"))?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT DISTINCT commands.generation, commands.turn_id
-                 FROM json_each(?2) AS requested
-                 CROSS JOIN commands INDEXED BY commands_turn_unknown
-                 WHERE commands.target = ?1
-                   AND commands.generation = json_extract(requested.value, '$[0]')
-                   AND commands.turn_id = json_extract(requested.value, '$[1]')
-                   AND NOT (commands.verb = 'steer'
-                            AND json_extract(commands.outcome, '$.claim.application_point')
-                                IS 'turn_safe_point')
-                   AND commands.state IN ('accepted','queued','dispatched','unknown')
-                   AND (commands.state = 'unknown'
-                        OR commands.id IN (SELECT value FROM json_each(?3)))",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(params![agent_num, turn_keys, memory_unknown], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(sql_error!())?;
-        let mut unknown = HashSet::new();
-        for row in rows {
-            unknown.insert(row.map_err(sql_error!())?);
-        }
-        Ok(unknown)
     }
 
     /// A recovered Resume is retryable by startup only when it has the exact
@@ -317,11 +266,4 @@ fn ensure_result_budget(bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn unknown_status_growth(turn: &Turn) -> usize {
-    // Unknown masking can replace a short quoted status with a four-byte null.
-    turn.status
-        .as_ref()
-        .map_or(0, |status| 2_usize.saturating_sub(status.len()))
 }

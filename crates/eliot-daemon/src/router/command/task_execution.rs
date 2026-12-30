@@ -952,7 +952,7 @@ fn task_event_key(event: &Event) -> Option<&str> {
     if event.agent.is_some() && event.kind.starts_with("turn.") {
         return event.data["task_id"].as_str();
     }
-    if event.agent.is_none() && (event.kind == "turn.completed" || event.kind == "turn.unknown") {
+    if event.agent.is_none() && event.kind == "turn.completed" {
         return event.data.pointer("/scope/task").and_then(Value::as_str);
     }
     if !(event.kind.starts_with("task.")

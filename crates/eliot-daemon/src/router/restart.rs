@@ -1092,7 +1092,7 @@ impl Router {
             ),
             next_at_ms: None,
             owner_action: Some(format!(
-                "Run swarm cmd show {}. Preserve the original Runtime and its journal while the outcome is unknown. After Stop is proven, inspect Resume {resume_id} before resuming {agent}.",
+                "Run swarm cmd show {} and check Resume {resume_id} before resuming {agent}.",
                 stop.id
             )),
         };

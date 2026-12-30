@@ -26,10 +26,8 @@ pub fn format_restart_interrupted_turn_note_body(
         None => format!("generation {generation} before its turn was tracked"),
     };
     format!(
-        "A daemon restart cut off {agent} while {interruption} was running. \
-         That turn's outcome is unknown and it will not be replayed: do not assume \
-         any of its tool calls, edits, commits or pushes happened. \
-         Reconcile the worktree first (git status and git log on the task branch, \
-         plus the task card), then continue the task from the files as they are."
+        "A daemon restart interrupted {agent} during {interruption}. \
+         Check git status, git log and the task card before continuing from the files. \
+         Do not repeat work that already took effect."
     )
 }

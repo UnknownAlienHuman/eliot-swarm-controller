@@ -96,9 +96,9 @@ impl Store {
             .query_row(
                 "SELECT MAX(seq) FROM events WHERE seq>?1
              AND CASE
-                  WHEN kind IN ('turn.completed','turn.unknown') AND agent IS NULL THEN json_extract(data,'$.scope.task')
+                  WHEN kind IN ('turn.completed') AND agent IS NULL THEN json_extract(data,'$.scope.task')
                   WHEN kind IN ('agent.failed','agent.lost','agent.stopped','agent.restart_resume_blocked',
-                                'session.ended','turn.completed','turn.unknown')
+                                'session.ended','turn.completed')
                     THEN (SELECT g.task_id FROM agents g WHERE g.id=events.agent AND g.generation=events.generation)
                   WHEN kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*'
                   THEN COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),

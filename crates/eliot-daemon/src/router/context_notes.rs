@@ -754,7 +754,6 @@ impl Router {
             let state: CommandState = serde_json::from_value(value["state"].clone())
                 .map_err(|_| Error::new(ErrorCode::Internal, "invalid retained inject state"))?;
             if state.is_terminal()
-                || state == CommandState::Unknown
                 || value["outcome"]["delivery"] == "moved"
                 || value["outcome"]["moved"] == true
                 || !poll

@@ -55,15 +55,11 @@ pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
 pub use handoff::{AGENT_HANDED_OFF, BriefFacts, HandoffAdmission};
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
-pub use resolution::{RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup};
 pub use retention::{
     CommandRetention, RetentionBatch, RetentionFamily, RetentionReport, RetentionSpaceStatus,
     StoreCompactionReport,
 };
-pub use turn_recovery::{
-    ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
-    TurnStallEvidence,
-};
+pub use turn_recovery::{ActiveTurnRecovery, NativeTurnProgress, RecoveredTurn, TurnStallEvidence};
 pub use workspace::StandWorkspaceRecord;
 
 use eliot_core::api::{
@@ -76,10 +72,10 @@ use eliot_core::{
     Effect, Event, EventSubject, FileChangeHint, FrozenSetupFile, GitBaseline, GitCommit,
     GitHintPage, GitPathStatus, GitSnapshot, InjectPoint, NativeEvent, NativeStoreBinding,
     PendingRequest, ProcessIdentity, ProcessRecord, ProcessSnapshot, ProcessState, SessionUsage,
-    SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn, TurnOutcome, TurnResolutionSource,
-    TurnState, TurnUsage, WorkspaceCancelOutcome, WorkspaceCreationOutcome, WorkspacePhase,
-    WorkspacePreparation, WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupArg,
-    WorkspaceSetupOutcome, parse_agent_id,
+    SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn, TurnOutcome, TurnState, TurnUsage,
+    WorkspaceCancelOutcome, WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation,
+    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupArg, WorkspaceSetupOutcome,
+    parse_agent_id,
 };
 pub use eliot_core::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -127,8 +123,6 @@ mod agent_edits;
 mod agent_lifecycle;
 mod auth_login;
 mod native_events;
-mod native_operation;
-use native_operation::NativeOperation;
 mod native_session_failure;
 mod observer;
 mod owner_decisions;
@@ -145,7 +139,6 @@ mod project_assignment;
 mod project_broadcast;
 mod project_transfer;
 mod remote_managers;
-mod resolution;
 mod retention;
 mod schema;
 pub use schema::LegacyTaskProcess;

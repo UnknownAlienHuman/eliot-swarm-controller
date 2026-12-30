@@ -195,7 +195,7 @@ fn count_inbox_item(
 }
 
 fn is_snoozed(item: &OwnerInboxItem, snoozed: &HashSet<(OwnerInboxKind, &str, &str)>) -> bool {
-    !item.has_unknown_outcome()
+    !item.outcome_unknown
         && snoozed.contains(&(item.kind, item.subject.as_str(), item.revision.as_str()))
 }
 
@@ -659,7 +659,7 @@ impl Store {
                     "invalid inbox choice or arguments",
                 ));
             }
-            if !acknowledge && item.has_unknown_outcome() {
+            if !acknowledge && item.outcome_unknown {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "an unknown outcome remains visible until resolved",
@@ -925,7 +925,6 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
         && matches!(action.args["verb"].as_str(), Some("approve" | "deny"));
     let (target, supplied, permitted): (&mut Value, Option<&Map<String, Value>>, &[&str]) =
         match action.method.as_str() {
-            "command.resolve" | "turn.resolve" => (&mut action.args, supplied, &["reason"]),
             "task.gate.decide" => (&mut action.args, supplied, &["reject"]),
             "task.cancel" => (&mut action.args, supplied, &["reason"]),
             "task.edit" => (&mut action.args, supplied, &["goal"]),

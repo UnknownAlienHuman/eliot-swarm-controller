@@ -19,14 +19,8 @@ const ASSIGNED_MANAGER: &str = "a.id = p.manager AND a.project = p.id AND
     (a.generation = p.manager_generation
         OR (a.generation = 0 AND p.manager_generation = 1 AND p.start_command IS NOT NULL))";
 const LIVE: &str = "a.capacity_generation = a.generation AND a.state IN ('idle','busy','waiting')";
-const UNKNOWN: &str = "a.capacity_generation IS NOT NULL AND (
-    (a.capacity_generation = a.generation AND a.state IN ('unknown','lost','stopped','failed'))
-    OR EXISTS (SELECT 1 FROM commands c
-               WHERE c.target = a.id AND c.verb IN ('launch','resume') AND c.state = 'unknown'
-                 AND (c.generation = a.capacity_generation
-                      OR (c.generation = a.capacity_generation - 1
-                          AND (json_extract(c.outcome, '$.stage') = 'workspace'
-                               OR json_extract(c.outcome, '$.native_dispatched') = 0)))))";
+const UNKNOWN: &str =
+    "a.capacity_generation = a.generation AND a.state IN ('unknown','lost','stopped','failed')";
 
 enum DetailAccess {
     Owner,

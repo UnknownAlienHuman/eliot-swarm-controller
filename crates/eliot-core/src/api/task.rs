@@ -513,7 +513,7 @@ pub enum TaskTurnControlState {
     Queued,
     Refused,
     Unsupported,
-    Unknown,
+    Interrupted,
 }
 
 /// The original operation and captured turn stay addressable after the Task moves on.

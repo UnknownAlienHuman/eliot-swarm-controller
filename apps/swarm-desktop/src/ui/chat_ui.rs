@@ -72,12 +72,9 @@ pub(super) enum ChatMsg {
         String,
         Box<MutationResult<eliot_core::api::OwnerDecideResponse>>,
     ),
-    /// The reason typed for an unconfirmed outcome.
-    DecideReason(String),
     /// Previous (-1) or next (1) item of the decision panel.
     DecisionStep(i32),
     /// Check again: read the open Agent and its inbox items anew.
-    DecisionsRecheck,
     /// Wait out the hold: the strip hides until the hold changes.
     HoldWait,
     /// Clear the route hold.
@@ -437,8 +434,7 @@ pub(super) struct ChatState {
     /// The open Agent's last `goal.get` failed: the Agent and the error.
     /// `goal` keeps the value last read (an error is not "no goal").
     pub(super) goal_error: Option<(ConversationTarget, String)>,
-    /// The open Agent's `owner.inbox` items (requests, unconfirmed
-    /// outcomes), for the decision panel.
+    /// The open Agent's harness requests for the decision panel.
     pub(super) decisions: Option<(
         ConversationTarget,
         Vec<eliot_core::api::OwnerInboxItem>,
@@ -453,8 +449,6 @@ pub(super) struct ChatState {
     pub(super) hold_waited: Option<(String, i64)>,
     /// The decision panel's shown item.
     pub(super) decision_at: usize,
-    /// The reason typed for an unconfirmed outcome.
-    pub(super) decide_reason: String,
     /// The open running turn's live draft and its one watch.
     pub(super) preview: PreviewState,
 }
@@ -969,18 +963,6 @@ impl DesktopApp {
             ChatMsg::OwnerDecided(target, words, result) => {
                 self.owner_decided(target, &words, *result, context)
             }
-            ChatMsg::DecideReason(text) => self.chat.decide_reason = text,
-            ChatMsg::DecisionsRecheck => {
-                // Check again reads the inbox whatever the facts.
-                self.queue_reread(
-                    Invalidation {
-                        detail: true,
-                        turns: true,
-                        ..Invalidation::default()
-                    },
-                    context,
-                );
-            }
             ChatMsg::DecisionStep(step) => {
                 self.chat.decision_at = self.chat.decision_at.saturating_add_signed(step as isize);
             }
@@ -1157,7 +1139,7 @@ impl DesktopApp {
                 let state = match outcome.as_ref() {
                     Ok(reply) => reply.state,
                     Err(error) if crate::state::uncertain(error) => {
-                        eliot_core::CommandState::Unknown
+                        eliot_core::CommandState::Interrupted
                     }
                     Err(_) => eliot_core::CommandState::Rejected,
                 };
@@ -1413,7 +1395,7 @@ impl DesktopApp {
         let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |cancel| {
             let result = work(&data_dir, mutation_id).and_then(|mut reply| {
-                if !reply.state.is_terminal() && reply.state != eliot_core::CommandState::Unknown {
+                if !reply.state.is_terminal() {
                     let command = settle_command(
                         &data_dir,
                         &reply.command_id,
@@ -1480,10 +1462,9 @@ impl DesktopApp {
                 self.alert("The turn did not confirm that it stopped, so Swarm stopped the Agent.")
             }
             CommandState::Applied => self.set_status(format!("{what}: done.")),
-            CommandState::Unknown => self.alert(format!(
-                "{what}: the result is not confirmed. {}",
-                command_reason(outcome)
-            )),
+            CommandState::Interrupted => {
+                self.alert(format!("{what}: interrupted. {}", command_reason(outcome)))
+            }
             _ => self.alert(format!("{what} refused: {}", command_reason(outcome))),
         }
         self.refresh_chat(context);

@@ -1,7 +1,7 @@
 //! Hand off / Switch: move an Agent's undispatched work to an existing Agent
 //! (`swarm.handoff`) or to a new one (`swarm.switch`), then show what the
 //! daemon did and offer only the Owner recovery operations it defines
-//! (`command.resolve` for a held or failed brief, `command.cancel` for a
+//! (`command.cancel` for a
 //! queued handoff input, and an ordinary handoff to finish a switch).
 //!
 //! Every submission is bound to the generations shown when it was built and
@@ -269,7 +269,6 @@ pub fn gate_meaning(gate: &str) -> &'static str {
         "queued_brief_failed" => {
             "the brief failed, was rejected or was cancelled; successors stay queued"
         }
-        "queued_brief_unknown" => "the brief outcome is unknown; successors stay queued",
         "released" => "successors may dispatch under the ordinary turn and FIFO gates",
         _ => "unrecognised gate",
     }

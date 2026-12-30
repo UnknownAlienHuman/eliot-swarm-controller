@@ -132,14 +132,6 @@ impl Store {
             report.notes.limit_coverage(reason);
             report.executor_swarm.limit_coverage(reason);
             report.work_in_git.limit_coverage(reason);
-            if let Some(unknown) = report
-                .work_in_git
-                .counts
-                .as_mut()
-                .and_then(|work| work.unknown_turns.as_mut())
-            {
-                unknown.limit_coverage(reason);
-            }
         }
         Ok(report)
     }

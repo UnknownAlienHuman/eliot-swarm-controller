@@ -58,8 +58,6 @@ pub const CHAT_KINDS: &[&str] = &[
     "session.ended",
     "turn.started",
     "turn.completed",
-    "turn.unknown",
-    "turn.resolved",
     "message.completed",
     "tool.started",
     "tool.completed",
@@ -75,8 +73,7 @@ pub const CHAT_KINDS: &[&str] = &[
     "command.rejected",
     "command.failed",
     "command.cancelled",
-    "command.unknown",
-    "command.resolved",
+    "command.interrupted",
     // The daemon changed the Agent's Goal (a round's outcome, a pause on
     // stop or a block): the header and the Goal dialog read it again.
     "goal.round",
@@ -146,7 +143,6 @@ const OWNER_INTERRUPTED_STATUS: &str = "interrupted_by_owner";
 pub enum TurnStatus {
     Running,
     Completed(Option<TurnOutcome>),
-    Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -776,8 +772,6 @@ pub enum TurnEnd {
     StoppedByYou,
     Interrupted,
     Failed,
-    /// The outcome is not confirmed: shown beside any answer text.
-    Unconfirmed,
 }
 
 /// How much of a step's output its adapter retained.
@@ -848,6 +842,17 @@ pub struct InputFailure {
     pub message: String,
     pub origin: String,
     pub definite: bool,
+}
+
+impl InputFailure {
+    pub fn interrupted() -> Self {
+        Self {
+            code: "interrupted".into(),
+            message: "The session ended before delivery could be confirmed.".into(),
+            origin: "swarm".into(),
+            definite: true,
+        }
+    }
 }
 
 /// The work-log head of the turn a part belongs to (`turn:G:ID/…` →
@@ -1096,22 +1101,6 @@ impl Conversation {
         &self.agent
     }
 
-    /// Whether this conversation shows `command` (a turn's input, a steer,
-    /// a note, a local input).
-    pub fn knows(&self, command: &str) -> bool {
-        self.references(command) || self.local.iter().any(|known| known == command)
-    }
-
-    /// Whether a resident turn's outcome is not confirmed.
-    pub fn has_unconfirmed(&self) -> bool {
-        self.turns.values().any(|turn| {
-            matches!(
-                turn.status,
-                TurnStatus::Unknown | TurnStatus::Completed(Some(TurnOutcome::Unknown))
-            )
-        })
-    }
-
     pub fn coverage(&self) -> &Coverage {
         &self.coverage
     }
@@ -1204,14 +1193,35 @@ impl Conversation {
                 // The Agent's state changed: its detail (and with it the
                 // sidebar row and its menu) reads it again, a loss or stop
                 // included (k113: a lost Agent offers Resume, not Delete).
-                "request.opened" | "request.closed" | "request.resolved" | "agent.failed"
-                | "agent.lost" | "agent.stopped" | "session.ready" | "session.ended"
-                | "goal.round" | "goal.changed" | "command.applied" | "command.rejected"
-                | "command.failed" | "command.cancelled" | "command.unknown"
-                | "command.resolved" => {
+                "request.opened"
+                | "request.closed"
+                | "request.resolved"
+                | "agent.failed"
+                | "agent.lost"
+                | "agent.stopped"
+                | "session.ready"
+                | "session.ended"
+                | "goal.round"
+                | "goal.changed"
+                | "command.applied"
+                | "command.rejected"
+                | "command.failed"
+                | "command.cancelled"
+                | "command.interrupted" => {
                     invalidation.detail |= generation == self.coverage.generation;
                 }
                 _ => {}
+            }
+            if event.kind == "command.interrupted"
+                && event.data["verb"] == "send"
+                && let Some(command) = data_str(event, "command_id")
+            {
+                if !self.local.iter().any(|known| known == command) {
+                    self.local.push(command.to_owned());
+                }
+                self.set_local_failure(command, InputFailure::interrupted());
+                invalidation.inputs.push(command.to_owned());
+                continue;
             }
             if event.kind == "command.applied" {
                 if let Some(command) = data_str(event, "command_id") {
@@ -1275,9 +1285,13 @@ impl Conversation {
                     }
                     invalidation.detail |= generation == self.coverage.generation;
                 }
-                "turn.completed" | "turn.resolved" => {
+                "turn.completed" => {
                     if !turn.read_back {
-                        turn.status = TurnStatus::Completed(None);
+                        turn.status = if event.data["outcome"] == "interrupted" {
+                            TurnStatus::Completed(Some(TurnOutcome::Interrupted))
+                        } else {
+                            TurnStatus::Completed(None)
+                        };
                     }
                     turn.completed_ms.get_or_insert(event.ts);
                     invalidation.turns = true;
@@ -1299,11 +1313,6 @@ impl Conversation {
                             invalidation.inputs.push(command.to_owned());
                         }
                     }
-                }
-                "turn.unknown" => {
-                    turn.status = TurnStatus::Unknown;
-                    invalidation.turns = true;
-                    invalidation.detail |= generation == self.coverage.generation;
                 }
                 "message.completed" => {
                     let text = data_str(event, "text").unwrap_or_default();
@@ -1506,7 +1515,6 @@ impl Conversation {
             turn.status = match read.state {
                 TurnState::Running => TurnStatus::Running,
                 TurnState::Completed => TurnStatus::Completed(read.outcome),
-                TurnState::Unknown => TurnStatus::Unknown,
             };
             turn.stopped_by_owner = read.status.as_deref() == Some(OWNER_INTERRUPTED_STATUS);
             turn.final_text = read.final_text.as_deref().map(bound_text);
@@ -1545,6 +1553,15 @@ impl Conversation {
             let wanted =
                 self.local.iter().any(|known| known == &command) || self.references(&command);
             if !wanted {
+                continue;
+            }
+            if self
+                .local_failures
+                .get(&command)
+                .is_some_and(|f| f.code == "interrupted")
+                && let InputText::Loaded(text) = &text
+            {
+                self.note_local_input(&command, text);
                 continue;
             }
             if let InputText::Note {
@@ -1769,7 +1786,9 @@ impl Conversation {
                 Vec::new(),
             )];
             if let Some(failure) = self.local_failures.get(command) {
-                let (kind, label) = if failure.definite {
+                let (kind, label) = if failure.code == "interrupted" {
+                    (PartKind::Failed, "Interrupted")
+                } else if failure.definite {
                     (PartKind::Failed, "Did not start")
                 } else {
                     (PartKind::Unconfirmed, "Not confirmed")
@@ -2047,10 +2066,6 @@ impl Conversation {
             TurnStatus::Completed(Some(TurnOutcome::Interrupted)) => {
                 ("Assistant · interrupted", Some(TurnEnd::Interrupted))
             }
-            TurnStatus::Completed(Some(TurnOutcome::Unknown)) | TurnStatus::Unknown => (
-                "Assistant · result not confirmed",
-                Some(TurnEnd::Unconfirmed),
-            ),
             TurnStatus::Running => ("Assistant · working", None),
         };
         let label = label.to_owned();

@@ -49,7 +49,7 @@ fn current_agent_tree_tx(
     };
     let blocking_command_sql = format!(
         "SELECT c.id,c.state,c.generation FROM commands c WHERE c.target=?1
-           AND (c.state IN ('accepted','queued','dispatched') OR (c.state='unknown' AND NOT ?2))
+           AND c.state IN ('accepted','queued','dispatched')
            AND NOT {UNDISPATCHED_SWARM_NOTE_SQL}
          ORDER BY c.created_at,c.id LIMIT 1"
     );
@@ -133,16 +133,10 @@ fn current_agent_tree_tx(
                 ),
             ));
         }
-        let allow_drained_unknowns = check_cleanup
-            && !row.observe_only
-            && row.state.is_terminal()
-            && unknown_generations_drained(tx, *num)?;
         let command: Option<(String, String, Option<i64>)> = tx
             .prepare_cached(&blocking_command_sql)
             .map_err(sql_error!())?
-            .query_row(params![num, allow_drained_unknowns], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row([num], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(sql_error!())?;
         if let Some((command, state, generation)) = command {
@@ -156,16 +150,12 @@ fn current_agent_tree_tx(
                 ),
             ));
         }
-        // A stopped native observation preserves unknown turns after its
-        // producer grant ended. A running turn still blocks even if an
-        // earlier unknown turn is retained.
-        let ended_observation = row.activity.is_some() && row.state == AgentState::Stopped;
         let turn: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT t.turn_id,t.state,t.generation FROM turns t WHERE t.agent=?1
-             AND (t.state='running' OR (t.state='unknown' AND NOT ?2))
+             AND t.state='running'
              ORDER BY t.generation,t.turn_id LIMIT 1",
-                params![num, allow_drained_unknowns || ended_observation],
+                [num],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -200,33 +190,6 @@ fn current_agent_tree_tx(
         agents.push(row);
     }
     Ok((members, agents))
-}
-
-/// Daemon-owned harness checks can be discarded after that same proof.
-fn unknown_generations_drained(tx: &Transaction<'_>, agent: i64) -> Result<bool> {
-    let mut statement = tx
-        .prepare(
-            "SELECT generation FROM commands WHERE target=?1 AND state='unknown'
-             UNION SELECT generation FROM turns WHERE agent=?1 AND state='unknown'
-             LIMIT ?2",
-        )
-        .map_err(sql_error!())?;
-    let generations = statement
-        .query_map(params![agent, MAX_PAGE_ENTRIES as i64 + 1], |row| {
-            row.get::<_, Option<i64>>(0)
-        })
-        .map_err(sql_error!())?;
-    for (index, generation) in generations.enumerate() {
-        let Some(generation) = generation.map_err(sql_error!())? else {
-            return Ok(false);
-        };
-        if index == MAX_PAGE_ENTRIES
-            || !super::capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn preflight_agent_delete_tx(
@@ -298,27 +261,6 @@ impl Store {
         })();
         self.fault_on_persistence_error(&outcome);
         outcome
-    }
-
-    pub fn agent_unknowns(&self, agent: &str) -> Result<(Option<Command>, Option<Turn>)> {
-        let num = parse_agent_id(agent)?;
-        let command: Option<String> = self.connection.query_row(
-            "SELECT id FROM commands WHERE target=?1 AND state='unknown' ORDER BY created_at,id LIMIT 1",
-            [num], |row| row.get(0),
-        ).optional().map_err(sql_error!())?;
-        let turn: Option<(i64, String)> = self.connection.query_row(
-            "SELECT generation,turn_id FROM turns WHERE agent=?1 AND state='unknown' ORDER BY generation,turn_id LIMIT 1",
-            [num], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(sql_error!())?;
-        Ok((
-            command
-                .map(|id| self.get_command(&id))
-                .transpose()?
-                .flatten(),
-            turn.map(|(generation, id)| self.get_turn(agent, generation, &id))
-                .transpose()?
-                .flatten(),
-        ))
     }
 
     pub fn archive_agent_tree(

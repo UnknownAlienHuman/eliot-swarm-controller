@@ -1558,19 +1558,26 @@ pub(super) fn has_unread_mail(tx: &Transaction<'_>, agent: i64) -> Result<bool> 
     )))
 }
 
-/// Append the unread prefix that fits this input. Later arrivals stay unread.
-pub(super) fn take_mail_tx(
-    tx: &Transaction<'_>,
+/// A redelivery takes the original mail only. Later arrivals stay unread.
+pub(super) fn input_mail(
+    tx: &Connection,
     num: i64,
     command: &str,
-    now: i64,
+    claim_at: Option<i64>,
     mut fits: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Option<String>> {
-    let mut query = db!(tx.prepare_cached(
+    let mut query = db!(tx.prepare_cached(if claim_at.is_none() {
+        "SELECT id,delivery_id,sender,thread,text FROM messages
+         WHERE recipient=?1 AND input_command=?2 ORDER BY id"
+    } else {
         "SELECT id,delivery_id,sender,thread,text FROM messages
          WHERE recipient=?1 AND read_at IS NULL ORDER BY id"
-    ));
-    let mut rows = db!(query.query([num]));
+    }));
+    let mut rows = if claim_at.is_none() {
+        db!(query.query(params![num, command]))
+    } else {
+        db!(query.query([num]))
+    };
     let mut body = String::new();
     let mut last = None;
     while let Some(row) = db!(rows.next()) {
@@ -1604,9 +1611,12 @@ pub(super) fn take_mail_tx(
         last = Some(db!(row.get::<_, i64>(0)));
     }
     let Some(last) = last else { return Ok(None) };
-    db!(tx.execute(
-        "UPDATE messages SET read_at=?3,input_command=?4 WHERE recipient=?1 AND id<=?2 AND read_at IS NULL",
-        params![num,last,now,command]));
+    if let Some(now) = claim_at {
+        db!(tx.execute(
+            "UPDATE messages SET read_at=?3,input_command=?4 WHERE recipient=?1 AND id<=?2 AND read_at IS NULL",
+            params![num,last,now,command]
+        ));
+    }
     Ok(Some(body))
 }
 

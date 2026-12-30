@@ -187,7 +187,7 @@ pub(crate) fn terminal_outcome(status: Option<&str>) -> eliot_core::TurnOutcome 
         {
             TurnOutcome::Failure
         }
-        _ => TurnOutcome::Unknown,
+        _ => TurnOutcome::Interrupted,
     }
 }
 

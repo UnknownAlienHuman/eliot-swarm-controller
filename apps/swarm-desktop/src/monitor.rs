@@ -1024,12 +1024,7 @@ impl FleetChanges {
             match event.kind.split('.').next().unwrap_or_default() {
                 "task" | "gate" | "check" | "integration" | "attempt" => changes.tasks = true,
                 "organization" | "project" | "agent" | "session" => changes.projects = true,
-                "turn"
-                    if !matches!(
-                        event.kind.as_str(),
-                        "turn.started" | "turn.completed" | "turn.unknown" | "turn.resolved"
-                    ) =>
-                {
+                "turn" if !matches!(event.kind.as_str(), "turn.started" | "turn.completed") => {
                     continue;
                 }
                 "request" | "turn" | "command" | "provider" | "owner" | "goal" | "trigger"

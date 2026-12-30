@@ -232,26 +232,21 @@ fn print_report(report: &AutonomyResponse) {
             counts.automatic_handoffs
         );
     });
-    if let Some(work) = &report.work_in_git.counts {
-        if let Some(unknown) = &work.unknown_turns {
-            row("Unknown turns", unknown, |counts| {
-                outln!("  {} unknown settlements", counts.unknown);
-            });
-        }
-        if let Some(cost) = &work.accepted_change_cost {
-            row("Accepted-change cost", cost, |counts| {
-                let total = counts
-                    .observed_tokens
-                    .map_or_else(|| "unavailable".into(), |total| total.to_string());
-                let rate = counts
-                    .observed_tokens_per_accepted_change
-                    .map_or_else(|| "unavailable".into(), |rate| format!("{rate:.1}"));
-                outln!(
-                    "  {} accepted changes, {total} observed tokens, {rate} tokens per accepted change",
-                    counts.accepted_changes
-                );
-            });
-        }
+    if let Some(work) = &report.work_in_git.counts
+        && let Some(cost) = &work.accepted_change_cost
+    {
+        row("Accepted-change cost", cost, |counts| {
+            let total = counts
+                .observed_tokens
+                .map_or_else(|| "unavailable".into(), |total| total.to_string());
+            let rate = counts
+                .observed_tokens_per_accepted_change
+                .map_or_else(|| "unavailable".into(), |rate| format!("{rate:.1}"));
+            outln!(
+                "  {} accepted changes, {total} observed tokens, {rate} tokens per accepted change",
+                counts.accepted_changes
+            );
+        });
     }
     row(
         "Executors calling Swarm",

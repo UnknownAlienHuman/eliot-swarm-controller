@@ -16,7 +16,6 @@ pub enum UserEventDispatch {
 
 /// A validated user-event effect waiting for its writes.
 pub(crate) struct ReadyUserEvent {
-    record: CommandRecord,
     kind: String,
     data: Value,
     attention: bool,
@@ -96,7 +95,6 @@ pub(crate) fn prepare_user_event_tx(
         )));
     }
     Ok(PreparedUserEvent::Ready(Box::new(ReadyUserEvent {
-        record,
         kind,
         data,
         attention,
@@ -113,7 +111,6 @@ pub(crate) fn apply_user_event_tx(
     now: i64,
 ) -> Result<UserEventDispatch> {
     let ReadyUserEvent {
-        record,
         kind,
         mut data,
         attention,
@@ -131,7 +128,17 @@ pub(crate) fn apply_user_event_tx(
         DaemonEventInput::new(now, &kind, "user", agent, generation, data),
     )?];
     let outcome = json!({"kind": kind, "seq": events[0].seq});
-    settle_applied_tx(tx, &record, command_id, outcome, now, &mut events)?;
+    events.extend(
+        Store::settle_command_tx(
+            tx,
+            command_id,
+            CommandState::Applied,
+            Some(outcome),
+            now,
+            false,
+        )?
+        .events,
+    );
     Ok(UserEventDispatch::Applied(events))
 }
 pub struct RuleCoordinationDispatch {
@@ -250,9 +257,10 @@ impl Store {
             }
             let delivery = match state {
                 CommandState::Applied => Some("delivered_in_turn"),
-                CommandState::Rejected | CommandState::Failed | CommandState::Cancelled => {
-                    Some("cancelled")
-                }
+                CommandState::Rejected
+                | CommandState::Failed
+                | CommandState::Cancelled
+                | CommandState::Interrupted => Some("cancelled"),
                 _ => None,
             };
             if let Some(delivery) = delivery {
@@ -349,24 +357,6 @@ impl Store {
             outcome.as_ref(),
             now,
         )?);
-        if state == CommandState::Applied
-            && record.command.is_owner_interrupt()
-            && outcome
-                .as_ref()
-                .is_some_and(|value| value["reason"] == "interrupted_by_owner")
-            && let (Some(agent), Some(generation), Some(turn_id)) =
-                (target, generation, record.command.turn_id.as_deref())
-        {
-            settle_owner_interrupted_turn_tx(
-                tx,
-                (agent, generation, turn_id),
-                id,
-                "interrupted_by_owner",
-                now,
-                &mut events,
-            )?;
-        }
-
         if state == CommandState::Applied {
             super::restart_queue::settle_applied_resume_tx(tx, &record, now, &mut events)?;
         }
@@ -409,8 +399,10 @@ impl Store {
 
         record = load_command_record(tx, id)?
             .ok_or_else(|| Error::new(ErrorCode::Internal, "settled command disappeared"))?;
-        if matches!(state, CommandState::Rejected | CommandState::Failed)
-            && (is_start_verb(&record.command.verb) || record.command.verb == "send")
+        if matches!(
+            state,
+            CommandState::Rejected | CommandState::Failed | CommandState::Interrupted
+        ) && (is_start_verb(&record.command.verb) || record.command.verb == "send")
             && let Some(agent) = target
         {
             events.extend(task_attempts::agent_command_failed_tx(
@@ -668,7 +660,17 @@ impl Store {
                     (outcome, vec![event], Vec::new())
                 }
             };
-            settle_applied_tx(&tx, &record, command_id, outcome, now, &mut events)?;
+            events.extend(
+                Store::settle_command_tx(
+                    &tx,
+                    command_id,
+                    CommandState::Applied,
+                    Some(outcome),
+                    now,
+                    false,
+                )?
+                .events,
+            );
             commit_transaction(tx, &self.write_faulted)?;
             Ok(RuleCoordinationDispatch {
                 events,
@@ -701,10 +703,6 @@ fn rule_mail_delivery_prefix(command: &Command) -> Result<String> {
 }
 
 impl Store {
-    /// Apply a dispatched or already-unknown stop after the Store has
-    /// committed family exit, native-source drain, and the captured turn's
-    /// terminal outcome for its exact generation. Missing turn evidence keeps
-    /// the original stop unknown for readback.
     pub fn settle_stop_after_proven_exit(
         &mut self,
         id: &str,
@@ -732,13 +730,10 @@ impl Store {
                     events: Vec::new(),
                 });
             }
-            if !matches!(
-                record.state,
-                CommandState::Dispatched | CommandState::Unknown
-            ) {
+            if record.state != CommandState::Dispatched {
                 return Err(Error::new(
                     ErrorCode::BadState,
-                    "only a dispatched or unknown stop can use process/source proof settlement",
+                    "only a dispatched stop can use process/source proof settlement",
                 ));
             }
             let (Some(agent_num), Some(generation)) = (record.target, record.command.generation)
@@ -761,32 +756,6 @@ impl Store {
                             .unwrap_or("process/source proof is incomplete"),
                     ),
                 ));
-            }
-            let unproven_turn = unproven_stop_turn_on(&tx, &record)?;
-            let stop_without_turn_outcome = proof.is_complete()
-                && failed_basis.is_none()
-                && is_standalone_owner_stop(&record)
-                && (unproven_turn.is_some()
-                    || outcome.get("stop_basis").and_then(Value::as_str)
-                        == Some("runtime_already_exited"));
-            if !stop_without_turn_outcome && let Some(turn) = unproven_turn {
-                let mut events = Vec::new();
-                defer_stop_turn_tx(
-                    &tx,
-                    &record,
-                    (agent_num, generation),
-                    &turn,
-                    now,
-                    &mut events,
-                )?;
-                let command = load_command(&tx, id)?.ok_or_else(|| {
-                    Error::new(ErrorCode::SourceIntegrity, "deferred stop disappeared")
-                })?;
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(Change {
-                    value: command,
-                    events,
-                });
             }
             let native_ended: bool = tx
                 .query_row(
@@ -838,32 +807,7 @@ impl Store {
                     json!("The native session terminal event was not observed."),
                 );
             }
-            validate_settle_outcome(CommandState::Applied, &Some(outcome.clone()))?;
-            check_settle_verb_guards(
-                &tx,
-                &record,
-                CommandState::Applied,
-                &Some(outcome.clone()),
-                id,
-            )?;
-            if record.state == CommandState::Dispatched
-                && !core::command_transition_allowed(record.state, CommandState::Applied)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "dispatched stop cannot transition to Applied",
-                ));
-            }
-            update_command_state(&tx, id, CommandState::Applied, Some(&outcome), None, now)?;
-            let mut events = vec![insert_daemon_command_event(
-                &tx,
-                now,
-                "command.applied",
-                Some(agent_num),
-                Some(generation),
-                id,
-                json!({"command_id": id, "state": "applied", "outcome": outcome}),
-            )?];
+            let mut events = Vec::new();
             if let Some(interrupt_id) = interrupt_id.as_deref() {
                 settle_interrupt_after_fallback_tx(
                     &tx,
@@ -874,43 +818,12 @@ impl Store {
                     &mut events,
                 )?;
             }
-            release_settle_capacity(
-                &tx,
-                &record,
-                CommandState::Applied,
-                id,
-                false,
-                now,
-                &mut events,
-            )?;
-            if stop_without_turn_outcome {
-                stop_agent_tx(
-                    &tx,
-                    agent_num,
-                    generation,
-                    id,
-                    now,
-                    &mut events,
-                    StopSettlement::ProvenExit,
-                )?;
-            } else {
-                apply_settle_agent_transition(
-                    &tx,
-                    &record,
-                    CommandState::Applied,
-                    id,
-                    false,
-                    None,
-                    now,
-                    &mut events,
-                )?;
-            }
-            let command = load_command(&tx, id)?.ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "settled stop disappeared")
-            })?;
+            let mut change =
+                Self::settle_command_tx(&tx, id, CommandState::Applied, Some(outcome), now, false)?;
+            events.append(&mut change.events);
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
-                value: command,
+                value: change.value,
                 events,
             })
         })();
@@ -919,73 +832,13 @@ impl Store {
     }
 }
 
-/// Applied settlement tail shared by the targetless rule commits: validate
-/// the outcome and verb guards, move the command to Applied, append its
-/// `command.applied` fact, then release capacity and apply the Agent
-/// transition. The caller owns the transaction and has already appended any
-/// leading events into `events`.
-fn settle_applied_tx(
-    tx: &Transaction<'_>,
-    record: &CommandRecord,
-    command_id: &str,
-    outcome: Value,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    let outcome = Some(outcome);
-    validate_settle_outcome(CommandState::Applied, &outcome)?;
-    check_settle_verb_guards(tx, record, CommandState::Applied, &outcome, command_id)?;
-    if !core::command_transition_allowed(record.state, CommandState::Applied) {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "command state transition is not allowed for ordinary settlement",
-        ));
-    }
-    update_command_state(
-        tx,
-        command_id,
-        CommandState::Applied,
-        outcome.as_ref(),
-        None,
-        now,
-    )?;
-    events.push(insert_daemon_command_event(
-        tx,
-        now,
-        "command.applied",
-        record.target,
-        record.command.generation,
-        command_id,
-        json!({"command_id": command_id, "state": "applied", "outcome": outcome}),
-    )?);
-    release_settle_capacity(
-        tx,
-        record,
-        CommandState::Applied,
-        command_id,
-        false,
-        now,
-        events,
-    )?;
-    apply_settle_agent_transition(
-        tx,
-        record,
-        CommandState::Applied,
-        command_id,
-        false,
-        None,
-        now,
-        events,
-    )
-}
-
 fn validate_settle_outcome(state: CommandState, outcome: &Option<Value>) -> Result<()> {
     if !matches!(
         state,
         CommandState::Applied
             | CommandState::Rejected
             | CommandState::Failed
-            | CommandState::Unknown
+            | CommandState::Interrupted
     ) {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1013,7 +866,7 @@ fn check_settle_verb_guards(
     if record.command.verb == "git.integrate"
         && matches!(
             state,
-            CommandState::Applied | CommandState::Failed | CommandState::Unknown
+            CommandState::Applied | CommandState::Failed | CommandState::Interrupted
         )
     {
         let frozen = projects::decode_frozen_git_integrate(&record.command.args)?;
@@ -1055,10 +908,7 @@ fn check_settle_verb_guards(
                 .command
                 .generation
                 .is_some_and(|generation| generation < workspace.target_generation)
-            && matches!(
-                record.state,
-                CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-            )
+            && matches!(record.state, CommandState::Accepted | CommandState::Queued)
             && !(record.command.verb == "launch"
                 && state == CommandState::Rejected
                 && matches!(record.state, CommandState::Accepted | CommandState::Queued)
@@ -1094,13 +944,7 @@ fn check_settle_idempotent(
     state: CommandState,
     outcome: Option<&Value>,
 ) -> Result<Option<Command>> {
-    if matches!(
-        record.state,
-        CommandState::Applied
-            | CommandState::Rejected
-            | CommandState::Failed
-            | CommandState::Cancelled
-    ) {
+    if record.state.is_terminal() {
         if record.state == state {
             if state == CommandState::Applied && record.command.verb == "send" {
                 if outcome
@@ -1119,27 +963,13 @@ fn check_settle_idempotent(
                 return Ok(Some(record.command.clone()));
             }
         }
-        if matches!(
-            record.state,
-            CommandState::Applied
-                | CommandState::Rejected
-                | CommandState::Failed
-                | CommandState::Cancelled
-        ) {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                format!(
-                    "command {} already has terminal state {:?}",
-                    record.command.id, record.state
-                ),
-            ));
-        }
-    }
-    if record.state == CommandState::Unknown
-        && state == CommandState::Unknown
-        && (outcome.is_none() || record.command.outcome.as_ref() == outcome)
-    {
-        return Ok(Some(record.command.clone()));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            format!(
+                "command {} already has terminal state {:?}",
+                record.command.id, record.state
+            ),
+        ));
     }
     Ok(None)
 }
@@ -1269,21 +1099,7 @@ pub(super) fn apply_settle_agent_transition(
         && state == CommandState::Applied
         && let (Some(agent_num), Some(generation)) = (target, generation)
     {
-        let agent = load_agent_by_num(tx, agent_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop target Agent was not found"))?;
-        if agent.state == AgentState::Lost {
-            settle_lost_stop_after_owned_exit_inner(tx, id, now, events, StopSettlement::Live)?;
-        } else {
-            stop_agent_tx(
-                tx,
-                agent_num,
-                generation,
-                id,
-                now,
-                events,
-                StopSettlement::Live,
-            )?;
-        }
+        stop_agent_tx(tx, agent_num, generation, id, now, events)?;
     }
     Ok(())
 }
@@ -1393,7 +1209,7 @@ fn restore_resume_workspace_marker_tx(
         || previous_start.command.generation != Some(old_generation)
         || !matches!(
             previous_start.state,
-            CommandState::Applied | CommandState::Dispatched | CommandState::Unknown
+            CommandState::Applied | CommandState::Dispatched
         )
         || previous_start
             .command
@@ -1571,7 +1387,7 @@ fn cancel_resume_linked_input_tx(
         ),
         CommandState::Rejected | CommandState::Cancelled => Ok(()),
         CommandState::Dispatched
-        | CommandState::Unknown
+        | CommandState::Interrupted
         | CommandState::Applied
         | CommandState::Failed => Err(Error::new(
             ErrorCode::BadState,
@@ -1735,6 +1551,7 @@ fn undelivered_launch_send_id_tx(
            AND send.target = ?1
            AND send.generation = ?2
            AND send.state IN ('accepted', 'queued')
+           AND NOT EXISTS(SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=send.id)
          ORDER BY send.created_at, send.rowid
          LIMIT 1",
         params![agent, generation],
@@ -1772,7 +1589,8 @@ pub(super) fn transition_lost_tx(
     if process_loss && loss_turn.is_none() {
         loss_turn = capacity::process_exit_gap_turn(tx, agent_num, generation)?;
     }
-    if process_loss {
+    // The daemon can exit between accepting a chat message and dispatching it.
+    if process_loss || reason == core::DAEMON_RESTART_REASON {
         super::restart_queue::park_process_loss(tx, agent_num, generation)?;
     }
 
@@ -1813,7 +1631,7 @@ pub(super) fn transition_lost_tx(
         update_command_state(
             tx,
             &command_id,
-            CommandState::Unknown,
+            CommandState::Interrupted,
             Some(&outcome),
             None,
             now,
@@ -1821,7 +1639,7 @@ pub(super) fn transition_lost_tx(
         events.push(insert_daemon_command_event(
             tx,
             now,
-            "command.unknown",
+            "command.interrupted",
             Some(agent_num),
             Some(generation),
             &command_id,
@@ -1847,7 +1665,7 @@ pub(super) fn transition_lost_tx(
 
     let failure = eliot_core::swarm_loss_location(reason)
         .map(|(fallback, location)| (evidence.origin.unwrap_or(fallback), location));
-    mark_lost_turn_unknown_tx(
+    interrupt_active_turn_tx(
         tx, &agent, agent_num, generation, now, reason, failure, events,
     )?;
 
@@ -1913,7 +1731,7 @@ pub(super) fn transition_lost_tx(
     clippy::too_many_arguments,
     reason = "The operation's distinct inputs remain explicit at its established call boundary."
 )]
-fn mark_lost_turn_unknown_tx(
+fn interrupt_active_turn_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
     agent_num: i64,
@@ -1930,47 +1748,24 @@ fn mark_lost_turn_unknown_tx(
             None,
             now,
         )?;
-        let exists = load_turn_record(tx, agent_num, generation, turn_id)?.is_some();
-        if exists {
-            db!(mark_active_turn_unknown(
-                tx, now, agent_num, generation, turn_id
-            ));
-        } else {
-            let start_command_id = command_id_for_turn_tx(tx, agent_num, generation, turn_id)?;
-            insert_turn(
-                tx,
-                TurnInsert {
-                    agent: agent_num,
-                    generation,
-                    turn_id,
-                    start_command_id: start_command_id.as_deref(),
-                    state: TurnState::Unknown,
-                    status: None,
-                    outcome: None,
-                    native_status: None,
-                    final_text: None,
-                    started_at: None,
-                    completed_at: Some(now),
-                    usage: None,
-                    config_revision: current_config_revision_tx(tx, agent_num, generation)?,
-                    preceded_by: None,
-                    effective_model: None,
-                    native_trigger: None,
-                },
-            )?;
+        if db!(interrupt_turn(tx, agent_num, generation, turn_id, now)) == 0 {
+            return Ok(());
+        }
+        for event in context::end_turn_tx(tx, agent_num, generation, turn_id, false, now)? {
+            events.push(event.commit(tx, agent_num, generation, now)?);
         }
         super::native_events::settle_unfinished_tools_tx(
             tx, agent, agent_num, turn_id, now, events,
         )?;
         let cause = command_cause_for_turn_tx(tx, agent_num, generation, turn_id)?;
-        let mut data = json!({"turn_id": turn_id, "reason": reason});
+        let mut data = json!({"turn_id": turn_id, "status":"interrupted", "outcome":"interrupted", "reason": reason});
         if let Some((origin, location)) = failure {
             data["origin"] = json!(origin.as_str());
             data["where"] = json!(location);
         }
         let event = DaemonEventInput::new(
             now,
-            "turn.unknown",
+            "turn.completed",
             "turn",
             Some(agent_num),
             Some(generation),
@@ -2046,84 +1841,6 @@ fn fail_start_tx(
     Ok(())
 }
 
-/// Close a Lost Agent after the owning manager's exact historical stop
-/// reconciliation. The caller resolves the stop/related turn in its own
-/// transaction first; this helper only performs the Lost -> Stopped lifecycle
-/// effect after committed process and source proof.
-pub(crate) fn settle_lost_stop_after_owned_exit_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Historical)
-}
-
-pub(crate) fn settle_lost_stop_after_restart_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Restart)
-}
-
-pub(super) fn is_standalone_owner_stop(record: &CommandRecord) -> bool {
-    record.command.verb == "stop"
-        && record.command.principal == "owner"
-        && record.command.args.get("update_stop_preparation").is_none()
-        && record.parent_command.is_none()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StopSettlement {
-    Live,
-    Historical,
-    Restart,
-    ProvenExit,
-}
-
-fn settle_lost_stop_after_owned_exit_inner(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-    settlement: StopSettlement,
-) -> Result<()> {
-    let stop = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "proven stop command was not found"))?;
-    if stop.command.verb != "stop" || stop.state != CommandState::Applied {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "Lost-to-Stopped requires an Applied stop command",
-        ));
-    }
-    let (Some(agent_num), Some(generation)) = (stop.target, stop.command.generation) else {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "proven stop has no generation binding",
-        ));
-    };
-    let Some(agent) = load_agent_by_num(tx, agent_num)? else {
-        return Err(Error::new(
-            ErrorCode::NotFound,
-            "proven stop Agent was not found",
-        ));
-    };
-    if agent.generation != generation || agent.state != AgentState::Lost {
-        return Ok(());
-    }
-    if !capacity::has_owned_exit_and_reader_drain_tx(tx, agent_num, generation)? {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Lost Agent stop is missing committed process custody exit or native source drain proof",
-        ));
-    }
-    stop_agent_tx(
-        tx, agent_num, generation, command_id, now, events, settlement,
-    )
-}
-
 pub(super) fn stop_agent_tx(
     tx: &Transaction<'_>,
     agent_num: i64,
@@ -2131,7 +1848,6 @@ pub(super) fn stop_agent_tx(
     command_id: &str,
     now: i64,
     events: &mut Vec<Event>,
-    settlement: StopSettlement,
 ) -> Result<()> {
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
         return Err(Error::new(
@@ -2151,71 +1867,16 @@ pub(super) fn stop_agent_tx(
             "Lost Agent cannot become Stopped without committed process custody exit and native source drain proof",
         ));
     }
-    let stop = load_command_record(tx, command_id)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotFound,
-            "stop command disappeared during settlement",
-        )
-    })?;
-    if settlement != StopSettlement::Restart
-        && settlement != StopSettlement::ProvenExit
-        && unproven_stop_turn_on(tx, &stop)?.is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Stop requires the captured turn's terminal outcome",
-        ));
-    }
-    let owner_stop = matches!(
-        settlement,
-        StopSettlement::Live | StopSettlement::ProvenExit
-    ) && stop.command.principal == "owner";
-    let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
-    if settlement == StopSettlement::ProvenExit {
-        let active_turn = agent.active_turn.as_deref();
-        let legacy_latest = if captured_turn.is_none() && active_turn.is_none() {
-            unproven_stop_turn_on(tx, &stop)?
-        } else {
-            None
-        };
-        let mut marked = std::collections::HashSet::new();
-        for turn_id in active_turn
-            .into_iter()
-            .chain(captured_turn)
-            .chain(legacy_latest.as_deref())
-        {
-            let has_terminal_result =
-                load_turn(tx, agent_num, generation, turn_id)?.is_some_and(|turn| {
-                    turn.state == core::TurnState::Completed
-                        && turn
-                            .outcome
-                            .and_then(core::TurnOutcome::terminal_status)
-                            .is_some()
-                });
-            if marked.insert(turn_id.to_owned()) && !has_terminal_result {
-                mark_stop_turn_unknown_tx(
-                    tx, agent_num, generation, command_id, turn_id, now, events,
-                )?;
-            }
-        }
-    }
-    if let Some(turn_id) = agent.active_turn.as_deref() {
-        super::native_events::settle_unfinished_tools_tx(
-            tx, &agent, agent_num, turn_id, now, events,
-        )?;
-    }
-    if settlement != StopSettlement::ProvenExit
-        && let Some(turn_id) = captured_turn
-    {
-        settle_owner_interrupted_turn_tx(
-            tx,
-            (agent_num, generation, turn_id),
-            command_id,
-            "stopped_by_owner",
-            now,
-            events,
-        )?;
-    }
+    interrupt_active_turn_tx(
+        tx,
+        &agent,
+        agent_num,
+        generation,
+        now,
+        "generation_stopped",
+        None,
+        events,
+    )?;
     if agent.state == AgentState::Stopped {
         return Ok(());
     }
@@ -2236,7 +1897,7 @@ pub(super) fn stop_agent_tx(
         update_command_state(
             tx,
             &dispatched_id,
-            CommandState::Unknown,
+            CommandState::Interrupted,
             Some(&outcome),
             None,
             now,
@@ -2244,7 +1905,7 @@ pub(super) fn stop_agent_tx(
         events.push(insert_daemon_command_event(
             tx,
             now,
-            "command.unknown",
+            "command.interrupted",
             Some(agent_num),
             Some(generation),
             &dispatched_id,
@@ -2303,223 +1964,6 @@ pub(super) fn stop_agent_tx(
     )
 }
 
-fn settle_owner_interrupted_turn_tx(
-    tx: &Transaction<'_>,
-    (agent_num, generation, turn_id): (i64, i64, &str),
-    command_id: &str,
-    reason: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    let Some(turn) = load_turn(tx, agent_num, generation, turn_id)? else {
-        return Ok(());
-    };
-    if turn.resolution_source.is_some() {
-        return Ok(());
-    }
-    let unresolved = matches!(
-        turn.state,
-        core::TurnState::Running | core::TurnState::Unknown
-    );
-    if unresolved {
-        // An Owner stop dispatched after unsolicited loss can prove custody,
-        // but it did not interrupt the earlier turn.
-        if reason != "stopped_by_owner"
-            || !tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events
-                 WHERE agent = ?1 AND generation = ?2 AND kind = 'command.dispatched'
-                   AND json_extract(data, '$.command_id') = ?3
-                   AND json_extract(data, '$.live_at_dispatch') = 1)",
-                    params![agent_num, generation, command_id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql_error!())?
-        {
-            return Ok(());
-        }
-    } else if turn.outcome != Some(core::TurnOutcome::Interrupted) {
-        return Ok(());
-    }
-    let changed = db!(complete_owner_interrupted_turn(
-        tx, agent_num, generation, turn_id, now
-    ));
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "captured Owner-stopped turn changed before stop settlement",
-        ));
-    }
-    events.push(insert_daemon_event_for_command(
-        tx,
-        command_id,
-        DaemonEventInput::new(
-            now,
-            "turn.resolved",
-            "turn",
-            Some(agent_num),
-            Some(generation),
-            json!({
-                "command_id": command_id,
-                "turn_id": turn_id,
-                "status": "interrupted",
-                "resolution_source": "owner",
-                "reason": reason,
-            }),
-        ),
-    )?);
-    for event in context::end_turn_tx(
-        tx,
-        agent_num,
-        generation,
-        turn_id,
-        reason != "stopped_by_owner",
-        now,
-    )? {
-        events.push(event.commit(tx, agent_num, generation, now)?);
-    }
-    Ok(())
-}
-
-/// The stored dispatch binding survives teardown clearing the active turn.
-/// Legacy stops without a captured ID use only their generation's latest turn.
-pub(super) fn unproven_stop_turn_on(
-    conn: &Connection,
-    record: &CommandRecord,
-) -> Result<Option<String>> {
-    let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
-        return Ok(None);
-    };
-    let agent_record = load_agent_record(conn, agent)?;
-    let active = agent_record
-        .as_ref()
-        .filter(|record| record.generation == generation)
-        .and_then(|record| record.active_turn.clone());
-    let harness = agent_record
-        .as_ref()
-        .map(|record| record.harness.as_str())
-        .unwrap_or_default();
-    let captured = if record.expected_turn_id.is_none() && active.is_none() {
-        db!(conn
-            .query_row(
-                "SELECT turn_id FROM turns WHERE agent=?1 AND generation=?2
-                 ORDER BY insertion_seq DESC LIMIT 1",
-                params![agent, generation],
-                |row| row.get(0),
-            )
-            .optional())
-    } else {
-        record.expected_turn_id.clone()
-    };
-    for turn_id in active.into_iter().chain(captured) {
-        let proven = load_turn_record(conn, agent, generation, &turn_id)?
-            .map(|turn| turn_from_record(turn, harness))
-            .transpose()?
-            .is_some_and(|turn| {
-                turn.state == core::TurnState::Completed
-                    && turn
-                        .outcome
-                        .and_then(core::TurnOutcome::terminal_status)
-                        .is_some()
-            });
-        if !proven {
-            return Ok(Some(turn_id));
-        }
-    }
-    Ok(None)
-}
-
-pub(super) fn defer_stop_turn_tx(
-    tx: &Transaction<'_>,
-    record: &CommandRecord,
-    (agent, generation): (i64, i64),
-    turn_id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    let command_id = &record.command.id;
-    if load_agent_by_num(tx, agent)?
-        .is_some_and(|current| current.generation == generation && !current.is_terminal())
-    {
-        transition_lost_tx(
-            tx,
-            agent,
-            generation,
-            now,
-            "stop_turn_outcome_unproven",
-            &super::AgentLossEvidence::default(),
-            events,
-        )?;
-    }
-    mark_stop_turn_unknown_tx(tx, agent, generation, command_id, turn_id, now, events)?;
-    if record.state == CommandState::Unknown
-        && record.command.outcome.as_ref().is_some_and(|outcome| {
-            outcome["code"] == "stop_turn_outcome_unproven"
-                && outcome["readback_turn_id"] == turn_id
-        })
-    {
-        return Ok(());
-    }
-    let outcome = json!({"reason":"stop_turn_outcome_unproven","code":"stop_turn_outcome_unproven","readback_turn_id":turn_id});
-    update_command_state(
-        tx,
-        command_id,
-        CommandState::Unknown,
-        Some(&outcome),
-        None,
-        now,
-    )?;
-    events.push(insert_daemon_command_event(
-        tx, now, "command.unknown", Some(agent), Some(generation), command_id,
-        json!({"command_id": command_id, "reason": "stop_turn_outcome_unproven", "turn_id": turn_id}),
-    )?);
-    Ok(())
-}
-
-fn mark_stop_turn_unknown_tx(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    command_id: &str,
-    turn_id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<()> {
-    coordination::sync_owner_wait_tx(
-        tx,
-        &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
-        None,
-        now,
-    )?;
-    let changed = db!(mark_stopped_turn_unknown(
-        tx, now, agent_num, generation, turn_id
-    ));
-    if changed != 1 {
-        return Ok(());
-    }
-    events.push(insert_daemon_event_for_command(
-        tx,
-        command_id,
-        DaemonEventInput::new(
-            now,
-            "turn.unknown",
-            "turn",
-            Some(agent_num),
-            Some(generation),
-            json!({
-                "command_id": command_id,
-                "turn_id": turn_id,
-                "reason": "stop_turn_outcome_unproven",
-                "where": "store.stop.turn",
-                "origin": core::FailureOrigin::Swarm,
-                "origin_evidence": "Stop proved exit and reader drain without a native terminal result",
-            }),
-        ),
-    )?);
-    Ok(())
-}
-
-/// Bind the report to its current subject in the event transaction.
 fn bind_attention_event_tx(tx: &Transaction<'_>, data: &mut Value) -> Result<(i64, i64)> {
     let report = AttentionEventBinding::from_event_data(data).ok_or_else(|| {
         Error::new(

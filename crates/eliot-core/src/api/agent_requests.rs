@@ -880,9 +880,6 @@ impl DaemonStatusRequest {
             _ => return Err(invalid_response()),
         };
         if reply.state != state
-            || reply.unknown_commands_count < reply.unknown_commands.len()
-            || !reply.unknown_commands_truncated
-                && reply.unknown_commands_count != reply.unknown_commands.len()
             || reply.unsettled_commands_count != reply.unsettled_commands.len()
             || reply
                 .drain
@@ -920,7 +917,6 @@ impl DaemonStatusRequest {
                 .automation_tasks
                 .iter()
                 .any(|task| task.validate().is_err())
-            || reply.unknown_commands.iter().any(|id| text(id).is_err())
             || reply.unsettled_commands.iter().any(|command| {
                 text(&command.id).is_err()
                     || text(&command.verb).is_err()

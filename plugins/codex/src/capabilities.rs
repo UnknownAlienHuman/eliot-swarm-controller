@@ -173,7 +173,6 @@ pub fn declaration() -> HarnessCapabilities {
             binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
         native_discovery: true,
-        resume_previous_turn: true,
         reconcile_unfinished_tools: true,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore),
         native_delete: true,

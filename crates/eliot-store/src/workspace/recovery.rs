@@ -1,18 +1,6 @@
 use super::preparation::preparation_command;
 use super::queries::{WORKSPACE_COLUMNS, workspace_from_row};
 use super::*;
-use crate::lifecycle::cancel_unstarted_resume_input_tx;
-
-fn owner_resolved_failure(command: &CommandRecord) -> bool {
-    command.state == CommandState::Failed
-        && command
-            .command
-            .outcome
-            .as_ref()
-            .and_then(|outcome| outcome.get("resolution_source"))
-            .and_then(Value::as_str)
-            == Some("owner")
-}
 
 fn no_git_write_creation_cancel(workspace: &WorkspacePreparation) -> bool {
     let marker = workspace.marker();
@@ -24,11 +12,13 @@ fn can_settle_workspace_stop(
     stop: &CommandRecord,
     stopped: bool,
 ) -> bool {
-    matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
-        || (stop.state == CommandState::Applied
-            && stopped
-            && workspace.phase == WorkspacePhase::Unknown
-            && no_git_write_creation_cancel(workspace))
+    matches!(
+        stop.state,
+        CommandState::Dispatched | CommandState::Interrupted
+    ) || (stop.state == CommandState::Applied
+        && stopped
+        && workspace.phase == WorkspacePhase::Unknown
+        && no_git_write_creation_cancel(workspace))
 }
 
 pub(super) fn settle_workspace_cancel_tx(
@@ -83,16 +73,8 @@ pub(super) fn settle_workspace_cancel_tx(
         ));
     }
 
-    let pending_start = matches!(
-        start.state,
-        CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-    );
-    let owner_resolved_resume = stopped
-        && old.phase == WorkspacePhase::Unknown
-        && no_git_write_creation_cancel(old)
-        && start.command.verb == "resume"
-        && owner_resolved_failure(&start);
-    if !pending_start && !owner_resolved_resume {
+    let pending_start = matches!(start.state, CommandState::Accepted | CommandState::Queued);
+    if !pending_start {
         return Err(Error::new(
             ErrorCode::BadState,
             "workspace cancellation start is already settled",
@@ -110,29 +92,9 @@ pub(super) fn settle_workspace_cancel_tx(
     let result_state = if stopped {
         CommandState::Cancelled
     } else {
-        CommandState::Unknown
+        CommandState::Interrupted
     };
-    let restored_workspace = if pending_start {
-        settle_preparation_command(tx, &workspace, result_state, now, events)?
-    } else {
-        Some(
-            cancel_unstarted_resume_input_tx(
-                tx,
-                agent_num,
-                &start.command.id,
-                "workspace_stop_confirmed",
-                now,
-                events,
-                true,
-            )?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "owner-resolved resume cancellation lost its retained workspace",
-                )
-            })?,
-        )
-    };
+    let restored_workspace = settle_preparation_command(tx, &workspace, result_state, now, events)?;
 
     // Startup can independently settle the old Agent's Stop from its process
     // exit proof. Finish the workspace cancellation without a second receipt.
@@ -140,11 +102,11 @@ pub(super) fn settle_workspace_cancel_tx(
         let stop_state = if stopped {
             CommandState::Applied
         } else {
-            CommandState::Unknown
+            CommandState::Interrupted
         };
         let stop_outcome = json!({"stage": "workspace_cancel", "start_command_id": old.start_command_id,
             "target_generation": old.target_generation, "detail": workspace.outcome});
-        update_command_state(tx, stop_id, stop_state, Some(&stop_outcome), None, now)?;
+        write_command_state(tx, stop_id, stop_state, Some(&stop_outcome), None, now)?;
         events.push(insert_daemon_command_event(
             tx,
             now,
@@ -196,11 +158,7 @@ pub(crate) fn pending_workspace_for_stop(
     }
     let start = load_command_record(connection, &workspace.start_command_id)?
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "workspace start disappeared"))?;
-    Ok(matches!(
-        start.state,
-        CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-    )
-    .then_some(workspace))
+    Ok(matches!(start.state, CommandState::Accepted | CommandState::Queued).then_some(workspace))
 }
 
 pub(super) fn request_workspace_cancel_tx(
@@ -230,10 +188,7 @@ pub(super) fn request_workspace_cancel_tx(
         || stop.target != start.target
         || stop.command.generation != Some(agent.generation)
         || stop.expected_turn_id.is_some()
-        || !matches!(
-            start.state,
-            CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-        )
+        || !matches!(start.state, CommandState::Accepted | CommandState::Queued)
         || !matches!(stop.state, CommandState::Accepted | CommandState::Queued)
     {
         return Err(Error::new(
@@ -288,57 +243,6 @@ pub(super) fn request_workspace_cancel_tx(
     Ok(())
 }
 
-/// The Owner can refuse an unwritten removal, not clear an uncertain Git write.
-/// Older releases recorded the same decision on the command alone.
-pub(crate) fn resolve_failed_removal_tx(
-    tx: &Transaction<'_>,
-    record: &CommandRecord,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<Value>> {
-    let command = &record.command;
-    let Some(agent) = record.target else {
-        return Ok(None);
-    };
-    let Some(old) = load_workspace(tx, agent)? else {
-        return Ok(None);
-    };
-    let marker = old.marker();
-    let Some(phase) = unwritten_removal_phase(marker, &command.id) else {
-        return Ok(None);
-    };
-    if command.verb != "worktree.remove"
-        || old.phase != WorkspacePhase::Unknown
-        || !marker.matches_removal_scope(&old.start_command_id, old.target_generation)
-        || record.state == CommandState::Unknown && command.outcome != old.outcome
-        || removal_target(command) != Some(old.target_generation)
-        || !load_agent_by_num(tx, agent)?.is_some_and(|owner| {
-            command.generation == Some(owner.generation)
-                && owner.is_terminal()
-                && owner.active_turn.is_none()
-        })
-    {
-        return Ok(None);
-    }
-    let mut next = old.clone();
-    next.phase = phase;
-    next.updated_at = now;
-    next.outcome = Some(super::persistence::removal_marker(
-        tx,
-        agent,
-        &old,
-        &command.id,
-        &WorkspaceRemovalOutcome::Failed {
-            code: "workspace_git_not_dispatched".to_owned(),
-            message: "Git worktree removal was never dispatched.".to_owned(),
-            failure_where: Some("workspace.remove.readback".to_owned()),
-        },
-    )?);
-    persist_workspace(tx, &old, &next)?;
-    events.push(workspace_event(tx, &next, now)?);
-    Ok(next.outcome)
-}
-
 pub(crate) fn recover_workspaces(
     tx: &Transaction<'_>,
     now: i64,
@@ -349,7 +253,7 @@ pub(crate) fn recover_workspaces(
          OR (phase IN ('setup_ready','ready') AND
              CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)
          OR (phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
-             (json_extract(outcome, '$.reuse') = 1 OR json_extract(outcome, '$.stage') = 'removal')
+             json_extract(outcome, '$.reuse') = 1
              AND json_extract(outcome, '$.native_git_write_dispatched') = 0 END))"
     )).map_err(sql_error!())?;
     let rows = statement
@@ -360,17 +264,6 @@ pub(crate) fn recover_workspaces(
         .map_err(sql_error!())?;
     drop(statement);
     for mut workspace in workspaces {
-        if workspace.phase == WorkspacePhase::Unknown
-            && let Some(id) = workspace.marker().removal_id()
-        {
-            if let Some(record) = load_command_record(tx, id)?
-                && owner_resolved_failure(&record)
-                && record.target == Some(parse_agent_id(&workspace.agent)?)
-            {
-                resolve_failed_removal_tx(tx, &record, now, events)?;
-            }
-            continue;
-        }
         let old = workspace.clone();
         if Store::resume_workspace_preflight_unperformed(&workspace) {
             let (start, _) = match preparation_command(tx, &workspace) {
@@ -386,31 +279,7 @@ pub(crate) fn recover_workspaces(
                 }
                 Err(error) => return Err(error),
             };
-            if start.command.verb == "resume"
-                && matches!(start.state, CommandState::Accepted | CommandState::Unknown)
-            {
-                // This resume has never dispatched a Git or native write.
-                // Re-enter the ordinary read-only preflight, including its
-                // definitive rejection if the checkout no longer verifies.
-                if start.state == CommandState::Unknown {
-                    write_command_state(
-                        tx,
-                        &start.command.id,
-                        CommandState::Accepted,
-                        None,
-                        None,
-                        now,
-                    )?;
-                    events.push(insert_daemon_command_event(
-                        tx,
-                        now,
-                        "command.accepted",
-                        start.target,
-                        start.command.generation,
-                        &start.command.id,
-                        json!({"command_id": start.command.id, "reason": "workspace_resume_preflight"}),
-                    )?);
-                }
+            if start.command.verb == "resume" && start.state == CommandState::Accepted {
                 if workspace.phase == WorkspacePhase::Unknown {
                     workspace.phase = WorkspacePhase::Creating;
                     workspace.updated_at = now;
@@ -423,13 +292,15 @@ pub(crate) fn recover_workspaces(
         if workspace.phase == WorkspacePhase::Unknown {
             continue;
         }
-        let removing = workspace.phase == WorkspacePhase::Removing;
+        let setup_interrupted = workspace.phase == WorkspacePhase::SetupRunning
+            && workspace.marker().cancel_requested != Some(true);
         workspace.phase = WorkspacePhase::Unknown;
         let outcome = workspace.outcome.get_or_insert_with(|| json!({}));
         outcome["reason"] = json!("daemon_restart");
         workspace.updated_at = now;
-        if !removing {
-            let _ = settle_preparation_command(tx, &workspace, CommandState::Unknown, now, events)?;
+        if setup_interrupted {
+            let _ =
+                settle_preparation_command(tx, &workspace, CommandState::Interrupted, now, events)?;
         }
         persist_workspace(tx, &old, &workspace)?;
         events.push(workspace_event(tx, &workspace, now)?);
@@ -522,13 +393,9 @@ fn recover_workspace_cancellation(
         Some(false) => workspace.setup_index == 0,
         None => false,
     };
-    let pending_start = matches!(
-        start.state,
-        CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-    );
-    let owner_resolved_resume = start.command.verb == "resume" && owner_resolved_failure(&start);
+    let pending_start = matches!(start.state, CommandState::Accepted | CommandState::Queued);
     if !exact_creation
-        || !pending_start && !owner_resolved_resume
+        || !pending_start
         || stop.command.verb != "stop"
         || stop.target != Some(agent_num)
         || stop.command.generation != Some(agent.generation)

@@ -8,14 +8,12 @@ use eliot_core::{
     api::{
         AutonomyRequest, AutonomyResponse, DaemonHealthSummary, DaemonSidebarRequest,
         DaemonSidebarResponse, DaemonStatusRequest, DaemonStatusResponse, DrainReport,
-        OwnedProcessKind, OwnedProcessSummary, OwnerInboxKind, RetainedUnknownSummary,
-        RetentionView, RunningTurnSummary, StatusBlocker, UnsettledCommandSummary,
-        WorkspaceCustodyView,
+        OwnedProcessKind, OwnedProcessSummary, OwnerInboxKind, RetentionView, RunningTurnSummary,
+        StatusBlocker, UnsettledCommandSummary, WorkspaceCustodyView,
     },
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::Store;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 struct ControlFacts {
@@ -26,8 +24,6 @@ struct ControlFacts {
     unsettled_total: usize,
     live_owners: Vec<eliot_store::LiveProcessOwner>,
     live_owners_total: usize,
-    unknown_commands: Vec<String>,
-    blocking_unknown: Vec<String>,
 }
 
 impl Router {
@@ -93,21 +89,16 @@ impl Router {
     ) -> Result<RpcReply<DaemonStatusResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let mut unknown_commands = self.inner.bus.unknown_ids();
         let readers = self.inner.projection_readers.clone();
-        let router = self.clone();
         let confirmed = self.confirmed_stuck();
         let snapshot = tokio::task::spawn_blocking(move || {
             readers.read_with_task_routing(|store| {
                 let projection =
                     store.owner_projection_from_snapshot(super::now_ms(), &confirmed, None)?;
-                router.clear_terminal_unknowns_on(store, &mut unknown_commands);
-                let facts = Self::read_control_facts_from(store, true, unknown_commands)?;
-                let retained = router.retained_unresolved_unknowns(store)?;
+                let facts = Self::read_control_facts_from(store, true)?;
                 Ok((
                     projection,
                     facts,
-                    retained,
                     store.retention_watermark()?,
                     store.retention_space_status()?,
                     store.agent_count()?,
@@ -121,7 +112,6 @@ impl Router {
         let (
             projection,
             facts,
-            retained,
             pruned_through,
             space,
             agent_count,
@@ -135,7 +125,7 @@ impl Router {
         // Do not queue a read-only status call behind a stalled commit.
         let write_faulted = self.inner.store.last_write_faulted();
         let blockers = self.status_blockers_from(&facts, write_faulted);
-        let drain = Self::drain_report_from(&facts, retained);
+        let drain = Self::drain_report_from(&facts);
         // Broken Task routes are collected into the projection itself, so
         // naming them here needs no second read and no page of items.
         let eliot_store::OwnerProjection {
@@ -177,9 +167,6 @@ impl Router {
                 })
             })
             .collect();
-        let unknown_commands = drain.unknown_commands.clone();
-        let unknown_commands_count = drain.unknown_commands_count;
-        let unknown_commands_truncated = drain.unknown_commands_truncated;
         let unsettled_total = usize::try_from(unsettled_total.max(0)).unwrap_or(usize::MAX);
         let unsettled_commands_truncated = unsettled_commands.len() < unsettled_total;
         let unsettled_command_details = unsettled_commands
@@ -245,9 +232,6 @@ impl Router {
             automation_tasks,
             automatic_cleanup: Some(automatic_cleanup),
             disk_usage: Some(disk_usage),
-            unknown_commands_count,
-            unknown_commands,
-            unknown_commands_truncated,
             queued_commands_count,
             unsettled_commands_count: unsettled_commands.len(),
             unsettled_commands: unsettled_command_details,
@@ -286,105 +270,7 @@ impl Router {
         )
     }
 
-    /// Retained unknowns that no longer block drain: stored `unknown`
-    /// commands with no live process, turn or reader behind them. An open
-    /// source row counts as a reader only while its generation is the
-    /// agent's current live generation; rows on fenced or terminal
-    /// generations are residue. The Store classifies them with one SQL
-    /// predicate over durable facts, exhaustive over all stored unknowns
-    /// (no page cap, no id lists), so unknowns the daemon never saw
-    /// dispatched (for example across a restart, where the in-memory cache
-    /// starts empty) are still classified however old they are. The daemon
-    /// only adds its live plugin-reader check, which is not a durable fact.
-    /// The stored outcome stays unknown; only the drain wait is retired, and
-    /// the drain receipt names each one with its resolvability and owner
-    /// action. Returns the bounded receipt page plus the exact total.
-    fn retained_unresolved_unknowns(
-        &self,
-        store: &Store,
-    ) -> Result<(Vec<RetainedUnknownSummary>, i64)> {
-        let page = store.list_retained_unknown_commands(STATUS_BLOCKER_MAX)?;
-        let observation_modes = store.drain_agent_observation_modes(&page)?;
-        let total = store.count_retained_unknown_commands()?;
-        let mut retained = Vec::new();
-        for command in &page {
-            if let Some(observe_only) = command
-                .target
-                .as_ref()
-                .and_then(|id| observation_modes.get(id))
-                && let Some(summary) = self.retained_summary(command, *observe_only)
-            {
-                retained.push(summary);
-            }
-        }
-        retained.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok((retained, total))
-    }
-
-    /// Receipt entry for one retained unknown from the Store snapshot.
-    /// Returns `None` while a live plugin
-    /// reader still observes the generation: the in-memory reader is not a
-    /// durable fact, so it stays a daemon-side block, never a silent excuse.
-    fn retained_summary(
-        &self,
-        command: &Command,
-        observe_only: bool,
-    ) -> Option<RetainedUnknownSummary> {
-        command.target.as_ref()?;
-        command.generation?;
-        let mut reason = command
-            .outcome
-            .as_ref()
-            .and_then(|outcome| outcome.get("reason"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|reason| !reason.trim().is_empty())
-            .or_else(|| {
-                self.inner
-                    .bus
-                    .unknown_cause(&command.id)
-                    .filter(|cause| !cause.trim().is_empty())
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
-        // Floor to a character boundary first: the old truncate-then-fix-up
-        // ran after the panic. 'bound_chars' never splits UTF-8 mid-codepoint.
-        reason = eliot_core::bound_chars(&reason, 128);
-        let resolvable = !observe_only;
-        let hint = if resolvable {
-            "owner-resolvable with cmd resolve (command) or turn resolve (turn); retained for the record; use --force only for live work".to_owned()
-        } else {
-            "not owner-resolvable (observe-only commands cannot be resolved); retained for the record, no action needed; use --force only for live work".to_owned()
-        };
-        Some(RetainedUnknownSummary {
-            id: command.id.clone(),
-            verb: command.verb.clone(),
-            agent: command.target.clone(),
-            generation: command.generation,
-            reason,
-            resolvable,
-            hint,
-        })
-    }
-
-    /// Bounded read-side drain report reusing the existing shutdown blockers'
-    /// sources. Running turns come from nonterminal Agents with a recorded
-    /// active turn; unsettled/unknown reuse the status projections; owned
-    /// processes come from the Store custody snapshot (process records not
-    /// yet exited), never from routing eligibility or workspace operation
-    /// locks. Every category carries a count, a bounded list and a truncation
-    /// flag that is true whenever any qualifying record was omitted for any
-    /// reason: the list bound or the Store page byte bound trimming the page.
-    /// Unknown stays unknown: an empty report never proves no native effect
-    /// occurred. Stored unknowns with no live process, turn or reader are
-    /// listed under `retained_unresolved` with their resolvability and owner
-    /// action instead of blocking: the drain wait is retired, never the
-    /// outcome. The unsettled section excludes the same predicate in SQL
-    /// before the bound so the receipt never double-lists them; its count
-    /// covers the excluding page.
-    fn drain_report_from(
-        facts: &ControlFacts,
-        (mut retained_unresolved, retained_total): (Vec<RetainedUnknownSummary>, i64),
-    ) -> DrainReport {
+    fn drain_report_from(facts: &ControlFacts) -> DrainReport {
         // Running turns derive solely from the Agent page: any omitted Agent
         // may hide a turn, so the Agent omission decides this flag.
         let running_turns_truncated = facts.agents.len() < facts.agents_total;
@@ -411,11 +297,6 @@ impl Router {
         });
         running_turns.truncate(STATUS_BLOCKER_MAX);
         let running_turns_count = running_turns.len();
-        // The unsettled section mirrors the blockers: retained entries were
-        // already excluded in SQL and live under `retained_unresolved`
-        // instead of double-listing here. The count covers the listed page
-        // and the flag stays true whenever the excluding store total exceeds
-        // it for any reason.
         let unsettled_details = facts
             .unsettled_commands
             .iter()
@@ -429,10 +310,6 @@ impl Router {
             .collect::<Vec<_>>();
         let unsettled_commands_count = unsettled_details.len();
         let unsettled_commands_truncated = unsettled_details.len() < facts.unsettled_total;
-        let mut unknown_commands = facts.unknown_commands.clone();
-        let unknown_commands_count = unknown_commands.len();
-        let unknown_commands_truncated = unknown_commands.len() > STATUS_BLOCKER_MAX;
-        unknown_commands.truncate(STATUS_BLOCKER_MAX);
         let mut owned_processes = facts
             .live_owners
             .iter()
@@ -456,13 +333,6 @@ impl Router {
         let owned_processes_truncated = owned_processes.len() < facts.live_owners_total;
         owned_processes.truncate(STATUS_BLOCKER_MAX);
         let owned_processes_count = owned_processes.len();
-        // The total is the exact SQL count over all stored unknowns; the
-        // flag stays true whenever the bounded (or reader-filtered) page
-        // omits any of it.
-        let retained_unresolved_count =
-            usize::try_from(retained_total.max(0)).unwrap_or(usize::MAX);
-        let retained_unresolved_truncated = retained_unresolved.len() < retained_unresolved_count;
-        retained_unresolved.truncate(STATUS_BLOCKER_MAX);
         DrainReport {
             running_turns_count,
             running_turns,
@@ -470,33 +340,21 @@ impl Router {
             unsettled_commands_count,
             unsettled_commands: unsettled_details,
             unsettled_commands_truncated,
-            unknown_commands_count,
-            unknown_commands,
-            unknown_commands_truncated,
             owned_processes_count,
             owned_processes,
             owned_processes_truncated,
-            retained_unresolved_count,
-            retained_unresolved,
-            retained_unresolved_truncated,
         }
     }
 
     async fn read_control_facts(&self, report_drain: bool) -> Result<(ControlFacts, bool)> {
-        self.clear_terminal_unknown_cache().await;
-        let unknown_commands = self.inner.bus.unknown_ids();
         let facts = self
             .inner
             .store
-            .read(|store| Self::read_control_facts_from(store, report_drain, unknown_commands))?;
+            .read(|store| Self::read_control_facts_from(store, report_drain))?;
         Ok((facts, self.inner.store.last_write_faulted()))
     }
 
-    fn read_control_facts_from(
-        store: &Store,
-        report_drain: bool,
-        unknown_commands: Vec<String>,
-    ) -> Result<ControlFacts> {
+    fn read_control_facts_from(store: &Store, report_drain: bool) -> Result<ControlFacts> {
         let agents = store.list_nonterminal_agents(STATUS_BLOCKER_MAX)?;
         let active_observers = agents
             .iter()
@@ -508,19 +366,8 @@ impl Router {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        // Retained unknowns are excluded before the unsettled page and its count.
-        let unsettled_commands =
-            store.list_unsettled_commands_excluding_retained(STATUS_BLOCKER_MAX)?;
-        let unsettled_total = store.count_unsettled_commands_excluding_retained()?;
-        let unsettled_ids: HashSet<_> = unsettled_commands.iter().map(|c| c.id.as_str()).collect();
-        let retained_ids = store
-            .retained_unknown_ids(&unknown_commands)
-            .unwrap_or_default();
-        let blocking_unknown = unknown_commands
-            .iter()
-            .filter(|id| !unsettled_ids.contains(id.as_str()) && !retained_ids.contains(*id))
-            .cloned()
-            .collect();
+        let unsettled_commands = store.list_unsettled_commands(STATUS_BLOCKER_MAX)?;
+        let unsettled_total = store.count_unsettled_commands()?;
         // The Store process records remain authoritative beside workspace slots.
         let (live_owners, live_owners_total) =
             store.live_process_owners(if report_drain { STATUS_BLOCKER_MAX } else { 1 })?;
@@ -537,8 +384,6 @@ impl Router {
             unsettled_total: usize::try_from(unsettled_total.max(0)).unwrap_or(usize::MAX),
             live_owners,
             live_owners_total,
-            unknown_commands,
-            blocking_unknown,
         })
     }
 
@@ -549,13 +394,9 @@ impl Router {
 
     pub(super) async fn blockers_and_drain(&self) -> Result<(Vec<StatusBlocker>, DrainReport)> {
         let (facts, write_faulted) = self.read_control_facts(true).await?;
-        let retained = {
-            let store = self.inner.store.readers().snapshot()?;
-            self.retained_unresolved_unknowns(&store)?
-        };
         Ok((
             self.status_blockers_from(&facts, write_faulted),
-            Self::drain_report_from(&facts, retained),
+            Self::drain_report_from(&facts),
         ))
     }
 
@@ -604,16 +445,6 @@ impl Router {
         }
         if write_faulted {
             blockers.push(StatusBlocker::StoreWriteFaulted);
-        }
-        for id in facts.blocking_unknown.iter().take(STATUS_BLOCKER_MAX) {
-            blockers.push(StatusBlocker::CommandUnknown {
-                command_id: id.clone(),
-            });
-        }
-        if facts.blocking_unknown.len() > STATUS_BLOCKER_MAX {
-            blockers.push(StatusBlocker::CommandUnknownMore {
-                count: facts.blocking_unknown.len() - STATUS_BLOCKER_MAX,
-            });
         }
         blockers
     }

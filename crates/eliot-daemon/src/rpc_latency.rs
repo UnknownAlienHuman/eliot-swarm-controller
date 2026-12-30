@@ -215,10 +215,7 @@ mod writer {
         use eliot_plugin::sync::LockExt;
         use eliot_store::*;
         use serde_json::Value;
-        use std::{
-            collections::{BTreeMap, HashSet},
-            future::Future,
-        };
+        use std::{collections::BTreeMap, future::Future};
 
         // The admission gate exposes explicit consistency checks, never a Store
         // reference. Shared helpers also run on an offline Store or a projection.
@@ -257,7 +254,6 @@ mod writer {
             render_injection(command: &Command, text: &str) -> Result<String>;
             replay_command_submission(principal: &str, request: &SubmitCommand, remote: Option<&eliot_core::RemoteCallContext>) -> Result<Option<Admission>>;
             task_result(task: &str) -> Result<Option<TaskResult>>;
-            turns_with_unknown_commands(agent: &str, generation: i64, turn_ids: &[String], memory_unknown: &[String]) -> Result<HashSet<String>>;
             workflow_definition() -> Result<WorkflowGetResponse>;
             agent_in_scope(caller: &Agent, target_id: &str) -> Result<bool>;
             direct_launch_intent(principal: &str, id: &str) -> Result<Option<LaunchIntentView>>;
@@ -312,7 +308,6 @@ mod writer {
             next_task_export(after: &str, retry_blocked: bool) -> Result<Option<TaskExport>>;
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
-            preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
             process_loss_resume_evidence(agent: &str, generation: i64, event_seq: i64) -> Result<bool>;
             process_loss_send_held(id: &str) -> Result<bool>;
             projection_revision() -> Result<(i64, u64)>;
@@ -655,7 +650,6 @@ mod writer {
             put_session_usage_sample(agent: &str, generation: i64, turn_id: Option<&str>, usage: eliot_core::SessionUsage, now: i64) -> Result<eliot_core::SessionUsage>;
             put_tool_batch_group(batches: Vec<ReadyToolBatch>, now: i64) -> Vec<Result<BatchCommit>>;
             queue_fact_note(event: &Event, kind: &str, text: &str, id: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
-            reconcile_command_evidence(ids: &[String], now: i64) -> Result<Vec<Event>>;
             reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
             record_controlled_source_gap(gap: SourceGap, can_continue: bool, now: i64) -> Result<Change<SourceGapAck>>;
             record_git_observation(agent: &str, generation: i64, snapshot: &GitSnapshot, hints: &[FileChangeHint], through: u64, now: i64, checkpoint: bool) -> Result<Vec<Event>>;
@@ -690,10 +684,6 @@ mod writer {
             queue_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, now: i64) -> Result<Change<Option<SwitchResponse>>>;
             queue_switch(principal: &str, request: &SwitchRequest, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<SwitchResponse>>;
             reserve_task_workspace(scope: &CommandScope, input: &WorkspacePreparationInput, handoff: Option<&TaskWorkspaceHandoff>, now: i64) -> Result<TaskWorkspaceCustody>;
-            resolve_command_with_absent_removal(request: &CommandResolveRequest, preparation: &WorkspacePreparation, outcome: &eliot_core::WorkspaceRemovalOutcome, now: i64) -> Result<Change<CommandResolveResponse>>;
-            resolve_command(principal: &str, request: &CommandResolveRequest, now: i64) -> Result<Change<CommandResolveResponse>>;
-            resolve_command_with_workspace_launch_cleanup(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, cleanup: &WorkspaceLaunchCleanup, now: i64) -> Result<Change<CommandResolveResponse>>;
-            resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
             retire_observer_sources(now: i64) -> Result<Vec<Event>>;
             set_check_cleanup_wait(run: &TaskCheckRun, detail: &str, now: i64) -> Result<()>;
             set_check_custody_wait(id: &str, waiting: bool, now: i64) -> Result<()>;
@@ -703,11 +693,9 @@ mod writer {
             set_source_health(update: SourceHealthUpdate, now: i64) -> Result<Change<SourceHealthUpdate>>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
             settle(id: &str, state: CommandState, outcome: Option<Value>, now: i64) -> Result<Change<Command>>;
-            settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
-            settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
             settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
             settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
@@ -869,7 +857,6 @@ mod writer {
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
             put_batch(batch: PreparedSourceBatch;) -> BatchCommit;
             queue_worktree_edit_note(event: &Event, paths: &[ContextEditPath];) -> Change<Option<String>>;
-            reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
 
             #[cfg(windows)]
             record_external_ci(id: &str, probe: &TaskExternalCiProbe, repository_id: Option<u64>, observations: &BTreeMap<String, ExternalCiObservation>;) -> (Option<i64>, Vec<Event>);
@@ -883,7 +870,7 @@ mod writer {
             record_task_tip_archive(row: &GitResource;) -> ();
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
             record_task_export(task_id: &str, rev: i64, oid: &str) -> ();
-            recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
+            recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback], sessions: &[eliot_store::RestartSession];) -> Vec<Event>;
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
             reparent(principal: &str, request: &ReparentRequest;) -> Change<ReparentResponse>;

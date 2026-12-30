@@ -415,7 +415,7 @@ otherwise forbidden profile. All moved rows must share the new parent's project
 The destination must be a controlled, nonterminal, non-unknown Agent. Observe-only
 sources or descendants reject the whole move: their parent binding belongs to the
 native harness. Terminal controlled children may move (including back after a stop).
-Active or unknown turns in controlled children do not prevent a link-only edit;
+Active turns in controlled children do not prevent a link-only edit;
 no native input is delivered or replayed. Exact source and destination generations
 are checked in the transaction. Reject cycles, including a destination within any
 moving subtree. Recompute every affected `root` and `depth` from the destination.

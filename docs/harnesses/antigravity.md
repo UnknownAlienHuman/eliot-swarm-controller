@@ -59,7 +59,7 @@ stop reason and permission option kind values are committed as
 notifications are recorded after session binding and require a valid envelope;
 a supplied `sessionId` must match the bound session. These observations do not terminate the event stream or imply a
 success, failure, interruption or approval. An unknown prompt stop reason
-settles that prompt with `status` and `outcome` set to `unknown` and canonical
+interrupts the prompt with canonical
 `native_status: "other"`; its raw tag is retained only in the bounded
 diagnostic. Empty and missing native discriminator values use the valid tags
 `empty` and `missing`. Broken framing and bound session/turn/request mismatches
@@ -159,8 +159,7 @@ is held until that actual in-band terminal reply, an error, a stream
 fault, stop, or drop — stream silence is not staleness and no
 model-turn timer expires admitted work. `end_turn`/`max_tokens`/`max_turn_requests`
 complete the turn, `cancelled` settles an interrupt and `refusal` fails it. Any
-other stop reason is classified as `Other`, diagnosed, and settled with an
-unknown outcome rather than guessed. Text chunks within an assistant message
+other stop reason is diagnosed and interrupts the turn. Text chunks within an assistant message
 are joined in ACP order. A tool invocation closes the preceding message and
 clears the final reply candidate. Bounded earlier messages are retained as
 `message.completed` events. An oversized message opens a `message` coverage
@@ -223,7 +222,7 @@ Busy stop first sends `session/cancel` once for its captured exact active turn,
 answers that turn's pending permission asks as cancelled, and waits up to the
 core stop interrupt bound for the fenced `session/prompt` terminal response.
 Only native `stopReason: cancelled` proves interruption; other terminal reasons
-keep their actual outcome, and missing evidence leaves the turn unknown.
+keep their actual outcome. Process exit interrupts any open turn.
 Force skips this window. Stop then sends best-effort `session/close` for the retained session, then
 closes stdin and drains stdout before settling the session; force targets
 only owned custody. Resume creates a new Agent generation loading the
@@ -355,7 +354,7 @@ order. The adapter sends a fenced read-only `session/list`. Shared readback
 binds the hook to the exact native turn, checks the ordered reply and
 reconciles an unresolved turn only with that evidence.
 `NO_TOOL_CALL`, `model_stop` and `max_steps_exceeded` complete normally; `ERROR`
-or a non-empty `error` fails; an unfamiliar reason remains `unknown`.
+or a non-empty `error` fails; an unfamiliar reason interrupts the turn.
 `fullyIdle` and `continuationActive` do not predict another wake or terminal.
 
 An open call can become a background task after a successful terminal. It is declared with
@@ -369,8 +368,7 @@ cancelled and unconfirmed turns close their open calls with unknown tool outcome
 
 A send received while this native turn is open stays in the shared daemon queue;
 the plugin does not merge it into the native turn or emit `turn.input_bound`.
-Interrupt sends `session/cancel` and waits for a native terminal. An unanswered
-cancel leaves the turn outcome unknown. The shared Runtime progress-stall
+Interrupt sends `session/cancel` and waits for a native terminal. The shared Runtime progress-stall
 detector records `native_progress_stalled` only when native events and verified
 process-family CPU/IO growth are both absent for 30 minutes. A later exact
 `Stop` that passes the read fence settles the retained turn and releases the
@@ -467,7 +465,7 @@ snapshot slot, so the monitor's other reads return `busy` and defer, and the
 in-flight terminal write fences settlement (shared rules in the
 [plugin protocol](../spec/plugin-protocol.md)). It is lost when the observed
 process exit drained stdout without a reply. A gap or a lost stream proves
-none of these, so the daemon monitor settles the turn `unknown` after its
+none of these, so the daemon monitor interrupts the turn after its
 bounded reads.
 
 ## Session MCP servers (managed Agents)

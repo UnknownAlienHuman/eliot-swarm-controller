@@ -1,6 +1,6 @@
 //! What waits for the owner in the open conversation (`Decision.dc.html`,
 //! `Hold.dc.html`): the decision panel in the composer's place (an
-//! approval, a question, a confidential question, an unconfirmed outcome),
+//! approval, a question, a confidential question),
 //! the provider-hold strip above the composer, the workers line, the live
 //! line under the header and the end-of-task notices. Choices use the daemon's actions.
 
@@ -10,31 +10,9 @@ use eliot_core::api::{
 };
 use eliot_core::requests::{ApprovalDecision, QuestionKind};
 
-/// One item of the decision panel.
-enum Decision<'a> {
-    /// A harness request on the Agent (approval or question), and its
-    /// `owner.inbox` item when read (for Snooze).
-    Request(&'a UiPending, Option<&'a OwnerInboxItem>),
-    /// An unconfirmed command or turn of the Agent (`owner.inbox`).
-    Unknown(&'a OwnerInboxItem),
-}
-
-/// The `owner.inbox` kinds the decision panel shows besides the open
-/// Agent's own requests: their daemon counts decide whether it reads them.
-const PANEL_KINDS: [OwnerInboxKind; 2] =
-    [OwnerInboxKind::UnknownTurn, OwnerInboxKind::UnknownCommand];
-
-/// The Agent an inbox subject names (`a12`, `a12:g1:…`).
-fn subject_agent(subject: &str) -> Option<&str> {
-    let first = subject.split(':').next()?;
-    let digits = first.strip_prefix('a')?;
-    (!digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())).then_some(first)
-}
-
 impl DesktopApp {
-    /// The decision panel's items: the open Agent's pending requests, then
-    /// its unconfirmed outcomes from `owner.inbox`.
-    fn decisions(&self) -> Vec<Decision<'_>> {
+    /// Pending requests and their inbox items (for Snooze).
+    fn decisions(&self) -> Vec<(&UiPending, Option<&OwnerInboxItem>)> {
         let (Some(agent), Some(detail)) = (self.selected_agent_id(), self.bound_detail().ok())
         else {
             return Vec::new();
@@ -46,7 +24,7 @@ impl DesktopApp {
             .filter(|(read, _, _)| self.decision_target_is_current(read))
             .map(|(_, items, _)| items.as_slice())
             .unwrap_or_default();
-        let mut items: Vec<Decision<'_>> = detail
+        detail
             .pending
             .iter()
             .map(|request| {
@@ -58,31 +36,19 @@ impl DesktopApp {
                 let item = inbox.iter().find(|item| {
                     item.kind == OwnerInboxKind::HarnessRequest && item.subject == subject
                 });
-                Decision::Request(request, item)
+                (request, item)
             })
-            .collect();
-        let convo = self.chat.convo.as_ref();
-        items.extend(
-            inbox
-                .iter()
-                .filter(|item| match item.kind {
-                    OwnerInboxKind::UnknownTurn => {
-                        subject_agent(&item.subject) == Some(agent.as_str())
-                    }
-                    OwnerInboxKind::UnknownCommand => {
-                        convo.is_some_and(|convo| convo.knows(&item.subject))
-                    }
-                    _ => false,
-                })
-                .map(Decision::Unknown),
-        );
-        items
+            .collect()
     }
 
     /// The daemon's counts of the inbox kinds the panel shows, as last
     /// read with the sidebar (`daemon.sidebar` `owner_inbox`).
-    pub(in crate::ui) fn panel_counts(&self) -> [usize; 2] {
-        PANEL_KINDS.map(|kind| self.inbox.counts.get(&kind).copied().unwrap_or(0))
+    pub(in crate::ui) fn panel_counts(&self) -> usize {
+        self.inbox
+            .counts
+            .get(&OwnerInboxKind::HarnessRequest)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(super) fn decision_target_is_current(&self, target: &ConversationTarget) -> bool {
@@ -137,7 +103,7 @@ impl DesktopApp {
     }
 
     /// Decide an inbox item from the conversation (`owner.decide`), bound
-    /// to the revision shown; an unconfirmed outcome carries its reason.
+    /// to the revision shown.
     pub(super) fn owner_decide(
         &mut self,
         item: OwnerInboxItemRef,
@@ -155,46 +121,35 @@ impl DesktopApp {
             return;
         };
         if !self.decision_target_is_current(target)
-            || !self.decisions().iter().any(|decision| {
-                let row = match decision {
-                    Decision::Request(_, Some(row)) | Decision::Unknown(row) => row,
-                    Decision::Request(_, None) => return false,
-                };
-                row.kind == item.kind
-                    && row.subject == item.subject
-                    && row.revision == item.revision
-            })
+            || !self
+                .decisions()
+                .into_iter()
+                .filter_map(|(_, item)| item)
+                .any(|row| {
+                    row.kind == item.kind
+                        && row.subject == item.subject
+                        && row.revision == item.revision
+                })
         {
             return;
         }
         let target = target.clone();
-        let unknown = matches!(
-            item.kind,
-            OwnerInboxKind::UnknownCommand | OwnerInboxKind::UnknownTurn
-        );
-        let reason = self.chat.decide_reason.trim().to_owned();
-        if unknown && choice != "snooze" && reason.is_empty() {
-            self.alert("Say why before choosing an outcome.");
-            return;
-        }
         let key = format!(
-            "decide:{}/{}@{}:{choice}:{:x}",
+            "decide:{}/{}@{}:{choice}",
             item.kind.as_str(),
             item.subject,
-            item.revision,
-            crate::chat::text_hash(&reason)
+            item.revision
         );
         let id = self.ledger.id_for(&key);
         self.in_flight_key = Some(key);
         self.alert = None;
         self.set_status(format!("{words} ({id})…"));
-        let args = (unknown && choice != "snooze").then(|| serde_json::json!({ "reason": reason }));
         let _task = context.spawn_background(move |_| {
             let request = OwnerDecideRequest {
                 id,
                 item,
                 choice,
-                args,
+                args: None,
             };
             let result = client::block_on(async {
                 request.validate()?;
@@ -228,7 +183,6 @@ impl DesktopApp {
                 self.set_status("Snoozed until something new happens on it.");
             }
             Ok(_) => {
-                self.chat.decide_reason.clear();
                 self.set_status(format!("{words}: done."));
             }
             Err(error) if crate::state::uncertain(&error) => self.alert(format!(
@@ -337,7 +291,7 @@ impl DesktopApp {
             Option<View>,
             Vec<KeyedView>,
         ) = match &items[at] {
-            Decision::Request(request, item) if request.kind == "approval" => {
+            (request, item) if request.kind == "approval" => {
                 // The harness's own words: its summary's first line asks,
                 // the rest is what it would run or change.
                 let mut lines = request.summary.lines();
@@ -441,7 +395,7 @@ impl DesktopApp {
                     actions,
                 )
             }
-            Decision::Request(request, item) => {
+            (request, item) => {
                 let key = request.binding.request.clone().unwrap_or_default();
                 let secret = request.questions.iter().any(|question| question.is_secret);
                 let total = request.questions.len();
@@ -544,141 +498,6 @@ impl DesktopApp {
                     request.summary.clone(),
                     String::new(),
                     body,
-                    actions,
-                )
-            }
-            Decision::Unknown(item) => {
-                let reference = OwnerInboxItemRef {
-                    kind: item.kind,
-                    subject: item.subject.clone(),
-                    revision: item.revision.clone(),
-                };
-                let reason_ready = !self.chat.decide_reason.trim().is_empty();
-                let mut buttons: Vec<KeyedView> = Vec::new();
-                let recommended = item
-                    .recommended
-                    .as_ref()
-                    .map(|choice| choice.choice.clone());
-                let mut choices: Vec<&str> = recommended.iter().map(String::as_str).collect();
-                choices.extend(
-                    item.choices
-                        .iter()
-                        .map(|choice| choice.choice.as_str())
-                        .filter(|choice| Some(*choice) != recommended.as_deref()),
-                );
-                for choice in choices {
-                    let words = inbox_ui::choice_words(choice);
-                    let decide = context.message(Message::Chat(ChatMsg::OwnerDecide(
-                        reference.clone(),
-                        if Some(choice) == recommended.as_deref() {
-                            "recommended".to_owned()
-                        } else {
-                            choice.to_owned()
-                        },
-                        words.clone(),
-                    )));
-                    let button = if Some(choice) == recommended.as_deref() {
-                        controls::filled()
-                    } else {
-                        controls::outlined_small()
-                    };
-                    buttons.push(KeyedView::new(
-                        choice.to_owned(),
-                        button
-                            .is_enabled(enabled && reason_ready)
-                            .automation_name(format!("Resolve as {words}"))
-                            .on_click(decide)
-                            .content(controls::label(&words)),
-                    ));
-                }
-                let reason = controls::field()
-                    .text(self.chat.decide_reason.clone())
-                    .placeholder_text("Why (required)")
-                    .automation_name("Reason for the outcome")
-                    .on_text_changed(crate::views::text_edits(
-                        context.callback(|text| Message::Chat(ChatMsg::DecideReason(text))),
-                    ));
-                // What is known and when it was read; no choice repeats
-                // the request (§10.1).
-                let read_at = self
-                    .chat
-                    .decisions
-                    .as_ref()
-                    .filter(|(read, _, _)| self.decision_target_is_current(read))
-                    .map(|(_, _, at)| crate::monitor::clock(*at))
-                    .map(|at| match &self.chat.decisions_error {
-                        // A failed re-read leaves the last answer, and says so.
-                        Some(error) => format!("{at} · not read again: {error}"),
-                        None => at,
-                    });
-                // The technical identity stays folded until asked for.
-                let details_key = format!("details:{}", item.subject);
-                let body = StackPanel::new()
-                    .spacing(tokens::spacing::SM)
-                    .keyed_children(crate::views::slots([
-                        read_at.map(|at| controls::secondary(format!("Checked {at}")).into()),
-                        Some(reason.into()),
-                        Some(details_view(
-                            &item.subject,
-                            item.detail.as_deref(),
-                            self.chat.expanded.contains(&details_key),
-                            context.message(Message::Chat(ChatMsg::ToolsToggled(
-                                details_key.clone(),
-                                !self.chat.expanded.contains(&details_key),
-                            ))),
-                        )),
-                    ]));
-                let check = controls::text_button()
-                    .is_enabled(enabled)
-                    .automation_name("Check again")
-                    .on_click(context.message(Message::Chat(ChatMsg::DecisionsRecheck)))
-                    .content(controls::label("Check again"));
-                let mut actions: Vec<KeyedView> = vec![KeyedView::new(
-                    "left",
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(tokens::spacing::SM)
-                        .keyed_children(crate::views::slots([stop, Some(check.into())])),
-                )];
-                actions.extend([
-                    KeyedView::new("sp", Border::new().grid_column(1)),
-                    KeyedView::new(
-                        "snooze",
-                        Border::new()
-                            .grid_column(2)
-                            .maybe_content(snooze(Some(item), context)),
-                    ),
-                    KeyedView::new(
-                        "choices",
-                        StackPanel::new()
-                            .grid_column(3)
-                            .grid_column_span(2)
-                            .orientation(Orientation::Horizontal)
-                            .spacing(tokens::spacing::SM)
-                            .keyed_children(buttons),
-                    ),
-                ]);
-                let what = if item.kind == OwnerInboxKind::UnknownTurn {
-                    "This turn's outcome is unknown"
-                } else {
-                    "This command's outcome is unknown"
-                };
-                (
-                    controls::glyph::ERROR,
-                    format!(
-                        "{} \u{b7} {harness}{count}",
-                        if item.kind == OwnerInboxKind::UnknownTurn {
-                            "Unconfirmed turn"
-                        } else {
-                            "Unconfirmed command"
-                        }
-                    ),
-                    format!(
-                        "{what}: {}.",
-                        eliot_core::reason_words(&item.reason).to_lowercase()
-                    ),
-                    String::new(),
-                    Some(body.into()),
                     actions,
                 )
             }
@@ -1295,39 +1114,4 @@ impl DesktopApp {
                 .into(),
         )
     }
-}
-
-/// The request's technical identity, folded under Details (§10.1).
-fn details_view(subject: &str, detail: Option<&str>, open: bool, toggle: Callback<()>) -> View {
-    let text: Option<View> = open.then(|| {
-        controls::body(match detail {
-            Some(detail) => format!("{subject}\n{detail}"),
-            None => subject.to_owned(),
-        })
-        .font_size(tokens::text::KID_SIZE)
-        .text_wrapping(TextWrapping::Wrap)
-        .is_text_selection_enabled(true)
-        .into()
-    });
-    StackPanel::new()
-        .spacing(tokens::spacing::XS)
-        .keyed_children(crate::views::slots([
-            Some(
-                controls::text_button()
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .automation_name(if open { "Hide details" } else { "Details" })
-                    .on_click(toggle)
-                    .content(controls::icon_label(
-                        if open {
-                            controls::glyph::CHEVRON_UP
-                        } else {
-                            controls::glyph::CHEVRON_DOWN
-                        },
-                        "Details",
-                    ))
-                    .into(),
-            ),
-            text,
-        ]))
-        .into()
 }

@@ -32,17 +32,6 @@ pub(super) fn close_failed_custody_processes(
     )
 }
 
-pub(super) fn close_resolved_launch_processes(
-    tx: &Transaction<'_>,
-    exit: OwnerProcessExit<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running','unknown')",
-        params![exit.now, exit.owner],
-    )
-}
-
 pub(super) fn mark_unadopted_processes_unknown(
     tx: &Transaction<'_>,
     now: i64,

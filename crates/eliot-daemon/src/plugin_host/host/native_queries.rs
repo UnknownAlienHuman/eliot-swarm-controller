@@ -9,10 +9,7 @@ use super::{
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, StderrSource,
-    api::{
-        DiscoverPage, HarnessCapabilities, TurnResolveStatus, harness::NativeArchiveBinding,
-        is_supported_harness,
-    },
+    api::{DiscoverPage, HarnessCapabilities, harness::NativeArchiveBinding, is_supported_harness},
 };
 use eliot_plugin::protocol::{
     ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteParams,
@@ -52,42 +49,26 @@ struct MetadataRead<T> {
     cleanup: ReaderCleanup,
 }
 
-#[derive(Default)]
-pub(super) struct TurnEvidence {
-    pub(super) outcome: Option<TurnResolveStatus>,
-}
-
 impl PluginHost {
-    pub(crate) async fn historical_turn_evidence(
+    pub(super) async fn session_history(
         &self,
-        turn: &eliot_store::HistoricalTurn,
-    ) -> Result<Option<TurnResolveStatus>> {
+        agent: &eliot_core::Agent,
+        command_id: Option<String>,
+    ) -> Result<Value> {
         let request = NativeTurnEvidenceRequest {
-            native_scope: turn.native_scope.clone(),
-            native_ref: turn.native_ref.clone(),
-            turn_id: turn.turn_id.clone(),
-            target_environment: history_environment(&turn.profile),
-            profile: turn.profile.clone(),
+            native_scope: agent.native_scope.clone().unwrap_or_default(),
+            native_ref: agent.native_ref.clone().unwrap_or_default(),
+            turn_id: agent.active_turn.clone().unwrap_or_default(),
+            target_environment: history_environment(&agent.profile_snapshot),
+            profile: agent.profile_snapshot.clone(),
             detector_op_id: None,
+            command_id,
         };
-        self.native_turn_evidence(
-            "native.turn_evidence",
-            request,
-            eliot_core::ExecutionScope::AgentGeneration {
-                agent_id: turn.agent.id.clone(),
-                generation: turn.generation,
-            },
-        )
-        .await
-        .map(|evidence| evidence.outcome)
-    }
-
-    async fn native_turn_evidence(
-        &self,
-        method: &'static str,
-        request: NativeTurnEvidenceRequest,
-        scope: eliot_core::ExecutionScope,
-    ) -> Result<TurnEvidence> {
+        let scope = eliot_core::ExecutionScope::AgentGeneration {
+            agent_id: agent.id.clone(),
+            generation: agent.generation,
+        };
+        let method = "native.session_history";
         let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, stop| async move {
             host.read_historical_turn(method, request, scope, stop)
@@ -103,16 +84,16 @@ impl PluginHost {
         request: NativeTurnEvidenceRequest,
         scope: eliot_core::ExecutionScope,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<TurnEvidence> {
+    ) -> MetadataRead<Value> {
         if stop.borrow().is_some() {
             return MetadataRead {
-                result: Ok(TurnEvidence::default()),
+                result: Err(Error::new(ErrorCode::Cancelled, "Session read cancelled")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
         let harness = request.profile["harness"].as_str().unwrap_or_default();
         let key = AgentKey {
-            id: "turn-evidence".to_owned(),
+            id: "session-history".to_owned(),
             generation: 0,
         };
         let opened = self
@@ -135,28 +116,7 @@ impl PluginHost {
             })?;
             let reply = reader.client.call(method, payload).await?;
             reject_reserved_metadata(&reply, &reader.metadata_secrets, method)?;
-            if reply["native_scope"].as_str() != Some(request.native_scope.as_str())
-                || reply["native_ref"].as_str() != Some(request.native_ref.as_str())
-                || reply["turn_id"].as_str() != Some(request.turn_id.as_str())
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Native history reply changed its binding",
-                ));
-            }
-            let outcome = reply.get("outcome").ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Native history omitted its outcome",
-                )
-            })?;
-            let outcome = serde_json::from_value(outcome.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Native history outcome is malformed",
-                )
-            })?;
-            Ok(TurnEvidence { outcome })
+            Ok(reply)
         };
         let result = tokio::select! {
             result = read => result,

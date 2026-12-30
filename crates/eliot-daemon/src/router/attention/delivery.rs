@@ -221,7 +221,7 @@ async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
                     CommandState::Rejected
                     | CommandState::Failed
                     | CommandState::Cancelled
-                    | CommandState::Unknown,
+                    | CommandState::Interrupted,
                 ) => {
                     // Preserve a classified commit failure (notably
                     // `stale_generation` from the trusted attention commit)
@@ -234,9 +234,9 @@ async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
                         .and_then(Value::as_str);
                     let message = if command
                         .as_ref()
-                        .is_some_and(|command| command.state == CommandState::Unknown)
+                        .is_some_and(|command| command.state == CommandState::Interrupted)
                     {
-                        "attention event commit outcome is unknown"
+                        "attention event commit was interrupted"
                     } else {
                         "attention event did not commit"
                     };
@@ -519,7 +519,7 @@ async fn owner_notice_operation_id(router: &Router, original_id: &str) -> Result
                 "attention notice id is bound to another command",
             ));
         }
-        let commit_failed = command.state == CommandState::Unknown
+        let commit_failed = command.state == CommandState::Interrupted
             && command
                 .outcome
                 .as_ref()

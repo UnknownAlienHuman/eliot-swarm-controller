@@ -161,7 +161,6 @@ impl PlanInput<'_> {
                 Ok(Some(session::ResumeSubject {
                     native_scope: native.native_scope,
                     native_ref: native.native_ref,
-                    retained_turn_unknown: false,
                 }))
             }
             _ => session::agent_resume_subject(self.params, label()),

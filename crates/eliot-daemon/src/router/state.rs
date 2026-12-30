@@ -392,8 +392,7 @@ impl Router {
         );
     }
 
-    pub(crate) fn note_events(&self, events: &[Event]) {
-        self.inner.bus.note_command_events(events);
+    pub(crate) fn note_events(&self, _events: &[Event]) {
         self.signal_progress();
     }
 

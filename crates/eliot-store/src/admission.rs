@@ -1043,11 +1043,7 @@ fn admit_send_stop_tx(
         .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     require_expected_generation(request.expected_generation, agent.generation)?;
     if let Some(expected_turn) = request.expected_turn_id.as_deref() {
-        let turn = if principal == "owner" && request.verb == "stop" {
-            owner_control_turn(tx, &agent)?
-        } else {
-            agent.active_turn.clone()
-        };
+        let turn = &agent.active_turn;
         if turn.as_deref() != Some(expected_turn) {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
@@ -1111,9 +1107,7 @@ fn prepare_implicit_resume_send_tx(
         return Ok(false);
     }
 
-    if !super::pending_command_ids(tx, agent_num, agent.generation)?.is_empty()
-        || super::has_unknown_gate(tx, agent_num)?
-    {
+    if !super::pending_command_ids(tx, agent_num, agent.generation)?.is_empty() {
         return Err(implicit_resume_guidance(
             Error::new(
                 ErrorCode::BadState,
@@ -1206,7 +1200,7 @@ fn admit_worktree_remove_tx(
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM commands
                  WHERE target = ?1 AND generation = ?2 AND verb = 'worktree.remove'
-                   AND (state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                   AND (state IN ('accepted', 'queued', 'dispatched')
                         OR (created_at > ?3 AND json_extract(args, '$.observe_missing') = 1)))",
                 params![
                     agent_num,
@@ -1326,17 +1320,16 @@ pub(super) fn require_resume_admission_tx(
             "resume requires a stopped, failed, or lost Agent with no active turn",
         ));
     }
-    require_resolved_start(tx, agent_num)?;
     if has_pending_resume_tx(tx, agent_num, agent.generation, &request.id)? {
         return Err(Error::new(
             ErrorCode::BadState,
             "a pending resume already targets this Agent generation",
         ));
     }
-    if stop_fences_resume_tx(tx, agent_num, agent.generation)? {
+    if has_in_flight_stop_tx(tx, agent_num, agent.generation)? {
         return Err(Error::new(
             ErrorCode::BadState,
-            "a dispatched Stop, or an unknown Stop without proven owned exit, still targets this Agent generation",
+            "a dispatched Stop still targets this Agent generation",
         ));
     }
     if [&agent.native_scope, &agent.native_ref]
@@ -1569,7 +1562,7 @@ pub(super) fn require_idle_compaction(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM commands
             WHERE target = ?1 AND generation = ?2 AND id <> ?3
-              AND state IN ('accepted','queued','dispatched','unknown')
+              AND state IN ('accepted','queued','dispatched')
               AND verb IN ('send','stop','configure','compact'))",
             params![agent_num, agent.generation, command_id],
             |row| row.get(0),
@@ -1664,26 +1657,6 @@ pub(super) fn require_reply_authority(principal: &str, verb: &str, agent: &Agent
     Ok(())
 }
 
-/// A source may retire the active projection while the native turn is still
-/// running. Only the most recent turn in this generation can be such a target.
-pub(super) fn owner_control_turn(tx: &Transaction<'_>, agent: &Agent) -> Result<Option<String>> {
-    if agent.active_turn.is_some() {
-        return Ok(agent.active_turn.clone());
-    }
-    let latest: Option<(String, String)> = tx
-        .query_row(
-            "SELECT turn_id, state FROM turns WHERE agent = ?1 AND generation = ?2
-             ORDER BY insertion_seq DESC LIMIT 1",
-            params![parse_agent_id(&agent.id)?, agent.generation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    Ok(latest
-        .filter(|(_, state)| state == "unknown")
-        .map(|(id, _)| id))
-}
-
 /// Retain state refusals for validated Owner controls so the command result
 /// and Agent view can report the same reason, including on an exact retry.
 fn retain_owner_control_refusal(
@@ -1761,7 +1734,7 @@ pub(super) fn admit_control_tx(
                 "interrupt requires a live controlled native session",
             ));
         }
-        owner_control_turn(tx, &agent)?
+        agent.active_turn.clone()
     } else {
         if !matches!(agent.state, AgentState::Busy | AgentState::Waiting) {
             return Err(Error::new(
@@ -2405,7 +2378,7 @@ fn submit_tx_mode(
 }
 
 /// Whether a reply command is still unresolved for this native request.
-/// Unknown and inflight always fence. A definite Applied only stops fencing
+/// In-flight commands fence. A definite Applied only stops fencing
 /// once the persisted current offer is genuinely fresh past every Applied
 /// decision: the harness normalizes its current offer binding as an integer
 /// `offer_seq` in pending details and records the decided binding as integer
@@ -2424,7 +2397,7 @@ pub(super) fn request_reply_blocked(
         .prepare(
             "SELECT state, outcome FROM commands
              WHERE target = ?1 AND generation = ?2 AND request_id = ?3
-               AND state IN ('accepted', 'queued', 'dispatched', 'unknown', 'applied')
+               AND state IN ('accepted', 'queued', 'dispatched', 'applied')
                AND (?4 IS NULL OR id != ?4)",
         )
         .map_err(sql_error!())?;
@@ -2436,12 +2409,10 @@ pub(super) fn request_reply_blocked(
         .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql_error!())?;
-    if rows.iter().any(|(state, _)| {
-        matches!(
-            state.as_str(),
-            "accepted" | "queued" | "dispatched" | "unknown"
-        )
-    }) {
+    if rows
+        .iter()
+        .any(|(state, _)| matches!(state.as_str(), "accepted" | "queued" | "dispatched"))
+    {
         return Ok(true);
     }
     let applied: Vec<&Option<String>> = rows

@@ -369,24 +369,11 @@ fn append_remote_blocker(tx: &Transaction<'_>, value: &mut ProjectTransferResult
     else {
         return Ok(());
     };
-    let command: Option<(String, String)> = tx
-        .query_row(
-            "SELECT id,state FROM commands WHERE principal=?1 AND state IN ('dispatched','unknown')
-         ORDER BY created_at,id LIMIT 1",
-            [format!("remote:{instance}:{grant_revision}")],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if let Some((id, state)) = command {
-        value.blockers.push(blocker(
-            if state == "unknown" {
-                "unknown_effect"
-            } else {
-                "effect_in_flight"
-            },
-            Some(id),
-        ));
+    let command: Option<String> = db!(tx.query_row(
+        "SELECT id FROM commands WHERE principal=?1 AND state='dispatched' ORDER BY created_at,id LIMIT 1",
+        [format!("remote:{instance}:{grant_revision}")], |row| row.get(0)).optional());
+    if let Some(id) = command {
+        value.blockers.push(blocker("effect_in_flight", Some(id)));
     }
     Ok(())
 }
@@ -540,7 +527,7 @@ fn blockers(
         {
             found.push(blocker("manager_not_quiescent", Some(agent.id.clone())));
         }
-        if agent.state == AgentState::Unknown || has_unknown_gate(tx, num)? {
+        if agent.state == AgentState::Unknown {
             found.push(blocker("unknown_effect", Some(agent.id.clone())));
         }
         if !agent.is_terminal() && !send_gate_open(tx, num, agent.generation)? {
@@ -563,12 +550,12 @@ fn blockers(
 
     let mut commands = tx.prepare(
         "SELECT c.id, c.state FROM commands c LEFT JOIN agents a ON a.id=c.target
-         WHERE c.state IN ('accepted','queued','dispatched','unknown') AND (
+         WHERE c.state IN ('accepted','queued','dispatched') AND (
             (c.target IN (?1,?2) AND c.verb NOT IN ('mail.send','attention.emit'))
             OR (c.principal GLOB ?3 AND NOT (
                 c.state='dispatched' AND c.verb='send' AND a.root=?1 AND a.id<>?1
                 AND c.generation=a.generation AND c.turn_id IS NOT NULL AND c.turn_id=a.active_turn))
-            OR (c.state IN ('accepted','queued','unknown')
+            OR (c.state IN ('accepted','queued')
                 AND (a.root IN (?1,?2) OR a.project=?4 OR c.principal='project:'||?4
                      OR (c.verb='git.integrate' AND json_extract(c.args,'$.repository')=?4)))
          ) AND NOT (
@@ -596,7 +583,6 @@ fn blockers(
             break;
         }
         let code = match state.as_str() {
-            "unknown" => "unknown_effect",
             "dispatched" => "effect_in_flight",
             _ => "queued_command",
         };
@@ -660,10 +646,7 @@ fn replacement_occupies_workspace(conn: &Connection, id: Option<&str>) -> Result
     })?;
     if matches!(
         launch.state,
-        CommandState::Accepted
-            | CommandState::Queued
-            | CommandState::Dispatched
-            | CommandState::Unknown
+        CommandState::Accepted | CommandState::Queued | CommandState::Dispatched
     ) {
         return Ok(Some(launch));
     }
@@ -1073,7 +1056,17 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         (true, true, false, "owner", "applied", 2, 1, true, true),
         (true, true, true, "owner", "applied", 2, 1, false, false),
         (false, false, false, "owner", "applied", 2, 1, false, true),
-        (true, false, false, "owner", "unknown", 2, 1, false, false),
+        (
+            true,
+            false,
+            false,
+            "owner",
+            "interrupted",
+            2,
+            1,
+            false,
+            false,
+        ),
         (true, false, false, "owner", "applied", 3, 1, false, false),
         (true, false, false, "owner", "applied", 2, 2, false, false),
         (

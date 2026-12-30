@@ -185,10 +185,6 @@ pub(super) fn read_owner_waiting(
     for item in &waiting {
         *by_kind.entry(item.kind).or_insert(0_u64) += 1;
     }
-    let unknown_commands = waiting
-        .iter()
-        .filter(|item| item.kind == eliot_core::api::OwnerInboxKind::UnknownCommand)
-        .count() as u64;
     let failed_or_lost_agents = waiting
         .iter()
         .filter(|item| item.kind == eliot_core::api::OwnerInboxKind::Agent)
@@ -201,7 +197,6 @@ pub(super) fn read_owner_waiting(
         .iter()
         .map(|item| {
             let kind = match item.kind {
-                eliot_core::api::OwnerInboxKind::UnknownCommand => "command.unknown",
                 eliot_core::api::OwnerInboxKind::Agent if item.reason.starts_with("lost_agent") => {
                     "agent.lost"
                 }
@@ -229,7 +224,6 @@ pub(super) fn read_owner_waiting(
     oldest.truncate(LIST_CAP);
     let oldest = oldest.into_iter().map(|(_, item)| item).collect();
     let counts = AutonomyOwnerWaiting {
-        unknown_commands,
         failed_or_lost_agents,
         provider_holds,
         total: waiting.len() as u64,

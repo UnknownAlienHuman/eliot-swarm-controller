@@ -56,7 +56,7 @@ impl CodexPlugin {
             "native.archive"
                 | "native.delete"
                 | "native.session_presence"
-                | "native.turn_evidence"
+                | "native.session_history"
                 | "task.turn_evidence"
         );
         if bound {
@@ -139,15 +139,32 @@ impl CodexPlugin {
                     client,
                     &r.native_ref,
                     &r.turn_id,
+                    r.command_id.as_deref(),
                     Instant::now() + RPC_TIMEOUT,
                 )
                 .await?
-                    && matches!(
+                {
+                    if method == "native.session_history" {
+                        reply["turn_id"] = turn["id"].clone();
+                        reply["outcome"] = json!(eliot_core::TurnOutcome::classify_legacy_status(
+                            turn["status"].as_str()
+                        ));
+                        if let Some(message) = turn["items"].as_array().and_then(|items| {
+                            items.iter().rfind(|item| {
+                                item["type"] == "agentMessage"
+                                    && matches!(item["phase"].as_str(), Some("final_answer") | None)
+                            })
+                        }) {
+                            reply["final_text"] = message["text"].clone();
+                        }
+                    } else if matches!(
                         turn["status"].as_str(),
                         Some("completed" | "interrupted" | "failed")
-                    )
-                {
-                    reply["outcome"] = turn["status"].clone();
+                    ) {
+                        reply["outcome"] = turn["status"].clone();
+                    }
+                } else {
+                    reply["turn_id"] = Value::Null;
                 }
                 reply
             }

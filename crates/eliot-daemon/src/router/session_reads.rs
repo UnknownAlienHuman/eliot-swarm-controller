@@ -45,14 +45,11 @@ impl Router {
     }
 
     pub(super) fn adjust_command_for_read(&self, command: &mut Command) {
-        if command.state.is_terminal() {
-            self.inner.bus.clear_unknown_id(&command.id);
-        } else if command.state == CommandState::Unknown {
-            command.turn_id = None;
-        } else if let Some(cause) = self.inner.bus.unknown_cause(&command.id) {
-            command.state = CommandState::Unknown;
-            command.outcome = Some(json!({"code": "unknown", "cause": cause}));
-            command.turn_id = None;
+        if command.state == CommandState::Interrupted
+            && command.verb == "send"
+            && let Some(text) = eliot_store::input_before_owner_rules(command)
+        {
+            command.args["text"] = json!(text);
         }
         if command.verb == "send" && command.args["notice_kind"] == "mail" {
             command.args =

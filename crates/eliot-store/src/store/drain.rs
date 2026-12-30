@@ -8,18 +8,13 @@ pub(crate) const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
           OR text GLOB ('Eliot attention recovery for Agent a' || recipient || ' generation *. Incident *'))
      AND text GLOB '*See the structured x.user.agent.attention event for details.'";
 
-/// Rows that still block drain, excluding passive Swarm notes and pruned
-/// observer attach/detach noise. Shared by the bounded list and its total so the
+/// Rows that still block drain, excluding passive Swarm notes. Shared by the bounded list and its total so the
 /// drain report can mark truncation honestly for any omission (the list
 /// bound or the page byte bound trimming full command rows).
 const UNSETTLED_COMMANDS_WHERE: &str = concat!(
-    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND NOT ",
+    "state IN ('accepted', 'queued', 'dispatched') AND NOT ",
     undispatched_swarm_note_sql!(),
     "
-                  AND NOT (state = 'unknown' AND verb IN ('attach','detach')
-                    AND EXISTS(SELECT 1 FROM agents a WHERE a.id = commands.target AND a.observe_only = 1)
-                    AND NOT EXISTS(SELECT 1 FROM source_state s WHERE s.agent = commands.target
-                        AND s.source NOT IN ('daemon','os','git','workspace_process') AND s.state = 'open'))
                   AND NOT (state = 'queued' AND target IS NOT NULL AND EXISTS (
                     SELECT 1 FROM agents a WHERE a.id = commands.target
                       AND (commands.generation < a.generation OR (
@@ -170,41 +165,6 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str = "(((
 pub(super) const RECOVER_DISPATCHED_USER_EVENT_FILTER: &str =
     "state = 'dispatched' AND verb IN ('notify', 'emit') AND target IS NULL AND generation IS NULL";
 
-/// Retained-unresolved unknowns as a SQL predicate over durable Store facts
-/// (on the `commands` table, without alias): a stored `unknown` command whose
-/// target Agent generation has no live process, no open turn or reader behind
-/// exactly that generation. Terminal generations (`stopped`/`failed`/`lost`)
-/// retire unconditionally; rows on fenced generations are residue, so an open
-/// source or a live turn only backs the command while the Agent is still on
-/// that generation. Only a recorded turn matching the Agent's live turn
-/// backs the command; an unknown with no turn never reads as turn-backed.
-/// The predicate is exhaustive over all unknowns (no page cap) and
-/// binds no id lists, so excluding it never approaches the SQLite variable
-/// limit no matter how many unknowns are retained.
-const RETAINED_UNKNOWN_PREDICATE: &str = "state = 'unknown'
-    AND target IS NOT NULL AND generation IS NOT NULL
-    AND EXISTS (
-        SELECT 1 FROM agents a WHERE a.id = commands.target
-        AND NOT EXISTS (
-            SELECT 1 FROM processes p
-            WHERE (p.owner = 'agent:a' || commands.target || '#' || commands.generation
-                OR p.owner = 'workspace:a' || commands.target || '#' || commands.generation)
-              AND p.state IN ('running', 'unknown')
-        )
-        AND NOT (commands.turn_id IS NOT NULL AND commands.turn_id IS a.active_turn)
-        AND NOT (a.generation = commands.generation AND a.active_turn IS NOT NULL)
-        AND (
-            a.state IN ('stopped', 'failed', 'lost')
-            OR a.generation != commands.generation
-            OR NOT EXISTS (
-                SELECT 1 FROM source_state s
-                WHERE s.agent = a.id AND s.generation = commands.generation
-                  AND s.source NOT IN ('daemon', 'os', 'git', 'workspace_process')
-                  AND s.state = 'open'
-            )
-        )
-    )";
-
 impl Store {
     /// Candidates for journal readback. The seal rechecks process exit within its transaction.
     pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
@@ -329,94 +289,11 @@ impl Store {
         retention::coverage_pruned_through(&self.connection)
     }
 
-    /// Classify the daemon's current unknown IDs using the same durable
-    /// predicate as the drain page and count.
-    pub fn retained_unknown_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
-        if ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let sql = format!(
-            "SELECT commands.id FROM json_each(?1) AS requested
-             CROSS JOIN commands ON commands.id = requested.value
-             WHERE {RETAINED_UNKNOWN_PREDICATE}"
-        );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
-        statement
-            .query_map([encode_json(&ids)?], |row| row.get(0))
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error!())
-    }
-
-    /// Total retained-unresolved unknowns, exhaustive over all stored
-    /// unknowns: no page cap, so an older retained unknown can never hide
-    /// behind the classification bound and block drain forever.
-    pub fn count_retained_unknown_commands(&self) -> Result<i64> {
-        let sql = format!(
-            "SELECT COUNT(*) FROM commands INDEXED BY commands_retained_unknown_page
-             WHERE {RETAINED_UNKNOWN_PREDICATE}"
-        );
-        self.connection
-            .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error!())
-    }
-
-    /// Bounded retained-unresolved page for the drain receipt, oldest first,
-    /// with the same predicate as the total. The caller marks truncation
-    /// honestly against the total for any omission reason.
-    pub fn list_retained_unknown_commands(&self, limit: usize) -> Result<Vec<Command>> {
-        self.list_commands_matching(RETAINED_UNKNOWN_PREDICATE, limit)
-    }
-
-    /// Observation mode for one bounded drain page. Read it with the page in
-    /// one committed snapshot or under the writer lock.
-    pub fn drain_agent_observation_modes(
-        &self,
-        page: &[Command],
-    ) -> Result<BTreeMap<String, bool>> {
-        let agents = page
-            .iter()
-            .filter_map(|command| command.target.as_deref())
-            .map(parse_agent_id)
-            .collect::<Result<Vec<_>>>()?;
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT id,observe_only FROM agents WHERE id IN (SELECT value FROM json_each(?1))",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map([encode_json(&agents)?], |row| {
-                Ok((format_agent_id(row.get(0)?), row.get(1)?))
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-            .map_err(sql_error!())
-    }
-
     /// Return unsettled commands without letting terminal history consume the limit.
     pub fn list_unsettled_commands(&self, limit: usize) -> Result<Vec<Command>> {
-        self.list_commands_matching(UNSETTLED_COMMANDS_WHERE, limit)
-    }
-
-    /// Return unsettled commands with retained-unresolved unknowns excluded in
-    /// SQL before `ORDER BY`/`LIMIT`, so retained entries can never occupy the
-    /// bounded drain prefix and hide a live command behind it. The predicate
-    /// binds no ids, so the exclusion never approaches the SQLite variable
-    /// limit. Callers compare the companion excluding count against the
-    /// returned page and keep blocking while unlisted commands remain: an
-    /// unlisted id is never excused.
-    pub fn list_unsettled_commands_excluding_retained(&self, limit: usize) -> Result<Vec<Command>> {
-        self.list_commands_matching(
-            &format!("{UNSETTLED_COMMANDS_WHERE} AND NOT ({RETAINED_UNKNOWN_PREDICATE})"),
-            limit,
-        )
-    }
-
-    fn list_commands_matching(&self, predicate: &str, limit: usize) -> Result<Vec<Command>> {
         validate_limit(limit)?;
         let sql = format!(
-            "{COMMAND_RECORD_SELECT} WHERE {predicate} ORDER BY created_at, rowid LIMIT ?1"
+            "{COMMAND_RECORD_SELECT} WHERE {UNSETTLED_COMMANDS_WHERE} ORDER BY created_at, rowid LIMIT ?1"
         );
         let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
@@ -428,20 +305,6 @@ impl Store {
         }
         enforce_page_bytes(&mut commands)?;
         Ok(commands)
-    }
-
-    /// Total unsettled commands with retained-unresolved unknowns excluded in
-    /// SQL, ignoring the drain list bound and the page byte bound. Compare
-    /// with the excluding bounded list to mark truncation honestly for any
-    /// reason. The predicate binds no ids: at any retained count the query
-    /// still prepares with a single `LIMIT` bind.
-    pub fn count_unsettled_commands_excluding_retained(&self) -> Result<i64> {
-        let sql = format!(
-            "SELECT COUNT(*) FROM commands WHERE {UNSETTLED_COMMANDS_WHERE} AND NOT ({RETAINED_UNKNOWN_PREDICATE})"
-        );
-        self.connection
-            .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error!())
     }
 
     /// Enumerate only boot admissions, in the same order as the per-key
@@ -459,52 +322,6 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
-    /// Only boot and missed observations need the full evidence stream.
-    pub fn command_controller_keys(
-        &self,
-        scopes: Option<&HashSet<(String, i64)>>,
-        ids: &HashSet<String>,
-    ) -> Result<Vec<String>> {
-        self.ensure_committed_reads()?;
-        const EVIDENCE: &str = "method='command.submit' AND state IN ('unknown','dispatched')
-            AND verb IN ('resume','stop','attention.emit','inject','send','steer','interrupt')";
-        if let Some(scopes) = scopes {
-            // Drive both seeks from the wake keys. The four-state predicate
-            // matches the partial index even though evidence needs only two.
-            // A noncanonical hint cannot match a stored Agent. Keep the
-            // remaining generations and independently supplied command IDs.
-            let scopes: Vec<_> = scopes
-                .iter()
-                .filter_map(|(agent, generation)| Some((parse_agent_id(agent).ok()?, *generation)))
-                .collect();
-            let sql = format!(
-                "SELECT commands.id FROM json_each(?1) AS scope
-                 CROSS JOIN commands INDEXED BY commands_turn_unknown
-                 WHERE target=json_extract(scope.value,'$[0]')
-                   AND generation=json_extract(scope.value,'$[1]')
-                   AND state IN ('accepted','queued','dispatched','unknown') AND {EVIDENCE}
-                 UNION
-                 SELECT commands.id FROM json_each(?2) AS requested
-                 CROSS JOIN commands WHERE commands.id=requested.value AND {EVIDENCE}"
-            );
-            let mut statement = db!(self.connection.prepare_cached(&sql));
-            let rows = db!(statement
-                .query_map(params![encode_json(&scopes)?, encode_json(ids)?], |row| row
-                    .get(0)));
-            return rows.collect::<rusqlite::Result<_>>().map_err(sql_error!());
-        }
-        let sql = format!(
-            "SELECT id FROM commands INDEXED BY commands_unsettled_created
-             WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
-               AND {EVIDENCE}"
-        );
-        let mut statement = db!(self.connection.prepare_cached(&sql));
-        let rows = db!(statement.query_map([], |row| row.get(0)));
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
-    }
-
-    /// Recheck one key under the Store lock before handing it to the scheduler.
-    /// Full retained commands are loaded individually, not as a wire-sized page.
     pub fn recover_accepted_admission(&self, id: &str) -> Result<Option<Admission>> {
         self.ensure_writer_healthy()?;
         let eligible = format!(

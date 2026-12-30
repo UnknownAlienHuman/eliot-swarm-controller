@@ -7,7 +7,7 @@ pub(super) use eliot_client::{
     retryable_wait_read, wait_pause as pause, wait_retry_jitter as retry_jitter,
 };
 use eliot_core::api::{Checked, CommandGetRequest, SwarmWaitRequest, SwarmWaitResponse};
-use eliot_core::{Command, CommandState, ContextWaitRequest, ErrorCode};
+use eliot_core::{Command, ContextWaitRequest, ErrorCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::path::Path;
@@ -191,7 +191,6 @@ fn owner_peer_refused(error: &eliot_core::Error) -> bool {
 
 fn injection_reportable(command: &Command) -> bool {
     command.state.is_terminal()
-        || command.state == CommandState::Unknown
         || command
             .outcome
             .as_ref()

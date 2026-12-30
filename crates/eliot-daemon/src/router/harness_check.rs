@@ -800,7 +800,6 @@ impl Router {
                 return Ok(None);
             }
             let _ = *progress.borrow_and_update();
-            let marks = self.wait_unknown_marks().await;
             let readback = {
                 let store = self
                     .inner
@@ -818,10 +817,6 @@ impl Router {
                         "harness check command disappeared",
                     ));
                 };
-                if command.state == CommandState::Unknown || marks.causes.contains_key(&command.id)
-                {
-                    return Err(check_command_failure(&command, step));
-                }
                 if command.state.is_terminal() && command.state != CommandState::Applied {
                     return Err(check_command_failure(&command, step));
                 }
@@ -833,44 +828,9 @@ impl Router {
                         command.generation,
                         command.turn_id.as_deref(),
                     ) {
-                        let fetched = store
+                        store
                             .get_turn(agent, generation, turn_id)
-                            .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
-                        // A turn the SEND completed with a definite outcome is
-                        // provable even when a later foreign command (like the
-                        // scenario steer) sits unsettled on the same turn: the
-                        // foreign command cannot un-complete it. Anything less
-                        // than Applied-plus-definite keeps the unknown mask.
-                        if !command_settles
-                            && command.state == CommandState::Applied
-                            && fetched.as_ref().is_some_and(|turn| {
-                                !matches!(
-                                    Self::turn_entry_status(turn),
-                                    "still_running" | "unknown"
-                                )
-                            })
-                        {
-                            fetched
-                        } else {
-                            let turn_ids = [turn_id.to_owned()];
-                            if store
-                                .turns_with_unknown_commands(
-                                    agent,
-                                    generation,
-                                    &turn_ids,
-                                    &marks.memory,
-                                )
-                                .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
-                                .contains(turn_id)
-                            {
-                                return Err(CheckEnd::fail(
-                                    step,
-                                    ErrorCode::Unknown,
-                                    "harness check turn outcome is unknown",
-                                ));
-                            }
-                            fetched
-                        }
+                            .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
                     } else {
                         None
                     };

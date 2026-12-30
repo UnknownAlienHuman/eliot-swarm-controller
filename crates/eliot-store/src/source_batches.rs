@@ -50,7 +50,7 @@ pub(super) fn stream_input_refusal(
 fn stream_input_message(agent: i64, reason: &str) -> String {
     let id = format_agent_id(agent);
     format!(
-        "Agent {id} is not accepting input. {reason}. Reconcile any unknown command by its ID, then run `swarm stop {id}` and `swarm resume {id} \"<new input>\"`."
+        "Agent {id} is not accepting input. {reason}. Run `swarm stop {id}` and `swarm resume {id} \"<new input>\"`."
     )
 }
 
@@ -367,7 +367,7 @@ pub(super) fn provider_response_route_event_tx(
             "SELECT c.id FROM turns t JOIN commands c ON c.id = t.start_command_id
                  WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
                    AND (?4 IS NULL OR c.id = ?4) AND t.state = 'completed'
-                   AND t.outcome = 'failure' AND t.resolution_source IS NULL
+                   AND t.outcome = 'failure'
                    AND t.insertion_seq = (
                        SELECT MAX(latest.insertion_seq) FROM turns latest
                        WHERE latest.agent = t.agent AND latest.generation = t.generation
@@ -377,12 +377,6 @@ pub(super) fn provider_response_route_event_tx(
                    AND (SELECT COUNT(*) FROM turns bound
                         WHERE bound.agent = ?1 AND bound.generation = ?2
                           AND bound.start_command_id = c.id) = 1
-                   AND NOT EXISTS(
-                       SELECT 1 FROM events resolved
-                       WHERE resolved.agent = ?1 AND resolved.generation = ?2
-                         AND resolved.kind = 'turn.resolved'
-                         AND json_extract(resolved.data, '$.turn_id') = ?3
-                   )
                    AND NOT EXISTS(
                        SELECT 1 FROM events withheld
                        WHERE withheld.agent = ?1 AND withheld.generation = ?2
@@ -447,7 +441,7 @@ fn cyber_policy_refusal_event_tx(
             "SELECT c.id FROM turns t JOIN commands c ON c.id = t.start_command_id
                  WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
                    AND (?4 IS NULL OR c.id = ?4) AND t.state = 'completed'
-                   AND t.outcome = 'failure' AND t.resolution_source IS NULL
+                   AND t.outcome = 'failure'
                    AND t.insertion_seq = (
                        SELECT MAX(latest.insertion_seq) FROM turns latest
                        WHERE latest.agent = t.agent AND latest.generation = t.generation
@@ -1767,31 +1761,9 @@ impl Store {
                     native_event,
                 )?;
             }
-            // The adapter's own terminal for a turn recovery settled
-            // `unknown` is evidence: it resolves that turn instead of being
-            // refused as inactive.
-            let resolves_recovered = !observed
-                && turn_recovery::resolves_recovered_turn_tx(
-                    tx,
-                    &projection,
-                    agent_num,
-                    batch.generation,
-                    native_event,
-                )?;
             let (mut next, effects) = if observed {
                 observer_live::persist_turn_fact(tx, &projection, native_event, now)?;
                 (projection.clone(), Vec::new())
-            } else if resolves_recovered
-                && projection.active_turn.as_deref() != native_event.data["turn_id"].as_str()
-            {
-                (
-                    projection.clone(),
-                    vec![core::resolve_recovered_turn(
-                        &projection,
-                        native_event,
-                        now,
-                    )?],
-                )
             } else {
                 core::apply(&projection, native_event, now)?
             };
@@ -1877,17 +1849,6 @@ impl Store {
                 provider_events.push(event);
             }
             command_events.extend(effects);
-            if resolves_recovered {
-                provider_events.push(turn_recovery::insert_native_resolution_tx(
-                    tx,
-                    agent_num,
-                    batch.generation,
-                    native_event,
-                    stored.seq,
-                    cause.clone(),
-                    now,
-                )?);
-            }
             for mut event in hold_events {
                 if let Some(cause) = &cause {
                     annotate_new_event_cause_tx(tx, &mut event, cause.clone())?;
@@ -1907,7 +1868,7 @@ impl Store {
             }
             if !observed {
                 update_agent_projection(tx, &next)?;
-                if !resolves_recovered && batch.source == "stream" {
+                if batch.source == "stream" {
                     switch::queue_provider_switch_tx(
                         tx,
                         &next,

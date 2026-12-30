@@ -546,7 +546,7 @@ pub(crate) fn settle_preparation_command(
     let (command, agent) = preparation_command(tx, workspace)?;
     if !matches!(
         command.state,
-        CommandState::Accepted | CommandState::Queued | CommandState::Unknown
+        CommandState::Accepted | CommandState::Queued | CommandState::Interrupted
     ) || !core::workspace_preparation_transition_allowed(command.state, state)
     {
         return Err(Error::new(
@@ -559,7 +559,7 @@ pub(crate) fn settle_preparation_command(
     if let Some(identity) = marker.creation_identity() {
         outcome["worktree_identity"] = json!(identity);
     }
-    if matches!(state, CommandState::Failed | CommandState::Unknown) {
+    if matches!(state, CommandState::Failed | CommandState::Interrupted) {
         let result = marker.result;
         for key in [
             "code",
@@ -599,7 +599,10 @@ pub(crate) fn settle_preparation_command(
             })?,
         )
     } else {
-        if matches!(state, CommandState::Failed | CommandState::Cancelled) {
+        if matches!(
+            state,
+            CommandState::Failed | CommandState::Cancelled | CommandState::Interrupted
+        ) {
             capacity::release_unstarted_tx(
                 tx,
                 parse_agent_id(&agent.id)?,
@@ -611,7 +614,7 @@ pub(crate) fn settle_preparation_command(
         }
         if command.command.verb == "launch" {
             let next = match state {
-                CommandState::Failed => AgentState::Failed,
+                CommandState::Failed | CommandState::Interrupted => AgentState::Failed,
                 CommandState::Cancelled => AgentState::Stopped,
                 _ => AgentState::Created,
             };
@@ -621,11 +624,17 @@ pub(crate) fn settle_preparation_command(
                 now,
                 parse_agent_id(&agent.id)?
             ));
-            if matches!(state, CommandState::Failed | CommandState::Cancelled) {
+            if matches!(
+                state,
+                CommandState::Failed | CommandState::Cancelled | CommandState::Interrupted
+            ) {
                 project_assignment::clear_failed_preparation(tx, &agent, &command.command.id)?;
             }
         }
-        if matches!(state, CommandState::Failed | CommandState::Cancelled) {
+        if matches!(
+            state,
+            CommandState::Failed | CommandState::Cancelled | CommandState::Interrupted
+        ) {
             cancel_workspace_input(tx, &command.command.id, now, events)?;
         }
         None

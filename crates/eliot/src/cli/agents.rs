@@ -1334,8 +1334,7 @@ fn parse_wait_turn_ref(id: &str) -> Result<WaitTurnRef, Failure> {
 
 /// Exit code for a settled `swarm wait`. Timeout (or an uncompleted snapshot)
 /// exits 5; otherwise 0 only when every entry succeeded (`all`) or at least
-/// one succeeded (`any`). Interrupted entries exit 7, unknown outcomes exit
-/// 4, and failures or unavailable entries exit 1.
+/// one succeeded (`any`). Interrupted entries exit 7, failures or unavailable entries exit 1.
 pub(crate) fn swarm_wait_exit_code(response: &SwarmWaitResponse) -> u8 {
     if response.timed_out || !response.completed {
         return 5;
@@ -1358,13 +1357,6 @@ pub(crate) fn swarm_wait_exit_code(response: &SwarmWaitResponse) -> u8 {
         .any(|entry| entry.status == "interrupted")
     {
         return INTERRUPTED_EXIT_CODE;
-    }
-    if response
-        .results
-        .iter()
-        .any(|entry| entry.status == "unknown")
-    {
-        return 4;
     }
     1
 }

@@ -1,28 +1,5 @@
 use super::*;
 
-pub(crate) fn unknown_start_command(connection: &Connection, agent: i64) -> Result<Option<String>> {
-    connection
-        .prepare_cached(
-            "SELECT id FROM commands WHERE target = ?1
-                 AND verb IN ('launch', 'resume') AND state = 'unknown'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .map_err(sql_error!())?
-        .query_row([agent], |row| row.get(0))
-        .optional()
-        .map_err(sql_error!())
-}
-
-pub(crate) fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
-    if let Some(command) = unknown_start_command(connection, agent)? {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            format!("resolve unknown start command {command} before resuming this Agent"),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn has_pending_resume_tx(
     tx: &Connection,
     agent: i64,
@@ -34,7 +11,7 @@ pub(crate) fn has_pending_resume_tx(
              SELECT 1 FROM commands
              WHERE target = ?1 AND generation = ?2 AND verb = 'resume'
                AND id <> ?3
-               AND state IN ('accepted', 'queued', 'dispatched', 'unknown')
+               AND state IN ('accepted', 'queued', 'dispatched')
          )",
         params![agent, generation, except_id],
         |row| row.get(0),
@@ -42,38 +19,14 @@ pub(crate) fn has_pending_resume_tx(
     .map_err(sql_error!())
 }
 
-/// Whether a `dispatched` and whether an `unknown` stop target this generation.
-pub(crate) fn open_stops_tx(tx: &Connection, agent: i64, generation: i64) -> Result<(bool, bool)> {
+pub(crate) fn has_in_flight_stop_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
     tx.query_row(
-        "SELECT
-             EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
-                    AND verb = 'stop' AND state = 'dispatched'),
-             EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
-                    AND verb = 'stop' AND state = 'unknown')",
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
+                    AND verb = 'stop' AND state = 'dispatched')",
         params![agent, generation],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )
     .map_err(sql_error!())
-}
-
-/// A dispatched or unknown stop fences native control of its generation.
-pub(crate) fn has_in_flight_stop_tx(
-    tx: &Transaction<'_>,
-    agent: i64,
-    generation: i64,
-) -> Result<bool> {
-    let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
-    Ok(dispatched || unknown)
-}
-
-/// Resume is fenced by a dispatched stop, and by an unknown stop until the
-/// stopped generation's owned exit and reader drain are proven. After that
-/// proof the old session can no longer act; the stop itself stays unknown and
-/// is never reissued.
-pub(crate) fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
-    let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
-    Ok(dispatched
-        || (unknown && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?))
 }
 
 pub(crate) fn repo_git_write_conflicts_tx(
@@ -99,12 +52,9 @@ pub(crate) fn repo_git_write_conflicts_tx(
              FROM commands prior
              WHERE prior.verb = 'git.integrate'
                AND prior.id <> ?1
-               AND prior.state IN ('accepted','queued','dispatched','unknown')
+               AND prior.state IN ('accepted','queued','dispatched')
                AND json_extract(prior.args, '$.common_dir') = ?2
-               AND (prior.state IN ('dispatched','unknown') OR prior.rowid < ?3)
-               AND NOT (prior.verb = 'git.integrate' AND prior.state = 'unknown'
-                        AND EXISTS (SELECT 1 FROM git_integration_custody c
-                                    WHERE c.command_id = prior.id AND c.cleaned = 1 AND c.ref_pending = 0))
+               AND (prior.state = 'dispatched' OR prior.rowid < ?3)
          )",
             params![command_id, common_dir, current_rowid],
             |row| row.get(0),
@@ -271,13 +221,13 @@ pub struct SendOutcomeGateBlocker {
 
 const SEND_OUTCOME_GATE_SQL: &str = "SELECT 'turn', turn_id, NULL, state
      FROM turns
-     WHERE agent = ?1 AND generation = ?2 AND state IN ('running', 'unknown')
+     WHERE agent = ?1 AND generation = ?2 AND state = 'running'
        AND turn_id IS NOT ?3
      UNION ALL
      SELECT 'command', id, verb, state
      FROM commands
      WHERE target = ?1 AND generation = ?2
-       AND state IN ('dispatched', 'unknown')
+       AND state = 'dispatched'
        AND (verb IN ('stop','compact') OR (verb = 'send' AND turn_id IS NULL))
      UNION ALL
      SELECT 'session', command_id, NULL, 'broken'
@@ -375,7 +325,7 @@ pub(crate) fn command_admission_key(connection: &Connection, id: &str) -> Result
 }
 
 /// Earliest not-yet-terminal `configure` for one Agent generation, with its
-/// admission key. A dispatched or unknown configure holds the settings
+/// admission key. A dispatched configure holds the settings
 /// lane, but only for later-admitted sends: an earlier send still dispatches
 /// first so it never runs under newer configuration.
 pub(crate) fn earliest_pending_configure_key(
@@ -387,7 +337,7 @@ pub(crate) fn earliest_pending_configure_key(
         .query_row(
             "SELECT id, created_at, rowid FROM commands
              WHERE target = ?1 AND generation = ?2 AND verb = 'configure'
-               AND state IN ('accepted', 'queued', 'dispatched', 'unknown')
+               AND state IN ('accepted', 'queued', 'dispatched')
              ORDER BY created_at, rowid LIMIT 1",
             params![agent_num, generation],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -397,7 +347,7 @@ pub(crate) fn earliest_pending_configure_key(
 }
 
 /// Earliest send input that has not frozen its revision or association yet
-/// (accepted, queued, or dispatched/unknown with no turn), with its
+/// (accepted, queued, or dispatched with no turn), with its
 /// admission key. An earlier one holds the settings lane for a later
 /// `configure` until it dispatches or its turn association lands.
 pub(crate) fn earliest_unresolved_send_key(
@@ -410,7 +360,7 @@ pub(crate) fn earliest_unresolved_send_key(
             "SELECT id, created_at, rowid FROM commands
              WHERE target = ?1 AND generation = ?2 AND verb = 'send'
                AND (state IN ('accepted', 'queued')
-                    OR (state IN ('dispatched', 'unknown') AND turn_id IS NULL))
+                    OR (state = 'dispatched' AND turn_id IS NULL))
              ORDER BY created_at, rowid LIMIT 1",
             params![agent_num, generation],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -420,7 +370,7 @@ pub(crate) fn earliest_unresolved_send_key(
 }
 
 /// Current-generation `send` input awaiting `turn.started` (accepted,
-/// queued, dispatched or unknown, no turn). Shared send-lane proof for
+/// queued, dispatched, no turn). Shared send-lane proof for
 /// the notice claim and admission gates.
 pub(crate) fn has_pending_send_input(
     connection: &Connection,
@@ -432,7 +382,7 @@ pub(crate) fn has_pending_send_input(
             "SELECT EXISTS(
                  SELECT 1 FROM commands
                  WHERE target = ?1 AND generation = ?2 AND verb = 'send'
-                   AND state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                   AND state IN ('accepted', 'queued', 'dispatched')
                    AND turn_id IS NULL
              )",
             params![agent_num, generation],
@@ -441,8 +391,6 @@ pub(crate) fn has_pending_send_input(
         .map_err(sql_error!())
 }
 
-/// Unknown command or turn fencing notice presentation; shared by the
-/// notice claim gate and mail admission revalidation.
 pub(crate) fn agent_has_active_stop_tx(
     connection: &Connection,
     agent_num: i64,
@@ -453,33 +401,9 @@ pub(crate) fn agent_has_active_stop_tx(
             "SELECT EXISTS(
                  SELECT 1 FROM commands INDEXED BY commands_target
                  WHERE target = ?1 AND generation = ?2 AND verb = 'stop'
-                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
+                   AND state IN ('accepted', 'queued', 'dispatched', 'applied')
              )",
             params![agent_num, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
-pub(crate) fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
-    let unknown_command: bool = connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM commands WHERE target = ?1 AND state = 'unknown'
-             )",
-            params![agent_num],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if unknown_command {
-        return Ok(true);
-    }
-    connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM turns WHERE agent = ?1 AND state = ?2
-             )",
-            params![agent_num, turn_state_name(TurnState::Unknown)],
             |row| row.get(0),
         )
         .map_err(sql_error!())
@@ -600,7 +524,7 @@ pub(crate) fn validate_resume_ready_subject_tx(
         .query_row(
             "SELECT COUNT(*), MIN(id) FROM commands
              WHERE target = ?1 AND generation = ?2 AND verb = 'resume'
-               AND state IN ('dispatched','unknown','applied')",
+               AND state IN ('dispatched','applied')",
             params![agent_num, generation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

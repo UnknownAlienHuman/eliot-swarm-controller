@@ -362,10 +362,9 @@ Agent Goal records through `goal.get`.
 | `agent.diff` | one bounded unified patch for an Agent's current workspace and generation, optionally limited to one literal path |
 | `workspace.list` | owner-only page of the managed worktrees Swarm created |
 | `command.submit/get` | implemented immutable admission and command readback |
-| `turn.get` | implemented running/completed/unknown turn read |
+| `turn.get` | running or completed turn; completion includes the outcome |
 | `turn.preview.watch` | long-poll the bounded in-memory assistant preview for one exact live turn |
 | `swarm.wait` | bounded wait over a frozen child command/turn set with all/any, timeout and honest per-entry outcomes |
-| `command.resolve`, `turn.resolve` | constrained Owner resolution of unknown outcomes and asserted application of a failed handoff brief |
 | `swarm.switch` | Owner launch-plus-handoff to a new Agent, using normal launch and the H2 transfer |
 | `swarm.handoff`, `command.cancel` | atomic task transfer to an existing Agent; Owner or issuing-manager withdrawal of undispatched SEND |
 | `command.children` | implemented scoped, paged child readback for a retained expansion |
@@ -411,8 +410,7 @@ authentication precedes method parameter validation.
 The project row holds its current local or remote manager, workspace and start
 command. Assignment `revision` is the epoch. Use it to claim a vacant project
 or start a transfer. Release takes the expected epoch. A failed launch leaves
-the assignment vacant; an unknown outcome leaves it blocked until resolved
-or released. Release does not erase the launch outcome.
+the assignment vacant. Release does not erase the launch outcome.
 
 For a remote manager use
 `swarm project assignment claim PROJECT --remote INSTANCE --grant-revision N --revision REVISION`.
@@ -648,7 +646,6 @@ event and context response.
 | Project registration view | [agent_views.rs](../../crates/eliot-core/src/api/agent_views.rs) |
 | Nested observation/Git views | [monitor_views.rs](../../crates/eliot-core/src/api/monitor_views.rs) |
 | Command, turn and result queries | [reads.rs](../../crates/eliot-core/src/api/reads.rs) |
-| Command and turn owner resolution | [resolutions.rs](../../crates/eliot-core/src/api/resolutions.rs) |
 | Command submission and shutdown | [mutations.rs](../../crates/eliot-core/src/api/mutations.rs) and [Core `SubmitCommand`](../../crates/eliot-core/src/lib.rs) |
 | Managed launch parameters and read-only Agent Goal history | [goals.rs](../../crates/eliot-core/src/api/goals.rs) |
 | Discovery/history queries and pages | [native_requests.rs](../../crates/eliot-core/src/api/native_requests.rs), [native_pages.rs](../../crates/eliot-core/src/api/native_pages.rs) |
@@ -672,7 +669,7 @@ Service-management APIs remain `unsupported` in this increment.
 
 [`Error.code`](../../crates/eliot-core/src/lib.rs) is an open string, not a closed wire
 enum; plugin-specific codes may be preserved. Unfamiliar post-I/O error codes classify
-as `Unknown` under [Core policy](../../crates/eliot-core/src/command.rs), never proof
+as `Interrupted` under [Core policy](../../crates/eliot-core/src/command.rs), never proof
 of failure or permission to replay the effect.
 
 ## Owner harness sign-in
@@ -696,28 +693,18 @@ The count still includes snoozed revisions. Each item carries a
 snake_case kind, subject, subject revision,
 age in milliseconds, one-line reason, optional recommended action and offered
 choices. An action names the existing method and JSON arguments that implement
-the choice. The projection includes harness requests, unknown command/turn
-outcomes, owner-required holds, launch items waiting for the owner, stuck
+the choice. The projection includes harness requests, owner-required holds, launch items waiting for the owner, stuck
 objects, handoffs after a turn with
 uncertain effects (`handoff`) and [work not recorded in Git](monitoring.md#work-recorded-in-git)
 (`work_not_in_git`). Recommendations
-are derived from retained facts. Every item carries either a recommended action or instructions with the
-exact Owner command: owner-required holds name
-`swarm provider clear-hold <scope>`,
-unknown turns name
-`swarm turn resolve <agent> --generation <n> --turn-id <turn> --status <status> --reason "<verified evidence>"`,
-and unknown commands name `swarm cmd resolve`. Send `owner.decide` with the item kind,
+are derived from retained facts. Send `owner.decide` with the item kind,
 subject, revision, and an offered choice name, `recommended`, or `snooze`.
 The daemon checks the revision under the Store writer when it admits the
 selected mutation. For every kind, the revision binds the subject facts, reason,
 offered choices, and recommendation, including the methods and arguments. An
 item gets a new revision when a recommendation appears, changes, or disappears.
 A stale item returns `stale_item`. A snooze lasts until
-the next event on that subject. An unknown command or turn remains visible
-until settled or its ended Agent is archived with owned exit and reader drain
-proved for the exact generation. A retained snooze leaves an unknown outcome
-visible. Archived unknowns remain in diagnosis and exact reads and return to
-the inbox on unarchive. Supply required inputs in `args` to fill the
+the next event on that subject. Supply required inputs in `args` to fill the
 choice's displayed input fields. The same decision ID and payload reuse the
 same inner mutation ID. [Owner inbox DTOs](../../crates/eliot-core/src/api/owner_inbox.rs)
 
@@ -730,7 +717,7 @@ owned exit and reader drain for the same generation. The item shows the exact
 latest failure and its receipt. The Owner can still inspect an Agent and
 its latest failed Resume through `agent.get`, and inspect each exact command
 receipt. Open requests require a current subject.
-Work-at-risk and unknown outcomes have their own items. The
+Work at risk has its own items. The
 [handoff contract](coordination.md#agent-switch-implemented) governs when a
 handoff has an independent decision in the inbox.
 
@@ -742,8 +729,8 @@ member. Counts reflect visible groups in the inbox, sidebar and status.
 `waiting_over_24h` counts decision subjects before grouping, including snoozed
 subjects. The aged page filters subjects before grouping.
 
-The projection orders work blockers before other unknown outcomes and
-work-at-risk, then recommendations and remaining notices. Kind and stable
+The projection orders work blockers before work-at-risk, then recommendations
+and remaining notices. Kind and stable
 subject or cause identity break ties. `after` is an exclusive opaque cursor
 from `next`. The server restarts at the first page for an old kind/subject cursor. The reader bounds the page to `limit + 1` rows while folding
 routing groups and counts in the same read snapshot. No Owner key is required.
@@ -807,7 +794,7 @@ exact retry. `--json` emits the aggregate response.
 
 The view calls use the Core view DTOs linked above. `daemon.status` is owner-only
 and accepts an empty object. Its bounded blocker/command lists retain truncation flags;
-unknown commands remain unknown. Agent list observations appear only when requested.
+Agent list observations appear only when requested.
 `owner_inbox` counts visible items by kind. `liveness` counts the current
 Moving, Asked, Parked, Stuck, and Long classifications and groups Parked,
 Stuck, and Long objects by reason. See the [monitoring spec](monitoring.md#liveness)
@@ -994,9 +981,9 @@ index. `agent.get` uses the same projection for its single Agent. Neither read a
 polling source. `AgentView.policy_opt_out_reason` retains an explicit project-policy
 opt-out reason; `swarm show` includes it in human output and JSON keeps the view field.
 `AgentGetResponse.last_control_failure` reflects the newest retained Owner
-`stop` or `interrupt` result in `applied`, `rejected`, `failed` or `unknown` state,
+`stop` or `interrupt` result in `applied`, `rejected`, `failed` or `interrupted` state,
 ordered by admission for the current generation. It includes the Agent's result
-from a tree stop. A `rejected`, `failed` or `unknown` result is returned, and a newer
+from a tree stop. A `rejected`, `failed` or `interrupted` result is returned, and a newer
 `applied` result clears an earlier failure. Internal interrupt and fallback
 steps are reported through their parent control. The field carries the
 command id, verb, state, generation, and a bounded reason
@@ -1366,7 +1353,7 @@ until the adapter associates ACP evidence with that turn.
 OpenCode and Antigravity report verified native values from their readback
 or echo. A proven validation refusal settles `rejected`. An ambiguous
 native effect or a Store commit failure after the effect settles
-`unknown` and holds the settings lane. Neither path retries the setter.
+`interrupted`. Neither path retries the setter.
 Each admitted native command (`launch`, `resume`, `send`) records the
 configuration it runs under as the retained profile-snapshot identity plus
 its stamped `config_revision`; each turn records the revision it ran under.
@@ -1379,8 +1366,7 @@ the current overlay or the live file. `launch` without an overlay stays at
 0 with no view, `send` freezes the revision current at its own dispatch,
 and `resume` carries its inherited revision. A send committed before an
 overlay never runs under newer configuration, and a config-file reload
-never rewrites a retained generation, a pending command, or an
-unknown-outcome resolution: after revision 2 applies, a retained
+never rewrites a retained generation or pending command: after revision 2 applies, a retained
 revision-1 turn still reads back revision 1's configuration. Readback
 validators reject a negative `config_revision` and a `config` view whose
 revision does not match the stamped revision. Turn reads also carry the
@@ -1647,7 +1633,7 @@ same representation with a distinct link kind, not selector execution semantics.
 [`CommandChildrenRequest`/`CommandChildrenResponse`](../../crates/eliot-core/src/api/reads.rs).
 `id` names the parent and `after` names the last child of the previous page; both are
 kept verbatim and use the bounded [Core command ID validator](../../crates/eliot-core/src/command.rs),
-shared with `command.get`, `command.cancel` and `command.resolve`. CLI positional
+shared with `command.get` and `command.cancel`. CLI positional
 `COMMAND_ID` references are independent of the mutation's optional `--id ULID`.
 `limit` defaults to 100 only when omitted and must
 be 1–1,000; explicit `null`, wrong types, out-of-range values and unknown fields are
@@ -1692,43 +1678,27 @@ automatic-restart fence as a `restart` step (origin `swarm`) with the exact
 origin. A retained blocked Goal can explain an older Agent's status when more
 specific command and turn evidence is unavailable.
 For a queued SEND, `swarm why COMMAND_ID` reports the retained command or turn
-that closes its send gate, including an unknown compaction's command ID and
-verb. The corresponding Owner inbox item identifies the queued inputs waiting
-on an unknown command.
+that blocks the next send.
 
 When the repository write gate queues a Git action or worktree removal,
 `swarm why COMMAND_ID` reports that another Git write or restore in the
 same repository must clear first. The queued outcome carries the cause
 at `store.dispatch.repository_write` until the command leaves the queue.
 
-For a failed or unknown `worktree.remove`, `swarm why COMMAND_ID` shows the
-retained nested code, cause and failure location when available. An unknown
-Git drain retains the failure from the drain check. `swarm why AGENT` includes
-the problem while it is the current managed worktree outcome for the terminal
-Agent's generation. The Owner inbox includes the retained message for unknown
-worktree removals and unknown compactions.
+For a failed `worktree.remove`, `swarm why COMMAND_ID` shows the retained code, cause and failure location.
 
 A Stop refused because workspace cancellation was already committed identifies
-the original Stop when its ID is retained. A stopped turn without a native
-terminal result remains unknown and records the Stop that proved exit and
-reader drain at `store.stop.turn`.
+the original Stop when its ID is retained. A stopped turn without a native terminal is interrupted.
 When a failure exists, the one-line `summary` starts with its origin
 (`provider origin: <target> <code> at <where>: <message>`). A healthy idle, busy,
 waiting or stopped Agent with no failure in the bounded recent generation read
 says that nothing has failed in that recent history; it carries no unrelated
-previous-crash marker. Unknown origin remains for unexplained failures or
-unknown outcomes. A stored command or turn outcome with a native adapter code
+previous-crash marker. Unknown origin remains for unexplained failures.
+A stored command or turn outcome with a native adapter code
 (`native_*`) but no recorded origin reports the harness origin instead, per the
 core rule that unmapped native errors stay harness. A terminal's typed
 `native_error.code` (for example `quota_exhausted`) and native quota reset hint
 are included in its turn step.
-For an Agent in any lifecycle state, diagnosis also lists retained unknown commands
-and turns from any generation, appending `; retained ...` to the usual summary
-within its length bound. The summary keeps its origin-first explanation. The
-retained details name the exact command or turn and generation and the exact Owner
-assertion through `swarm cmd resolve` or `swarm turn resolve` that can settle it.
-Observe-only commands are not Owner-resolvable; their details say they remain
-retained for the record instead of recommending `swarm cmd resolve`.
 At most 16 steps;
 no new store, only existing event and record readbacks.
 
@@ -1817,7 +1787,7 @@ origin is `unknown`. The first page can include the current generation before it
 first turn. Markers can recur when two pages include turns from the same generation.
 [Result DTOs](../../crates/eliot-core/src/api/reads.rs)
 
-The existing principal checks and unknown-state masking apply. `current_generation`
+The existing principal checks apply. `current_generation`
 identifies the current Agent generation. Request `metadata: true` or use
 `swarm result --json --metadata` to include the full current `agent_metadata` object.
 On a self-read, the response's `generation` is the
@@ -1844,9 +1814,8 @@ pages with `before`. MCP `agent.result` uses the same contract. Each result row
 keeps its own `final_text`, including the latest turn. MCP `swarm.wait` binds to
 frozen command or turn references and returns bounded `final_text` for each exact turn.
 
-`swarm cmd show`, `swarm cmd children` and `swarm result` exit 0 after a valid read
-even if a returned command or turn is `unknown`; that state is not a successful task
-outcome. A binding mismatch is unknown and must not print the mismatched response.
+`swarm cmd show`, `swarm cmd children` and `swarm result` exit 0 after a valid read.
+A binding mismatch must not print the mismatched response.
 `swarm result --wait` waits on one exact retained turn. If `--turn-id` is omitted,
 the first read captures the newest retained turn and its generation. The wait
 returns the exact result with the turn outcome's exit code. A valid empty page
@@ -1857,18 +1826,11 @@ reports `unknown` and exits 4, retaining the last validated snapshot when availa
 A mailbox wake before completion exits 5, interrupted entries exit 7, and plain
 failures exit 1.
 
-## Input, turn and unknown gates
+## Input and turns
 
-Exact turn reads check uncertain commands by Agent, generation and turn ID. A full
-fleet status page never makes an unrelated turn unavailable; durable and in-memory
-unknown outcomes for the exact turn still mask completion. The one exception is a `steer`
-claimed at a `turn_safe_point` hook (Claude): it keeps its own command state `unknown`
-while the turn keeps its native outcome. An uncertain direct-RPC steer still masks its turn.
-
-Transport/inbox admission is not send applied. Bind input to an exact native turn, then
-track its result independently. Unassociated dispatched/unknown input blocks later
-sends and configuration changes. An active or unknown turn blocks the next turn. An unknown transition
-blocks further takeover. Exact stop/interrupt/request replies/readback remain available.
+Admission queues a message. Native turn association means the message was
+delivered. Its turn result is independent of later control commands. A running
+turn blocks the next input but not Stop, interrupt or request replies.
 
 The one active-turn exception is a [self-started native turn](core.md#self-started-native-turns)
 with no bound send. A `send` to it dispatches at once and binds to that turn, so
@@ -1879,7 +1841,7 @@ Steer is bound to the captured generation and active turn and is checked against
 holds before acceptance. With `interrupt: true` the reply names an interrupt and its `linked_command`
 (`ID/send`), an ordinary queued prompt for the same session. On harnesses that deliver `steer` through a direct native RPC,
 submitting to the plugin has a bounded response deadline; if that deadline expires, the
-command settles as `unknown` with a timeout reason and releases the pending call slot
+command settles as `interrupted` with a timeout reason and releases the pending call slot
 without repeating the steer or treating timeout as turn completion.
 
 A harness without text input inside a turn (Muse over ACP) reads a `steer` in its next turn.
@@ -1889,159 +1851,9 @@ sends the text at once.
 A session with `steer_delivery: "turn_safe_point"` takes steers in FIFO order
 at its next hook. If that turn ends first, the steer is rejected.
 
-A dispatched or unknown `configure` also holds the settings lane: do not dispatch a
-later configure or new input until its exact outcome and
-effective settings are read back or explicitly resolved. Timeout does not release this
-hold, even when the observed Agent state is idle. Admission order decides both
-directions of the lane: an earlier-admitted send passes a later configure, and
-a later send waits for an earlier configure. This is a predicate over existing
-command rows, not another queue/table. Stop/interrupt/request replies/readback still work.
+A dispatched `configure` holds the settings lane. Later sends wait for it; an earlier send can proceed.
 
-Owner resolution of unknown outcomes is implemented and owner-only. Both calls take
-a mutation id, bind it idempotently to the exact assertion payload, and record an
-owner assertion, never a native receipt. Each releases only the resolved
-command/turn gate: sibling unknown commands and turns stay fenced, and neither
-assertion establishes process closure. A resolution never releases a
-[capacity reservation](configuration.md#accounts-and-configured-capacity): a
-retained reservation is released only by custody closure (restart recovery).
-Known failure can include partial effects; it never implies rollback or automatic retry.
-Observe-only Agents have no resolvable commands or turns; resolving any of
-theirs is refused with `not_allowed`. Such unknowns still stop blocking
-drain once no live process, turn or reader backs them: the drain receipt
-lists them as retained-unresolved instead (see the drain section).
-
-The Owner-only `command.settle_stopped` preview/apply page also includes an
-unknown `approve`, `deny` or `answer` command when the Store has a committed
-native `request.resolved` event matching that exact command id, generation,
-request id and turn id. The native receipt sequence is shown in
-`request_replies` and retained in the resolved command outcome. The receipt
-proves the exact request reply. Process closure requires separate evidence.
-The review digest covers the stop candidates, exact reply receipts, candidates
-awaiting stop proof and continuation cursor together. Pages are ordered by
-command id across both candidate kinds, and `--after` advances through that
-combined order. Apply rechecks the whole page in one Store transaction.
-Changed evidence returns `conflict`. Retrying the same write id and review
-returns the stored result. Settlement records the proven outcome without
-replaying the external effect.
-
-`restart_custody_seq` identifies the exact restart custody receipt for the Stop
-generation. It lets the daemon settle the Stop in the background or on apply
-while retaining the native turn result for separate readback.
-
-A proven stop entry may also carry `interrupt_fallback` for its exact linked
-Owner interrupt. It is eligible only when the retained `interrupt_stop` link
-binds the same Agent, generation and exact turn (including an empty binding),
-the stop requests `force: true`, and the parent interrupt is still unknown.
-Applying the reviewed stop settles that parent in the same Store transaction
-with the existing fallback reason and `fallback_stop_id`. That receipt proves
-the fallback stop completed. Native interrupt delivery and turn outcomes
-require their own evidence. A stop dispatched after loss leaves the prior
-unknown turn for Owner resolution when `command.dispatched` records
-`live_at_dispatch: false`. Older rows retain the legacy turn-link rules.
-
-`command.resolve {id, command_id, as: applied|failed|rejected, reason}` requires the target
-command to be stored `unknown`. The one additional Owner assertion is
-`failed -> applied` for an exact handoff brief; ordinary terminal commands,
-dispatched, queued and accepted commands refuse with `bad_state`. `launch` and `resume` resolve as `failed`
-only: `applied` is refused with `bad_state`, since an applied start without its
-Agent transition is inconsistent. Resolving a managed `launch` that became unknown
-before native start requires exact initial-generation and quiescent workspace
-custody. Bounded Git cleanup removes the launch's verified clean worktree at the
-frozen base and deletes only its empty owned branch. A dirty checkout or advanced
-branch is preserved. The `workspace_cleanup` receipt reports the verified removal
-or why and where artifacts were preserved. The same transaction marks the created
-Agent `failed`, records workspace disposition, cancels the linked initial input
-and closes its drained workspace process source. For a cancelled
-creation with a possible Git write, the Owner can inspect the exact start and stop
-with `swarm cmd show`, the preparation with `workspace.list`, and target-generation
-custody with `swarm processes A --scope workspace --generation N`. Once custody is
-quiescent, the Owner can run `swarm cmd resolve LAUNCH_ID --status failed --reason TEXT`.
-Swarm requires the bound stop to be unknown or terminal. The Owner can
-resolve the unknown stop separately. A workspace-stage
-outcome reports Git dispatch from the workspace's
-retained write marker. An unknown native configure cannot be applied without native proof. The Owner may resolve it as `failed`. The command keeps any committed turn
-association and gains no invented one — including a send whose native turn
-association was lost, which resolves without creating a turn. The outcome
-carries `resolution_source=owner`, as does the emitted `command.resolved`
-event; no `command.applied`/`command.failed` receipt is emitted.
-Future turn-result metadata retains the planned `command_ids` field; `usage` is
-connected and stays null on owner-resolved turns without native usage.
-
-The existing reconciliation pass can settle an `unknown` command from exact
-retained evidence. The command and `command.resolved` record
-`resolution_source=retained_evidence` and the evidence kind. Native readiness
-must bind the exact Resume generation and dispatch. A newer generation alone
-supplies no outcome. The retained archived-session refusal must name the same
-native subject, with process exit and reader drain proven. SEND and INJECT
-require their own committed receipt. A Stop can use exact-generation owned
-exit and reader drain. A retained stale attention-subject rejection proves
-failure before event insertion. Exact legacy pre-write diagnostics can also
-settle a command as `rejected`. This covers a Codex or Antigravity source gate
-that refused a Send before writing the input, Claude Steer context rendering
-that failed before plugin handoff, and a Windows force Stop that refused
-missing custody before opening the generation's Job. The reconciliation
-binds each diagnostic to the original command and generation. An Antigravity
-legacy refusal requires the original plugin error location and origin fields.
-A legacy Claude Steer also requires a retained ordinary dispatch for its exact
-turn, with no conflicting dispatch, claim or delivery receipt. Plugin exit,
-timeouts and a terminal for another input leave the command unknown. No
-effect is replayed.
-
-A Worktree removal with an exact no-write marker can fail after verifying
-that its checkout and registration remain, or complete after verifying
-that both are absent and checking the recorded branch. The Store rechecks
-the command and workspace binding in the settlement transaction. Unsupported
-evidence leaves the item unknown. The Owner inbox names the receipt or
-readback to check and the exact resolution command. For an unknown Send, Steer
-or Interrupt, use `--status completed` with evidence of delivery bound to that
-command. Use `--status rejected` with evidence of refusal before native delivery.
-A Send with a committed turn binding cannot resolve as `rejected`. An exact linked Interrupt fallback Stop can use the reviewed
-`swarm cmd settle-stopped` path above.
-
-`turn.resolve {id, agent, generation, turn_id, status: completed|failed|interrupted,
-reason}` requires the turn to be stored `unknown`; running and terminal turns
-are refused with `bad_state`. It further requires a stored terminal
-generation (`Lost`, `Stopped`, or `Failed` — Eliot no longer controls it), a
-superseded generation (one the Agent has moved past through resume, which
-commits only from a stored terminal generation with no active turn), or a
-native readback through the plugin (`agent.snapshot` for the exact turn)
-proving the turn inactive. The readback proves the turn inactive only when it
-binds this Agent generation, names the turn as its last turn with
-`terminal: true` and a terminal status, and does not report it as the active
-turn. The stored active turn alone is never proof: a live
-generation without such a readback is refused with `bad_state`. A generation
-ahead of the Agent's current generation is `stale_generation`. A superseded
-generation resolves without a readback and touches only that exact turn. The
-turn completes with the asserted status, and a `turn.resolved` event carrying
-`resolution_source=owner` is emitted; no native `turn.completed` receipt is
-invented and no command row is touched. The resolved `Turn` row carries
-`resolution_source=owner`. `turn.get` and `agent.result` return the asserted
-status and outcome with that marker. `swarm.wait` carries `resolution_source`
-for both direct turn entries and command entries bound to that turn.
-`agent.list` carries the newest terminal turn's marker as `last_resolution_source`.
-Wait and list report an Owner-asserted success as `unknown`.
-
-An adapter's own exact-turn terminal is evidence, so it also resolves a turn. When
-`turn.completed` arrives for a turn that the daemon's
-[attention monitor](plugin-protocol.md#translation-and-normalization) settled
-`unknown` in the same live generation, bound to the same send, the Store commits it in
-that `events.put` transaction instead of refusing it as inactive. The turn takes the
-terminal's native status, outcome, final text and usage and reads back as a native
-completion (no source marker). Beside the stored native event, a `turn.resolved` event
-carries `resolution_source=native`, the turn, the send and the native event's
-sequence. The Agent projection and command rows are untouched, and nothing is replayed
-or re-run. This happens at most once and only for that settlement: a terminal for
-another turn, send or generation, for a turn the Owner or an earlier terminal already
-resolved, or for an unknown that came from loss, stop or the adapter itself (or whose
-settlement event has expired) is refused as before. Consumers see the same
-unknown-to-terminal transition as after an Owner resolution: the unknown-turn send gate
-opens and wakes queued sends, and unsatisfied waits read the native outcome.
-A wait already answered with `unknown` is not re-delivered.
-
-When an upgraded terminal row lacks retained evidence of either native completion
-or an Owner assertion, its source and reported outcome are both `unknown`. The
-stored status is retained on the turn for inspection. Native completions omit the
-source marker.
+Turns end as completed, failed or interrupted. Command sends are checked against native session history before replay; when no readable history can establish delivery or absence, the command is interrupted and the person can send again.
 
 ## Provider holds
 
@@ -2094,16 +1906,13 @@ swarm [--id ULID] cmd cancel HANDOFF_INPUT_ID
 
 `command.cancel {id,command_id}` atomically records no-effect cancellation and a
 retained mutation reply. The Owner may withdraw accepted/queued SEND children of a
-handoff; ordinary, dispatched and unknown commands refuse with `bad_state` for the
+handoff; ordinary or dispatched commands refuse with `bad_state` for the
 Owner. A manager may cancel a `send` it issued itself while still accepted/queued
 in its controlled scope (handoff child, ordinary SEND or own selector SEND child),
 with no effect once dispatched; another manager's worker, a foreign issuer, or a
 dispatched command refuses (`not_allowed`/`bad_state`). Launch/resume inputs,
 including `<id>/send`, are outside this cancellation scope even while queued; the
-refusal names this restriction. It never interrupts a native turn. `command.resolve` can release
-an unknown brief, or narrowly assert a failed handoff brief applied, without a
-resend. These recovery operations remain available during drain. MCP
-advertises both mutations and mints omitted IDs using its normal rules.
+refusal names this restriction. Cancellation never interrupts a native turn.
 
 `swarm.switch` implements Owner launch-plus-handoff to a new Agent, including a
 cross-harness switch. [`SwitchRequest` / `SwitchResponse`](../../crates/eliot-core/src/api/switch.rs)
@@ -2148,10 +1957,9 @@ terminal. The `any` mode completes when any entry is terminal. The `wait_ms` bou
 30,000, matching `events.subscribe`. The set is frozen at request time: later turns or new
 children never join it. A child being idle is not success; each entry reports the
 terminal outcome of its exact captured command or turn. Per-entry `status` is one of
-`succeeded`, `failed`, `interrupted` or `unknown` (from the canonical `TurnOutcome`),
+`succeeded`, `failed`, `interrupted`,
 `still_running` at timeout, or `not_found`/`not_visible` for ids outside the caller's
-scope. A direct or command-bound turn can also carry its
-[resolution provenance](#input-turn-and-unknown-gates). Every entry that
+scope. Every entry that
 resolved to a turn also carries that turn's identity (`agent`, `generation`,
 `turn_id`). A visible child launch, input, or turn can also carry its retained
 managed worktree `branch`. A branch read failure returns `branch_error` on that
@@ -2215,7 +2023,7 @@ a supplied harness must match that profile. It performs no native control operat
 Attachment uses one canonical native subject row. First attach targets generation 1; a
 later ownership takeover gets the next generation. Validate before dispatch, commit
 identity fence before native I/O, and install exact readback on success. Failure never
-restores revoked control; unknown blocks another takeover.
+restores revoked control.
 
 `agent.discover` uses `AgentDiscoverRequest`/`DiscoverPage`; `agent.history` uses
 `AgentHistoryRequest`/`ObservationPage` from the canonical native metadata DTOs.
@@ -2495,9 +2303,8 @@ generation fence, retires the observer binding and leaves the native session alo
 
 Controlled detach applies only to independently living sessions/services and remains
 unsupported until that native path exists: revoke control and become observe-only on
-exact success without killing the shared/adopted service. It does not settle an unknown
-input. Controlled resume reopens the same native subject as a new generation and never
-resends previous input.
+exact success without killing the shared/adopted service. Controlled resume
+reopens the same native subject as a new generation.
 
 ## Live turn preview
 
@@ -2786,7 +2593,7 @@ empty typed blocker list when no blockers were observed, otherwise
 `state:"dispatched"` with the captured `StatusBlocker` list. Drain also returns a
 bounded `drain` report reusing the existing blocker sources instead of
 a new registry: running turns (Agents with a recorded `active_turn`), unsettled
-commands, unknown commands and live owned processes. Undispatched Swarm note
+commands and live owned processes. Undispatched Swarm note
 injections are omitted from unsettled-work counts and drain blockers. Live owned
 processes come from the Store custody snapshot (process records not yet `exited`), never from routing
 eligibility or workspace operation locks: a held workspace operation lock alone is
@@ -2794,60 +2601,17 @@ not a live child and never appears. Every category carries a count, a bounded li
 and a truncation flag; the bound is 64 entries per list, and the flag is true
 whenever any qualifying record was omitted for any reason (the list bound or the
 Store page byte bound trimming the page). `AgentLive` blockers carry the
-observed `active_turn` when present. An empty report never proves that no native
-effect occurred: an unknown native effect remains unknown until evidence or an
-explicit owner resolution, and neither "session never ready" nor an empty stderr
-proves that no effect occurred. The daemon never auto-resolves unknown to finish
-drain and never forces on the drain path. Force normally returns `state:"dispatched"`
+observed `active_turn` when present. Drain never forces. Force normally returns `state:"dispatched"`
 and no blocker or drain list. If a Store write fault prevents retaining the force
 reply, the fallback still dispatches force and returns `store_write_faulted:true` with
 the dispatched state; that fallback is not a retained write result. When present,
 `store_write_faulted` is true.
 
-A stored `unknown` command with no live process, turn or reader behind its
-generation is retained-unresolved: it is excluded from the blockers and listed
-in the `drain` report under `retained_unresolved` instead, with its verb,
-Agent, generation, stored outcome reason, resolvability and owner action.
-An open source row counts as a reader only while its generation is the
-agent's current live generation; rows on fenced or terminal generations are
-residue. Retention is one SQL predicate over durable Store facts (no live
-process, no open turn or reader for that generation), exhaustive over all
-stored unknowns: there is no classification page cap an older unknown can
-hide behind, and the exclusion binds no id lists, so no parameter limit can
-fail the drain readback at any retained scale. Retained unknowns are excluded
-from the receipt's unsettled section and its count as well, so the receipt
-never double-lists them. The exclusion applies in SQL before the list bound
-(not as a post-limit filter), so retained entries can neither occupy a
-blocker slot nor hide a live command behind the bounded prefix; the excluding
-total is the drain decision, and any live command the bound omits keeps
-blocking as `CommandUnsettledMore` with the exact unlisted remainder. The
-remainder counts only entries the list omits, never one it lists: a live Run
-worker whose row the page omits is counted, while a listed one is not
-counted again. A fleet of only retained unknowns still drains because the
-predicate already excluded every one of them.
-`resolvable` is false for observe-only commands, which `cmd resolve` refuses
-by design; those entries need no action and stay retained as the honest
-record (retention keeps sets containing `unknown` work). A `true` entry
-names an owner-resolvable command the owner may still retire with
-`cmd resolve` (or its turn with `turn resolve`). Either way the stored
-outcome stays `unknown`: drain retires the wait, never the outcome.
-Unresolved dispatched/queued/accepted commands, live turns, live owned
-processes and live readers still block; `--force` stays their only escape.
-Live script Run workers gate drain explicitly beside their command rows: a
-worker whose row is still unsettled is already listed as `CommandUnsettled`,
-and a worker that outlives its row settlement blocks as `ScriptRunActive`.
-Every unfinished worker either appears in the blockers or is covered by the
-overflow remainder, and the exit gate additionally refuses while any worker
-is registered, so an omitted worker can never end the drain early.
-Live owned processes gate on the Store custody snapshot (process records not
-yet `exited`) as well as the workspace slots, never on routing eligibility
-or workspace operation locks.
-
 `daemon.status` carries the same bounded `drain` report; while draining it is the
 current blockers snapshot, while open it reflects the current fleet.
 `swarm daemon stop --drain` prints the retained `DaemonShutdownResponse` including
 `blockers` and `drain`; `swarm status` prints the typed `DaemonStatusResponse`
-including `blockers`, `unsettled_commands`, `unknown_commands`, `drain` and
+including `blockers`, `unsettled_commands`, `drain` and
 `build_identity`, and the retention view with store sizes, configured windows,
 SQLite page counts
 and `pruned_through`. It also reports the automatic cleanup policy and latest
@@ -2866,8 +2630,7 @@ still honors shutdown. A successful accept clears the failure count. After
 `ipc_accept_exhausted`.
 
 Drain rejects new turn-producing work and new automation, while continuing pre-admitted
-work and allowing exact stop/interrupt/request replies/cancel/detach/readback. Unknown
-outcomes remain visible blockers. Command admission retains its early per-verb mode check
+work and allowing exact stop/interrupt/request replies/cancel/detach/readback. Command admission retains its early per-verb mode check
 and repeats it after preparation under the same Store writer lock that changes shutdown
 mode. Retained readback remains available after drain, force or
 a writer fault when the Store can prove committed reads.
@@ -2876,8 +2639,7 @@ Force closes workspace and controlled-plugin startup admission before cleanup sn
 Startup/cleanup gates cover workspace effect ownership and the first controlled-plugin
 filesystem effect through registration of its owned child; cleanup waits for an in-flight
 handoff before enumerating children. Native readiness and I/O run outside the Store lock,
-and the controlled-startup gate is released before waiting for native readiness. Effects
-that already began retain their unknown-outcome semantics. Force terminates only owned
+and the controlled-startup gate is released before waiting for native readiness. Force terminates only owned
 custody, never adopted services. Degraded Unix reports possible orphans, not exact clean
 success.
 
@@ -3024,13 +2786,11 @@ swarm result A [--generation N] [--turn-id ID] [--wait [--timeout-seconds N]]
 swarm wait [--all|--any] [--mail] [--timeout-seconds N] ID...
 swarm wait [--all|--any] [--mail] [--command ID]... [--turn AGENT/GENERATION/TURN_ID]...
 swarm result A [--generation N] [--before CURSOR_JSON | --turn-id TURN] [--limit N] [--metadata]
-swarm turn resolve A --generation N --turn-id TURN --status completed|failed|interrupted --reason TEXT
 swarm approve|deny A [--generation N] [--request R] [--choice ID] [--feedback TEXT] | answer A --answers-file PATH [--generation N] [--request R]
 swarm configure A [--model MODEL] [--effort EFFORT] [--generation N]
 swarm compact A [--generation N] [--wait-seconds N]
 swarm fork|background ...
-swarm cmd show|children|cancel|resolve|settle-stopped ...
-swarm cmd resolve ID --status completed|failed|rejected --reason TEXT
+swarm cmd show|children|cancel ...
 swarm cmd resolve-custody A --generation N --reason TEXT
 swarm why CMD|AGENT|AGENT:TURN
 swarm events [--after SEQ] [--limit N]
@@ -3068,12 +2828,8 @@ swarm switch FROM --generation N [--task-command CMD] [COMMANDS]... [--profile P
 
 The CLI does not expose `fork`, `background`, `plugin-test` or `hook` yet.
 
-`cmd cancel` implements only undispatched handoff-input withdrawal. `cmd show`,
-`cmd children`, `cmd resolve`, and `turn resolve` are available; `turn show`
-remains unavailable. `swarm wait` implements only the frozen `--all`/`--any` set form
-above.
-Command and turn resolution use `--status`. A completed command maps to the
-stored `applied` outcome.
+`cmd cancel` withdraws an eligible undispatched input. Use `cmd show` or
+`cmd children` to read its state and `swarm result` for a turn.
 
 `swarm compact` captures and prints the current Agent generation when
 `--generation` is omitted. An explicit retry ID reuses the retained command's
@@ -3135,32 +2891,21 @@ never retried against the new turn.
 
 `interrupt` submits explicit generation and turn constraints unchanged.
 When either is omitted the daemon captures the current binding during admission.
-An Owner interrupt may capture the latest uncertain turn. An empty binding
-can confirm idle and cannot acquire a different turn at dispatch or fallback.
-A proven fallback stop carries `outcome.fallback_stop_id` and a reason for the
-elapsed confirmation deadline or missing runtime. An acknowledged Owner
-interrupt with a committed native interrupted terminal sets
-`status=interrupted_by_owner`, `outcome=interrupted` and `resolution_source=owner`.
+An empty binding can confirm idle, not target a later turn. A fallback Stop
+records `outcome.fallback_stop_id`. A stopped turn ends as `interrupted`.
 
 Prompted waits (`send --wait`, and `launch --wait` / `resume --wait` with a
 prompt) return 0 only for a positively recognized `success` outcome. Lifecycle
 (`Completed`) and outcome stay separate facts: a completed turn still exits
 nonzero unless its canonical outcome is success. Supported native failures
 (for example Claude `api_error`) exit 1, interruption or cancellation of the
-waited task exits 7, and unknown or unclassified terminal statuses exit 4. A
+waited task exits 7. A
 successful `interrupt` command itself exits 0; waiting on the interrupted
 original does not. Promptless `launch --wait` / `resume --wait` carry no turn
 to judge: they wait for the root command to become `Applied` (readiness, not
 task completion) and return 0 then, following the command exit codes above. A
-queued/applied input is not successful task completion. Rows written before
-canonical outcomes existed classify explicitly from their stored harness and
-its recognized native reasons (Claude rows carry the raw terminal reason:
-`success` to success, `cancelled`/`interrupted` to interrupted,
-`error`/`failed`/`failure` and the `api_error*` family to failure, anything
-else to unknown; every other harness carries the normalized lifecycle status:
-`completed` to success, `failed`/`error` to failure,
-`interrupted`/`cancelled` to interrupted, anything else to unknown); an
-unrecognized value never defaults to success. The ACP normal stop reasons
+queued/applied input is not successful task completion. Unclassified legacy
+terminal reasons never imply success. The ACP normal stop reasons
 `max_tokens` and `max_turn_requests` end the turn normally: they are success
 with their native reason preserved, not task failure (and not Goal fulfilment
 either).

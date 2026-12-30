@@ -13,7 +13,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
     InjectPoint, Result, SecretPolicy, SubmitCommand, WorkspacePhase,
-    api::{HarnessCapabilities, ProjectRegistrationView, configure_uses_native_session},
+    api::{ProjectRegistrationView, configure_uses_native_session},
     classify_dispatched_error,
 };
 use eliot_core::{is_coordination_verb, is_start_verb, is_user_event_verb};
@@ -266,9 +266,6 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.inner
-            .bus
-            .note_unknown_id(id, "store_command_read_unknown");
         self.signal_progress();
     }
 
@@ -284,9 +281,6 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.inner
-            .bus
-            .note_unknown_id(id, "store_dispatch_busy_unknown");
         self.signal_progress();
     }
 
@@ -971,7 +965,7 @@ impl Router {
                             "command.cancelled"
                                 | "command.rejected"
                                 | "command.failed"
-                                | "command.unknown"
+                                | "command.interrupted"
                                 | "command.dispatched"
                         ) =>
                 {
@@ -990,7 +984,7 @@ impl Router {
 
     /// Commit the dispatch through the one Store writer, waiting on the bus
     /// while the command is queued, and return only a Store-confirmed
-    /// `Dispatched` command. Queued/held, terminal, unknown, and dispatch
+    /// `Dispatched` command. Queued/held, terminal, and dispatch
     /// errors settle here; `None` means the caller must return.
     async fn dispatch_and_wait_for_effect(
         &self,
@@ -1401,8 +1395,7 @@ impl Router {
                                 | "command.failed"
                                 | "command.rejected"
                                 | "command.cancelled"
-                                | "command.unknown"
-                                | "command.resolved"
+                                | "command.interrupted"
                         )
                         || event.kind.starts_with("workspace.")
                         || (event.agent == target
@@ -1643,36 +1636,8 @@ impl Router {
 
 /// The exact retained inputs used by both real resume dispatch and readiness validation.
 pub(super) fn retained_resume_source(store: &eliot_store::Store, agent: &Agent) -> Result<Value> {
-    let agent_id = agent.id.as_str();
-    let generation = agent.generation;
-    let (source_generation, source) = store.read_resume_stream(agent)?;
-    // A promptless resume can open the same native subject in a new generation.
-    // Its newest native turn can still belong to an earlier generation.
-    let turn_generation = if HarnessCapabilities::of(&agent.harness).resume_previous_turn {
-        store
-            .latest_retained_turn_generation(agent_id, source_generation)?
-            .unwrap_or(source_generation)
-    } else {
-        source_generation
-    };
-    let latest_turn = store
-        .list_turns(agent_id, turn_generation, 1)?
-        .into_iter()
-        .next()
-        .map(|turn| {
-            json!({
-                "turn_id": turn.turn_id,
-                "state": turn.state,
-                "status": turn.status,
-                "started_at": turn.started_at,
-                "completed_at": turn.completed_at,
-            })
-        });
-    Ok(json!({
-        "retained_generation": generation,
-        "retained_source": source,
-        "current_turn": latest_turn,
-    }))
+    let (_, source) = store.read_resume_stream(agent)?;
+    Ok(json!({"retained_generation":agent.generation,"retained_source":source}))
 }
 
 impl Router {
@@ -1686,8 +1651,7 @@ impl Router {
         // stranding the command.
         // A plugin error with the same code still follows post-I/O C1 handling.
         if write_faulted {
-            self.note_unknown_if_uncertain(id, "store_dispatch_outcome_unknown")
-                .await;
+            self.abandon_unreadable_command(id, error).await;
         } else if error.code == ErrorCode::Busy {
             self.abandon_transient_dispatch(id, error).await;
         } else {
@@ -1759,7 +1723,7 @@ impl Router {
         }
     }
 
-    /// Every rejection, failure and unknown outcome carries the code, the
+    /// Every rejection, failure and interruption carries the code, the
     /// bounded redacted message, the stable `where` and the origin with its
     /// evidence. Optional stderr tails ride along only when the error
     /// already carries a sanitized tail; they never invalidate the primary
@@ -1802,7 +1766,7 @@ impl Router {
         // parameter, prompt or model output: the error was sanitized above.
         let error = self.sanitized_failure(error, "router.dispatch.preflight");
         let outcome = self.command_error_outcome(&error, "reason");
-        let (result, write_faulted) = {
+        let result = {
             let mut store = self.inner.store.admission().await;
             let result = match store.get_command(id) {
                 Ok(Some(command))
@@ -1842,33 +1806,21 @@ impl Router {
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
-            (result, store.is_write_faulted())
+            result
         };
         if let Ok(change) = &result
             && !change.events.is_empty()
         {
             self.log_command_error(id, Some(&change.value), &error);
         }
-        self.finish_settlement(id, result, write_faulted, "store_settlement_failed", false)
-            .await;
+        self.finish_settlement(id, result).await;
     }
 
     pub(super) async fn settle_observer_detach(&self, id: &str, outcome: Value) {
-        let (result, write_faulted) = {
-            let mut store = self.inner.store.admission().await;
-            let result = store.settle_observe_detach(id, outcome, now_ms());
-            if let Ok(change) = &result {
-                self.publish_locked(&change.events);
-            }
-            (result, store.is_write_faulted())
-        };
-        if result.is_err() {
-            let cause = if write_faulted {
-                "observe_detach_store_faulted"
-            } else {
-                "observe_detach_settlement_failed"
-            };
-            self.note_unknown_if_uncertain(id, cause).await;
+        let mut store = self.inner.store.admission().await;
+        match store.settle_observe_detach(id, outcome, now_ms()) {
+            Ok(change) => self.publish_locked(&change.events),
+            Err(error) => self.log_command_error(id, None, &error),
         }
         self.signal_progress();
     }
@@ -1878,13 +1830,13 @@ impl Router {
         let mut outcome = self.command_error_outcome(&error, "code");
         outcome["reason"] = json!(error.code);
         outcome["unspawned_start"] = Value::Bool(true);
-        let (result, write_faulted) = {
+        let result = {
             let mut store = self.inner.store.admission().await;
             let result = store.settle_unspawned_start(id, outcome, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
-            (result, store.is_write_faulted())
+            result
         };
         if result.is_err() {
             // The Store could not validate this proof. The original start
@@ -1897,8 +1849,7 @@ impl Router {
             self.settle_plugin_error(id, &error).await;
             return;
         }
-        self.finish_settlement(id, result, write_faulted, "store_settlement_failed", false)
-            .await;
+        self.finish_settlement(id, result).await;
     }
 
     pub(super) async fn settle_plugin_error(&self, id: &str, error: &Error) {
@@ -1908,47 +1859,17 @@ impl Router {
         };
         let error = self.sanitized_failure(error, "plugin.command");
         self.log_command_error(id, current.as_ref(), &error);
-        let (current_state, command_target, previous_outcome) = match current {
-            Some(command) => (
-                Some(command.state),
-                command.target.zip(command.generation),
-                command.outcome,
-            ),
-            None => (None, None, None),
-        };
-        let late_batch_cause = command_target.as_ref().and_then(|(agent, generation)| {
-            self.inner
-                .plugin_host
-                .take_late_batch_cause(agent, *generation)
-        });
-        if current_state.is_some_and(|state| state.is_terminal())
-            || current_state == Some(CommandState::Unknown) && error.diagnostics.is_empty()
-        {
+        if current.is_some_and(|command| command.state.is_terminal()) {
             return;
         }
-        let state = if current_state == Some(CommandState::Unknown) {
-            CommandState::Unknown
-        } else {
-            classify_dispatched_error(error.code.as_str())
-        };
-        let cause = if state == CommandState::Unknown {
-            late_batch_cause.unwrap_or_else(|| unknown_cause(&error))
-        } else {
-            String::new()
-        };
-        let mut outcome = if current_state == Some(CommandState::Unknown) {
-            previous_outcome.unwrap_or_else(|| json!({}))
-        } else if state == CommandState::Unknown {
-            json!({"code": error.code, "cause": cause})
-        } else {
-            json!({"code": error.code})
-        };
+        let state = classify_dispatched_error(error.code.as_str());
+        let mut outcome = json!({"code": error.code});
         outcome["message"] = json!(error.message.clone());
         outcome["where"] = json!(
             error
                 .failure_where
                 .clone()
-                .unwrap_or_else(|| "plugin.command.unknown".into())
+                .unwrap_or_else(|| "plugin.command".into())
         );
         outcome["origin"] = json!(error.origin_or_unknown().as_str());
         if let Some(evidence) = error.origin_evidence.as_deref() {
@@ -1969,7 +1890,7 @@ impl Router {
                 &secrets,
             );
         }
-        Self::ensure_outcome_failure_fields(&mut outcome, "plugin.command.unknown");
+        Self::ensure_outcome_failure_fields(&mut outcome, "plugin.command");
         self.redact_native_value(&mut outcome);
         let _ = self.settle(id, state, Some(outcome)).await;
     }
@@ -2061,7 +1982,7 @@ impl Router {
         self.signal_progress();
     }
 
-    fn log_command_error(&self, id: &str, command: Option<&Command>, error: &Error) {
+    pub(super) fn log_command_error(&self, id: &str, command: Option<&Command>, error: &Error) {
         let mut ids = vec![("command", id)];
         if let Some(command) = command {
             ids.push(("principal", command.principal.as_str()));
@@ -2085,27 +2006,6 @@ pub(super) fn classify_start_result(value: &Value) -> CommandState {
         CommandState::Failed
     } else {
         CommandState::Applied
-    }
-}
-
-fn unknown_cause(error: &Error) -> String {
-    if let Some(cause) = error
-        .message
-        .strip_prefix("events.put outcome unknown: ")
-        .or_else(|| error.message.strip_prefix("plugin outcome unknown: "))
-        && !cause.is_empty()
-        && cause
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return cause.chars().take(64).collect();
-    }
-    if error.message.contains("timed out") {
-        "plugin_rpc_timeout".to_owned()
-    } else if error.message.contains("closed") {
-        "plugin_connection_lost".to_owned()
-    } else {
-        "plugin_outcome_unknown".to_owned()
     }
 }
 
@@ -2138,6 +2038,6 @@ pub(super) fn coordination_commit_error_state(code: &str) -> CommandState {
     match code {
         "invalid" | "not_allowed" | "not_found" | "stale_generation" | "secret_in_payload"
         | "history_gap" | "version_conflict" | "mailbox_full" => CommandState::Rejected,
-        _ => CommandState::Unknown,
+        _ => CommandState::Interrupted,
     }
 }

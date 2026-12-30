@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
-    native_lifecycle::{OrderedStop, StopCandidate, StopProvenance, bind_stop},
+    native_lifecycle::OrderedStop,
     native_transport::{
         NativeFrameReceiver, NativeStreamFault, ProcessBirthIdentity, StreamState,
         process_birth_identity,
@@ -74,7 +74,7 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
     super::vendor::vendor()
         .hooks
         .as_ref()
-        .map_or(TurnOutcome::Unknown, |hooks| {
+        .map_or(TurnOutcome::Interrupted, |hooks| {
             (hooks.stop_outcome)(reason, has_error)
         })
 }
@@ -186,7 +186,7 @@ struct Pending {
     compaction: Option<ManualCompaction>,
     wait_for_compaction: bool,
     associated: bool,
-    unknown_reported: bool,
+    interruption_reported: bool,
     tool_gap_reported: bool,
     reply: Option<oneshot::Sender<Result<Value>>>,
 }
@@ -195,11 +195,6 @@ struct NativeStop {
     outcome: TurnOutcome,
     native_status: String,
     error: Option<Value>,
-}
-
-struct UnknownNativeTurn {
-    turn_id: String,
-    opened_at: u64,
 }
 
 struct PendingSteer {
@@ -430,7 +425,6 @@ pub(crate) struct State {
     pending: Option<Pending>,
     native_stop: OrderedStop<NativeStop>,
     stop_barrier_guard: Option<FencedGuard>,
-    unknown_native_turn: Option<UnknownNativeTurn>,
     session_ready: bool,
     pending_steer: Option<PendingSteer>,
     /// Lifecycle transitions already emitted per tool call, keyed
@@ -582,7 +576,6 @@ impl State {
             pending: None,
             native_stop: OrderedStop::default(),
             stop_barrier_guard: None,
-            unknown_native_turn: None,
             session_ready: false,
             pending_steer: None,
             tool_emitted: HashSet::new(),
@@ -635,6 +628,7 @@ impl State {
         self.host = self.host.clone().following(daemon.clone());
         self.sink
             .bind_agent_journal(journal, daemon, self.policy.clone());
+        self.sink.start_agent_publication(EVENT_DEADLINE);
     }
 
     pub(crate) fn is_task(&self) -> bool {
@@ -775,12 +769,6 @@ impl State {
             .is_some_and(|pending| pending.command.is_none() && pending.turn == turn_id)
     }
 
-    pub fn native_unknown_turn_is(&self, turn_id: &str) -> bool {
-        self.unknown_native_turn
-            .as_ref()
-            .is_some_and(|unknown| unknown.turn_id == turn_id)
-    }
-
     pub(crate) async fn settle_unanswered_cancel(&mut self, turn_id: &str) -> Result<()> {
         self.settle_unconfirmed_native_turn(
             turn_id,
@@ -796,28 +784,17 @@ impl State {
         if !self.native_run_is(turn_id) || self.failure.is_some() {
             return Ok(());
         }
-        let opened_at = self
-            .pending
-            .as_ref()
-            .filter(|pending| pending.turn == turn_id)
-            .map(|pending| pending.opened_at)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::StaleTurn,
-                    format!("{} native turn is no longer live", super::vendor::label()),
-                )
-            })?;
-        if !self.native_stop.mark_turn_unresolved(turn_id) {
-            return Ok(());
-        }
+        self.native_stop = OrderedStop::default();
+        self.stop_barrier_guard = None;
         self.close_pending_requests(Some(turn_id)).await?;
         self.close_open_tools_at_terminal(false).await?;
         self.commit(
-            "turn.unknown",
+            "turn.completed",
             turn_id,
-            "unknown",
+            "interrupted",
             json!({
                 "turn_id": turn_id,
+                "status":"interrupted","outcome": "interrupted",
                 "reason": eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
                 "detail": detail,
             }),
@@ -827,10 +804,7 @@ impl State {
             "{} native turn has no terminal",
             super::vendor::label()
         ));
-        self.unknown_native_turn = Some(UnknownNativeTurn {
-            turn_id: turn_id.to_owned(),
-            opened_at,
-        });
+        self.record_settlement(turn_id.to_owned(), true);
         self.pending = None;
         Ok(())
     }
@@ -934,7 +908,6 @@ impl State {
             || self.stopped
             || self.pending.is_some()
             || self.native_stop.is_observed()
-            || self.unknown_native_turn.is_some()
         {
             return Ok(None);
         }
@@ -957,7 +930,7 @@ impl State {
             compaction: None,
             wait_for_compaction: false,
             associated: true,
-            unknown_reported: false,
+            interruption_reported: false,
             tool_gap_reported: false,
             reply: None,
         });
@@ -1029,21 +1002,10 @@ impl State {
             .pending
             .as_ref()
             .filter(|pending| pending.command.is_none());
-        let Some(target) = bind_stop(
-            origin.start_time,
-            active.map(|pending| StopCandidate {
-                turn_id: &pending.turn,
-                opened_at: pending.opened_at,
-            }),
-            self.unknown_native_turn
-                .as_ref()
-                .map(|unknown| StopCandidate {
-                    turn_id: &unknown.turn_id,
-                    opened_at: unknown.opened_at,
-                }),
-        ) else {
+        let Some(active) = active.filter(|pending| origin.start_time > pending.opened_at) else {
             return Ok(());
         };
+        let target = active.turn.clone();
         let reason = self.policy.redact_bounded(
             input.termination_reason.as_deref().unwrap_or_default(),
             MAX_STOP_REASON_BYTES,
@@ -1094,64 +1056,17 @@ impl State {
             .as_ref()
             .filter(|pending| pending.command.is_none())
             .map(|pending| pending.turn.as_str());
-        let unresolved = self
-            .unknown_native_turn
-            .as_ref()
-            .map(|unknown| unknown.turn_id.as_str());
         let settlement = self.native_stop.settle(
             super::vendor::label(),
             request_id,
             result.map(|_| ()),
             active,
-            unresolved,
         );
         if !self.native_stop.is_waiting() {
             self.stop_barrier_guard = None;
         }
         let (target, stop) = settlement?;
-        if target.provenance == StopProvenance::Readback {
-            let status = stop.outcome.terminal_status().unwrap_or("unknown");
-            self.finish_assistant_text();
-            let final_text = if self.text_unavailable.is_none() {
-                self.policy.redact_text(&self.text_accum)
-            } else {
-                String::new()
-            };
-            let mut data = json!({
-                "turn_id": target.turn_id,
-                "status": status,
-                "outcome": stop.outcome,
-                "native_status": stop.native_status,
-            });
-            let missing_text = reply_unavailable(self.text_unavailable, status, &final_text);
-            if let Some(marker) = missing_text {
-                data["final_text_unavailable"] = json!(marker);
-            }
-            if let Some(error) = &stop.error {
-                data["native_error"] = error.clone();
-            }
-            if missing_text.is_none() {
-                attach_final_text(&mut data, &final_text);
-            }
-            let final_text = self.commit_turn_completed(&target.turn_id, data).await?;
-            self.last_turn = Some(TurnFacts {
-                command_id: None,
-                turn_id: target.turn_id.clone(),
-                status: status.to_owned(),
-                native_status: stop.native_status,
-                final_text_unavailable: missing_text,
-                final_text,
-                native_error: stop.error,
-                terminal: true,
-            });
-            self.unknown_native_turn = None;
-            self.record_settlement(
-                target.turn_id.clone(),
-                stop.outcome == TurnOutcome::Interrupted,
-            );
-            return self.commit_turn_session_usage(&target.turn_id).await;
-        }
-        self.settle_native_stop(target.turn_id, stop).await
+        self.settle_native_stop(target, stop).await
     }
 
     async fn settle_native_stop(&mut self, turn_id: String, stop: NativeStop) -> Result<()> {
@@ -1176,7 +1091,7 @@ impl State {
         } else {
             stop.outcome
         };
-        let status = outcome.terminal_status().unwrap_or("unknown");
+        let status = outcome.terminal_status();
         self.last_turn = Some(TurnFacts {
             command_id: None,
             turn_id: turn_id.clone(),
@@ -1245,7 +1160,6 @@ impl State {
         }
         self.record_settlement(turn_id, outcome == TurnOutcome::Interrupted);
         self.pending = None;
-        self.unknown_native_turn = None;
         session_usage
     }
 
@@ -1372,7 +1286,7 @@ impl State {
     ) -> Result<oneshot::Receiver<Result<Value>>> {
         let refusal = if self.source_unknown || self.failure.is_some() {
             Some("stream is unresolved")
-        } else if self.native_stop.is_observed() || self.unknown_native_turn.is_some() {
+        } else if self.native_stop.is_observed() {
             Some("native turn is unresolved")
         } else if self.stopping || self.stopped {
             Some("session is stopping")
@@ -1396,7 +1310,7 @@ impl State {
             compaction: manual_compaction_requested.then_some(ManualCompaction::Requested),
             wait_for_compaction,
             associated: false,
-            unknown_reported: false,
+            interruption_reported: false,
             tool_gap_reported: false,
             reply: Some(reply),
         });
@@ -1485,11 +1399,17 @@ impl State {
         if let Some(pending) = self.pending.as_mut() {
             pending.associated = result.is_ok();
             if let Some(reply) = pending.reply.take() {
-                let _ = reply.send(
-                    result
-                        .clone()
-                        .map(|()| json!({"state": "applied", "turn_id": pending.turn})),
-                );
+                let response = result
+                    .clone()
+                    .map(|()| json!({"state": "applied", "turn_id": pending.turn}));
+                // Wait for Store on the SEND reply, not on the native reader.
+                let barrier = self.sink.publication_barrier();
+                tokio::spawn(async move {
+                    let _ = reply.send(match response {
+                        Ok(value) => barrier.await.map(|()| value),
+                        Err(error) => Err(error),
+                    });
+                });
             }
         }
         result
@@ -3353,7 +3273,7 @@ impl State {
             PromptTerminalStatus::Other => {
                 self.record_unclassified("session.prompt.stopReason", &result.stop_reason)
                     .await?;
-                ("unknown", "other".to_owned())
+                ("interrupted", "other".to_owned())
             }
         };
         if self.compacting() {
@@ -3483,8 +3403,7 @@ impl State {
         let outcome = match status {
             "completed" => "success",
             "failed" => "failure",
-            "cancelled" => "interrupted",
-            _ => "unknown",
+            _ => "interrupted",
         };
         // Unanswered asks die with their turn: close them before the
         // terminal commit, without a command binding.
@@ -3623,19 +3542,6 @@ impl State {
                     super::vendor::label()
                 ))
                 .await;
-            }
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.associated && !pending.unknown_reported)
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "{} lost turn has no retained unknown outcome",
-                        super::vendor::label()
-                    ),
-                ));
             }
             self.commit("session.ended", "session", "ended", json!({}))
                 .await?;
@@ -3796,14 +3702,14 @@ impl State {
         if report_gap
             && !self.writes_blocked
             && let Some((turn, command)) = self.pending.as_ref().and_then(|pending| {
-                (pending.associated && !pending.unknown_reported)
+                (pending.associated && !pending.interruption_reported)
                     .then(|| (pending.turn.clone(), pending.command.clone()))
             })
         {
             // The source gap fences new input first; the exact terminal fact
             // then settles the affected turn without inventing a native reply.
             let mut data = json!({
-                "turn_id": turn,
+                "turn_id": turn,"status":"interrupted","outcome":"interrupted",
                 "reason": eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
                 "detail": reason,
             });
@@ -3811,13 +3717,13 @@ impl State {
                 data["command_id"] = json!(command);
             }
             if self
-                .commit("turn.unknown", &turn, "unknown", data)
+                .commit("turn.completed", &turn, "interrupted", data)
                 .await
                 .is_ok()
                 && let Some(pending) = self.pending.as_mut()
                 && pending.turn == turn
             {
-                pending.unknown_reported = true;
+                pending.interruption_reported = true;
             }
         }
         self.failure.get_or_insert_with(|| reason.to_owned());

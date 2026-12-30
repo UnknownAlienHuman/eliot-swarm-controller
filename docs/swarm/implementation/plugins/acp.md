@@ -16,6 +16,7 @@
 - describe сообщает фактическую версию ACP и только объявленные сервером возможности: resume, loadSession, hooks/steer, если они реально доступны.
 - start создаёт ACP session и возвращает session_id. Первый durable Envelope становится session/prompt.
 - Базовый ACP v1 не задаёт универсального steer для работающего хода. Vendor может поддерживать такой ввод отдельным соглашением: Antigravity документирует повторный prompt во время работы. Это возможность его адаптера, которую нельзя автоматически объявлять для любого ACP peer.
+- Общий журнал Runtime принимает сообщения и завершение хода без демона. Подтверждения Store ждёт ответ на SEND, а не чтение ACP.
 - cancel отправляет session/cancel. В ACP v1 это уведомление; отмена хода подтверждена только результатом исходного prompt с stopReason = cancelled. Это turn_end(interrupted), а не смерть Runtime. При mode=stop дополнительно нужны завершение принадлежащего Swarm процесса/custody и дочитанный stream; только тогда выдаётся stopped и можно освобождать Workspace.
 - resume разрешён лишь при sessionCapabilities.resume. session/load разрешён лишь при loadSession. Отсутствие capability — явный unsupported и повод для doctor, если route требует продолжение.
 - ACP initialization and model discovery are capability/selector reads, not sign-in prechecks. A local adapter must not reject start or resume based on a separate login-status probe; native authentication errors remain native operation outcomes.

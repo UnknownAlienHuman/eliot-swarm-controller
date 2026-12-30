@@ -649,15 +649,20 @@ fn part_view(
         PartKind::Failed | PartKind::TurnFailed | PartKind::Unconfirmed => {
             let action: Option<View> = if part.kind == PartKind::Failed {
                 let retry = callbacks.retry.clone();
+                let label = if part.label == "Interrupted" {
+                    "Send again"
+                } else {
+                    "Retry"
+                };
                 let key = part.key.clone();
                 Some(
                     crate::controls::outlined()
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .automation_name("Retry")
+                        .automation_name(label)
                         .on_click(move || {
                             retry.call(key.clone());
                         })
-                        .content(crate::controls::label("Retry"))
+                        .content(crate::controls::label(label))
                         .into(),
                 )
             } else if let (PartKind::TurnFailed, Some(pick_model)) =
@@ -756,9 +761,7 @@ fn end_glyph(end: TurnEnd) -> &'static str {
     match end {
         TurnEnd::Answered => crate::controls::glyph::INFO,
         TurnEnd::StoppedByYou => crate::controls::glyph::STOP_CIRCLE,
-        TurnEnd::Interrupted | TurnEnd::Failed | TurnEnd::Unconfirmed => {
-            crate::controls::glyph::WARNING
-        }
+        TurnEnd::Interrupted | TurnEnd::Failed => crate::controls::glyph::WARNING,
     }
 }
 

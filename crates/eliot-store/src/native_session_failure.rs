@@ -27,7 +27,7 @@ pub(super) fn record_broken_session(
         || record.state != CommandState::Dispatched
         || !matches!(
             state,
-            CommandState::Unknown | CommandState::Failed | CommandState::Rejected
+            CommandState::Interrupted | CommandState::Failed | CommandState::Rejected
         )
         || !matches!(record.command.verb.as_str(), "send" | "compact")
         || (record.command.verb == "compact" && outcome["compaction"]["completed"] != false)

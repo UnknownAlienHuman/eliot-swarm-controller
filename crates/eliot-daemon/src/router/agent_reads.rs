@@ -1036,9 +1036,7 @@ impl Router {
                 "result cursor generation is outside the requested generation scope",
             ));
         }
-        let mut response = store.agent_result_page(&agent, generation_filter, request)?;
-        self.mask_unknown_turns(store, id, &mut response.turns)?;
-        Ok(response)
+        store.agent_result_page(&agent, generation_filter, request)
     }
 
     pub(super) async fn turn_get(
@@ -1048,7 +1046,7 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::Turn>> {
         let request: TurnGetRequest = params.decode()?;
         request.validate()?;
-        let (router, principal) = (self.clone(), principal.clone());
+        let principal = principal.clone();
         let turn = self
             .read_snapshot(move |store| {
                 let agent = request.agent.as_str();
@@ -1064,7 +1062,6 @@ impl Router {
                 // Historical configuration from the turn's exact retained
                 // generation and revision, never the current overlay.
                 store.fill_turn_readback(&agent_row, &mut turn)?;
-                router.mask_unknown_turns(store, agent, std::slice::from_mut(&mut turn))?;
                 Ok(turn)
             })
             .await?;

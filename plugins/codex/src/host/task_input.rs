@@ -84,7 +84,7 @@ impl CodexPlugin {
                 {
                     Refused
                 }
-                Err(_) => Unknown,
+                Err(_) => Interrupted,
             }
         };
         eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {

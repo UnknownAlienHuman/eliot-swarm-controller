@@ -100,10 +100,10 @@ pub use agent_views::{
     PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES, PROJECT_POLICY_OPTOUTS_MAX,
     PatchDigestFile, ProcessPageCursor, ProjectCheckoutView, ProjectDiscoverResponse,
     ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView, ProjectPolicyOptOutView,
-    ProjectPolicyUsageView, ProjectRegistrationView, RetainedUnknownSummary, RetentionView,
-    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, TaskPublicationMode,
-    UnsettledCommandSummary, WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView,
-    activity_state_name, agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
+    ProjectPolicyUsageView, ProjectRegistrationView, RetentionView, RunningTurnSummary,
+    SourceOwner, SourceState, StatusBlocker, TaskPublicationMode, UnsettledCommandSummary,
+    WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView, activity_state_name,
+    agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
     repository_name_from_url, sanitize_project_policy_opt_out_reason, stats_coverage_name,
     valid_project_policy_opt_out_reason,
 };
@@ -244,12 +244,7 @@ pub use reads::{
     AgentResultRequest, AgentResultResponse, CommandChildrenRequest, CommandChildrenResponse,
     CommandGetRequest, GenerationBoundary, GenerationReason, ResultCursor, TurnGetRequest,
 };
-pub use resolutions::{
-    CommandResolution, CommandResolveRequest, CommandResolveResponse, FailedCustodyResolveRequest,
-    FailedCustodyResolveResponse, InterruptFallbackSettlement, RequestReplySettlement,
-    SettleStoppedRequest, SettleStoppedResponse, StoppedCommandSettlement, TurnResolveRequest,
-    TurnResolveResponse, TurnResolveStatus,
-};
+pub use resolutions::{FailedCustodyResolveRequest, FailedCustodyResolveResponse};
 pub use swarm_usage::{
     MAX_SWARM_MCP_TURNS, SWARM_MCP_EVENT_ORIGIN, SWARM_MCP_EVENT_TOOL, SwarmMcpToolEventData,
     SwarmMcpToolStatus, SwarmMcpTurnUsage,

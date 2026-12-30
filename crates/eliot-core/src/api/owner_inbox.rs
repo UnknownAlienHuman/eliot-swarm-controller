@@ -11,8 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all = "snake_case")]
 pub enum OwnerInboxKind {
     HarnessRequest,
-    UnknownCommand,
-    UnknownTurn,
     Hold,
     Agent,
     LaunchQueue,
@@ -29,10 +27,8 @@ pub enum OwnerInboxKind {
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 12] = [
         Self::HarnessRequest,
-        Self::UnknownCommand,
-        Self::UnknownTurn,
         Self::Hold,
         Self::Agent,
         Self::LaunchQueue,
@@ -49,8 +45,6 @@ impl OwnerInboxKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HarnessRequest => "harness_request",
-            Self::UnknownCommand => "unknown_command",
-            Self::UnknownTurn => "unknown_turn",
             Self::Hold => "hold",
             Self::Agent => "agent",
             Self::LaunchQueue => "launch_queue",
@@ -148,14 +142,6 @@ impl OwnerInboxItem {
         format!("{}/{}", self.kind.as_str(), self.subject)
     }
 
-    pub fn has_unknown_outcome(&self) -> bool {
-        self.outcome_unknown
-            || matches!(
-                self.kind,
-                OwnerInboxKind::UnknownCommand | OwnerInboxKind::UnknownTurn
-            )
-    }
-
     pub fn page_key(&self) -> (u8, &'static str, &str) {
         let priority = if self.blocks_work
             || matches!(
@@ -167,7 +153,7 @@ impl OwnerInboxItem {
                     | OwnerInboxKind::HarnessAuth
             ) {
             0
-        } else if self.has_unknown_outcome() || self.kind == OwnerInboxKind::WorkNotInGit {
+        } else if self.outcome_unknown || self.kind == OwnerInboxKind::WorkNotInGit {
             1
         } else if self.recommended.is_some() {
             2

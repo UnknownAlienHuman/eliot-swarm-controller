@@ -749,17 +749,13 @@ pub fn split_provider_model(model: &str) -> Option<(&str, &str)> {
 }
 
 /// A validated retained resume subject: the exact native session to continue
-/// plus the retained generation's last turn summary, when it had one. The
+/// with its retained sources. The
 /// request family is new in the resuming generation, so only the
 /// session/turn/message ownership is required of the retained source.
-/// `retained_turn_unknown` records whether that retained turn is itself
-/// unknown (for example a turn interrupted by daemon death): the resuming
-/// generation continues with new input only and never replays it.
 #[derive(Debug)]
 pub struct ResumeSubject {
     pub native_scope: String,
     pub native_ref: String,
-    pub retained_turn_unknown: bool,
 }
 
 /// Task starts carry their own scope and may use generation zero. Only
@@ -777,7 +773,6 @@ pub fn task_resume_subject(task: &eliot_core::TaskAttemptStartParams) -> Option<
     task.native_session.as_ref().map(|native| ResumeSubject {
         native_scope: native.native_scope.clone(),
         native_ref: native.native_ref.clone(),
-        retained_turn_unknown: false,
     })
 }
 
@@ -803,8 +798,7 @@ pub fn agent_resume_subject(
 
 /// Validate the retained resume subject and its generation continuity. The
 /// retained source must bind this Agent's stream. The daemon can supply an
-/// earlier source after proving intervening resumes never spawned. The
-/// retained `current_turn` summary must be complete.
+/// earlier source after proving intervening resumes never spawned.
 pub fn parse_resume_subject(
     resume: &Value,
     source_state: Option<&Value>,
@@ -909,53 +903,9 @@ pub fn parse_resume_subject(
             format!("{harness} retained source did not own the required event families"),
         ));
     }
-    let current_turn = source_state.get("current_turn").ok_or_else(|| {
-        Error::new(
-            ErrorCode::Unknown,
-            format!("{harness} resume readback omitted current_turn"),
-        )
-    })?;
-    let retained_turn_unknown = match current_turn {
-        Value::Null => false,
-        Value::Object(turn) => {
-            if !["state", "status", "started_at", "completed_at"]
-                .iter()
-                .all(|field| turn.contains_key(*field))
-                || !matches!(
-                    turn.get("state").and_then(Value::as_str),
-                    Some("running" | "completed" | "unknown")
-                )
-                || !matches!(
-                    turn.get("status"),
-                    Some(value) if value.is_null() || value.as_str().is_some()
-                )
-                || !matches!(
-                    turn.get("started_at"),
-                    Some(value) if value.is_null() || value.as_i64().is_some()
-                )
-                || !matches!(
-                    turn.get("completed_at"),
-                    Some(value) if value.is_null() || value.as_i64().is_some()
-                )
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("{harness} resume current_turn summary is incomplete"),
-                ));
-            }
-            turn.get("state").and_then(Value::as_str) == Some("unknown")
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{harness} resume current_turn readback is malformed"),
-            ));
-        }
-    };
     Ok(ResumeSubject {
         native_scope,
         native_ref,
-        retained_turn_unknown,
     })
 }
 

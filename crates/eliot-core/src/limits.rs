@@ -23,8 +23,7 @@ pub const MAX_TOOL_GROUP_BYTES: usize = 1024 * 1024;
 /// Continuous absence of native and process-family progress on a bound turn.
 pub const NATIVE_PROGRESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 pub const NATIVE_PROGRESS_STALLED_REASON: &str = "native_progress_stalled";
-/// An unbound turn left the active projection with no terminal. Its exact
-/// native terminal can still settle the retained unknown turn.
+/// The adapter lost the turn without a native terminal.
 pub const NATIVE_TERMINAL_UNCONFIRMED_REASON: &str = "native_terminal_unconfirmed";
 /// Adapter-classified deterministic corruption of an owned session's history.
 pub const NATIVE_HISTORY_MISSING_TOOL_OUTPUT: &str = "history_missing_tool_output";

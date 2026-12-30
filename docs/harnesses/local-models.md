@@ -48,10 +48,10 @@ author-reported native runs, not results produced by `check`.
   after one real tool-call round trip through the selected harness and effective
   model/endpoint readback.
 - Context overflow, early EOF, HTTP 200 with cut stream or bare `[DONE]` without the
-  expected terminal semantics is failed/unknown according to native evidence, never
+  expected terminal semantics is failed or interrupted, never
   truncated success.
 - Timeout after a request may have reached inference is not retried automatically; use
-  harness readback or keep the turn unknown.
+  harness readback or interrupt the turn.
 - Missing GPU/context/quota counters remain unknown, not zero.
 
 ## WSL2 on the owner's Windows machine

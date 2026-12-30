@@ -52,8 +52,6 @@ pub fn redact(policy: &SecretPolicy, native_id: &str, data: &mut Value) -> Resul
     Ok(())
 }
 
-/// An unknown native effect is returned to the caller, never retained as a
-/// settled control fact. The adapter binds the notice to its input scope.
 pub async fn control_receipt(
     command: TaskTurnCommand,
     state: TaskTurnControlState,
@@ -65,15 +63,13 @@ pub async fn control_receipt(
         state,
         terminal_outcome: None,
     };
-    if state != TaskTurnControlState::Unknown {
-        retain(NativeEvent {
-            kind: "turn.notice".into(),
-            native_id: receipt.native_id(),
-            data: receipt.source_data()?,
-            ts: None,
-        })
-        .await?;
-    }
+    retain(NativeEvent {
+        kind: "turn.notice".into(),
+        native_id: receipt.native_id(),
+        data: receipt.source_data()?,
+        ts: None,
+    })
+    .await?;
     serde_json::to_value(receipt)
         .map_err(|_| Error::new(ErrorCode::Internal, "Task turn receipt encoding failed"))
 }

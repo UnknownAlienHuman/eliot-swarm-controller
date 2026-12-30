@@ -44,26 +44,6 @@ fn unavailable((location, cause): HistoryFailure) -> Error {
     Error::new(ErrorCode::NativeReadback, cause).with_where(location)
 }
 
-/// Budget failure for a reader whose own evidence walk exceeds the shared
-/// deadline. Fails visibly under the same `native.history.limit` location so
-/// the reconcile loop logs and retries it like any other budget trip.
-pub fn history_limit_exceeded() -> Error {
-    unavailable(LIMIT)
-}
-
-/// Reconstruct a fixed diagnostic from the reader's failure stage. A plugin
-/// reply can carry native text, so never use its message or stderr here.
-pub fn history_failure_for_log(error: &Error) -> Option<Error> {
-    if error.code != ErrorCode::NativeReadback {
-        return None;
-    }
-    let location = error.failure_where.as_deref()?;
-    [INVENTORY, AMBIGUOUS, LIMIT, FILE, RECORD, CHANGED]
-        .into_iter()
-        .find(|(known, _)| *known == location)
-        .map(unavailable)
-}
-
 pub fn is_native_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {

@@ -46,40 +46,10 @@ pub(super) async fn run(
             shutdown.clone()
         ),
         run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
-        run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
     )?;
     Ok(())
 }
 
-async fn run_historical_turn_reconciliation(
-    router: crate::router::Router,
-    policy: Arc<SecretPolicy>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut scan = Default::default();
-    while !*shutdown.borrow() {
-        let result = tokio::select! {
-            result = router.scan_historical_turns(Some(&mut scan)) => result,
-            _ = shutdown.changed() => return Ok(()),
-        };
-        if let Err(error) = result {
-            logging::record(
-                &policy,
-                "daemon.turn_history_reconciliation_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        tokio::select! {
-            _ = tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(300)) => {}
-            _ = shutdown.changed() => return Ok(()),
-        }
-    }
-    Ok(())
-}
-
-/// Maintain post-update checks and retry cleanup before admitting new work.
-/// Inventory discovers executable changes at startup and at most hourly.
 async fn run_harness_check_maintenance(
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,

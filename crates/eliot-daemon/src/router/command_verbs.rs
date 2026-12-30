@@ -200,7 +200,7 @@ impl Router {
             Err(error) => {
                 self.settle(
                     id,
-                    CommandState::Unknown,
+                    CommandState::Interrupted,
                     Some(json!({"code": error.code, "cause": "user_event_commit_failed"})),
                 )
                 .await;
@@ -305,7 +305,9 @@ impl Router {
                     self.note_harness_auth_required(&harness, value["code"].as_str())
                         .await;
                     self.redact_native_value(&mut value);
-                    let _ = self.settle(id, CommandState::Unknown, Some(value)).await;
+                    let _ = self
+                        .settle(id, CommandState::Interrupted, Some(value))
+                        .await;
                 } else if classify_start_result(&value) == CommandState::Failed {
                     self.note_harness_auth_required(&harness, value["code"].as_str())
                         .await;
@@ -400,11 +402,11 @@ impl Router {
                 if let Some(state) = match response_state {
                     Some("rejected") => Some(CommandState::Rejected),
                     Some("failed") => Some(CommandState::Failed),
-                    Some("unknown") => Some(CommandState::Unknown),
+                    Some("unknown") => Some(CommandState::Interrupted),
                     _ => None,
                 } {
                     let mut value = value;
-                    if state == CommandState::Unknown
+                    if state == CommandState::Interrupted
                         && let Some(cause) = self
                             .inner
                             .plugin_host
@@ -494,7 +496,7 @@ impl Router {
                     Some("applied") => CommandState::Applied,
                     Some("rejected") => CommandState::Rejected,
                     Some("failed") => CommandState::Failed,
-                    Some("unknown") => CommandState::Unknown,
+                    Some("unknown") => CommandState::Interrupted,
                     _ => {
                         let error = Error::new(
                             ErrorCode::Unknown,
@@ -504,7 +506,7 @@ impl Router {
                         return false;
                     }
                 };
-                if state == CommandState::Unknown
+                if state == CommandState::Interrupted
                     && let Some(cause) = self
                         .inner
                         .plugin_host
@@ -715,7 +717,7 @@ impl Router {
         // The linked stop applies this interrupt atomically if custody proof
         // commits. Otherwise the unconfirmed native outcome remains visible.
         let _ = self
-            .settle(&command.id, CommandState::Unknown, Some(outcome))
+            .settle(&command.id, CommandState::Interrupted, Some(outcome))
             .await;
     }
 
@@ -780,7 +782,7 @@ impl Router {
     /// with the native echo or `GET`, then store the verified overlay and
     /// settle applied with the native verification flags. A refused switch
     /// settles the plugin's verdict and stores nothing; an ambiguous or
-    /// unproven outcome settles unknown and stores nothing, so no
+    /// unconfirmed operation is interrupted and stores nothing, so no
     /// unverified application is ever claimed or retained.
     pub(super) async fn execute_native_configure_command(
         &self,
@@ -814,7 +816,9 @@ impl Router {
                     }
                     self.redact_native_value(&mut value);
                     self.normalize_configure_failure(&mut value, &agent.harness);
-                    let _ = self.settle(id, CommandState::Unknown, Some(value)).await;
+                    let _ = self
+                        .settle(id, CommandState::Interrupted, Some(value))
+                        .await;
                     return;
                 }
                 _ => None,
@@ -915,7 +919,7 @@ impl Router {
                 let _ = self
                     .settle(
                         id,
-                        CommandState::Unknown,
+                        CommandState::Interrupted,
                         Some(self.command_error_outcome(&error, "code")),
                     )
                     .await;
@@ -1041,7 +1045,7 @@ impl Router {
                 }
             }
             Err(error) => {
-                // Actor loss may already have moved this exact stop to Unknown.
+                // Actor loss may already have moved this exact stop to Interrupted.
                 // Recheck the committed facts in the settlement transaction.
                 let summary = json!({
                     "state": "applied",
@@ -1147,14 +1151,9 @@ impl Router {
                                         | "agent.failed"
                                         | "agent.stopped"
                                         | "session.ended"
-                                ) || (matches!(
-                                    event.kind.as_str(),
-                                    "turn.completed" | "turn.unknown"
-                                ) && event
-                                    .data
-                                    .get("turn_id")
-                                    .and_then(Value::as_str)
-                                    == Some(turn_id))) =>
+                                ) || (matches!(event.kind.as_str(), "turn.completed")
+                                    && event.data.get("turn_id").and_then(Value::as_str)
+                                        == Some(turn_id))) =>
                         {
                             break;
                         }

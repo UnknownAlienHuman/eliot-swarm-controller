@@ -58,7 +58,6 @@ pub(super) fn bind_blocker_turn(
 pub(crate) fn lost_assignment_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    unknown_review: bool,
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -66,17 +65,12 @@ pub(crate) fn lost_assignment_tx(
         return Ok(Vec::new());
     };
     let stop_op_id = Ulid::generate().to_string();
-    let event = match (attempt.role, unknown_review) {
-        (AttemptRole::Reviewer, true) => TaskExecutionEvent::ReviewTurnUnknown {
+    let event = match attempt.role {
+        AttemptRole::Reviewer => TaskExecutionEvent::ReviewExpired {
             scope: scope.clone(),
             stop_op_id,
         },
-        (AttemptRole::Reviewer, false) => TaskExecutionEvent::ReviewExpired {
-            scope: scope.clone(),
-            stop_op_id,
-        },
-        (_, true) => return Ok(Vec::new()),
-        (_, false) => TaskExecutionEvent::ReportMissing {
+        _ => TaskExecutionEvent::ReportMissing {
             scope: scope.clone(),
             stop_op_id,
             repeated: false,
@@ -91,7 +85,7 @@ pub(crate) fn lost_assignment_tx(
         &scope.task,
         json!({
             "scope":scope,"role":attempt.role,"action":"reassign",
-            "reason":if unknown_review {"review_turn_unknown"} else {"agent_exited"}
+            "reason":"agent_exited"
         }),
     )?);
     Ok(events)
@@ -229,7 +223,7 @@ pub(super) fn review_failures_on(
     let mut stmt=db!(conn.prepare_cached("SELECT a.route_binding_json,a.stop_reason,a.attempt_id,a.stop_op_id
        FROM task_attempts a JOIN task_admissions r ON r.id=a.start_op_id AND r.task_id=a.task_id
        WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.role='reviewer' AND a.status='stopped'
-       AND r.digest=?4 AND r.method=?5 AND a.stop_reason IN ('review_runtime_exited','review_ttl','review_launch_failed','review_turn_unknown','missing_report') ORDER BY a.n DESC"));
+       AND r.digest=?4 AND r.method=?5 AND a.stop_reason IN ('review_runtime_exited','review_ttl','review_launch_failed','missing_report') ORDER BY a.n DESC"));
     let mut rows = db!(stmt.query(params![
         task,
         rev,

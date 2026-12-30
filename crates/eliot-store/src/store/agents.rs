@@ -174,11 +174,11 @@ pub(crate) fn stop_idle_native(
            AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
            AND a.active_turn IS NULL AND a.pending = '[]'
            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
-               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
+               AND t.generation = a.generation AND t.state = 'running')
            AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
                AND r.generation = a.generation AND r.state = 'pending')
            AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
-             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
+             AND (c.state = 'dispatched' OR (c.state IN ('accepted','queued')
                AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))", params![updated_at, id, generation])
 }
 pub(crate) fn mark_lost(
@@ -757,16 +757,30 @@ impl Store {
         Ok(changed == 1)
     }
 
+    pub fn dispatched_send(&self, agent: &Agent) -> Result<Option<String>> {
+        let num = parse_agent_id(&agent.id)?;
+        self.connection
+            .query_row(
+                "SELECT id FROM commands WHERE target=?1 AND generation=?2
+                 AND verb='send' AND state='dispatched' AND turn_id IS NULL",
+                params![num, agent.generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
     /// Keep only the live generations whose authenticated Runtime readback
     /// still matches the committed start and process identities. Settle the
     /// other generations through the existing restart recovery path.
     pub fn recover_on_restart(
         &mut self,
         runtime_readbacks: &[AgentRuntimeReadback],
+        sessions: &[RestartSession],
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result = self.recover_on_restart_inner(runtime_readbacks, now);
+        let result = self.recover_on_restart_inner(runtime_readbacks, sessions, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -819,6 +833,7 @@ impl Store {
     fn recover_on_restart_inner(
         &mut self,
         runtime_readbacks: &[AgentRuntimeReadback],
+        sessions: &[RestartSession],
         now: i64,
     ) -> Result<Vec<Event>> {
         let tx = self
@@ -878,12 +893,82 @@ impl Store {
             .collect::<Vec<_>>();
         processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
+        let mut events = Vec::new();
+        let mut live_sends = HashSet::new();
+        for session in sessions {
+            let (agent, command_id, turn_id, outcome, final_text) = match session {
+                RestartSession::LiveSend(id) => {
+                    live_sends.insert(id);
+                    continue;
+                }
+                RestartSession::MissingSend(id) => {
+                    // The live reader can have committed turn.started since the snapshot.
+                    let Some((num, generation)) = db!(tx.query_row(
+                        "UPDATE commands SET state='queued', updated_at=?2
+                        WHERE id=?1 AND state='dispatched' AND turn_id IS NULL RETURNING target,generation",
+                        params![id, now], |row| Ok((row.get(0)?, row.get(1)?))
+                    ).optional()) else {
+                        continue;
+                    };
+                    db!(tx.execute(
+                        "INSERT INTO restart_deferred_sends
+                            (command_id,restart_id,native_scope,native_ref,sealed)
+                            SELECT ?1,'daemon_restart',native_scope,native_ref,1 FROM agents WHERE id=?2",
+                        params![id, num]
+                    ));
+                    events.push(insert_daemon_command_event(
+                        &tx,
+                        now,
+                        "command.queued",
+                        Some(num),
+                        Some(generation),
+                        id,
+                        json!({"command_id":id,"reason":"missing_from_session"}),
+                    )?);
+                    continue;
+                }
+                RestartSession::Turn {
+                    agent,
+                    command_id,
+                    turn_id,
+                    outcome,
+                    final_text,
+                } => (agent, command_id, turn_id, outcome, final_text),
+            };
+            let Some(mut agent) = load_agent_by_num(&tx, parse_agent_id(agent)?)? else {
+                continue;
+            };
+            let mut data = json!({"turn_id":turn_id});
+            if let Some(id) = command_id {
+                data["command_id"] = json!(id);
+            }
+            if agent.active_turn.is_none() {
+                let start = NativeEvent {
+                    kind: "turn.started".into(),
+                    native_id: turn_id.clone(),
+                    data: data.clone(),
+                    ts: None,
+                };
+                turn_recovery::apply_session_event(&tx, &agent, &start, now, &mut events)?;
+                agent.state = AgentState::Busy;
+                agent.active_turn = Some(turn_id.clone());
+            }
+            data["outcome"] = json!(outcome);
+            data["status"] = json!(outcome.terminal_status());
+            data["final_text"] = json!(final_text);
+            core::limits::bound_terminal_text(&mut data, MAX_EVENT_BYTES);
+            let end = NativeEvent {
+                kind: "turn.completed".into(),
+                native_id: turn_id.clone(),
+                data,
+                ts: None,
+            };
+            turn_recovery::apply_session_event(&tx, &agent, &end, now, &mut events)?;
+        }
         let mut dispatched_statement = tx
             .prepare(&format!(
-                "SELECT id, target, generation, verb, outcome, state = 'dispatched' FROM commands
+                "SELECT id, target, generation, verb, outcome FROM commands
                  WHERE (state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
-                    OR (state = 'unknown' AND verb = 'stop' AND principal = 'owner'
-                        AND parent_command IS NULL)
                  ORDER BY created_at, rowid"
             ))
             .map_err(sql_error!())?;
@@ -895,7 +980,6 @@ impl Store {
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, bool>(5)?,
                 ))
             })
             .map_err(sql_error!())?;
@@ -905,19 +989,16 @@ impl Store {
         }
         drop(dispatched_statement);
 
-        let mut events = Vec::new();
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
         let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
         Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;
-        let mut stops = Vec::new();
-        for (command_id, target, generation, verb, encoded_outcome, dispatched) in
-            dispatched_commands
-        {
-            if verb == "stop" {
-                stops.push(command_id.clone());
-            }
-            if !dispatched {
+        for (command_id, target, generation, verb, encoded_outcome) in dispatched_commands {
+            if live_sends.contains(&command_id)
+                && target
+                    .zip(generation)
+                    .is_some_and(|key| adopted.contains_key(&key))
+            {
                 continue;
             }
             let previous_outcome = encoded_outcome.as_deref().map(decode_json).transpose()?;
@@ -943,7 +1024,7 @@ impl Store {
                     );
                     value["launch_state"] = json!(CommandState::Rejected);
                 }
-                value["state"] = json!(CommandState::Unknown);
+                value["state"] = json!(CommandState::Interrupted);
                 value["error"] = json!(
                     "Switch interrupted. Check the source and replacement before continuing."
                 );
@@ -955,7 +1036,7 @@ impl Store {
             update_command_state(
                 &tx,
                 &command_id,
-                CommandState::Unknown,
+                CommandState::Interrupted,
                 Some(&outcome),
                 None,
                 now,
@@ -963,17 +1044,12 @@ impl Store {
             events.push(insert_daemon_command_event(
                 &tx,
                 now,
-                "command.unknown",
+                "command.interrupted",
                 target,
                 generation,
                 &command_id,
                 json!({"command_id": command_id, "reason": "daemon_restart"}),
             )?);
-        }
-        for command_id in stops {
-            if let Some(record) = load_command_record(&tx, &command_id)? {
-                resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
-            }
         }
         // A generation-0 Created Agent still has its accepted initial launch:
         // dispatch advances it to Starting and marks that launch dispatched
@@ -1056,6 +1132,18 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
+}
+
+pub enum RestartSession {
+    LiveSend(String),
+    MissingSend(String),
+    Turn {
+        agent: String,
+        command_id: Option<String>,
+        turn_id: String,
+        outcome: TurnOutcome,
+        final_text: Option<String>,
+    },
 }
 
 /// Host readback from the exact committed Runtime endpoint for a chat.
@@ -1201,7 +1289,7 @@ pub(crate) fn bind_send_owner_rules_tx(
         if previous.is_none_or(|previous| {
             matches!(
                 previous.state,
-                CommandState::Dispatched | CommandState::Applied | CommandState::Unknown
+                CommandState::Dispatched | CommandState::Applied
             )
         }) {
             return Err(Error::new(
@@ -1263,21 +1351,17 @@ pub(super) fn settle_owner_rules_failure_tx(
     tx: &Transaction<'_>,
     row: &CommandRecordRaw,
     state: CommandState,
-    outcome: Option<&Value>,
 ) -> Result<()> {
-    let asserted = outcome
-        .and_then(|value| value.get("resolution_source"))
-        .and_then(Value::as_str)
-        == Some("owner");
-    let status = match (state, asserted) {
-        (CommandState::Unknown, _) | (CommandState::Applied, true) => {
-            OwnerRulesDeliveryStatus::Unknown
-        }
-        (CommandState::Rejected | CommandState::Failed | CommandState::Cancelled, _) => {
-            OwnerRulesDeliveryStatus::NotDelivered
-        }
-        _ => return Ok(()),
-    };
+    if !matches!(
+        state,
+        CommandState::Rejected
+            | CommandState::Failed
+            | CommandState::Cancelled
+            | CommandState::Interrupted
+    ) {
+        return Ok(());
+    }
+    let status = OwnerRulesDeliveryStatus::NotDelivered;
     let Some(agent_num) = row.target else {
         return Ok(());
     };
@@ -1286,7 +1370,7 @@ pub(super) fn settle_owner_rules_failure_tx(
     }
     // A definite launch failure can close an unbound receipt for this
     // generation. An uncertain start can still acquire its first input.
-    if row.verb == "launch" && status == OwnerRulesDeliveryStatus::NotDelivered {
+    if row.verb == "launch" {
         tx.execute(
             "UPDATE agents SET owner_rules_delivery =
                 json_set(owner_rules_delivery, '$.view.status', json(?1))

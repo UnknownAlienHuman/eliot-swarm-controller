@@ -97,7 +97,7 @@ Digest строится из нормализованного смысла за�
 
 ## Граница доставки
 
-Durable-сообщения и переходы подтверждаются после COMMIT. Runtime перед нативным вводом пишет sending с fsync; applied требует подтверждения харнесса. Потеря ответа или рестарт в sending дают unknown. Сначала читаются нативная сессия и журнал; повтор разрешён только по проверенной идемпотентности нативного API либо после доказанного отсутствия эффекта. Для неизвестного эффекта без такого доказательства автоматического повтора нет.
+Durable messages settle after commit. After restart, read the native session before replaying a send: if history contains the message, do not send it again; if readable history proves it absent, send it once; if history cannot be read, interrupt the send and show **Send again**. Turns end as completed, failed or interrupted.
 
 Store дедуплицирует события runtime по источнику, курсору и digest пачки и подтверждает курсор после COMMIT. Ни дедупликация очереди, ни повтор ACK не обещают «ровно один раз» для внешнего харнесса.
 

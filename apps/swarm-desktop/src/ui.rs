@@ -975,7 +975,6 @@ impl Component for DesktopApp {
                 sign_in_status: None,
                 hold_waited: None,
                 decision_at: 0,
-                decide_reason: String::new(),
                 preview: Default::default(),
             },
             monitor: monitor_ui::MonitorState::default(),

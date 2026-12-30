@@ -221,15 +221,7 @@ impl Events {
         let outcome =
             eliot_plugin::settle::terminal_outcome(reported, restriction.as_ref().map(|r| r.kind));
         let mut data = turn.data();
-        if outcome == TurnOutcome::Unknown {
-            self.unknown("claude.result.terminal_reason", reason)
-                .await?;
-        }
-        let status = if outcome == TurnOutcome::Unknown {
-            "other"
-        } else {
-            reason
-        };
+        let status = reason;
         data["outcome"] = json!(outcome);
         data["status"] = json!(if outcome == TurnOutcome::Failure {
             "failed"

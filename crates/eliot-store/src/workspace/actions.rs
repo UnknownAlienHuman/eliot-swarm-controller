@@ -224,7 +224,7 @@ impl Store {
                 || !agent.is_terminal()
                 || agent.active_turn.is_some()
                 || has_pending_resume_tx(&tx, agent_num, old_generation, command_id)?
-                || stop_fences_resume_tx(&tx, agent_num, old_generation)?
+                || has_in_flight_stop_tx(&tx, agent_num, old_generation)?
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -513,7 +513,7 @@ impl Store {
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?
         } else {
             let (_, owner) = preparation_command(&tx, &workspace)?;
-            if !pending && command.state != CommandState::Unknown {
+            if !pending {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "native start was already dispatched or settled",
@@ -635,37 +635,6 @@ impl Store {
                         } else {
                             WorkspacePhase::SetupReady
                         };
-                        if command.state == CommandState::Unknown {
-                            if managed {
-                                project_assignment::check_dispatch(&tx, &record)?;
-                            }
-                            if !core::workspace_preparation_transition_allowed(
-                                command.state,
-                                CommandState::Accepted,
-                            ) {
-                                return Err(Error::new(
-                                    ErrorCode::BadState,
-                                    "workspace creation readback transition is not allowed",
-                                ));
-                            }
-                            write_command_state(
-                                &tx,
-                                command_id,
-                                CommandState::Accepted,
-                                None,
-                                None,
-                                now,
-                            )?;
-                            events.push(insert_daemon_command_event(
-                                &tx,
-                                now,
-                                "command.accepted",
-                                Some(agent_num),
-                                command.generation,
-                                command_id,
-                                json!({"command_id": command_id, "reason": "exact_workspace_creation_readback"}),
-                            )?);
-                        }
                     }
                     WorkspaceCreationOutcome::VerifiedDetached {
                         repo_path,
@@ -760,7 +729,7 @@ impl Store {
                     }
                     WorkspaceCreationOutcome::Unknown { .. } => {
                         workspace.phase = WorkspacePhase::Unknown;
-                        result_state = Some(CommandState::Unknown);
+                        result_state = Some(CommandState::Interrupted);
                     }
                 }
             }
@@ -798,7 +767,7 @@ impl Store {
                     }
                     WorkspaceSetupOutcome::Unknown { .. } => {
                         workspace.phase = WorkspacePhase::Unknown;
-                        result_state = Some(CommandState::Unknown);
+                        result_state = Some(CommandState::Interrupted);
                     }
                 }
             }
@@ -810,7 +779,7 @@ impl Store {
                     || !owner.is_terminal()
                     || !matches!(
                         command.state,
-                        CommandState::Dispatched | CommandState::Unknown
+                        CommandState::Dispatched | CommandState::Interrupted
                     )
                     || !matches!(
                         workspace.phase,
@@ -842,10 +811,11 @@ impl Store {
                     }
                     WorkspaceRemovalOutcome::Unknown { .. } => {
                         workspace.phase = WorkspacePhase::Unknown;
-                        CommandState::Unknown
+                        CommandState::Interrupted
                     }
                 };
-                update_command_state(&tx, command_id, state, Some(&marker), None, now)?;
+                // A restart can confirm a removal after the RPC was interrupted.
+                write_command_state(&tx, command_id, state, Some(&marker), None, now)?;
                 events.push(insert_daemon_command_event(
                     &tx,
                     now,

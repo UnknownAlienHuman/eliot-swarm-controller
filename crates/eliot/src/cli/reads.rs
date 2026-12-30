@@ -553,7 +553,7 @@ fn usage_cost(cost: &UsageCost) -> String {
 fn usage_turn_line(turn: &UsageTurn) -> String {
     let outcome = turn
         .outcome
-        .map_or_else(|| "unknown".to_owned(), |outcome| format!("{outcome:?}"));
+        .map_or_else(|| "pending".to_owned(), |outcome| format!("{outcome:?}"));
     let model = turn.model.as_deref().unwrap_or("unknown");
     if turn.tokens == Default::default() {
         return format!(
@@ -1296,10 +1296,7 @@ pub(crate) async fn run_result(
         }
         let turn = &response.turns[0];
         if turn.state == TurnState::Running {
-            return Err(Failure::new(
-                4,
-                "turn outcome is unknown; exact turn still running",
-            ));
+            return Err(Failure::new(4, "the turn is still running"));
         }
         turn_exit_code(turn)
     } else {

@@ -30,44 +30,6 @@ pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_
 
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
-fn queued_sends_blocked_by(
-    db: &Connection,
-    agent: i64,
-    generation: i64,
-    blocker_kind: &str,
-    blocker_id: &str,
-) -> eliot_core::Result<Vec<(String, String)>> {
-    let mut statement = db
-        .prepare_cached(
-            "SELECT id FROM commands INDEXED BY commands_pending_send_page
-         WHERE target = ?1 AND generation = ?2 AND verb = 'send'
-           AND state IN ('accepted','queued')
-         ORDER BY created_at, id LIMIT 64",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map([agent, generation], |row| row.get::<_, String>(0))
-        .map_err(sql_error!())?;
-    let sends = rows
-        .map(|row| row.map(|send_id| (send_id, "send".to_owned())))
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
-    // No queued SEND can display a blocker on an empty page. Resolve the
-    // full outcome gate only when the generation has input to annotate.
-    if sends.is_empty()
-        || !crate::send_outcome_gate_blockers(db, agent, generation, None)?
-            .iter()
-            .any(|blocker| {
-                blocker.kind == blocker_kind
-                    && blocker.id == blocker_id
-                    && blocker.state == "unknown"
-            })
-    {
-        return Ok(Vec::new());
-    }
-    Ok(sends)
-}
-
 pub(crate) fn project(
     connection: &Connection,
     now: i64,
@@ -91,8 +53,7 @@ pub(super) fn project_into(
     let mut liveness = SwarmLiveness::default();
 
     project_requests(connection, now, items, &mut liveness, &[])?;
-    project_unknown_commands(connection, now, items, &mut liveness, &[])?;
-    project_unknown_turns(connection, now, items, &mut liveness, &[])?;
+    project_pending_commands(connection, now, items, &mut liveness, &[])?;
     project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
     project_harness_checks(connection, now, items, &mut liveness, &[])?;
@@ -173,8 +134,6 @@ pub(crate) fn project_item(
         }
         OwnerInboxKind::CleanupWorktrees => (project_work_not_in_git, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
-        OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
-        OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
         OwnerInboxKind::Hold => (project_holds, subject),
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
         OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
@@ -189,7 +148,7 @@ pub(crate) fn project_item(
         OwnerInboxKind::WorkNotInGit => (project_work_not_in_git, subject),
         OwnerInboxKind::LaunchQueue | OwnerInboxKind::Stuck => match subject.split_once(':') {
             Some(("command", id)) if kind == OwnerInboxKind::Stuck => {
-                (project_unknown_commands, id)
+                (project_pending_commands, id)
             }
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
             Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
@@ -222,7 +181,7 @@ pub(crate) fn project_item(
     };
     match key_kind {
         "restart-capacity" | "cleanup_worktrees" | "work_not_in_git" | "worktree-removal"
-        | "harness_request" | "unknown_turn" => {
+        | "harness_request" => {
             let Some((agent, tail)) = key.split_once(":g") else {
                 return Ok(None);
             };
@@ -234,7 +193,7 @@ pub(crate) fn project_item(
             else {
                 return Ok(None);
             };
-            if matches!(key_kind, "harness_request" | "unknown_turn") {
+            if matches!(key_kind, "harness_request") {
                 let Some(id) = native else {
                     return Ok(None);
                 };
@@ -263,11 +222,7 @@ impl crate::Store {
     pub fn retained_records(&self) -> eliot_core::Result<std::collections::BTreeMap<String, i64>> {
         self.ensure_committed_reads()?;
         let mut stmt = self.connection.prepare_cached(
-            "SELECT 'archived_unknown_commands', count(*) FROM commands c JOIN agents a ON a.id=c.target
-               WHERE a.archived=1 AND c.state='unknown'
-             UNION ALL SELECT 'archived_unknown_turns', count(*) FROM turns t JOIN agents a ON a.id=t.agent
-               WHERE a.archived=1 AND a.observe_only=0 AND t.state='unknown'
-             UNION ALL SELECT 'worktree_closed_repository_absent', count(*) FROM workspaces w
+            "SELECT 'worktree_closed_repository_absent', count(*) FROM workspaces w
                WHERE w.phase='removed' AND w.agent IS NOT NULL
                  AND json_extract(w.outcome,'$.result.state')='removed'
                  AND json_extract(w.outcome,'$.result.branch_retained')=0
@@ -627,7 +582,7 @@ fn project_supervisor_waits(
                 OR subject GLOB 'handoff:agent:*' OR subject GLOB 'update-stop:*'
                 OR subject GLOB 'daemon-restart:*' OR subject GLOB 'daemon-panic:*'
                 OR subject GLOB 'disk-reserve:*' OR subject GLOB 'store-writer:*'
-                OR subject GLOB 'turn-stall:task:*'
+                OR subject GLOB 'turn-stall:task:*' OR subject GLOB 'turn-stall:agent:*'
                 OR subject GLOB 'task-check-stall:*' OR (subject GLOB 'git-integration:*' AND EXISTS (
                    SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
                      AND j.command_id=substr(subject,length('git-integration:')+1))))
@@ -675,6 +630,10 @@ fn project_supervisor_waits(
             continue;
         }
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            ["turn-stall", "agent", agent, ..] => (
+                true,
+                vec![action("inspect", "agent.get", json!({"id":agent}))],
+            ),
             ["git-integration", ..] => {
                 let id = &subject["git-integration:".len()..];
                 (
@@ -989,7 +948,7 @@ fn request_choices(
         .collect()
 }
 
-fn project_unknown_commands(
+fn project_pending_commands(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
@@ -997,14 +956,7 @@ fn project_unknown_commands(
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
     let sql = format!(
-        "SELECT c.id,c.verb,c.method,c.target,c.generation,c.turn_id,c.created_at,c.state,
-                COALESCE((SELECT e.ts FROM events e INDEXED BY owner_inbox_unknown_receipt
-                  WHERE e.kind='command.unknown'
-                  AND CAST(json_extract(e.data,'$.command_id') AS TEXT)=c.id ORDER BY e.seq DESC LIMIT 1),c.updated_at),
-                COALESCE((SELECT MAX(e.seq) FROM events e INDEXED BY owner_inbox_unknown_receipt
-                  WHERE e.kind='command.unknown'
-                  AND CAST(json_extract(e.data,'$.command_id') AS TEXT)=c.id),0),
-                json_extract(c.outcome,'$.stage'),
+        "SELECT c.id,c.verb,c.target,c.generation,c.state,c.updated_at,
                 EXISTS(SELECT 1 FROM workspaces w JOIN agents a ON a.id=w.agent
                   WHERE w.agent=c.target AND w.start_command_id=c.id AND w.phase='creating'
                     AND c.verb='launch' AND a.state='created' AND a.generation=0
@@ -1016,16 +968,8 @@ fn project_unknown_commands(
                   AND s.source NOT IN ('daemon','os','git','workspace_process') AND s.state='open'),
                 EXISTS(SELECT 1 FROM commands parent
                   WHERE parent.id=c.parent_command AND c.link_kind='handoff'
-                    AND parent.method='swarm.handoff'),
-                CASE WHEN c.state='unknown' THEN substr(
-                    CASE c.verb
-                        WHEN 'compact' THEN json_extract(c.outcome,'$.message')
-                        WHEN 'worktree.remove' THEN json_extract(c.outcome,'$.result.message')
-                    END,1,1024) END,
-                CASE WHEN c.verb='worktree.remove' AND c.state='unknown' THEN c.outcome END,
-                EXISTS(SELECT 1 FROM agents a WHERE a.id=c.target AND a.archived=1
-                    AND a.state IN ('stopped','failed','lost'))
-         FROM commands c WHERE c.state IN ('accepted','queued','dispatched','unknown')
+                    AND parent.method='swarm.handoff')
+         FROM commands c WHERE c.state IN ('accepted','queued','dispatched')
            AND NOT {UNDISPATCHED_SWARM_NOTE_SQL}
            AND NOT EXISTS (SELECT 1 FROM agents check_agent WHERE check_agent.id=c.target
                  AND json_type(check_agent.profile_snapshot, '$._harness_check') IS NOT NULL)"
@@ -1035,27 +979,18 @@ fn project_unknown_commands(
     while let Some(row) = db!(rows.next()) {
         let id: String = db!(row.get(0));
         let verb: String = db!(row.get(1));
-        let method: String = db!(row.get(2));
-        let target: Option<i64> = db!(row.get(3));
-        let generation: Option<i64> = db!(row.get(4));
-        let turn: Option<String> = db!(row.get(5));
-        let _created: i64 = db!(row.get(6));
-        let raw_state: String = db!(row.get(7));
-        let since: i64 = db!(row.get(8));
-        let seq: i64 = db!(row.get(9));
-        let stage: Option<String> = db!(row.get(10));
-        let unstarted_workspace: bool = db!(row.get(11));
-        let process_active: bool = db!(row.get(12));
-        let source_open: bool = db!(row.get(13));
-        let owner_handoff_send: bool = db!(row.get(14));
-        let detail: Option<String> = db!(row.get(15));
-        let removal_outcome: Option<String> = db!(row.get(16));
-        let archived_ended: bool = db!(row.get(17));
+        let target: Option<i64> = db!(row.get(2));
+        let generation: Option<i64> = db!(row.get(3));
+        let raw_state: String = db!(row.get(4));
+        let since: i64 = db!(row.get(5));
+        let unstarted_workspace: bool = db!(row.get(6));
+        let process_active: bool = db!(row.get(7));
+        let source_open: bool = db!(row.get(8));
+        let owner_handoff_send: bool = db!(row.get(9));
         let state = match raw_state.as_str() {
             "accepted" => eliot_core::CommandState::Accepted,
             "queued" => eliot_core::CommandState::Queued,
             "dispatched" => eliot_core::CommandState::Dispatched,
-            "unknown" => eliot_core::CommandState::Unknown,
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -1063,31 +998,10 @@ fn project_unknown_commands(
                 ));
             }
         };
-        let unknown = state == eliot_core::CommandState::Unknown;
-        // An archived Stop can still lack the turn outcome. Neither receipt
-        // requires a decision once exit, drain and the absence of blocked
-        // input are proven. Do not resolve either outcome by inference.
-        if unknown
-            && archived_ended
-            && let (Some(agent), Some(generation)) = (target, generation)
-            && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
-            && queued_sends_blocked_by(db, agent, generation, "command", &id)?.is_empty()
-        {
-            continue;
-        }
-        let stop_turn = if unknown && verb == "stop" {
-            let stop = crate::load_command_record(db, &id)?.ok_or_else(|| {
-                crate::Error::new(ErrorCode::SourceIntegrity, "Projected stop disappeared")
-            })?;
-            super::lifecycle::unproven_stop_turn_on(db, &stop)?
-        } else {
-            None
-        };
         let result = liveness::mover(
             &LivenessObject::Command {
                 state,
                 since,
-                owner_item: unknown,
                 dispatcher_active: state == eliot_core::CommandState::Queued
                     || process_active
                     || source_open,
@@ -1096,304 +1010,44 @@ fn project_unknown_commands(
             now,
         );
         tally(stats, &result);
-        if !unknown {
-            if let Mover::Stuck { reason } = result {
-                let inspect = action("inspect", "command.get", json!({"id":id}));
-                let recommended = match (reason, unstarted_workspace, target) {
-                    ("command_without_dispatcher", true, Some(agent)) => Some(action(
-                        "stop",
-                        "command.submit",
-                        json!({"verb":"stop", "target":format!("a{agent}"),
+        if let Mover::Stuck { reason } = result {
+            let inspect = action("inspect", "command.get", json!({"id":id}));
+            let recommended = match (reason, unstarted_workspace, target) {
+                ("command_without_dispatcher", true, Some(agent)) => Some(action(
+                    "stop",
+                    "command.submit",
+                    json!({"verb":"stop", "target":format!("a{agent}"),
                                "expected_generation":generation, "args":{"force":false}}),
-                    )),
-                    _ => None,
-                };
-                let mut choices = recommended
-                    .iter()
-                    .cloned()
-                    .chain([inspect])
-                    .collect::<Vec<_>>();
-                if owner_handoff_send
-                    && verb == "send"
-                    && matches!(
-                        state,
-                        eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
-                    )
-                {
-                    choices.push(action("cancel", "command.cancel", json!({"command_id":id})));
-                }
-                let mut projected = item(
-                    OwnerInboxKind::Stuck,
-                    format!("command:{id}"),
-                    format!("state:{raw_state}:updated:{since}:event:{seq}"),
-                    now,
-                    since,
-                    reason,
-                    recommended,
-                    choices,
-                );
-                projected.blocks_work = true;
-                items.push(projected);
-            }
-            continue;
-        }
-        let mut choices = Vec::new();
-        let workspace_launch = verb == "launch" && stage.as_deref() == Some("workspace");
-        let start_command = matches!(verb.as_str(), "launch" | "resume");
-        let pre_delivery_resolution =
-            eliot_core::api::CommandResolution::supports_rejected(&verb, turn.is_some());
-        let removal_outcome = removal_outcome
-            .as_deref()
-            .map(crate::decode_json)
-            .transpose()?;
-        let removal_no_write = removal_outcome
-            .as_ref()
-            .and_then(|outcome| {
-                crate::workspace::unwritten_removal_phase(
-                    eliot_core::WorkspaceMarker::read(outcome),
-                    &id,
-                )
-            })
-            .is_some();
-        let mut recommended = None;
-        if method == "command.submit" && stop_turn.is_none() {
-            let stop_applied_proven = match (verb.as_str(), target, generation) {
-                ("stop", Some(agent), Some(generation)) => {
-                    crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
-                }
-                _ => false,
-            };
-            if stop_applied_proven {
-                let applied = action(
-                    "applied",
-                    "command.resolve",
-                    json!({
-                        "command_id":id,"as":"applied",
-                        "reason":"Store proves owned processes exited and the native reader drained."
-                    }),
-                );
-                recommended = Some(applied.clone());
-                choices.push(applied);
-            } else if !start_command && verb != "worktree.remove" {
-                let negative_resolution = if pre_delivery_resolution {
-                    "rejected"
-                } else {
-                    "failed"
-                };
-                for resolution in ["applied", negative_resolution] {
-                    choices.push(action(
-                        resolution,
-                        "command.resolve",
-                        json!({
-                            "command_id":id,"as":resolution,"reason":null
-                        }),
-                    ));
-                }
-            } else if start_command || removal_no_write {
-                choices.push(action(
-                    "failed",
-                    "command.resolve",
-                    json!({
-                        "command_id":id,"as":"failed","reason":null
-                    }),
-                ));
-            }
-        }
-        let reason = if stop_turn.is_some() {
-            "stop_turn_outcome_unproven"
-        } else if workspace_launch {
-            "workspace_launch_unknown_requires_guarded_readback"
-        } else if verb == "stop" && recommended.is_some() {
-            "stop_exit_and_reader_drain_proven"
-        } else {
-            "unknown_command_needs_owner_outcome"
-        };
-        let mut projected = item(
-            OwnerInboxKind::UnknownCommand,
-            id,
-            format!("generation:{generation:?}:turn:{turn:?}:event:{seq}"),
-            now,
-            since,
-            reason,
-            recommended,
-            choices,
-        );
-        projected.detail = detail;
-        if let (Some(turn_id), Some(agent), Some(generation)) = (stop_turn, target, generation) {
-            projected.blocks_work = true;
-            projected.outcome_unknown = true;
-            projected.detail = Some(format!(
-                "Stop is waiting for the terminal outcome of turn {turn_id} in a{agent} generation {generation}."
-            ));
-            projected.instructions = Some(
-                "Read the exact turn in the retained native session. Use the Unknown Turn item's resolution action once you verify its terminal outcome. Swarm will recheck the original stop from retained evidence."
-                    .to_owned(),
-            );
-        } else if reason == "stop_exit_and_reader_drain_proven" {
-            projected.instructions = Some(
-                "Owned processes exited and the reader drained for this Stop. Reconciliation can complete it as applied. Use `swarm cmd settle-stopped` to review the retained proof."
-                    .to_owned(),
-            );
-        } else if verb == "worktree.remove" && !removal_no_write {
-            projected.instructions = Some(
-                "Git may have run. Compare the checkout path and branch with `git worktree list --porcelain` in the source repository. Leave the outcome unknown until guarded readback confirms removal."
-                    .to_owned(),
-            );
-        } else if method == "command.submit" {
-            let check = match verb.as_str() {
-                "worktree.remove" => Some((
-                    "The marker proves Git removal was never dispatched. Verify the checkout, its registration and the recorded branch before confirming failure.",
-                    false,
-                )),
-                "resume" => Some((
-                    "Check the exact native session and attempt for a refusal. A newer generation alone cannot establish the previous result.",
-                    false,
-                )),
-                "stop" => Some((
-                    "Check exact-generation process exit and native reader drain. For proven exit use `swarm cmd settle-stopped` to review that evidence.",
-                    false,
-                )),
-                "attention.emit" => Some((
-                    "Check whether the Store committed this exact attention event or rejected its subject before insertion.",
-                    true,
-                )),
-                "inject" => Some((
-                    "Check the original consumer and application point for a matching committed context receipt.",
-                    true,
-                )),
-                "send" => Some((
-                    "Check the original generation's native session for an input receipt bound to this Send. Plugin exit and a terminal for an earlier input leave this Send unknown.",
-                    true,
-                )),
-                "steer" => Some((
-                    "Check the exact turn for delivery of this Steer. A timeout does not prove delivery.",
-                    true,
-                )),
-                "interrupt" => Some((
-                    "Check the captured generation and turn for a native interrupt receipt bound to this command. A turn terminal or process exit alone leaves delivery unknown. If a linked fallback Stop has owned exit and reader-drain proof, review it with `swarm cmd settle-stopped`.",
-                    true,
                 )),
                 _ => None,
             };
-            if let Some((check, allow_completed)) = check {
-                let id = &projected.subject;
-                let (status, evidence) = if pre_delivery_resolution {
-                    ("rejected", "a proven refusal before native delivery")
-                } else {
-                    ("failed", "a verified failure")
-                };
-                let mut instructions = format!(
-                    "{check} Swarm rechecks this command when its evidence changes. For {evidence}, run `swarm cmd resolve {id} --status {status} --reason \"<verified evidence>\"`."
-                );
-                if allow_completed {
-                    instructions.push_str(&format!(
-                        " For a verified effect, run `swarm cmd resolve {id} --status completed --reason \"<verified evidence>\"`."
-                    ));
-                }
-                projected.instructions = Some(instructions);
+            let mut choices = recommended
+                .iter()
+                .cloned()
+                .chain([inspect])
+                .collect::<Vec<_>>();
+            if owner_handoff_send
+                && verb == "send"
+                && matches!(
+                    state,
+                    eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
+                )
+            {
+                choices.push(action("cancel", "command.cancel", json!({"command_id":id})));
             }
-        }
-        if let (Some(agent), Some(generation)) = (target, generation) {
-            let queued =
-                queued_sends_blocked_by(db, agent, generation, "command", &projected.subject)?;
-            if !queued.is_empty() {
-                projected.blocks_work = true;
-                let fence = format!(
-                    "Unknown command {} ({verb}) closes the SEND outcome gate for queued SENDs: {}",
-                    projected.subject,
-                    queued
-                        .iter()
-                        .map(|(id, verb)| format!("{id} ({verb})"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-                projected.detail = Some(match projected.detail {
-                    Some(message) => format!("{message}\n{fence}"),
-                    None => fence,
-                });
-            }
-        }
-        items.push(projected);
-    }
-    Ok(())
-}
-
-fn project_unknown_turns(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(
-        db,
-        "SELECT t.agent,t.generation,t.turn_id,COALESCE(t.completed_at,t.started_at,a.updated_at),
-                COALESCE((SELECT e.seq FROM events e INDEXED BY owner_inbox_turn_events
-                  WHERE e.agent=t.agent AND e.generation=t.generation
-                  AND json_type(e.data,'$.turn_id')='text'
-                  AND CAST(json_extract(e.data,'$.turn_id') AS TEXT)=t.turn_id
-                  ORDER BY e.seq DESC LIMIT 1),0),
-                a.archived=1 AND a.state IN ('stopped','failed','lost')
-         FROM turns t CROSS JOIN agents a INDEXED BY owner_inbox_ordinary_agent ON a.id=t.agent
-         WHERE t.state='unknown' AND a.observe_only=0
-           AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
-        "t.agent=?1 AND t.generation=?2 AND t.turn_id=?3",
-        bindings,
-    )?;
-    let mut rows = db!(stmt.query(bindings));
-    while let Some(row) = db!(rows.next()) {
-        let agent: i64 = db!(row.get(0));
-        let generation: i64 = db!(row.get(1));
-        let turn: String = db!(row.get(2));
-        let since: i64 = db!(row.get(3));
-        let seq: i64 = db!(row.get(4));
-        let archived_ended: bool = db!(row.get(5));
-        let queued = queued_sends_blocked_by(db, agent, generation, "turn", &turn)?;
-        if archived_ended
-            && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
-            && queued.is_empty()
-        {
-            continue;
-        }
-        let result = liveness::mover(
-            &LivenessObject::Turn {
-                state: eliot_core::TurnState::Unknown,
+            let mut projected = item(
+                OwnerInboxKind::Stuck,
+                format!("command:{id}"),
+                format!("state:{raw_state}:updated:{since}"),
+                now,
                 since,
-                owner_item: true,
-                executor_active: false,
-            },
-            now,
-        );
-        tally(stats, &result);
-        let choices = ["completed", "failed", "interrupted"].into_iter().map(|status| action(status, "turn.resolve", json!({
-            "agent":format!("a{agent}"),"generation":generation,"turn_id":turn,"status":status,"reason":null
-        }))).collect();
-        let mut projected = item(
-            OwnerInboxKind::UnknownTurn,
-            format!("a{agent}:g{generation}:{turn}"),
-            format!("event:{seq}"),
-            now,
-            since,
-            "unknown_turn_needs_owner_outcome",
-            None,
-            choices,
-        );
-        projected.detail = Some("The agent stopped reporting before Swarm could confirm the result. Check the conversation and mark the turn completed, failed or interrupted so work can continue safely.".to_owned());
-        projected.instructions = Some(format!(
-            "After checking the session history, run `swarm turn resolve a{agent} --generation {generation} --turn-id {turn} --status <completed|failed|interrupted> --reason \"<verified evidence>\"`. Never resolve a turn that is still running."
-        ));
-        if !queued.is_empty() {
+                reason,
+                recommended,
+                choices,
+            );
             projected.blocks_work = true;
-            projected.detail = Some(format!(
-                "Swarm cannot send the next messages until you verify how this turn ended. Waiting messages: {}",
-                queued
-                    .iter()
-                    .map(|(id, verb)| format!("{id} ({verb})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            items.push(projected);
         }
-        items.push(projected);
     }
     Ok(())
 }
@@ -1462,50 +1116,6 @@ fn project_restart_capacity(
     Ok(())
 }
 
-/// A settled uncertain handoff needs no Owner decision once the recorded
-/// successor ended cleanly: it ran at least one turn, every turn completed,
-/// no command still needs an outcome, and no Goal is active or blocked.
-/// This retires only the notice; linked unknown commands and turns keep
-/// their own items, and uncertain effects are never settled here.
-fn successor_resolved(db: &Connection, successor: &str) -> eliot_core::Result<bool> {
-    let Some(id) = successor
-        .strip_prefix('a')
-        .and_then(|id| id.parse::<i64>().ok())
-    else {
-        return Ok(false);
-    };
-    let (total, completed): (i64, i64) = db
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(state = 'completed'), 0) FROM turns WHERE agent = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(sql_error!())?;
-    if total == 0 || completed != total {
-        return Ok(false);
-    }
-    let pending: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM commands WHERE target = ?1
-             AND state IN ('accepted','queued','dispatched','unknown')",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if pending != 0 {
-        return Ok(false);
-    }
-    let open: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM goals WHERE agent = ?1
-             AND json_extract(state, '$.status') IN ('active','blocked')",
-            [id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    Ok(open == 0)
-}
-
 fn project_handoffs(
     db: &Connection,
     now: i64,
@@ -1513,49 +1123,6 @@ fn project_handoffs(
     stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(
-        db,
-        "SELECT e.seq, e.ts, CAST(json_extract(e.data,'$.switch_command') AS TEXT),
-                CAST(json_extract(e.data,'$.continued_to') AS TEXT)
-         FROM events e INDEXED BY events_kind
-         LEFT JOIN commands c ON c.id = json_extract(e.data,'$.task_command')
-             AND c.target = e.agent AND c.generation = e.generation
-         LEFT JOIN turns t ON t.agent = c.target AND t.generation = c.generation
-             AND t.turn_id = c.turn_id
-         LEFT JOIN agents source ON source.id = e.agent
-         WHERE e.kind = 'handoff.settled' AND json_extract(e.data,'$.uncertain') = 1
-           AND json_extract(e.data,'$.state') = 'applied'
-           AND NOT COALESCE(source.archived = 1, 0)
-           AND NOT COALESCE(
-               t.state = 'completed' OR (
-                 json_type(source.profile_snapshot, '$._harness_check') IS NULL
-                 AND (c.state = 'unknown' OR t.state = 'unknown')
-               ), 0)",
-        "CAST(json_extract(e.data,'$.switch_command') AS TEXT) = ?1",
-        bindings,
-    )?;
-    let mut rows = db!(stmt.query(bindings));
-    while let Some(row) = db!(rows.next()) {
-        let seq: i64 = db!(row.get(0));
-        let since: i64 = db!(row.get(1));
-        let switch: String = db!(row.get(2));
-        let successor: String = db!(row.get(3));
-        if successor_resolved(db, &successor)? {
-            continue;
-        }
-        let mut notice = item(
-            OwnerInboxKind::Handoff,
-            switch,
-            format!("event:{seq}"),
-            now,
-            since,
-            "handoff_after_uncertain_turn",
-            None,
-            vec![action("inspect", "agent.get", json!({"id": successor}))],
-        );
-        notice.outcome_unknown = true;
-        items.push(notice);
-    }
     let mut stmt = projection_query(
         db,
         "SELECT e.seq, e.ts, a.id, a.generation, json_extract(e.data,'$.message'),
@@ -1581,7 +1148,7 @@ fn project_handoffs(
            AND ((json_extract(e.data,'$.withheld_routes_blocked') = 1 AND a.state IN ('idle','lost','failed','stopped'))
                 OR (a.state IN ('idle','stopped','lost','failed') AND EXISTS (
                     SELECT 1 FROM commands sw WHERE sw.id=json_extract(e.data,'$.switch_command')
-                      AND sw.method='swarm.switch' AND sw.state IN ('rejected','failed','unknown')
+                      AND sw.method='swarm.switch' AND sw.state IN ('rejected','failed','interrupted')
                       AND json_extract(sw.args,'$.from')='a' || a.id
                       AND json_extract(sw.args,'$.from_generation')=a.generation))
                 OR (json_extract(e.data,'$.reason') = 'session_lost' AND a.state IN ('lost','failed'))
@@ -1620,9 +1187,9 @@ fn project_handoffs(
              EXISTS(SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
                AND t.turn_id=json_extract(e.data,'$.waiting_turn') AND t.state='completed')
              AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
-               AND t.state IN ('running','unknown'))
+               AND t.state = 'running')
              AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
-               AND c.verb='send' AND c.state IN ('accepted','queued','dispatched','unknown'))
+               AND c.verb='send' AND c.state IN ('accepted','queued','dispatched'))
              AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.agent=a.id AND g.generation=a.generation
                AND json_extract(g.state,'$.status') IN ('active','blocked'))
            )
@@ -1783,7 +1350,7 @@ fn project_cyber_policy_refusals(
             Some("accepted" | "queued" | "dispatched") => {
                 ("Automatic handoff is in progress", false)
             }
-            Some("unknown") => ("The automatic handoff outcome is unknown", true),
+            Some("interrupted") => ("The automatic handoff was interrupted", true),
             _ if later_turn => ("A later turn started on the source Agent", true),
             _ if generation != current_generation => {
                 ("The source Agent moved to another generation", true)
@@ -1816,7 +1383,7 @@ fn project_cyber_policy_refusals(
             None => format!("{agent} generation {generation}, turn {turn}"),
         });
         notice.blocks_work = blocks_work;
-        notice.outcome_unknown = switch_state.as_deref() == Some("unknown");
+
         items.push(notice);
     }
     Ok(())
@@ -2444,8 +2011,8 @@ fn project_resume_failures(
                  AND p.state IN ('running','unknown')),
              a.active_turn IS NOT NULL OR a.capacity_generation IS NOT NULL
                OR EXISTS (SELECT 1 FROM commands pending WHERE pending.target=a.id
-                   AND pending.state IN ('accepted','queued','dispatched','unknown'))
-               OR EXISTS (SELECT 1 FROM turns t WHERE t.agent=a.id AND t.state IN ('running','unknown'))
+                   AND pending.state IN ('accepted','queued','dispatched'))
+               OR EXISTS (SELECT 1 FROM turns t WHERE t.agent=a.id AND t.state = 'running')
                OR EXISTS (SELECT 1 FROM goals g WHERE g.agent=a.id
                    AND json_extract(g.state,'$.status') IN ('active','blocked')),
              -- A message sent during startup need not be linked to the Resume.
@@ -2494,10 +2061,7 @@ fn project_resume_failures(
         })?;
         let failure = eliot_core::api::AgentResumeFailure::from_command(&command)?;
         let instructions = resume_failure_instructions(db, agent, &subject, &command)?;
-        let recommended = (instructions.is_none()
-            && resume_safe
-            && crate::unknown_start_command(db, agent)?.is_none())
-        .then(|| {
+        let recommended = (instructions.is_none() && resume_safe).then(|| {
             action(
                 "resume",
                 "command.submit",
@@ -2626,11 +2190,11 @@ fn project_agents(
                   AND s.source NOT IN ('daemon','os','git','workspace_process')),
                 CASE WHEN a.state IN ('busy','waiting') AND a.active_turn IS NULL THEN EXISTS(
                   SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
-                  AND t.state IN ('running','unknown')) ELSE 0 END,
+                  AND t.state = 'running') ELSE 0 END,
                 CASE WHEN a.state IN ('busy','waiting') AND a.active_turn IS NULL THEN EXISTS(
                   SELECT 1 FROM commands c WHERE c.target=a.id
                   AND (c.generation=a.generation OR c.expected_generation=a.generation)
-                  AND c.state IN ('accepted','queued','dispatched','unknown')
+                  AND c.state IN ('accepted','queued','dispatched')
                   AND NOT {UNDISPATCHED_SWARM_NOTE_SQL}) ELSE 0 END,
                 CASE WHEN a.state IN ('busy','waiting') AND a.active_turn IS NULL THEN EXISTS(
                   SELECT 1 FROM processes p WHERE p.owner='agent:a'||a.id||'#'||a.generation

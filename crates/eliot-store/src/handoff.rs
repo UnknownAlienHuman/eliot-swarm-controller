@@ -820,7 +820,7 @@ pub(super) fn quiescent(tx: &Transaction<'_>, agent: &Agent, destination: bool) 
     let num = parse_agent_id(&agent.id)?;
     let busy = db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND
-          (state IN ('dispatched','unknown') OR (?2 AND state IN ('accepted','queued'))))
+          (state = 'dispatched' OR (?2 AND state IN ('accepted','queued'))))
          OR EXISTS(SELECT 1 FROM pending_requests WHERE agent=?1 AND state='pending')",
         params![num, destination],
         |row| row.get::<_, bool>(0)

@@ -16,7 +16,6 @@ use crate::{
     },
 };
 use eliot_core::ErrorCode;
-use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
 use eliot_core::is_start_verb;
 use eliot_core::{
     Agent, Command as CoreCommand, CommandState, Error, ProcessSample, ProcessSnapshot,
@@ -25,7 +24,7 @@ use eliot_core::{
     WorkspaceRemovalOutcome, WorkspaceSetupOutcome,
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{WorkspaceGitReservation, WorkspaceLaunchCleanup};
+use eliot_store::WorkspaceGitReservation;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -56,7 +55,7 @@ const CANCEL_TIME: Duration = Duration::from_secs(15);
 const GIT_TIME: Duration = Duration::from_secs(60);
 const PAGE_SIZE: usize = 100;
 
-use crate::rpc_latency::{StoreHandle, command_submissions::check_binding};
+use crate::rpc_latency::StoreHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -340,246 +339,6 @@ impl WorkspaceManager {
             .await;
         self.retire_slots(&preparation.agent).await;
         result
-    }
-
-    pub(crate) async fn resolve_workspace_resolution(
-        &self,
-        request: &CommandResolveRequest,
-        preparation: &WorkspacePreparation,
-    ) -> Result<CommandResolveResponse> {
-        let result = async {
-            let slot = self.register_slot(preparation).await?;
-            let _operation = slot.operation.lock().await;
-            if request.resolution == eliot_core::api::CommandResolution::Applied {
-                let _gate = slot.gate.clone().lock_owned().await;
-                if let Some(value) = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.stored_command_resolution("owner", request))?
-                {
-                    return Ok(value);
-                }
-                if preparation.phase != WorkspacePhase::Unknown
-                    || slot.active.lock_recover().is_some()
-                    || !preparation.outcome.as_ref().is_some_and(|outcome| {
-                        eliot_store::Store::is_legacy_missing_branch_removal(
-                            outcome,
-                            &request.command_id,
-                        )
-                    })
-                {
-                    return Err(problem(
-                        ErrorCode::BadState,
-                        "workspace process custody has not drained",
-                    ));
-                }
-                let git = WorkspaceGit::new()?;
-                let outcome = git.verify_absent_removal(preparation).await?;
-                let mut store = self.inner.store.admission().await;
-                check_binding(&store)?;
-                let change = store.resolve_command_with_absent_removal(
-                    request,
-                    preparation,
-                    &outcome,
-                    now_ms(),
-                )?;
-                self.publish(&change.events);
-                return Ok(change.value);
-            }
-
-            {
-                let _gate = slot.gate.clone().lock_owned().await;
-                let preflight = {
-                    let store = self.inner.store.admission().await;
-                    check_binding(&store)?;
-                    store.preflight_workspace_launch_resolution(
-                        "owner",
-                        request,
-                        preparation,
-                        now_ms(),
-                    )?
-                };
-                if let Some(value) = preflight {
-                    return Ok(value);
-                }
-                if !self
-                    .reconcile_previous_processes(&slot, preparation)
-                    .await?
-                {
-                    return Err(problem(
-                        ErrorCode::BadState,
-                        "workspace process custody has not drained",
-                    ));
-                }
-            }
-
-            // Hold the operation lock across both Git phases. Drop the slot
-            // gate before the bounded runner reacquires it for process custody.
-            let git = WorkspaceGit::new()?;
-            let cleanup = self
-                .cleanup_unstarted_launch_workspace(&slot, &git, preparation, request)
-                .await?;
-
-            let _gate = slot.gate.clone().lock_owned().await;
-            if !workspace_git_effect_quiescent(&slot) {
-                return Err(problem(
-                    ErrorCode::BadState,
-                    "workspace process custody changed during cleanup",
-                ));
-            }
-            let mut store = self.inner.store.admission().await;
-            check_binding(&store)?;
-            if let Some(value) = store.preflight_workspace_launch_resolution(
-                "owner",
-                request,
-                preparation,
-                now_ms(),
-            )? {
-                return Ok(value);
-            }
-            let change = store.resolve_command_with_workspace_launch_cleanup(
-                "owner",
-                request,
-                preparation,
-                &cleanup,
-                now_ms(),
-            )?;
-            self.publish(&change.events);
-            Ok(change.value)
-        }
-        .await;
-        self.retire_slots(&preparation.agent).await;
-        result
-    }
-
-    pub(crate) async fn reconcile_no_write_removal(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-    ) -> Result<bool> {
-        let result = async {
-            let slot = self.register_slot(preparation).await?;
-            let _operation = slot.operation.lock().await;
-            let _gate = slot.gate.clone().lock_owned().await;
-            if slot.active.lock_recover().is_some()
-                || slot.last.lock_recover().is_some_and(|last| !last.quiescent)
-            {
-                return Ok(false);
-            }
-            let expected_tip = command.args["expected_tip"].as_str();
-            let proof = WorkspaceGit::new()?
-                .reconcile_unwritten_removal(preparation, expected_tip)
-                .await;
-            let Some(proof) = (match proof {
-                // A retained registration needs a path/owner event, not a
-                // timed replay of the same no-write observation.
-                Err(error) if error.code == ErrorCode::CustodyUnproven => return Ok(false),
-                other => other?,
-            }) else {
-                return Ok(false);
-            };
-
-            let change = self
-                .inner
-                .store
-                .reconcile_no_write_removal(preparation, &command.id, proof)
-                .await?;
-            self.publish(&change.events);
-            Ok(change.value)
-        }
-        .await;
-        self.retire_slots(&preparation.agent).await;
-        result
-    }
-
-    async fn cleanup_unstarted_launch_workspace(
-        &self,
-        slot: &Arc<Slot>,
-        git: &WorkspaceGit,
-        preparation: &WorkspacePreparation,
-        request: &CommandResolveRequest,
-    ) -> Result<WorkspaceLaunchCleanup> {
-        if git.creation_is_absent(preparation).await? {
-            return Ok(WorkspaceLaunchCleanup::Removed);
-        }
-
-        let verification = "owner resolved a managed launch before native start";
-        match git.prepare_created_worktree_rollback(preparation).await {
-            Ok(Some(command)) => {
-                if self
-                    .run_creation_rollback(
-                        slot,
-                        preparation,
-                        command,
-                        verification,
-                        "worktree",
-                        Some(request),
-                    )
-                    .await?
-                    .is_some()
-                {
-                    return Err(problem(
-                        ErrorCode::Unknown,
-                        "bounded worktree removal did not reach a verified terminal result",
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if let Some(cleanup) = preserved_launch_cleanup(
-                    &error,
-                    "workspace.rollback.created_worktree",
-                    &preparation.worktree_path,
-                ) {
-                    return Ok(cleanup);
-                }
-                return Err(error);
-            }
-        }
-
-        match git.prepare_failed_checkout_rollback(preparation).await {
-            Ok(Some(command)) => {
-                if self
-                    .run_creation_rollback(
-                        slot,
-                        preparation,
-                        command,
-                        verification,
-                        "branch",
-                        Some(request),
-                    )
-                    .await?
-                    .is_some()
-                {
-                    return Err(problem(
-                        ErrorCode::Unknown,
-                        "bounded branch removal did not reach a verified terminal result",
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let location = format!(
-                    "{}#refs/heads/{}",
-                    preparation.repo_common_dir, preparation.requested_branch
-                );
-                if let Some(cleanup) =
-                    preserved_launch_cleanup(&error, "workspace.rollback.empty_branch", &location)
-                {
-                    return Ok(cleanup);
-                }
-                return Err(error);
-            }
-        }
-
-        if git.creation_is_absent(preparation).await? {
-            Ok(WorkspaceLaunchCleanup::Removed)
-        } else {
-            Err(problem(
-                ErrorCode::Unknown,
-                "workspace path, Git registration, and branch are not all absent after rollback",
-            ))
-        }
     }
 
     async fn inspect_resume_git(
@@ -1107,14 +866,7 @@ impl WorkspaceManager {
             };
             if let Some(command) = worktree
                 && let Some(failure) = self
-                    .run_creation_rollback(
-                        slot,
-                        preparation,
-                        command,
-                        verification,
-                        "worktree",
-                        None,
-                    )
+                    .run_creation_rollback(slot, preparation, command, verification, "worktree")
                     .await?
             {
                 return Ok(failure);
@@ -1131,7 +883,7 @@ impl WorkspaceManager {
             };
             if let Some(command) = branch
                 && let Some(failure) = self
-                    .run_creation_rollback(slot, preparation, command, verification, "branch", None)
+                    .run_creation_rollback(slot, preparation, command, verification, "branch")
                     .await?
             {
                 return Ok(failure);
@@ -1183,25 +935,9 @@ impl WorkspaceManager {
         command: Command,
         verification: &str,
         subject: &str,
-        resolution: Option<&CommandResolveRequest>,
     ) -> Result<Option<WorkspaceCreationOutcome>> {
         let gate = slot.gate.clone().lock_owned().await;
-        if let Some(request) = resolution {
-            let store = self.inner.store.admission().await;
-            check_binding(&store)?;
-            if store
-                .preflight_workspace_launch_resolution("owner", request, preparation, now_ms())?
-                .is_some()
-                || !workspace_git_effect_quiescent(slot)
-            {
-                return Err(problem(
-                    ErrorCode::BadState,
-                    "workspace resolution or custody changed before Git cleanup",
-                ));
-            }
-        } else {
-            self.require_current(preparation, preparation.phase).await?;
-        }
+        self.require_current(preparation, preparation.phase).await?;
         let result = self
             .run_owned(
                 slot,
@@ -1812,7 +1548,10 @@ impl WorkspaceManager {
                 .store
                 .read(|store| store.get_command(stop))?
                 .is_some_and(|cmd| {
-                    matches!(cmd.state, CommandState::Dispatched | CommandState::Unknown)
+                    matches!(
+                        cmd.state,
+                        CommandState::Dispatched | CommandState::Interrupted
+                    )
                 })
         {
             self.cancel(stop).await?;
@@ -1825,6 +1564,14 @@ impl WorkspaceManager {
         if preparation.phase == WorkspacePhase::Unknown {
             match marker.stage {
                 Some("creation") if marker.cancel_requested != Some(true) => {
+                    if self
+                        .inner
+                        .store
+                        .read(|s| s.get_command(&preparation.start_command_id))?
+                        .is_none_or(|c| c.state.is_terminal())
+                    {
+                        return Ok(None);
+                    }
                     let Some(reuse) = preparation.marker().reuse else {
                         return Ok(None);
                     };
@@ -1871,12 +1618,11 @@ impl WorkspaceManager {
                             "unknown removal has no command id",
                         )
                     })?;
-                    if preparation.outcome.as_ref().is_some_and(|outcome| {
-                        outcome["result"]["code"] == "identity_changed"
-                            // The existing paced reconciliation records the
-                            // no-write proof with the original command.
-                            || eliot_store::Store::is_no_write_unknown_removal(outcome, id)
-                    }) {
+                    if preparation
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|outcome| outcome["result"]["code"] == "identity_changed")
+                    {
                         return Ok(None);
                     }
                     if marker.native_git_write_dispatched == Some(false) {
@@ -2009,10 +1755,7 @@ impl WorkspaceManager {
                     let Ok(Some(start)) = store.get_command(&preparation.start_command_id) else {
                         continue;
                     };
-                    if !matches!(
-                        start.state,
-                        CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-                    ) {
+                    if !matches!(start.state, CommandState::Accepted | CommandState::Queued) {
                         continue;
                     }
                     let Ok(Some(agent)) = store.get_agent(&preparation.agent) else {
@@ -2100,10 +1843,7 @@ impl WorkspaceManager {
             .ok_or_else(|| problem(ErrorCode::NotFound, "workspace Agent was not found"))?;
         if preparation.start_command_id != id
             || !is_start_verb(command.verb.as_str())
-            || !matches!(
-                command.state,
-                CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-            )
+            || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
             || agent.generation.checked_add(1) != Some(preparation.target_generation)
         {
             return Err(problem(
@@ -2228,10 +1968,9 @@ impl WorkspaceManager {
                 WorkspacePhase::Removed => false,
                 WorkspacePhase::Ready | WorkspacePhase::Failed => {
                     match store.get_command(&current.start_command_id) {
-                        Ok(Some(command)) => matches!(
-                            command.state,
-                            CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-                        ),
+                        Ok(Some(command)) => {
+                            matches!(command.state, CommandState::Accepted | CommandState::Queued)
+                        }
                         _ => return,
                     }
                 }
@@ -2313,13 +2052,12 @@ impl WorkspaceManager {
             let start = store
                 .get_command(&preparation.start_command_id)?
                 .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "workspace start is missing"))?;
-            if !matches!(
-                start.state,
-                CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-            ) || matches!(
-                preparation.phase,
-                WorkspacePhase::Removing | WorkspacePhase::Removed
-            ) {
+            if !matches!(start.state, CommandState::Accepted | CommandState::Queued)
+                || matches!(
+                    preparation.phase,
+                    WorkspacePhase::Removing | WorkspacePhase::Removed
+                )
+            {
                 return Ok(false);
             }
             preparation
@@ -2649,27 +2387,6 @@ fn workspace_git_effect_quiescent(slot: &Slot) -> bool {
         Some(result) => result.quiescent,
         None => cfg!(windows),
     }
-}
-
-fn preserved_launch_cleanup(
-    error: &Error,
-    fallback_where: &str,
-    location: &str,
-) -> Option<WorkspaceLaunchCleanup> {
-    matches!(
-        error.code.as_str(),
-        "dirty" | "workspace_commits" | "workspace_branch_preserved"
-    )
-    .then(|| WorkspaceLaunchCleanup::Preserved {
-        code: error.code.as_str().to_owned(),
-        message: (*error.message).clone(),
-        failure_where: error
-            .failure_where
-            .as_deref()
-            .unwrap_or(fallback_where)
-            .to_owned(),
-        location: location.to_owned(),
-    })
 }
 
 fn require_same(expected: &WorkspacePreparation, actual: &WorkspacePreparation) -> Result<()> {

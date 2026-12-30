@@ -271,7 +271,7 @@ Ephemeral samples never trigger durable actions. Intervals use `anchor + k*perio
 Missed ticks coalesce to `latest` or `none`, never burst. Cron evaluates in its configured
 timezone; a repeated DST hour has distinct UTC instants and a missing local time is
 coalesced to the first valid instant afterward. Persist the chosen instant, not local
-text alone. Do not stack timer firings while the previous command set is open/unknown.
+text alone. Do not stack timer firings while the previous command set is open.
 
 Schedule edits increment schedule revision and start after the edit boundary; action-
 only edits preserve the schedule. Reconcile timers from stored state on restart.
@@ -451,7 +451,7 @@ matching per-verb project action grant described above. An `applied` reply child
 that exact native write; the rule parent's `applied` still means admission only. Core's
 `request.resolved` event remains bound to the reply command.
 `request.closed` is cleanup without `command_id`, and `turn.completed` is a
-separate turn fact; neither substitutes for reply acknowledgement. An unknown reply is
+separate turn fact; neither substitutes for reply acknowledgement. An interrupted reply is
 never replayed. Request replies are not available to timer rules or script stdout records.
 The action definition is owned by [the rule definition module](../../crates/eliot-daemon/src/automation/definition.rs).
 One firing atomically admits its Store-only parent and ordinary action child; the
@@ -734,9 +734,8 @@ rendered text. Timer text is literal, and supplied blank or whitespace-only text
 omission remains valid. Nonblank text creates the normal linked `<resume-id>/send` for
 generation `N+1`; it is one configured `resume` action, and the linked SEND keeps its own
 command ID and verified cause ancestry. Apply the linked-input ordering gate above: accepted,
-queued, dispatched or unknown input holds later timer/action work; applied confirms
-input-to-turn association, while the turn's terminal result remains separate. An unknown
-resume or SEND is never replayed.
+queued or dispatched input holds later timer/action work. Applied confirms
+input-to-turn association, not the turn's terminal result.
 
 Owner rules use Owner authority. Project event and timer rules require an explicit `resume`
 action grant and the current canonical registration, checkout and approval for the retained
@@ -869,19 +868,14 @@ native tool starts and exits ([#881](https://github.com/UnknownAlienHuman/eliot-
 
 ## Outcome chaining
 
-Run settlements use `command.applied`, `command.failed` and `command.unknown` with
+Run settlements use `command.applied`, `command.failed` and `command.interrupted` with
 `data.verb = "run"`, `data.state` and the exact `data.command_id`. A project Run also
 has `data.rule_project`. Match it with `event.cause.rule` to select a rule within its
 namespace. An observed script exit is in `data.outcome.process.direct_exit`, including
 its `exit_code` when available. An applied Run has a successful exit and admitted
 script output. The `script_exit_failed` cause selects an observed nonzero exit.
 
-`turn.completed` has the native terminal outcome in `data.outcome` (`success`,
-`failure`, `interrupted` or `unknown`). For a turn started by a rule's SEND,
-`data.command_id` identifies that SEND and `event.cause.rule` identifies the rule.
-A launch with text uses its linked initial SEND, which carries the launch rule's
-cause. `turn.unknown` records an uncertain terminal with `data.outcome = "unknown"`
-and the SEND ID when Store can prove that binding.
+`turn.completed` carries `success`, `failure` or `interrupted` in `data.outcome` and retains the starting command's cause.
 
 To launch a fixer when a project check exits unsuccessfully, put the timer and follow-up
 definitions in the registered project's rule directory. In this example the project
@@ -925,7 +919,7 @@ do = [{ action = "resume", target = "${event.agent}", expected_generation = "${e
 ```
 
 The resumed turn has the retry rule's cause, so its terminal cannot reenter the stop
-rule. Unknown turns and unknown Stop outcomes require readback before further action.
+rule.
 
 ## Matching and rendering
 
@@ -971,8 +965,7 @@ the fixed child set; its applied status means admission, not completion of the w
 Child ids derive from principal/rule/revision/trigger/index. No additional run tables.
 
 For `rule_action` siblings, dispatch waits for the preceding sibling to be applied.
-Rejected/failed/cancelled cancels undispatched successors; unknown holds them until
-resolution. Selector children remain independent and are not accidentally serialized by
+An unsuccessful terminal command cancels undispatched successors. Selector children remain independent and are not accidentally serialized by
 this rule. The renderer defines the nesting for a selector action before any dispatch;
 its parent is complete for ordering only when every concrete child is applied.
 
@@ -1120,7 +1113,7 @@ The integration check receives no `ELIOT_ARTIFACT_ROOT`; `swarm-dev project-chec
 Cargo output in `target/project-check` under the temporary checkout. That checkout is
 inside the unique integration scratch root, which reconciliation removes only after
 integration process custody is proven closed. A pending cleanup retains the scratch and
-the command's `unknown` outcome. Reconciliation removes the recorded scratch root,
+the command's `interrupted` outcome. Reconciliation removes the recorded scratch root,
 including the checkout, private index and build output, plus the unique Git registration.
 It retains the interrupted command's outcome. A cleaned scratch-only interruption
 releases the repository write gate. A possibly modified target ref keeps that gate.
@@ -1129,7 +1122,7 @@ An explicit `fast_forward_to` names a local branch to advance after a passing ch
 The daemon checks ancestry and the previous ref value and refuses checked-out targets.
 If readback detects a checkout racing with the update, the daemon attempts a CAS rollback
 from the integrated OID to the previous OID and reports the compensation with an
-`unknown` command outcome.
+`interrupted` command outcome.
 Integration performs no remote operations.
 
 ### Checked Task publication

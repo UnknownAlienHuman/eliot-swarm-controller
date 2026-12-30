@@ -19,9 +19,6 @@ stored_row!(TurnRecord, turn_record_from_row, {
     /// whose terminal event settled the turn. NULL for success, running
     /// turns and rows settled before predecessors were recorded.
     preceded_by: Option<String>,
-    /// Owner provenance: 'owner' only for turns settled by an owner
-    /// `turn.resolve` assertion without native terminal evidence, else NULL.
-    resolution_source: Option<String>,
     effective_model: Option<String>,
     native_error_message: Option<String>,
     native_trigger: Option<String>,
@@ -59,17 +56,11 @@ pub(crate) fn turn_from_record(record: TurnRecord, harness: &str) -> Result<Turn
         .map(|value| decode_turn_usage(value, harness))
         .transpose()?;
     let state: TurnState = parse_enum(&record.state, "turn state")?;
-    let resolution_source = record
-        .resolution_source
-        .as_deref()
-        .map(|value| parse_enum(value, "turn resolution source"))
-        .transpose()?;
     let outcome = decode_turn_outcome(
         harness,
         state,
         record.status.as_deref(),
         record.outcome.as_deref(),
-        resolution_source,
     )?;
     let native_status = record.native_status.filter(|value| !value.is_empty());
     Ok(Turn {
@@ -87,7 +78,6 @@ pub(crate) fn turn_from_record(record: TurnRecord, harness: &str) -> Result<Turn
         config_revision: record.config_revision,
         config: None,
         preceded_by: record.preceded_by.filter(|value| !value.is_empty()),
-        resolution_source,
         effective_model: record.effective_model,
         native_error_message: record.native_error_message,
         native_trigger: record.native_trigger,
@@ -99,18 +89,16 @@ pub(crate) fn decode_turn_outcome(
     state: TurnState,
     status: Option<&str>,
     stored_outcome: Option<&str>,
-    resolution_source: Option<TurnResolutionSource>,
 ) -> Result<Option<TurnOutcome>> {
-    Ok(match (resolution_source, stored_outcome) {
-        (Some(TurnResolutionSource::Unknown), _) => Some(TurnOutcome::Unknown),
-        (_, Some(value)) => Some(
+    Ok(match stored_outcome {
+        Some(value) => Some(
             TurnOutcome::parse(value)
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "invalid stored turn outcome"))?,
         ),
-        (_, None) if state == TurnState::Completed => Some(
+        None if state == TurnState::Completed => Some(
             TurnOutcome::classify_legacy_status_for_harness(harness, status),
         ),
-        (_, None) => None,
+        None => None,
     })
 }
 
@@ -255,47 +243,7 @@ pub(crate) fn delete_agent_tree_turns(c: &Connection) -> rusqlite::Result<usize>
     )
 }
 
-pub(crate) fn mark_active_turn_unknown(
-    c: &Connection,
-    completed_at: i64,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET state = 'unknown', completed_at = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
-        params![completed_at, agent, generation, turn_id],
-    )
-}
-
-pub(crate) fn mark_running_native_child_turn_unknown(
-    c: &Connection,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2
-                 AND turn_id = ?3 AND state = 'running'",
-        params![agent, generation, turn_id],
-    )
-}
-
-pub(crate) fn record_native_interruption(
-    tx: &Transaction<'_>,
-    agent: Option<i64>,
-    generation: Option<i64>,
-    turn: Option<&str>,
-) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE turns SET native_interrupted=1 WHERE agent=?1 AND generation=?2 AND turn_id=?3",
-        params![agent, generation, turn],
-    ));
-    Ok(())
-}
-
-pub(crate) fn complete_owner_interrupted_turn(
+pub(crate) fn interrupt_turn(
     c: &Connection,
     agent: i64,
     generation: i64,
@@ -303,25 +251,9 @@ pub(crate) fn complete_owner_interrupted_turn(
     completed_at: i64,
 ) -> rusqlite::Result<usize> {
     c.execute(
-        "UPDATE turns SET state = 'completed', status = 'interrupted_by_owner',
-           outcome = 'interrupted', completed_at = COALESCE(completed_at, ?4),
-           resolution_source = 'owner'
-         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        "UPDATE turns SET state = 'completed', status = 'interrupted', outcome = 'interrupted', completed_at = ?4
+                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'running'",
         params![agent, generation, turn_id, completed_at],
-    )
-}
-
-pub(crate) fn mark_stopped_turn_unknown(
-    c: &Connection,
-    completed_at: i64,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
-         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",
-        params![completed_at, agent, generation, turn_id],
     )
 }
 
@@ -346,7 +278,7 @@ pub(crate) fn increment_turn_tool_calls(
     c.execute(
         "UPDATE turns SET tool_calls = tool_calls + 1
              WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-               AND state IN ('running', 'unknown')",
+               AND state = 'running'",
         params![agent, generation, turn_id],
     )
 }
@@ -405,54 +337,8 @@ pub(crate) fn record_turn_message(
     c.execute(
         "UPDATE turns SET final_text = ?1, messages = messages + 1
              WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4
-               AND state IN ('running', 'unknown')",
+               AND state = 'running'",
         params![text, agent, generation, turn_id],
-    )
-}
-
-pub(crate) fn clear_unknown_turn_placeholder(
-    c: &Connection,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET outcome = NULL, preceded_by = NULL
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'unknown'",
-        params![agent, generation, turn_id],
-    )
-}
-
-pub(crate) fn resolve_owner_unknown_turn(
-    c: &Connection,
-    status: &str,
-    outcome: &str,
-    completed_at: i64,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET state = ?1, status = ?2, outcome = ?3, completed_at = ?4, resolution_source = 'owner'
-             WHERE agent = ?5 AND generation = ?6 AND turn_id = ?7 AND state = 'unknown'",
-        params![turn_state_name(TurnState::Completed), status, outcome, completed_at, agent, generation, turn_id],
-    )
-}
-
-pub(crate) fn resolve_historical_unknown_turn(
-    c: &Connection,
-    status: &str,
-    outcome: &str,
-    completed_at: i64,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET state='completed',status=?1,outcome=?2,
-                     completed_at=COALESCE(completed_at,?3),resolution_source=NULL
-                 WHERE agent=?4 AND generation=?5 AND turn_id=?6 AND state='unknown'",
-        params![status, outcome, completed_at, agent, generation, turn_id],
     )
 }
 
@@ -556,6 +442,5 @@ pub(super) fn turn_state_name(state: TurnState) -> &'static str {
     match state {
         TurnState::Running => "running",
         TurnState::Completed => "completed",
-        TurnState::Unknown => "unknown",
     }
 }

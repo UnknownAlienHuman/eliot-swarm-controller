@@ -141,7 +141,7 @@ impl Store {
         {
             return Ok(Vec::new());
         }
-        self.task_write(|tx| detector::lost_assignment_tx(tx, scope, false, now))
+        self.task_write(|tx| detector::lost_assignment_tx(tx, scope, now))
     }
 
     pub fn task_writer_stopped(&self, attempt_id: &str) -> Result<bool> {
@@ -442,7 +442,7 @@ impl Store {
         use eliot_core::api::{TaskTurnControlReceipt, TaskTurnControlState as State};
         let (raw,turn_id,status): (String,String,String)=db!(self.connection.query_row(
             "SELECT json_extract(e.data,'$.scope'),json_extract(e.data,'$.turn_id'),
-                    CASE WHEN c.state IN ('rejected','failed','cancelled') THEN c.state ELSE coalesce(input.state,c.state) END
+                    CASE WHEN c.state IN ('rejected','failed','cancelled','interrupted') THEN c.state ELSE coalesce(input.state,c.state) END
              FROM commands c LEFT JOIN commands input ON input.parent_command=c.id AND input.link_kind='send'
              JOIN events e ON json_extract(e.data,'$.scope.op_id')=c.id
              WHERE c.id=?1 AND e.kind='task.turn_control' AND json_extract(e.data,'$.scope.task')=?2",
@@ -450,8 +450,8 @@ impl Store {
              .ok_or_else(||Error::new(ErrorCode::NotFound,"Task turn control not found"))?;
         let state = match status.as_str() {
             "applied" => State::Applied,
-            "accepted" | "queued" => State::Queued,
-            "dispatched" | "unknown" => State::Unknown,
+            "accepted" | "queued" | "dispatched" => State::Queued,
+            "interrupted" => State::Interrupted,
             _ => State::Refused,
         };
         Ok(TaskTurnControlReceipt {
@@ -880,11 +880,7 @@ fn assigned_agent_uses_launch_and_owns_the_writer() {
             1
         );
     }
-    for (review, unknown, reason) in [
-        (false, false, "missing_report"),
-        (true, false, "review_runtime_exited"),
-        (true, true, "review_turn_unknown"),
-    ] {
+    for (review, reason) in [(false, "missing_report"), (true, "review_runtime_exited")] {
         let tx = store.connection.transaction().unwrap();
         if review {
             tx.execute("UPDATE tasks SET status='review'", []).unwrap();
@@ -897,7 +893,7 @@ fn assigned_agent_uses_launch_and_owns_the_writer() {
                 .iter()
                 .any(|event| event.kind == "task.launch_applied")
         );
-        detector::lost_assignment_tx(&tx, &scope, unknown, now).unwrap();
+        detector::lost_assignment_tx(&tx, &scope, now).unwrap();
         let stopped: String = tx
             .query_row(
                 "SELECT stop_reason FROM task_attempts WHERE status='stopping'",

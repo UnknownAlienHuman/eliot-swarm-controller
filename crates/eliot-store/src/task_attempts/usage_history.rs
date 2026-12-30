@@ -208,9 +208,9 @@ fn task_turn_receipts(
                 AND family IN ('turn','message','tool','request') AND family='turn'
                AND (agent IS NOT NULL OR (source='runtime' AND native_id IS NOT NULL)
                     OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown'
+                    OR (source='daemon' AND kind='turn.completed'
                         AND json_extract(data,'$.reason')=?5))
-               AND kind IN ('turn.started','turn.completed','turn.unknown')
+               AND kind IN ('turn.started','turn.completed')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
                AND json_type(data,'$.scope.op_id')='text' AND runtime_id IS NOT NULL AND task_rev IS NOT NULL
                AND json_extract(data,'$.scope.task')=task_id
@@ -221,7 +221,7 @@ fn task_turn_receipts(
              SELECT *,ROW_NUMBER() OVER (PARTITION BY task_rev,runtime_id,op_id,turn_id
                  ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
                                WHEN kind='turn.completed' THEN 1
-                               WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
+                               ELSE 2 END,seq) AS rank
              FROM receipts
          )
          SELECT task_rev,runtime_id,op_id,turn_id,seq,source,kind FROM ranked
@@ -275,13 +275,13 @@ fn task_attempt_usage_turns(
            SELECT turn_id,state,status,outcome,usage,effective_model,COALESCE(started_at,completed_at,0) AS at
            FROM turns WHERE agent=?1
            UNION ALL
-           SELECT json_extract(data,'$.turn_id'),CASE kind WHEN 'turn.completed' THEN 'completed' ELSE 'unknown' END,
+           SELECT json_extract(data,'$.turn_id'),'completed',
              json_extract(data,'$.status'),json_extract(data,'$.outcome'),json_extract(data,'$.usage'),
              json_extract(data,'$.effective_model'),ts
            FROM events INDEXED BY events_task_turn_progress
            WHERE agent IS NULL AND task_id=?2 AND task_gen=?3 AND attempt_id=?4
              AND family IN ('turn','message','tool','request') AND family='turn'
-             AND kind IN ('turn.completed','turn.unknown') AND json_type(data,'$.turn_id')='text'
+             AND kind IN ('turn.completed') AND json_type(data,'$.turn_id')='text'
         ) ORDER BY at DESC,turn_id DESC LIMIT ?5"
     ));
     let mut rows = db!(query.query(params![
@@ -307,7 +307,7 @@ fn task_attempt_usage_turns(
         let state = match stored_state.as_str() {
             "completed" => TurnState::Completed,
             "running" if active_turn == Some(turn_id.as_str()) => TurnState::Running,
-            _ => TurnState::Unknown,
+            _ => TurnState::Completed,
         };
         let status: Option<String> = db!(row.get(2));
         let saved_outcome: Option<String> = db!(row.get(3));
@@ -335,7 +335,6 @@ fn task_attempt_usage_turns(
             }
         } else {
             totals.unknown = true;
-            totals.usd_complete &= state != TurnState::Unknown;
         }
         let outcome = (state == TurnState::Completed).then(|| {
             saved_outcome
@@ -420,7 +419,8 @@ fn task_native_child_turns(
         usage_incomplete = db!(row.get(2));
         let mut child = native_child_usage_turn(&data)?;
         if !active && child.turn.state == TurnState::Running {
-            child.turn.state = TurnState::Unknown;
+            child.turn.state = TurnState::Completed;
+            child.turn.outcome = Some(core::TurnOutcome::Interrupted);
         }
         turns.push(child);
     }
@@ -448,9 +448,7 @@ pub(crate) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeC
         serde_json::from_value::<TurnState>(data["state"].clone()).map_err(|_| invalid())?;
     let outcome = serde_json::from_value::<Option<TurnOutcome>>(data["outcome"].clone())
         .map_err(|_| invalid())?;
-    if state != TurnState::Completed
-        && outcome.is_some_and(|outcome| outcome != TurnOutcome::Unknown)
-    {
+    if state != TurnState::Completed && outcome.is_some() {
         return Err(invalid());
     }
     let usage = serde_json::from_value::<Option<TurnUsage>>(data["usage"].clone())

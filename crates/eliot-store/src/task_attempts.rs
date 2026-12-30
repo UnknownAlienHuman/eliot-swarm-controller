@@ -38,7 +38,7 @@ pub(crate) use analysis::{
 };
 pub use claim::{TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome};
 use claim_admission::*;
-pub(crate) use detector::{lost_assignment_tx, settle_observed_report_tx};
+pub(crate) use detector::settle_observed_report_tx;
 pub(crate) use edits::{
     decide_dependency_gate_tx, decide_verdict_gate_tx, task_held_resume_on, verdict_task_gate_on,
 };

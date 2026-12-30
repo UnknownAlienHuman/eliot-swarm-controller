@@ -188,19 +188,6 @@ impl PluginHost {
         })
     }
 
-    /// Read one exact native turn through the owned plugin (`agent.snapshot`
-    /// with a turn id). A readback, not a dispatched verb: it never mutates
-    /// native state and carries no outcome semantics of its own.
-    pub(crate) async fn snapshot_turn(
-        &self,
-        agent: &Agent,
-        command_id: &str,
-        turn_id: &str,
-    ) -> Result<Value> {
-        self.snapshot(agent, Some(command_id), Some(turn_id), true)
-            .await
-    }
-
     /// The start command of the owned generation. A self-started native turn
     /// has no send, so its exact-turn readback binds to this command.
     pub(crate) fn session_start_command(&self, agent: &Agent) -> Option<String> {
@@ -221,19 +208,7 @@ impl PluginHost {
         agent: &Agent,
         turn: Option<(&str, &str)>,
     ) -> Result<Value> {
-        self.snapshot(agent, turn.map(|t| t.0), turn.map(|t| t.1), false)
-            .await
-    }
-
-    /// A read owns its reservation, not a message stuck behind startup or
-    /// a slow command. Dropping the caller releases both slots immediately.
-    async fn snapshot(
-        &self,
-        agent: &Agent,
-        command: Option<&str>,
-        turn: Option<&str>,
-        wait: bool,
-    ) -> Result<Value> {
+        let (command, turn) = turn.unzip();
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,
@@ -255,27 +230,11 @@ impl PluginHost {
                 "owned Agent plugin is no longer available",
             )
         };
-        let reservation = if wait {
-            timeout_at(until, work.reserve())
-                .await
-                .map_err(|_| busy())?
-                .map_err(|_| closed())?
-        } else {
-            work.try_reserve().map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => busy(),
-                mpsc::error::TrySendError::Closed(_) => closed(),
-            })?
-        };
-        let _read = if wait {
-            tokio::select! {
-                biased;
-                () = work.closed() => return Err(closed()),
-                () = sleep_until(until) => return Err(busy()),
-                permit = slot.acquire() => permit.map_err(|_| closed())?,
-            }
-        } else {
-            slot.try_acquire().map_err(|_| busy())?
-        };
+        let reservation = work.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => busy(),
+            mpsc::error::TrySendError::Closed(_) => closed(),
+        })?;
+        let _read = slot.try_acquire().map_err(|_| busy())?;
         drop(reservation);
         let params = json!({
             "agent_id": agent.id,

@@ -154,7 +154,7 @@ async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
     let exit_code = match receipt.state {
         TaskTurnControlState::Applied | TaskTurnControlState::Queued => 0,
         TaskTurnControlState::Refused | TaskTurnControlState::Unsupported => 3,
-        TaskTurnControlState::Unknown => 4,
+        TaskTurnControlState::Interrupted => 7,
     };
     let result = serde_json::to_value(receipt)
         .map_err(|_| Failure::new(4, "Task turn control response is invalid"))?;

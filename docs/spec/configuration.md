@@ -394,10 +394,8 @@ as `not_delivered` in the same Store transaction. A successful launch without in
 keeps the receipt pending until the first eligible send. That send records
 `offered` before native dispatch, whether that send is linked or submitted later.
 The committed native association of the exact rules-bearing send records
-`delivered=true`. A rejected input records `not_delivered`. An uncertain delivery
-retains `unknown` after an Owner assertion of success. An Owner resolution to
-`failed` allows a later independent send to bind the rules. Same-ID retries reuse
-the prepared input. Child, rule and switch launches use the same capture path.
+`delivered=true`. Rejection or interruption records `not_delivered` so the
+next eligible input can carry the rules.
 
 `swarm doctor` compares known global instruction files with the current source after
 removing a leading UTF-8 BOM, converting CRLF to LF, and ignoring trailing LF
@@ -1350,7 +1348,7 @@ stamped on its command row (`launch` and `resume` without an overlay stay at
 before an overlay never runs under newer configuration, and a send admitted
 after it dispatches under it. Each turn records the revision it ran under.
 A config-file reload never rewrites the meaning of a retained generation, a
-pending command, or an unknown-outcome resolution: effective configuration
+or pending command: effective configuration
 always resolves from the retained command revision and the retained
 `agent_config` rows, never from the reloaded file. The settings lane is
 ordered by shared admission order: a configure does not apply while an
@@ -1485,7 +1483,7 @@ The check covers the registration's own unsettled commands and every Agent that
 belongs to it: an Agent whose execution project is the registration ID, or, for a
 legacy label that names no registration, whose label equals the registration's
 checkout under the platform's checkout-key rule. Only those Agents count while they
-are live, hold unsettled activity or retained unknown commands. An Agent of another
+are live or hold unsettled activity. An Agent of another
 registration never counts, even when its workspace lies under this checkout, so a
 parent folder registration is not blocked by its nested projects. A registration in
 use refuses the entire save with `project_in_use` and leaves the settings revision
@@ -1690,9 +1688,7 @@ generation. It also requires the durable `native_start_refused` classification a
 nonempty typed reason/location. Predecessor work history is read from generation N-1.
 When the resulting generation has no current turn, owed work may come from the exact
 inherited predecessor task checkpoint plus an unfinished predecessor turn. The
-predecessor turn must have no uncertain effects and the Agent must have no unknown
-command gate; otherwise this path is ineligible. Unknown outcomes and non-native
-startup/preflight failures do not select. Ordinary handoff reservation still requires the durable
+predecessor must have no uncertain effects. Ordinary handoff still requires the durable
 process-custody exit proof, drained native source, owed work and the existing checkout,
 authority, dirtiness and branch-integrity gates; a blocked gate leaves an actionable
 handoff waiting reason for the Owner.
@@ -1791,7 +1787,7 @@ Resolve explicit notes/setup/scripts/entry files under allowed roots, reject esc
 devices and alternate streams, bound size, capture bytes or canonical path/size/digest.
 Verify path references immediately before dispatch. Small text may use an opaque safe
 private path. Do not derive filesystem names from command ids containing separators.
-Keep a copy while a retained current definition or open/unknown command needs it; reclaim
+Keep a copy while a retained current definition or open command needs it; reclaim
 it afterward. No global content-addressed store, provenance graph or custom GC service.
 
 ## Environment and secrets
@@ -1906,7 +1902,7 @@ generation's native sources as `stale`; a successor's source handoff records any
 the lost tail, and release requires that no native source of that generation is open. A
 gap, a stale/closed source, an Agent marked `lost`, a timeout or cleared provider hold
 never proves custody closed or a turn complete. Release does not change any command or
-turn: uncertain launch/send and unknown turns stay unknown and are never replayed.
+turn: a missing terminal interrupts it.
 
 Closure follows the [platform custody rules](monitoring.md#process-identity-and-custody).
 On Windows the
@@ -1922,7 +1918,7 @@ earlier boot prove closure by reboot (`host_rebooted`). Otherwise the reservatio
 the first check records `capacity.retained` with the missing evidence, and a resume of
 that Agent is rejected with `capacity_unavailable` naming the retained generation. Later
 exact native terminal-session evidence accepted by existing settlement may still settle
-it. An owner command/turn assertion is not a capacity override. Do not count unknown
+it. Do not count unknown
 reservations as free slots.
 
 [Provider limits](monitoring.md#provider-holds) gate launch, send and resume.
@@ -2075,8 +2071,7 @@ Resume uses the Agent's frozen profile and any inherited effective
 configuration from the retained generation. Project assignments follow the
 Agent to its new generation. Hold leaves those sessions for
 explicit resume. Previously admitted commands still follow durable command
-recovery. Interrupted turns and uncertain effects stay `unknown` under either
-policy: they are named, never replayed.
+recovery. Neither policy repeats delivered messages.
 
 A restart Resume reuses an Agent's retained managed worktree. When its local branch
 differs from the originally registered branch, recovery accepts it after exact
