@@ -8,7 +8,7 @@
 
 **Инварианты.** SDK-токен не является Swarm credential. Нативный plugin/runtime contract и реестр Swarm остаются единственными путями запуска Task; неопределённый результат не повторяется с новым id.
 
-**Статус проверки.** SDK source review по [facebookincubator/muse-gadget-sdk `7e79a38c6d8a0444b112fddb7847396bccc06e96`](https://github.com/facebookincubator/muse-gadget-sdk/commit/7e79a38c6d8a0444b112fddb7847396bccc06e96), fetched 2026-12-04. Эксплуатационный отчёт владельца от 2026-12-08 сообщает о работающем stock Home Link/LAN/SSH и отдельных MCP-подключениях. Это не запуск Linux Gadget SDK и не полная квалификация Swarm Task lifecycle; [сводка доказательств](../../STATUS.md#always-on-доступ-2026-12-08).
+**Статус проверки.** SDK source review по [facebookincubator/muse-gadget-sdk `7e79a38c6d8a0444b112fddb7847396bccc06e96`](https://github.com/facebookincubator/muse-gadget-sdk/commit/7e79a38c6d8a0444b112fddb7847396bccc06e96), fetched 2026-12-04. Эксплуатационный отчёт владельца от 2026-12-08 сообщает о работающем stock Home Link/LAN/SSH и отдельных MCP-подключениях. Это не запуск Linux Gadget SDK и не полная квалификация Swarm Task lifecycle.
 
 ## Выбранный вход Muse Agent
 
@@ -43,7 +43,7 @@ Home Link обеспечивает отдельный сетевой путь и
 
 Для существующего MCP-входа вызывать `task.create` непосредственно через `swarm_run`, связывая цель с разрешённым Project. `TaskCreateRequest.id` — caller-retained ULID и одновременно id новой Task; отдельная сущность `swarm.task.submit` не нужна. Статус и исход читаются через `task.get`; ответ create означает приём Task, не завершение работы. Если позднее выбран SDK command adapter, он переводит в тот же вызов без второго lifecycle. В стандартном Linux SDK system.run возвращает ok=true вместе с exit_code в payload, поэтому top-level ok не означает успешный процесс или готовую Task.
 
-По [сверке текущего METHODS](../../STATUS.md#always-on-доступ-2026-12-08) `task.create/get/list`, `task.edit/cancel/stop/resume/steer/interrupt`, `task.manager.start`, чтение Gate/turn control и `task.gate.decide` допускают RemoteManager в пределах Grant. Gate решения ограничены review/analysis/dependency; остальные Owner-only операции остаются закрыты. Это исправляет устаревший список по base d6432613. Полный [набор менеджера](../remote-mcp.md#набор-менеджера) принадлежит remote-mcp.md; SDK сам не создаёт Swarm identity/Grant и не разрешает произвольный Project, route, workspace или shell-команду.
+По сверке текущего METHODS `task.create/get/list`, `task.edit/cancel/stop/resume/steer/interrupt`, `task.manager.start`, чтение Gate/turn control и `task.gate.decide` допускают RemoteManager в пределах Grant. Gate решения ограничены review/analysis/dependency; остальные Owner-only операции остаются закрыты. Это исправляет устаревший список по base d6432613. Полный [набор менеджера](../remote-mcp.md#набор-менеджера) принадлежит remote-mcp.md; SDK сам не создаёт Swarm identity/Grant и не разрешает произвольный Project, route, workspace или shell-команду.
 
 Стандартный Linux Device SDK дополнительно рекламирует system.run, file.read и file.write. Все команды работают с правами настроенного run_as аккаунта; если ему доступен sudo, тот же доступ есть и у Muse. Drop-in executable не использует shell сам по себе, но он не отключает встроенный system.run. В source SDK Service.describe() строит каталог через executor.specs(), а Service.run_command() передаёт команды Executor; обе точки требуется явно переопределить в собственном Service, если интеграция должна рекламировать и исполнять только узкие Swarm verbs. При этом OS account остаётся границей полномочий, а не sandbox. Для root-run службы SDK проверяет, что каталог и JSON definitions принадлежат root и не writable by group/world; это защищает настройки регистрации, но не изолирует executable от доступов run_as.
 
@@ -71,4 +71,4 @@ Home Link обеспечивает отдельный сетевой путь и
 
 Вердикт 2026-12-04 относился к отсутствовавшему тогда устройству и неспаренному Linux Gadget client. По новому отчёту владельца stock Home Link уже установлен, LAN/SSH работают; прежнее «нет устройства» больше не является блокером. Отдельные Linux Gadget client и LAN facade не квалифицированы и не требуются выбранному Swarm MCP-маршруту. Доказательства по ПК и discovery не повышают статус полного manager lifecycle: создание, продолжение, результат и восстановление Task проверяются именно через подключённый Swarm-клиент.
 
-**Донор:** реестр remote methods — `crates/eliot-core/src/api/discovery.rs`; действующая HTTP-поверхность — `crates/eliot/src/mcp.rs`. Версия сверки и пределы наблюдений — в STATUS.
+**Донор:** реестр remote methods — `crates/eliot-core/src/api/discovery.rs`; действующая HTTP-поверхность — `crates/eliot/src/mcp.rs`.

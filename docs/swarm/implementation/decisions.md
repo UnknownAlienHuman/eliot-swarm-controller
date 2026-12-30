@@ -1,6 +1,6 @@
 # Правила и решения полностью
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../ARCHITECTURE.md), связи — [GRAPH.md](../GRAPH.md), навигация — [INDEX.md](../INDEX.md).
+> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../ARCHITECTURE.md), навигация — [INDEX.md](../INDEX.md).
 
 **Зачем.** Полный текст ролей и двенадцати правил (сжатая версия — [ARCHITECTURE.md](../ARCHITECTURE.md)), принятые допущения и решения, которые меняют старые правила. Нужен, когда задача упирается в правило или когда старая документация говорит иначе: здесь записано, что отменено и почему.
 
@@ -45,14 +45,14 @@ Swarm — оркестратор харнессов. Это конвейер п�
 
 Это не вопросы владельцу, а выбор по умолчанию. Любой пункт меняется одной строкой конфига или этого документа.
 
-- Linux и Windows поддерживаются на равных; всё, что зависит от ОС (runtime, владение Job, служба, fsync и явно включённая изоляция), проверяется на обеих. Обычный локальный запуск не требует изоляции. macOS не поддерживается до этапа 6 (STATUS.md, строка macOS).
+- Linux и Windows поддерживаются на равных; всё, что зависит от ОС (runtime, владение Job, служба, fsync и явно включённая изоляция), проверяется на обеих. Обычный локальный запуск не требует изоляции. macOS не поддерживается до этапа 6.
 - Правда о задачах — в существующем Store; work-truth.git локальный, его копия на приватном remote — опция. GitHub не нужен ни для старта задачи, ни для работы до кандидата; без него не идут только push веток и merge.
 - Один демон на data-dir (блокировка файла); одна машина ведёт задачи. У каждого Project/common-dir один управляющий владелец: разные независимые data-dir не регистрируют и не изменяют один Project. Перенос задач между машинами и cache.db отложены; generic outbox внешних сервисов отложен, но scoped launch intents и `export_pending` являются частью текущей модели.
 - Демон запущен как служба ОС с явно выбранной учётной записью и средой пользователя.
 - Runtime агента — контракт A: переживает рестарт демона; при смерти runtime ход прерывается и задача продолжается resume. Переживание смерти адаптера отложено.
 - Агенты не получают полномочия интегратора. Локальный Git использует явно настроенные credentials/native login владельца. Результат cloud-провайдера принимается по immutable OID после импортирования, проверок и SecretScan. Защита main ruleset-ом может быть включена как дополнительная настройка, но не требуется для локального режима или подключения cloud-плагина.
 - Проверки workflow исполняются в check runner с явно собранным owner/toolchain environment. В локальном режиме доступна сеть текущей учётной записи. Команды, которые агент запускает сам внутри harness, check runner не покрывает.
-- Маска файлов Claude Code — только Linux и WSL2, на macOS запрет чтения файла (план этапа 10, не настроен); на нативном Windows ключ остаётся в файле авторизации до шлюза (отмечено в STATUS.md, doctor предупреждает).
+- Маска файлов Claude Code — только Linux и WSL2, на macOS запрет чтения файла (план этапа 10, не настроен); на нативном Windows ключ остаётся в файле авторизации до шлюза (doctor предупреждает).
 - Доставка «хотя бы один раз» с дедупликацией по id, который ставит клиент; «ровно один раз» не нужна. Потерянное подтверждение даёт unknown, а не повтор.
 - Цикл задачи работает до готовности. Повторное ложное «готово» или «не могу» идут на разбор другой моделью. При подтверждённом отказе провайдера контроллер сверяет исход эффекта и прежнего писателя, затем проверяет разрешённые fallback. Если маршрута нет, существующий Hold и проба сопровождаются одним Owner Envelope. См. [routing.md](routing.md).
 - По умолчанию у Task один managed executor Attempt, а native subagents и tools сохраняют native поведение. Явный deny владельца исполняется поддерживающим его адаптером; иначе возвращается config refusal. Swarm не добавляет deny при пропущенной настройке. Их процессы и custody относятся к parent Attempt/Runtime, а не создают отдельные Swarm Tasks и не считаются отдельными managed Runtime slots/max_live; внутреннюю параллельность задаёт harness.
@@ -88,7 +88,7 @@ Swarm — оркестратор харнессов. Это конвейер п�
 
 ## 13в. Исследование 2026-12-01-r3 (01.12.2026)
 
-Источник: /mnt/project-files/eliot-swarm-research/2026-12-01-r3/verified.md (независимая проверка, авторитетна; harness-docs.md и papers-donors.md — исходные заметки). Правки внесены в hooks.md, plugins/claude-code.md, plugins/codex.md, plugins/opencode.md, plugins/acp.md, plugins/antigravity.md, plugins/cloud-agents.md, plugins/README.md, task-controller.md, integrator.md и STATUS.md.
+Источник: /mnt/project-files/eliot-swarm-research/2026-12-01-r3/verified.md (независимая проверка, авторитетна; harness-docs.md и papers-donors.md — исходные заметки). Правки внесены в hooks.md, plugins/claude-code.md, plugins/codex.md, plugins/opencode.md, plugins/acp.md, plugins/antigravity.md, plugins/cloud-agents.md, plugins/README.md, task-controller.md и integrator.md.
 
 Подтверждено:
 - onFailure не действует на Stop, SubagentStop, TaskCompleted и TeammateIdle (документация Claude Code, https://code.claude.com/docs/en/hooks). Решение «Stop hook не барьер» остаётся.
@@ -100,7 +100,7 @@ Swarm — оркестратор харнессов. Это конвейер п�
 - OTP по умолчанию MaxR=1, MaxT=5 (для падений процессов в одной ноде); предел Swarm другой: попытки и время на Task.
 
 Изменено:
-- Предел Stop-блокировок Claude Code — 8 подряд; это указано в CHANGELOG 2.1.143, а `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` переопределяет значение. Запись 2.1.333 относится к asyncRewake, не к cap. Общий предел Swarm равен 3 и не зависит от native cap. Результаты локальной проверки — в [STATUS.md](../STATUS.md). Текущие ссылки и дата сверки — [plugins/claude-code.md](plugins/claude-code.md).
+- Предел Stop-блокировок Claude Code — 8 подряд; это указано в CHANGELOG 2.1.143, а `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` переопределяет значение. Запись 2.1.333 относится к asyncRewake, не к cap. Общий предел Swarm равен 3 и не зависит от native cap. Текущие ссылки и дата сверки — [plugins/claude-code.md](plugins/claude-code.md).
 - Официальные Claude hooks docs подтверждают native `PostToolBatch` callback после tool batch; minimum version и запуск на 2.1.332 ещё не установлены. `onFailure` поддержан для command/HTTP hooks с 2.1.295 и `mcp_tool` с 2.1.328; документация содержит PreToolUse example, исключает Stop/background hooks и описывает Windows shell-form failure. Нельзя обобщать эти capabilities на другие harnesses; сверено в [plugins/claude-code.md](plugins/claude-code.md) 01.12.2026.
 - Таймауты: умолчание 600 с у command; hook получает явный timeout.
 - Новые события Claude Code (PreCompact/PostCompact, TaskCreated/TaskCompleted, PreModelSwitch/PostModelSwitch, MessageDisplay) записаны в plugins/claude-code.md; Swarm их пока не использует.

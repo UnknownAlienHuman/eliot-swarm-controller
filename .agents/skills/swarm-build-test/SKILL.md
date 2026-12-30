@@ -1,6 +1,6 @@
 ---
 name: swarm-build-test
-description: Build, check and ship Eliot Swarm from this repository - project check, clippy, ratchet, code-map, private live-proof stands, release build, rehearsal and production rollout. Use when you change code here or prepare a release.
+description: Build, check and ship Eliot Swarm from this repository - fmt, clippy, ratchet, private live-proof stands, release build, rehearsal and production rollout. Use when you change code here or prepare a release.
 ---
 
 # Build, check and ship Eliot Swarm
@@ -18,11 +18,10 @@ Work rules live in `AGENTS.md`: one item, one branch and one PR; vertical slices
 |---|---|
 | Rust | `cargo fmt --check`, then `cargo clippy --locked -p <changed-package> --all-targets -- -D warnings`. |
 | Docs under `docs/swarm`, architecture, dependencies | `cargo run --locked --release -p swarm-dev -- ratchet` |
-| A `.rs` file added or removed | Give it a fate in `docs/swarm/code-map.toml`. Before a backlog stage, run `cargo run --locked --release -p swarm-dev -- codemap --open-stage N`. |
+| A `.rs` file added or removed | No registry entry is needed. Before a backlog stage, read the current code at the opening SHA. |
 | Windows-specific code | Run clippy on Windows. |
 
-- **Keep the current gate.** `AGENTS.md` requires proportional checks and defers new tests and full runtime qualification until the Owner enables them. This skill adds no full-workspace build or live-harness requirement to every PR. `cargo run --locked -p swarm-dev -- project-check --build origin/main` is available when the wider changed-package build is needed; it runs fmt, build and strict Clippy.
-- **Ratchet false failure.** The ratchet can report a removed `max_cycle` threshold on a branch that never touched `ratchet.toml`. That means `main` gained the threshold after your base. Update from `origin/main` (merge if the branch is already pushed) and rerun. Never edit `ratchet.toml` to pass.
+- **Keep the current gate.** `AGENTS.md` requires proportional checks and defers new tests and full runtime qualification until the Owner enables them. This skill adds no full-workspace build or live-harness requirement to every PR. `cargo fmt --all --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` are available when the wider check is needed.
 - **The PR body.** List the checks you actually ran, separately from what you only read. Add a `Contracts` section when a shared contract changes.
 
 ## Linux clippy in Docker

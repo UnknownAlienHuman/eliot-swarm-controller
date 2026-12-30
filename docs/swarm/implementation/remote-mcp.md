@@ -8,7 +8,7 @@
 
 **Выход.** Вызов разрешённого метода от principal remote_manager; Event для каждой принятой удалённой мутации; стандартный MCP result/error.
 
-**Статус проверки.** Origin и Grant подключены к супервизору и общему реестру. Границы проверки подключений и discovery — в [STATUS](../STATUS.md#always-on-доступ-2026-12-08).
+**Статус проверки.** Origin и Grant подключены к супервизору и общему реестру.
 
 Remote MCP выключен в локальном профиле одной машины. Это необязательный удалённый вход, независимый от security_mode локального проекта: его включение требует конкретной конфигурации Access, tunnel и Grant. Он не нужен для локальных Task, проверок или публикации.
 
@@ -50,7 +50,7 @@ Always ON означает предполагаемую доступность �
 
 ## OpenPhoneUse: работа на телефоне и управление с телефона
 
-[OpenPhoneUse](https://github.com/joungminsung/OpenPhoneUse) — внешний Android-клиент и самостоятельный агент для телефона. Проверена ревизия [v0.0.10 / `550d6d8`](https://github.com/joungminsung/OpenPhoneUse/tree/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d), релиз 2026-12-02; дата чтения исходников — 2026-12-10. Практический опыт владельца положительный; точные границы свидетельства — в [STATUS](../STATUS.md#openphoneuse-2026-12-10).
+[OpenPhoneUse](https://github.com/joungminsung/OpenPhoneUse) — внешний Android-клиент и самостоятельный агент для телефона. Проверена ревизия [v0.0.10 / `550d6d8`](https://github.com/joungminsung/OpenPhoneUse/tree/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d), релиз 2026-12-02; дата чтения исходников — 2026-12-10. Практический опыт владельца положительный.
 
 | Роль телефона | Полезная работа | Как связана со Swarm |
 | --- | --- | --- |
@@ -151,7 +151,7 @@ Owner-only, never remote:
 
 - Проверка JWT и `kid` использует официальный Access certs endpoint и проверяет issuer/audience/сроки по документу Cloudflare [Validate JWTs](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). Токен service token имеет пустой `sub`; поэтому такой токен не может быть ключом human RemoteIdentity ([Application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/)). Эти сведения сверены 2026-12-01; поведение приложения не запускалось.
 - Tunnel URL normalization applies to ingress matching. The origin still receives the original path and independently verifies the identity on every accepted request. [Cloudflare Tunnel changelog](https://developers.cloudflare.com/changelog/post/2026-11-12-cloudflared-matrix-path-parameters/)
-- Совместимость наблюдавшихся подключений описана в [STATUS](../STATUS.md#always-on-доступ-2026-12-08). Полный manager lifecycle, отзыв Grant, потерянный ответ и автоматическое пробуждение облачного клиента не следуют из discovery или доступа к ПК и требуют своей квалификации.
+- Полный manager lifecycle, отзыв Grant, потерянный ответ и автоматическое пробуждение облачного клиента не следуют из discovery или доступа к ПК и требуют своей квалификации.
 
 ## Приёмка
 
