@@ -62,7 +62,7 @@ pub use background_wake::{
     MAX_BACKGROUND_WAKE_COMMAND_BYTES, MAX_BACKGROUND_WAKE_MAX_WAIT_SECS,
     MAX_BACKGROUND_WAKE_OUTPUT_TAIL_BYTES, NATIVE_WAKE_SCOPE_PROCESS_TREE,
     NATIVE_WAKE_SCOPE_TOOL_PROCESS, extract_configured_mcp_servers,
-    format_background_wake_note_body, is_harness_owned_process, redact_secret_shapes,
+    format_background_wake_note_body, is_harness_owned_process,
 };
 pub use canonical::{canonical_json_sha256, fnv1a64, hex_digest, is_lowercase_hex};
 pub use command::{
@@ -151,7 +151,7 @@ pub use routing::{
     provider_profile_refusal_marker, provider_response_route_key, validate_profile_name,
     validate_routing_role, withheld_fresh_session_matches,
 };
-pub use secrets::SecretPolicy;
+pub use secrets::{SecretPolicy, redact_secret_shapes};
 pub use source::{
     BatchAck, COMMAND_GUARD_CONTEXT_FIELD, CompactionActivity, CompactionGapBoundary,
     CompactionUsageEcho, NativeEvent, NativeWakeCancellation, PermissionRefusal, SourceBatch,

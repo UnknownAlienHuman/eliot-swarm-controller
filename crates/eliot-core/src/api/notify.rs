@@ -233,18 +233,18 @@ fn bound_payload(payload: &Value, what: &str) -> Result<()> {
 }
 
 fn validate_text(value: &str, what: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(invalid(format!("{what} must be a nonempty string")));
-    }
-    if value.len() > MAX_EVENT_BYTES {
-        return Err(invalid(format!(
+    match super::text_violation(value, MAX_EVENT_BYTES, true, super::ControlPolicy::Reject) {
+        None => Ok(()),
+        Some(super::TextViolation::Empty) => {
+            Err(invalid(format!("{what} must be a nonempty string")))
+        }
+        Some(super::TextViolation::TooLong) => Err(invalid(format!(
             "{what} exceeds the 64 KiB persisted-event bound"
-        )));
+        ))),
+        Some(super::TextViolation::Control) => {
+            Err(invalid(format!("{what} cannot contain control characters")))
+        }
     }
-    if value.chars().any(char::is_control) {
-        return Err(invalid(format!("{what} cannot contain control characters")));
-    }
-    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> Error {

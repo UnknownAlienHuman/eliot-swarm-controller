@@ -3,11 +3,6 @@
 
 pub use crate::canonical::sha256_hex;
 
-// The desktop trigger editor imports this digest by its old path.
-pub mod inference {
-    pub use super::sha256_hex;
-}
-
 pub(crate) mod agent_lifecycle;
 pub use agent_lifecycle::*;
 mod agent_requests;
@@ -463,6 +458,54 @@ fn validate_event_response(after: i64, next: i64, high_water: i64, events: &[Eve
 
 fn default_limit() -> usize {
     DEFAULT_LIMIT
+}
+
+/// Which control characters a bounded text field tolerates.
+enum ControlPolicy {
+    /// Only emptiness and the byte bound are checked.
+    Allow,
+    /// No control characters at all.
+    Reject,
+    /// Only NUL is rejected.
+    RejectNul,
+}
+
+/// The first way a value fails the shared bounded-text check, if any.
+enum TextViolation {
+    Empty,
+    TooLong,
+    Control,
+}
+
+/// The one bounded-text predicate behind the api validators. Callers
+/// differ only in the byte bound, whether whitespace-only counts as
+/// empty, the control policy and the error wording; the checks
+/// themselves live here once, in this order.
+fn text_violation(
+    value: &str,
+    max_bytes: usize,
+    trim_empty: bool,
+    control: ControlPolicy,
+) -> Option<TextViolation> {
+    if if trim_empty {
+        value.trim().is_empty()
+    } else {
+        value.is_empty()
+    } {
+        return Some(TextViolation::Empty);
+    }
+    if value.len() > max_bytes {
+        return Some(TextViolation::TooLong);
+    }
+    let control = match control {
+        ControlPolicy::Allow => false,
+        ControlPolicy::Reject => value.chars().any(char::is_control),
+        ControlPolicy::RejectNul => value.contains('\0'),
+    };
+    if control {
+        return Some(TextViolation::Control);
+    }
+    None
 }
 
 fn validate_query(after: i64, limit: usize, filter: &EventsFilter) -> Result<()> {

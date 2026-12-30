@@ -22,7 +22,14 @@ pub const MAX_OBSERVE_TEXT_BYTES: usize = 128;
 pub const MAX_OBSERVE_MESSAGE_BYTES: usize = 1024;
 
 fn text(value: &str, field: &str) -> Result<()> {
-    if value.trim().is_empty() || value.len() > MAX_OBSERVE_TEXT_BYTES {
+    if super::text_violation(
+        value,
+        MAX_OBSERVE_TEXT_BYTES,
+        true,
+        super::ControlPolicy::Allow,
+    )
+    .is_some()
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
             format!("observe {field} must be a bounded nonempty string"),
@@ -32,7 +39,14 @@ fn text(value: &str, field: &str) -> Result<()> {
 }
 
 fn message_text(value: &str, field: &str) -> Result<()> {
-    if value.trim().is_empty() || value.len() > MAX_OBSERVE_MESSAGE_BYTES {
+    if super::text_violation(
+        value,
+        MAX_OBSERVE_MESSAGE_BYTES,
+        true,
+        super::ControlPolicy::Allow,
+    )
+    .is_some()
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
             format!("observe {field} message must be bounded and nonempty"),

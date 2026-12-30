@@ -30,7 +30,14 @@ fn require_id(value: &str, field: &str) -> Result<()> {
 }
 
 fn require_text(value: &str, field: &str) -> Result<()> {
-    if !value.is_empty() && value.len() <= MAX_TEXT_BYTES && !value.contains('\0') {
+    if super::text_violation(
+        value,
+        MAX_TEXT_BYTES,
+        false,
+        super::ControlPolicy::RejectNul,
+    )
+    .is_none()
+    {
         Ok(())
     } else {
         Err(Error::new(

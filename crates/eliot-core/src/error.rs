@@ -980,16 +980,6 @@ impl Error {
         self
     }
 
-    /// Numeric code of a decoded peer error, never set by a local transport failure.
-    pub fn received_rpc_code(&self) -> Option<i64> {
-        self.local
-            .as_ref()?
-            .rpc_code
-            .as_ref()
-            .filter(|code| !code.protocol_reply)
-            .map(|code| code.number)
-    }
-
     pub fn protocol_reply_code(&self) -> Option<i64> {
         self.local
             .as_ref()?
@@ -1052,15 +1042,6 @@ impl Error {
         )
         .with_where(where_)
         .with_origin(FailureOrigin::Provider, detail.into())
-    }
-
-    /// Attach a captured process exit. Numbers only: exit codes and crash
-    /// statuses carry no secrets, parameters, prompts or model output.
-    pub fn with_exit(mut self, code: Option<i32>) -> Self {
-        let exit = ProcessExit::from_code(code);
-        self.exit_code = exit.exit_code.map(Box::new);
-        self.ntstatus = exit.ntstatus;
-        self
     }
 
     /// Redact the message, origin evidence and stderr tails with the caller
