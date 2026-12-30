@@ -165,6 +165,7 @@ impl Store {
         include_ordinary: bool,
     ) -> Result<Vec<AutomaticHandoffSource>> {
         // Refusals are already verified when the native turn is committed.
+        // An Attempt gets its replacement from the Task controller.
         let mut stmt = db!(self.connection.prepare_cached(concat!(
             "SELECT a.id,a.generation,e.seq,e.kind,b.agent IS NOT NULL,a.state
              FROM agents a
@@ -176,7 +177,7 @@ impl Store {
                   AND f.source='daemon' AND json_extract(f.data,'$.turn_id')=(
                     SELECT t.turn_id FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
                     ORDER BY t.insertion_seq DESC LIMIT 1))
-             WHERE a.chat=0 AND a.archived=0 AND a.observe_only=0 AND a.project<>''
+             WHERE a.chat=0 AND a.task_id IS NULL AND a.archived=0 AND a.observe_only=0 AND a.project<>''
                AND a.state IN ('idle','failed','lost')
                AND NOT EXISTS(SELECT 1 FROM agent_successors s WHERE s.agent=a.id)
                AND (e.seq IS NOT NULL OR (?1 AND (
