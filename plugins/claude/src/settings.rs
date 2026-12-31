@@ -7,6 +7,8 @@
 //! the load with an error naming `harness.claude.<key>`.
 
 use eliot_core::Result;
+use eliot_core::api::local_settings::decode;
+use eliot_plugin::harness_settings::Declaration;
 use serde::Deserialize;
 
 const DEFAULTS: &str = include_str!("harness-defaults.toml");
@@ -165,9 +167,13 @@ pub struct Instructions {
 
 pub fn load() -> Result<ClaudeSettings> {
     let settings = read_settings()?;
-    crate::instructions::validate_local(&settings)?;
-    crate::instructions::validate_duplicates(&settings)?;
+    validate(&settings)?;
     Ok(settings)
+}
+
+fn validate(settings: &ClaudeSettings) -> Result<()> {
+    crate::instructions::validate_local(settings)?;
+    crate::instructions::validate_duplicates(settings)
 }
 
 fn read_settings() -> Result<ClaudeSettings> {
@@ -188,5 +194,6 @@ pub fn load_or_defaults() -> ClaudeSettings {
         .unwrap_or_else(defaults)
 }
 
-pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
-    eliot_plugin::harness_settings::Declaration::new::<ClaudeSettings>("claude", DEFAULTS);
+pub const DECLARATION: Declaration = Declaration::with_check("claude", DEFAULTS, |path, value| {
+    validate(&decode(path, value)?)
+});

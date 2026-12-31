@@ -108,7 +108,10 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             ..quota_readback(
                 crate::quota::quota_evidence,
                 eliot_plugin::quota::projection::account_usage_windows,
-                |_| "OpenCode Console workspace budgets and Go allowance; provider read-only values",
+                |_| {
+                    "OpenCode Console workspace budgets and Go allowance; provider read-only values"
+                        .into()
+                },
             )
         }),
         adhoc_effort: Some(AdhocEffort::Freeform),

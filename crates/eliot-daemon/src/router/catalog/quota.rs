@@ -362,8 +362,7 @@ impl Router {
                     response.note = Some(
                         readback
                             .map(|readback| (readback.description)(details))
-                            .unwrap_or("Read-only native/provider quota values")
-                            .to_owned(),
+                            .unwrap_or_else(|| "Read-only native/provider quota values".into()),
                     );
                 } else {
                     response.details = Some(
@@ -703,12 +702,6 @@ pub(crate) fn projected_quota(
             let exhausted = applicable
                 .iter()
                 .any(|(window, _)| window_exhausted(window, now));
-            let mapping = applicable
-                .iter()
-                .filter(|(window, _)| window_exhausted(window, now) == exhausted)
-                .map(|(_, mapping)| *mapping)
-                .min_by_key(|mapping| *mapping != QuotaMapping::ExactId)
-                .unwrap_or(QuotaMapping::Unmapped);
             let available = complete
                 && !applicable.is_empty()
                 && applicable
@@ -719,6 +712,12 @@ pub(crate) fn projected_quota(
             } else {
                 QuotaHeadroom::default()
             };
+            let mapping = applicable
+                .into_iter()
+                .filter(|(window, _)| window_exhausted(window, now) == exhausted)
+                .map(|(_, mapping)| mapping)
+                .min_by_key(|mapping| *mapping != QuotaMapping::ExactId)
+                .unwrap_or(QuotaMapping::Unmapped);
             (exhausted, available, mapping, headroom)
         }
         QuotaEvidence::Tiered(windows) => {
@@ -743,7 +742,7 @@ pub(crate) fn projected_quota(
             let mapping = if !exhausted && windows.model.is_some() {
                 QuotaMapping::ExactId
             } else {
-                QuotaMapping::Group("primary")
+                QuotaMapping::Group("primary".into())
             };
             let headroom = quota_headroom(
                 windows.account.iter().chain(windows.model.iter().flatten()),

@@ -66,11 +66,11 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
         })
 }
 
-fn quota_note(_: &Value) -> &'static str {
+fn quota_note(_: &Value) -> String {
     let method = crate::settings::load_or_defaults()
         .protocol
         .rate_limits_method;
-    Box::leak(format!("Codex {method}; provider read-only values").into_boxed_str())
+    format!("Codex {method}; provider read-only values")
 }
 
 pub fn declaration(defaults: bool) -> HarnessCapabilities {

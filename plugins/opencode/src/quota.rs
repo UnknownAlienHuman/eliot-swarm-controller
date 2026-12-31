@@ -131,7 +131,7 @@ pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<Quo
                         return None;
                     }
                     let mapping = match window.get("coverage")?.as_str()? {
-                        "all" if provider == integration => QuotaMapping::Group("console"),
+                        "all" if provider == integration => QuotaMapping::Group("console".into()),
                         "models"
                             if window
                                 .get("models")?

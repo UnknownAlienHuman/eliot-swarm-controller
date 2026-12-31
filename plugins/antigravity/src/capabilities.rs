@@ -106,7 +106,7 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             ..quota_readback(
                 crate::install::quota_evidence,
                 crate::install::quota_usage_windows,
-                |_| "Antigravity native CLI quota",
+                |_| "Antigravity native CLI quota".into(),
             )
         }),
         adhoc_launch: Some(AdhocLaunchDefaults {

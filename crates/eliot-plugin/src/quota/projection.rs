@@ -3,7 +3,7 @@
 use eliot_core::api::harness::{QuotaEvidence, QuotaMapping, QuotaWindowBounds, QuotaWindowFacts};
 use serde_json::Value;
 
-pub type WindowGroups = &'static [(&'static str, &'static [&'static str])];
+pub type WindowGroups<'a> = &'a [(&'a str, &'a [String])];
 
 /// Decode the shared window fields emitted by readers, including legacy Unix-second resets.
 pub fn window_facts(window: &Value) -> QuotaWindowFacts {
@@ -87,7 +87,7 @@ pub fn account_usage_windows_with_periods(
 
 pub fn window_evidence(
     details: &Value,
-    groups: WindowGroups,
+    groups: WindowGroups<'_>,
     extra_periods: &[&str],
     model: Option<&str>,
 ) -> Option<QuotaEvidence> {
@@ -101,16 +101,6 @@ pub fn window_evidence(
             .collect(),
         complete: true,
     })
-}
-
-fn documented_group(
-    groups: WindowGroups,
-    family: &str,
-) -> Option<(&'static str, &'static [&'static str])> {
-    groups
-        .iter()
-        .find(|(name, _)| *name == family)
-        .map(|(name, tokens)| (*name, *tokens))
 }
 
 /// The provider group named by a window label, or `None` for account-scope
@@ -151,7 +141,7 @@ fn model_token_present(model: &str, token: &str) -> bool {
 /// even on an unscoped read.
 fn window_mapping(
     window: &Value,
-    groups: WindowGroups,
+    groups: WindowGroups<'_>,
     extra_periods: &[&str],
     model: Option<&str>,
 ) -> QuotaMapping {
@@ -161,16 +151,15 @@ fn window_mapping(
     {
         return QuotaMapping::ExactId;
     }
-    let family = window_family(label, extra_periods);
-    let Some(family) = family.as_deref() else {
-        return QuotaMapping::Group("account");
+    let Some(family) = window_family(label, extra_periods) else {
+        return QuotaMapping::Group("account".into());
     };
-    let Some((group, tokens)) = documented_group(groups, family) else {
+    let Some((_, tokens)) = groups.iter().find(|(name, _)| *name == family) else {
         return QuotaMapping::Unmapped;
     };
     match model {
         Some(model) if tokens.iter().any(|token| model_token_present(model, token)) => {
-            QuotaMapping::Group(group)
+            QuotaMapping::Group(family.into())
         }
         _ => QuotaMapping::Unmapped,
     }
@@ -178,7 +167,7 @@ fn window_mapping(
 
 pub fn mapped_window(
     window: &Value,
-    groups: WindowGroups,
+    groups: WindowGroups<'_>,
     extra_periods: &[&str],
     model: Option<&str>,
 ) -> Option<(QuotaWindowFacts, QuotaMapping)> {

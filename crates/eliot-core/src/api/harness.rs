@@ -150,13 +150,13 @@ pub enum LaunchDefaultPolicy {
 }
 
 /// Vendor quota evidence for an optional exact model selector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuotaMapping {
     /// A bucket keyed by the exact requested model id.
     ExactId,
     /// A documented provider group window applying to this model
     /// (`account` for unlabeled account-scope windows).
-    Group(&'static str),
+    Group(std::borrow::Cow<'static, str>),
     /// No documented mapping: the window constrains no model.
     Unmapped,
 }
@@ -209,7 +209,7 @@ pub struct NativeQuotaReadback {
     pub adhoc_integration: Option<&'static str>,
     /// True when this profile's quota route starts its selected command.
     pub runs_profile_command: Option<fn(&serde_json::Value) -> bool>,
-    pub description: fn(&serde_json::Value) -> &'static str,
+    pub description: fn(&serde_json::Value) -> String,
     pub unsupported_note: Option<&'static str>,
 }
 

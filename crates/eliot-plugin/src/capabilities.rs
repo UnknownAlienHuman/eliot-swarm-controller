@@ -75,7 +75,7 @@ pub fn check_other_instruction_path(
 pub const fn quota_readback(
     evidence: QuotaEvidenceReader,
     usage_windows: QuotaUsageWindows,
-    description: fn(&Value) -> &'static str,
+    description: fn(&Value) -> String,
 ) -> NativeQuotaReadback {
     NativeQuotaReadback {
         evidence,

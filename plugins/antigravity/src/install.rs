@@ -368,23 +368,15 @@ fn quota_group_index(name: &str, families: &[String]) -> Option<usize> {
 pub fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
     let settings = crate::settings::load_or_defaults();
     let quota = &settings.quota;
-    let groups: Vec<(&'static str, &'static [&'static str])> = quota
+    let groups: Vec<_> = quota
         .group_families
         .iter()
         .zip(&quota.group_markers)
-        .map(|(family, markers)| {
-            let family: &'static str = Box::leak(family.clone().into_boxed_str());
-            let markers: Vec<&'static str> = markers
-                .iter()
-                .map(|marker| Box::leak(marker.clone().into_boxed_str()) as &'static str)
-                .collect();
-            let markers: &'static [&'static str] = Box::leak(markers.into_boxed_slice());
-            (family, markers)
-        })
+        .map(|(family, markers)| (family.as_str(), markers.as_slice()))
         .collect();
     quota::projection::window_evidence(
         details,
-        Box::leak(groups.into_boxed_slice()),
+        &groups,
         &[quota.short_window_label.as_str()],
         model,
     )

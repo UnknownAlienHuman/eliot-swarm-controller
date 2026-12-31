@@ -39,10 +39,20 @@ pub struct Declaration {
 
 impl Declaration {
     pub const fn new<T: DeserializeOwned>(name: &'static str, defaults: &'static str) -> Self {
+        Self::with_check(name, defaults, |path, value| {
+            decode::<T>(path, value).map(drop)
+        })
+    }
+
+    pub const fn with_check(
+        name: &'static str,
+        defaults: &'static str,
+        check: fn(&str, &Value) -> Result<()>,
+    ) -> Self {
         Self {
             name,
             defaults,
-            check: |path, value| decode::<T>(path, value).map(drop),
+            check,
         }
     }
 }

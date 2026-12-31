@@ -91,7 +91,7 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             ..quota_readback(
                 crate::quota::quota_evidence,
                 crate::quota::quota_usage_windows,
-                |_| "Muse subscription allowance from usage --json",
+                |_| "Muse subscription allowance from usage --json".into(),
             )
         }),
         external_route: Some(crate::quota::route_refusal),
