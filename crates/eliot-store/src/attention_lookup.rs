@@ -2,31 +2,10 @@ use crate::{Store, event_from_record, event_record_from_row};
 use eliot_core::ErrorCode;
 use eliot_core::{Event, Result, parse_agent_id};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
 
 const MAX_ATTENTION_HISTORY_TURNS: usize = eliot_core::api::MAX_ATTENTION_HISTORY;
 const MAX_ATTENTION_ACTIVITY_EVENTS_PER_TURN: usize = 1_024;
 const MAX_ATTENTION_PROFILE_PAIRS: usize = eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS;
-
-/// The version is comparable only on this same connection. It holds no read
-/// snapshot while the attention worker is idle, so it cannot pin the WAL.
-pub struct AttentionVersionReader {
-    connection: Connection,
-}
-
-impl AttentionVersionReader {
-    pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            connection: Store::open_read_only(path)?.connection,
-        })
-    }
-
-    pub fn version(&self) -> Result<i64> {
-        self.connection
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .map_err(sql_error!())
-    }
-}
 
 #[derive(Clone, Debug)]
 struct SuccessfulAttentionTurn {
