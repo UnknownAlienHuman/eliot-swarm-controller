@@ -187,8 +187,6 @@ pub struct InstallDiscovery {
     pub name: &'static str,
     /// Process-free fingerprint of the native install and settings for a model hold.
     pub model_hold_revision: Option<ModelHoldRevision>,
-    /// Executable stems to look for (without extension or directory).
-    pub exe_stems: &'static [&'static str],
     pub strategy: InstallStrategy,
     /// Whether an explicit executable pin may name a script wrapper. Only
     /// the PATH-resolved harness keeps this; every discovered native

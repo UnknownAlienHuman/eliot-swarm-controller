@@ -205,7 +205,6 @@ write_tools = ["Write", "Edit", "NotebookEdit", "MultiEdit"]
 shell_tools = ["Bash"]
 
 [install]
-name = "claude"
 exe_stem = "claude"
 version_prefixes = ["claude-code", "claude"]
 roaming_versioned = ["Claude", "claude-code"]

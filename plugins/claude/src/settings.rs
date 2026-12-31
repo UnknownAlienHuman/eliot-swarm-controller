@@ -147,7 +147,6 @@ pub struct Protocol {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Install {
-    pub name: String,
     pub exe_stem: String,
     pub version_prefixes: Vec<String>,
     pub roaming_versioned: Vec<String>,

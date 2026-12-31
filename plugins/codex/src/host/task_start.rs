@@ -153,10 +153,9 @@ impl CodexPlugin {
             &mut args,
             &format!("{}{server}", settings.launch.mcp_servers_prefix),
             format!(
-                r#"{{ command = {}, args = [{}, {}], env_vars = ["ELIOT_TASK_CREDENTIAL","ELIOT_TASK_DATA_SCOPE","ELIOT_HOME"], tools = {{ {} = {{ approval_mode = {} }} }} }}"#,
+                r#"{{ command = {}, args = [{}, "--require-attempt"], env_vars = ["ELIOT_TASK_CREDENTIAL","ELIOT_TASK_DATA_SCOPE","ELIOT_HOME"], tools = {{ {} = {{ approval_mode = {} }} }} }}"#,
                 json!(worker.executable),
                 json!(mcp.subcommand),
-                json!(mcp.require_attempt_flag),
                 mcp.tool,
                 json!(mcp.approval_mode),
             ),

@@ -321,7 +321,7 @@ impl CodexPlugin {
             session
                 .native_client
                 .call(
-                    "skills/extraRoots/set",
+                    &settings.protocol.skills_extra_roots_method,
                     json!({"extraRoots":[skill::skill_root(&plan.data_dir).join("skills")]}),
                     Instant::now() + rpc_timeout(),
                 )
