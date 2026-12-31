@@ -14,7 +14,7 @@ use eliot_core::api::{
     AttentionThreshold, AttentionThresholdPair, AttentionThresholdsResponse, SourceState,
 };
 use eliot_core::{Agent, AgentState, Result};
-use eliot_store::{AttentionVersionReader, CodeProgressState};
+use eliot_store::CodeProgressState;
 use incidents::{
     activity_context, child_attention_activity, deliver_active_incident, desired_incident,
     freeze_loss_report, freeze_report, incident_id, loss_incident_id, loss_report_already_complete,
@@ -25,11 +25,7 @@ use observe::{
     process_observation, revalidate_probe,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use sweep::{CheckGuard, Checks, Scan, discover};
 use tokio::{
     sync::{broadcast, oneshot, watch},
@@ -39,7 +35,6 @@ use tokio::{
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 const ATTENTION_THRESHOLD_FLOOR_SECS: i64 = eliot_core::api::MIN_ATTENTION_THRESHOLD_SECS;
-const ATTENTION_THRESHOLD_CACHE_MAX: usize = eliot_core::api::MAX_ATTENTION_THRESHOLD_PAIRS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum IncidentKind {
@@ -100,27 +95,18 @@ struct AttentionPairKey {
     project: String,
 }
 
-#[derive(Clone, Copy)]
-struct CachedAttentionThresholds {
-    thresholds: PairAttentionThresholds,
-    refreshed_at: Instant,
-}
-
+/// The usual silence follows from ended turns only, so it stays valid until
+/// the next turn ends.
 #[derive(Default)]
 pub(super) struct ThresholdCache {
-    reader: Option<AttentionVersionReader>,
-    version: Option<i64>,
-    pairs: HashMap<AttentionPairKey, CachedAttentionThresholds>,
+    ended_turns: u64,
+    pairs: HashMap<AttentionPairKey, PairAttentionThresholds>,
 }
 
 impl ThresholdCache {
-    fn synchronize(&mut self) -> Result<i64> {
-        let version = self.reader.as_ref().unwrap().version()?;
-        if self.version != Some(version) {
-            self.pairs.clear();
-            self.version = Some(version);
-        }
-        Ok(version)
+    fn turn_ended(&mut self) {
+        self.ended_turns += 1;
+        self.pairs.clear();
     }
 }
 
@@ -384,46 +370,20 @@ async fn pair_thresholds_for_agent(
     };
     let router = router.clone();
     tokio::task::spawn_blocking(move || {
-        let path = router.inner.data_root.join("eliot.db");
-        let shared = &router.inner.attention_threshold_cache;
-        let version = {
-            let mut cache = shared.lock().unwrap_or_else(|error| error.into_inner());
-            if cache.reader.is_none() {
-                drop(cache);
-                let reader = AttentionVersionReader::open(&path)?;
-                cache = shared.lock().unwrap_or_else(|error| error.into_inner());
-                cache.reader.get_or_insert(reader);
-            }
-            let version = cache.synchronize()?;
-            if let Some(cached) = cache.pairs.get(&key) {
-                return Ok(cached.thresholds);
-            }
-            version
-        };
+        let cache = || router.attention_threshold_cache();
+        if let Some(cached) = cache().pairs.get(&key) {
+            return Ok(*cached);
+        }
+        let ended_turns = cache().ended_turns;
         let (native_gaps_ms, git_gaps_ms) = router.inner.projection_readers.read(|store| {
             let include_git = store.attention_pair_code_eligible(&key.profile, &key.project)?;
             store.attention_quiet_gaps(&key.profile, &key.project, include_git)
         })?;
         let thresholds = pair_attention_thresholds(&native_gaps_ms, &git_gaps_ms, config);
-        // The sampled data version must also cover the completed read snapshot.
-        let mut cache = shared.lock().unwrap_or_else(|error| error.into_inner());
-        if cache.synchronize()? == version && !cache.pairs.contains_key(&key) {
-            if cache.pairs.len() >= ATTENTION_THRESHOLD_CACHE_MAX
-                && let Some(oldest) = cache
-                    .pairs
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.refreshed_at)
-                    .map(|(key, _)| key.clone())
-            {
-                cache.pairs.remove(&oldest);
-            }
-            cache.pairs.insert(
-                key,
-                CachedAttentionThresholds {
-                    thresholds,
-                    refreshed_at: Instant::now(),
-                },
-            );
+        let mut cache = cache();
+        // A turn that ended during the read belongs to the next history.
+        if cache.ended_turns == ended_turns {
+            cache.pairs.insert(key, thresholds);
         }
         Ok(thresholds)
     })
@@ -432,6 +392,13 @@ async fn pair_thresholds_for_agent(
 }
 
 impl Router {
+    fn attention_threshold_cache(&self) -> std::sync::MutexGuard<'_, ThresholdCache> {
+        self.inner
+            .attention_threshold_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Current profile and project thresholds for doctor.
     pub(super) async fn attention_thresholds(&self) -> Result<AttentionThresholdsResponse> {
         let config = self.inner.attention;
@@ -515,6 +482,9 @@ pub(crate) async fn run_attention(
                     (kind, Some(agent), Some(generation))
                         if attention_transition_event(kind) =>
                     {
+                        if kind == "turn.completed" {
+                            router.attention_threshold_cache().turn_ended();
+                        }
                         checks.launch(
                             &router,
                             &mut tasks,
@@ -531,6 +501,7 @@ pub(crate) async fn run_attention(
                     // Only a bus gap calls for a full scan. Coalesce further
                     // gaps during discovery without resetting its cursor.
                     lagged = true;
+                    router.attention_threshold_cache().turn_ended();
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
