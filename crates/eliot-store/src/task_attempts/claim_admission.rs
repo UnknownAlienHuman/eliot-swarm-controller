@@ -496,7 +496,8 @@ pub(super) fn validate_task_plan_children(
         }
         for child_scope in &definition.scope {
             let child_scope = core::api::normalize_claim_glob(child_scope)?;
-            let mut covered = false;
+            // No scope is no limit, as for the result of a Task.
+            let mut covered = parent.scope.is_empty();
             for parent_scope in &parent.scope {
                 let parent_scope = core::api::normalize_claim_glob(parent_scope)?;
                 covered |= parent_scope == child_scope
