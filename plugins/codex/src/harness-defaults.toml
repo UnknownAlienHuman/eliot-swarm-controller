@@ -56,6 +56,7 @@ turn_interrupt_method = "turn/interrupt"
 mcp_status_method = "mcpServerStatus/list"
 thread_deleted_event = "thread/deleted"
 client_name = "eliot"
+caller_identity_meta = "threadId"
 store_scope_prefix = "codex-store:v1:"
 store_scope_domain = "eliot/codex/discovery/store-scope/v1"
 home_scope_prefix = "codex-home:"
@@ -91,6 +92,7 @@ sqlite_home_key = "sqlite_home"
 [dictionaries]
 permissions = ["read-only", "workspace-write", "danger-full-access"]
 approval_policies = ["never", "on-request"]
+efforts = ["low", "medium", "high", "xhigh"]
 sandbox_types = ["readOnly", "workspaceWrite", "dangerFullAccess"]
 source_kinds = [
     "cli",
@@ -108,6 +110,9 @@ active_waiting_flags = ["waitingOnApproval", "waitingOnUserInput"]
 sort_key = "updated_at"
 sort_direction = "desc"
 collaboration_modes = ["default", "plan"]
+
+[env]
+thread_id = "CODEX_THREAD_ID"
 
 [models]
 list_limit = 100
@@ -194,3 +199,5 @@ archive_refusal_message = 'session {thread_id} is archived. Run `codex unarchive
 
 [instructions]
 default_max_bytes = 32768
+agents_file = "AGENTS.md"
+override_file = "AGENTS.override.md"

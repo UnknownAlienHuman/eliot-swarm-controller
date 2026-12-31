@@ -511,6 +511,11 @@ async fn run_inner(cli: Cli) -> ExitCode {
         }
         path
     };
+    if !data_dir.as_os_str().is_empty()
+        && let Err(error) = eliot::configure_harness_capabilities(&data_dir)
+    {
+        return report_failure(Failure::new(1, error.to_string()));
+    }
 
     let Cli {
         json: json_output,

@@ -51,6 +51,7 @@ args = [
 ]
 initialize_timeout_secs = 12
 terminate_timeout_secs = 3
+catalogue_provider = "anthropic"
 claudeai_mcp_env = "ENABLE_CLAUDEAI_MCP_SERVERS"
 documented_aliases = [
     "best",
@@ -84,7 +85,6 @@ documented_ids = [
 ]
 
 [dictionaries]
-efforts = ["low", "medium", "high", "xhigh", "max"]
 permission_modes = [
     "manual",
     "auto",
@@ -93,6 +93,12 @@ permission_modes = [
     "dontAsk",
     "bypassPermissions",
 ]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+read_only_mode = "plan"
+ask_modes = ["manual", "dontAsk"]
+auto_modes = ["acceptEdits", "auto"]
+full_modes = ["bypassPermissions"]
+adhoc_modes = ["manual", "auto", "bypassPermissions"]
 
 [hooks]
 default_timeout_ms = 3000
@@ -134,9 +140,55 @@ managed_dir_windows = "C:\\Program Files\\ClaudeCode"
 managed_dir_macos = "/Library/Application Support/ClaudeCode"
 managed_dir_linux = "/etc/claude-code"
 history_timeout_secs = 5
+skill_plugin_dir = ".claude-plugin"
+skill_plugin_manifest = "plugin.json"
 
 [env]
 mcp_token = "ELIOT_CLAUDE_MCP_TOKEN"
+route_values = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+]
+binary_modes = [
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+]
+credential_presence = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+]
+model_pins = [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
+]
+external_route_markers = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+]
+route_scope_secret_names = ["CLAUDE_CODE_OAUTH_TOKEN"]
 
 [protocol]
 rate_limit_rejected_status = "rejected"
@@ -164,3 +216,8 @@ extra_candidates_windows = [
 ]
 extra_candidates_unix = ["/usr/local/bin/{exe}"]
 home_bin = [".local", "bin"]
+
+[instructions]
+agents_file = "AGENTS.md"
+claude_md = "CLAUDE.md"
+claude_local_md = "CLAUDE.local.md"

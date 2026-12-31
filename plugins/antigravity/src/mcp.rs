@@ -6,7 +6,6 @@ use std::{
 };
 
 use eliot_core::{Error, Result};
-
 fn files() -> crate::settings::Files {
     crate::settings::load_or_defaults().files
 }

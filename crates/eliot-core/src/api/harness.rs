@@ -20,7 +20,9 @@ use super::instructions::{InstructionInventoryPath, normalize_instruction_invent
 use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub mod profile_blocks;
 
@@ -568,15 +570,65 @@ pub struct HarnessCapabilities {
 type Declarations = Box<[(&'static str, HarnessCapabilities)]>;
 struct RegisteredAdapters {
     declarations: Declarations,
-    instructions: Vec<InstructionInventoryPath>,
+    instructions: Box<[InstructionInventoryPath]>,
 }
-static BUILTIN_CAPABILITIES: OnceLock<RegisteredAdapters> = OnceLock::new();
+pub type HarnessCapabilitiesBuilder = fn(bool) -> HarnessCapabilities;
 
-/// Register the adapter declarations once before starting the executable.
-pub fn register_harness_capabilities(
-    declarations: impl IntoIterator<Item = (&'static str, HarnessCapabilities)>,
+pub enum HarnessDeclaration {
+    Builder(HarnessCapabilitiesBuilder),
+    Fixed(Box<HarnessCapabilities>),
+}
+
+impl HarnessDeclaration {
+    fn build(&self, defaults: bool) -> HarnessCapabilities {
+        match self {
+            Self::Builder(build) => build(defaults),
+            Self::Fixed(capabilities) => **capabilities,
+        }
+    }
+}
+
+impl From<HarnessCapabilitiesBuilder> for HarnessDeclaration {
+    fn from(build: HarnessCapabilitiesBuilder) -> Self {
+        Self::Builder(build)
+    }
+}
+
+impl From<HarnessCapabilities> for HarnessDeclaration {
+    fn from(capabilities: HarnessCapabilities) -> Self {
+        Self::Fixed(Box::new(capabilities))
+    }
+}
+
+type DeclarationBuilders = Box<[(&'static str, HarnessDeclaration)]>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct BuildState {
+    config_path: Option<PathBuf>,
+    stamp: Option<ConfigStamp>,
+    current: Option<&'static RegisteredAdapters>,
+}
+
+static BUILDERS: OnceLock<DeclarationBuilders> = OnceLock::new();
+static STATE: Mutex<BuildState> = Mutex::new(BuildState {
+    config_path: None,
+    stamp: None,
+    current: None,
+});
+
+/// Register the adapter declaration builders once before starting the executable.
+pub fn register_harness_capabilities<D: Into<HarnessDeclaration>>(
+    declarations: impl IntoIterator<Item = (&'static str, D)>,
 ) -> crate::Result<()> {
-    let declarations: Declarations = declarations.into_iter().collect();
+    let declarations: DeclarationBuilders = declarations
+        .into_iter()
+        .map(|(name, declaration)| (name, declaration.into()))
+        .collect();
     if declarations.len() != SUPPORTED_HARNESSES.len()
         || SUPPORTED_HARNESSES.iter().any(|supported| {
             declarations
@@ -591,40 +643,74 @@ pub fn register_harness_capabilities(
             "built-in adapter declarations do not match supported harnesses",
         ));
     }
-    if declarations.iter().any(|(_, capabilities)| {
-        capabilities
-            .documentation_section
-            .is_none_or(|section| section.trim().is_empty())
-            || capabilities.profile.native_subagents_policy.is_none()
-    }) {
-        return Err(Error::new(
+    BUILDERS.set(declarations).map_err(|_| {
+        Error::new(
             ErrorCode::Internal,
-            "built-in adapter declaration is missing its documentation section or native-subagent policy",
-        ));
-    }
-    let instructions: Vec<_> = declarations
-        .iter()
-        .flat_map(|(_, caps)| caps.instruction_inventory.iter().copied())
-        .collect();
-    let instructions = normalize_instruction_inventory(&instructions)?;
-    BUILTIN_CAPABILITIES
-        .set(RegisteredAdapters {
-            declarations,
-            instructions,
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "built-in adapter capabilities already registered",
-            )
-        })
+            "built-in adapter capabilities already registered",
+        )
+    })
 }
 
 impl HarnessCapabilities {
+    /// Record where `config.toml` lives for this process.
+    pub fn set_config_file(path: impl Into<PathBuf>) {
+        let path = path.into();
+        let mut state = lock_state();
+        if state.config_path.as_deref() != Some(path.as_path()) {
+            state.config_path = Some(path);
+            state.stamp = None;
+            state.current = None;
+        }
+    }
+
+    /// Build all declarations now from the current `config.toml`.
+    pub fn refresh() -> crate::Result<()> {
+        let builders = BUILDERS.get().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "built-in adapter capabilities were not registered",
+            )
+        })?;
+        let built = build_registered(builders)?;
+        let leaked: &'static RegisteredAdapters = Box::leak(Box::new(built));
+        let mut state = lock_state();
+        state.stamp = config_stamp(state.config_path.as_ref());
+        state.current = Some(leaked);
+        Ok(())
+    }
+
     fn registration() -> &'static RegisteredAdapters {
-        BUILTIN_CAPABILITIES
+        let mut state = lock_state();
+        let stamp = config_stamp(state.config_path.as_ref());
+        if let Some(current) = state.current
+            && state.stamp == stamp
+        {
+            return current;
+        }
+        let builders = BUILDERS
             .get()
-            .expect("built-in adapter capabilities must be registered at the entry point")
+            .expect("built-in adapter capabilities must be registered at the entry point");
+        if state.current.is_some() {
+            match build_registered(builders) {
+                Ok(built) => {
+                    let leaked: &'static RegisteredAdapters = Box::leak(Box::new(built));
+                    state.stamp = stamp;
+                    state.current = Some(leaked);
+                    leaked
+                }
+                Err(_) => {
+                    state.stamp = stamp;
+                    state.current.expect("checked above")
+                }
+            }
+        } else {
+            let built =
+                build_registered(builders).expect("built-in adapter declarations are invalid");
+            let leaked: &'static RegisteredAdapters = Box::leak(Box::new(built));
+            state.stamp = stamp;
+            state.current = Some(leaked);
+            leaked
+        }
     }
 
     fn registered() -> &'static Declarations {
@@ -644,7 +730,7 @@ impl HarnessCapabilities {
 
     /// Require registration before the daemon can open its Store.
     pub fn require_registered() -> Result<()> {
-        BUILTIN_CAPABILITIES.get().map(|_| ()).ok_or_else(|| {
+        BUILDERS.get().map(|_| ()).ok_or_else(|| {
             Error::new(
                 ErrorCode::Internal,
                 "built-in adapter capabilities were not registered",
@@ -659,9 +745,8 @@ impl HarnessCapabilities {
 
     /// Look up an adapter when this process has registered its declarations.
     pub fn for_harness(harness: &str) -> Option<Self> {
-        BUILTIN_CAPABILITIES
-            .get()?
-            .declarations
+        BUILDERS.get()?;
+        Self::registered()
             .iter()
             .find_map(|(name, caps)| (*name == harness).then_some(*caps))
     }
@@ -690,6 +775,101 @@ impl HarnessCapabilities {
             })
         })
     }
+}
+
+fn lock_state() -> std::sync::MutexGuard<'static, BuildState> {
+    STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn config_stamp(path: Option<&PathBuf>) -> Option<ConfigStamp> {
+    let path: &Path = path?;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(ConfigStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn build_registered(
+    builders: &[(&'static str, HarnessDeclaration)],
+) -> crate::Result<RegisteredAdapters> {
+    fn default_capabilities(
+        builders: &[(&'static str, HarnessDeclaration)],
+    ) -> Vec<HarnessCapabilities> {
+        builders
+            .iter()
+            .map(|(_, source)| source.build(true))
+            .collect()
+    }
+
+    let mut entries: Vec<(&'static str, HarnessCapabilities)> = builders
+        .iter()
+        .map(|(name, source)| (*name, source.build(false)))
+        .collect();
+    if entries.iter().any(|(_, capabilities)| {
+        capabilities
+            .documentation_section
+            .is_none_or(|section| section.trim().is_empty())
+            || capabilities.profile.native_subagents_policy.is_none()
+    }) {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "built-in adapter declaration is missing its documentation section or native-subagent policy",
+        ));
+    }
+    let instructions = loop {
+        let all: Vec<_> = entries
+            .iter()
+            .flat_map(|(_, capabilities)| capabilities.instruction_inventory.iter().copied())
+            .collect();
+        match normalize_instruction_inventory(&all) {
+            Ok(instructions) => break instructions.into_boxed_slice(),
+            Err(error) => {
+                let mut owners: std::collections::HashMap<&'static str, Vec<usize>> =
+                    std::collections::HashMap::new();
+                for (index, (_, capabilities)) in entries.iter().enumerate() {
+                    for entry in capabilities.instruction_inventory {
+                        owners.entry(entry.path).or_default().push(index);
+                    }
+                }
+                let duplicates: Vec<&'static str> = owners
+                    .into_iter()
+                    .filter(|(_, indices)| indices.len() > 1)
+                    .map(|(path, _)| path)
+                    .collect();
+                let defaults = default_capabilities(builders);
+                let mut changed = false;
+                for path in duplicates {
+                    for index in 0..entries.len() {
+                        if entries[index].1.instruction_inventory
+                            != defaults[index].instruction_inventory
+                            && entries[index]
+                                .1
+                                .instruction_inventory
+                                .iter()
+                                .any(|entry| entry.path == path)
+                        {
+                            entries[index].1 = defaults[index];
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return Err(error);
+                }
+            }
+        }
+    };
+    let declarations: Declarations = entries
+        .iter()
+        .map(|(name, capabilities)| (*name, *capabilities))
+        .collect();
+    Ok(RegisteredAdapters {
+        declarations,
+        instructions,
+    })
 }
 
 /// Whether `name` is one of the supported native harnesses.

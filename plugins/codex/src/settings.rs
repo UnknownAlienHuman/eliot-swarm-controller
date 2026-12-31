@@ -22,6 +22,7 @@ pub struct CodexSettings {
     pub files: Files,
     pub dictionaries: Dictionaries,
     pub models: Models,
+    pub env: Env,
     pub install: Install,
     pub hooks: Hooks,
     pub agent_mcp: AgentMcp,
@@ -81,6 +82,7 @@ pub struct Protocol {
     pub mcp_status_method: String,
     pub thread_deleted_event: String,
     pub client_name: String,
+    pub caller_identity_meta: String,
     pub store_scope_prefix: String,
     pub store_scope_domain: String,
     pub home_scope_prefix: String,
@@ -117,6 +119,7 @@ pub struct Files {
 pub struct Dictionaries {
     pub permissions: Vec<String>,
     pub approval_policies: Vec<String>,
+    pub efforts: Vec<String>,
     pub sandbox_types: [String; 3],
     pub source_kinds: Vec<String>,
     pub active_waiting_flags: Vec<String>,
@@ -204,9 +207,23 @@ pub struct Errors {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Instructions {
     pub default_max_bytes: u64,
+    pub agents_file: String,
+    pub override_file: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Env {
+    pub thread_id: String,
 }
 
 pub fn load() -> Result<CodexSettings> {
+    let settings = read_settings()?;
+    crate::instructions::validate_local(&settings)?;
+    crate::instructions::validate_duplicates(&settings)?;
+    Ok(settings)
+}
+
+fn read_settings() -> Result<CodexSettings> {
     eliot_plugin::harness_settings::load("codex", DEFAULTS)
 }
 
@@ -218,7 +235,10 @@ pub fn defaults() -> CodexSettings {
 }
 
 pub fn load_or_defaults() -> CodexSettings {
-    load().unwrap_or_else(|_| defaults())
+    read_settings()
+        .ok()
+        .filter(|settings| crate::instructions::validate_local(settings).is_ok())
+        .unwrap_or_else(defaults)
 }
 
 pub fn rpc_timeout() -> Duration {

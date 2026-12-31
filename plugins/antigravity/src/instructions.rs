@@ -2,26 +2,61 @@
 
 use eliot_core::api::InstructionInventoryPath;
 use eliot_core::api::harness::UserInstructionFiles;
+use eliot_plugin::capabilities::{
+    check_instruction_path, check_other_instruction_path, leak_str, leak_strs,
+};
 
-pub(super) const PROJECT_READ: Option<eliot_core::api::harness::ProjectInstructionRead> = None;
+pub(super) struct Instructions {
+    pub inventory: &'static [InstructionInventoryPath],
+    pub user_files: Option<UserInstructionFiles>,
+}
 
-// The declarations below are capability registration statics; keep
-// them in step with the `files.instructions_*` values in
-// `harness-defaults.toml`.
+pub(super) fn validate_local(
+    settings: &crate::settings::AntigravitySettings,
+) -> eliot_core::Result<()> {
+    check_instruction_path(
+        "antigravity",
+        "files.instructions_project_path",
+        &settings.files.instructions_project_path,
+    )?;
+    check_instruction_path(
+        "antigravity",
+        "files.instructions_home_subdir",
+        &settings.files.instructions_home_subdir,
+    )?;
+    for path in &settings.files.instructions_user_paths {
+        check_instruction_path("antigravity", "files.instructions_user_paths", path)?;
+    }
+    Ok(())
+}
 
-pub(super) const INSTRUCTION_INVENTORY: &[InstructionInventoryPath] = &[InstructionInventoryPath {
-    path: "GEMINI.md",
-    inventory_rank: 6,
-    primary_rank: 4,
-}];
+pub(super) fn validate_duplicates(
+    settings: &crate::settings::AntigravitySettings,
+) -> eliot_core::Result<()> {
+    check_other_instruction_path(
+        "antigravity",
+        "files.instructions_project_path",
+        &settings.files.instructions_project_path,
+    )
+}
 
-pub(super) const USER_FILES: Option<UserInstructionFiles> = Some(UserInstructionFiles {
-    root_override_env: None,
-    home_subdir: ".gemini",
-    paths: &[
-        "AGENTS.md",
-        "GEMINI.md",
-        "config/AGENTS.md",
-        "config/GEMINI.md",
-    ],
-});
+pub(super) fn declare(settings: &crate::settings::AntigravitySettings) -> Instructions {
+    let project_path = leak_str(&settings.files.instructions_project_path);
+    let inventory = Box::leak(
+        vec![InstructionInventoryPath {
+            path: project_path,
+            inventory_rank: 6,
+            primary_rank: 4,
+        }]
+        .into_boxed_slice(),
+    );
+    let user_files = Some(UserInstructionFiles {
+        root_override_env: None,
+        home_subdir: leak_str(&settings.files.instructions_home_subdir),
+        paths: leak_strs(&settings.files.instructions_user_paths),
+    });
+    Instructions {
+        inventory,
+        user_files,
+    }
+}

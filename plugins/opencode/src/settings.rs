@@ -23,6 +23,7 @@ pub struct OpencodeSettings {
     pub protocol: Protocol,
     pub install: Install,
     pub local_provider: LocalProvider,
+    pub instructions: Instructions,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -106,6 +107,8 @@ pub struct Files {
     pub agents_file: String,
     pub skills_dir: String,
     pub private_config_dir: String,
+    pub config_fallback_dir: String,
+    pub plugins_dir: String,
     pub project_config_files: Vec<String>,
     pub project_dir: String,
     pub max_project_ancestors: usize,
@@ -133,6 +136,7 @@ pub struct Env {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Protocol {
+    pub session_id_meta: String,
     pub child_session_meta: String,
     pub compaction_meta: String,
     pub retry_meta: String,
@@ -157,6 +161,7 @@ pub struct Protocol {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Install {
     pub exe_stem: String,
+    pub version_prefixes: Vec<String>,
     pub shim_file: String,
     pub exe_file: String,
     pub package_segments: Vec<String>,
@@ -199,7 +204,18 @@ pub struct LocalProvider {
     pub legacy_provider_id: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Instructions {
+    pub claude_file: String,
+}
+
 pub fn load() -> Result<OpencodeSettings> {
+    let settings = read_settings()?;
+    crate::instructions::validate_local(&settings)?;
+    Ok(settings)
+}
+
+fn read_settings() -> Result<OpencodeSettings> {
     eliot_plugin::harness_settings::load("opencode", DEFAULTS)
 }
 
@@ -211,7 +227,10 @@ pub fn defaults() -> OpencodeSettings {
 }
 
 pub fn load_or_defaults() -> OpencodeSettings {
-    load().unwrap_or_else(|_| defaults())
+    read_settings()
+        .ok()
+        .filter(|settings| crate::instructions::validate_local(settings).is_ok())
+        .unwrap_or_else(defaults)
 }
 
 pub const DECLARATION: eliot_plugin::harness_settings::Declaration =

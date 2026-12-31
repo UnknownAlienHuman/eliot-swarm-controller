@@ -1,7 +1,5 @@
 //! Qwen Code native adapter capability declaration.
 
-use std::sync::OnceLock;
-
 use eliot_core::api::harness::{
     AdhocPermissions, NativeAccessBounds, NativeRoute, ProfileCapabilities, ProfileEnvironment,
     ProfileFieldDeclaration,
@@ -9,70 +7,38 @@ use eliot_core::api::harness::{
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities};
 use eliot_core::{InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::adhoc_launch;
+use eliot_plugin::capabilities::{adhoc_launch, leak_one, leak_strs};
 use serde_json::Value;
 
-/// Leak one settings dictionary into a process-lifetime `&'static`
-/// slice. `HarnessCapabilities` holds `&'static` slices, so the
-/// declaration cannot borrow the settings it reads; the first read is
-/// cached and later edits apply to the runtime reads, which re-read
-/// the settings file on every use.
-fn dictionary_values(values: Vec<String>) -> &'static [&'static str] {
-    let strings: &'static [String] = Box::leak(values.into_boxed_slice());
-    let refs: Vec<&'static str> = strings.iter().map(String::as_str).collect();
-    Box::leak(refs.into_boxed_slice())
-}
-
-/// The mode dictionary from the same settings the runtime validates
-/// against (`[harness.qwen-code]` in `config.toml`).
-fn modes() -> &'static [&'static str] {
-    static MODES: OnceLock<&'static [&'static str]> = OnceLock::new();
-    MODES.get_or_init(|| dictionary_values(crate::settings::load_or_defaults().dictionaries.modes))
-}
-
-/// The effort dictionary from the same settings the runtime validates
-/// against (`[harness.qwen-code]` in `config.toml`).
-fn efforts() -> &'static [&'static str] {
-    static EFFORTS: OnceLock<&'static [&'static str]> = OnceLock::new();
-    EFFORTS
-        .get_or_init(|| dictionary_values(crate::settings::load_or_defaults().dictionaries.efforts))
-}
-
-fn fields() -> &'static [ProfileFieldDeclaration] {
-    static FIELDS: OnceLock<&'static [ProfileFieldDeclaration]> = OnceLock::new();
-    FIELDS.get_or_init(|| {
-        Box::leak(
-            vec![
-                ProfileFieldDeclaration {
-                    key: "mode",
-                    label: "Mode",
-                    values: modes(),
-                    use_catalogue_efforts: false,
-                },
-                ProfileFieldDeclaration {
-                    key: "effort",
-                    label: "Effort",
-                    values: efforts(),
-                    use_catalogue_efforts: true,
-                },
-            ]
-            .into_boxed_slice(),
-        )
-    })
-}
-
-/// The read-only marker names the first dictionary mode (the plan
-/// mode in the built-in defaults), in the same leaked shape as the
-/// field values.
-fn read_only_markers() -> &'static [(&'static str, &'static str)] {
-    static MARKERS: OnceLock<&'static [(&'static str, &'static str)]> = OnceLock::new();
-    MARKERS.get_or_init(|| match modes().first() {
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let modes = leak_strs(&settings.dictionaries.modes);
+    let efforts = leak_strs(&settings.dictionaries.efforts);
+    let fields: &'static [ProfileFieldDeclaration] = Box::leak(
+        vec![
+            ProfileFieldDeclaration {
+                key: "mode",
+                label: "Mode",
+                values: modes,
+                use_catalogue_efforts: false,
+            },
+            ProfileFieldDeclaration {
+                key: "effort",
+                label: "Effort",
+                values: efforts,
+                use_catalogue_efforts: true,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    let read_only_markers: &'static [(&'static str, &'static str)] = match modes.first() {
         Some(plan) => Box::leak(vec![("mode", *plan)].into_boxed_slice()),
         None => &[],
-    })
-}
-
-pub fn declaration() -> HarnessCapabilities {
+    };
     HarnessCapabilities {
         steer_next_turn: true,
         detached_runtime: true,
@@ -88,21 +54,27 @@ pub fn declaration() -> HarnessCapabilities {
         native_auth: None,
         native_route: NativeRoute::FixedCredential("qwen-code-native"),
         profile: ProfileCapabilities {
-            fields: fields(),
-            read_only_markers: read_only_markers(),
+            fields,
+            read_only_markers,
             named_profile: Some(crate::profile::MAPPING),
             environment: ProfileEnvironment {
-                protected_env: &["QWEN_HOME"],
-                protected_home_paths: &[".qwen"],
-                protected_cleanup_names: &[".qwen"],
+                protected_env: leak_one(&settings.files.home_env),
+                protected_home_paths: leak_one(&settings.files.home_dir),
+                protected_cleanup_names: leak_one(&settings.files.home_dir),
                 ..Default::default()
             },
             command_refusal: Some(|cmd| {
+                let settings = crate::settings::load_or_defaults();
                 let path = std::path::Path::new(cmd);
                 let stem = path.file_stem().and_then(|stem| stem.to_str());
                 let extension = path.extension().and_then(|extension| extension.to_str());
-                if stem.is_some_and(|stem| stem.eq_ignore_ascii_case("qwen"))
-                    || extension.is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
+                let entry_extension = std::path::Path::new(&settings.files.entry_file)
+                    .extension()
+                    .and_then(|extension| extension.to_str());
+                if stem.is_some_and(|stem| stem.eq_ignore_ascii_case(&settings.install.exe_stem))
+                    || extension.is_some_and(|extension| {
+                        entry_extension.is_some_and(|known| extension.eq_ignore_ascii_case(known))
+                    })
                 {
                     return Some(
                         "must name the JavaScript runtime (node or bun) that runs Qwen Code's cli-entry.js, not the qwen shim or the script",

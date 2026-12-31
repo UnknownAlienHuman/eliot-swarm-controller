@@ -1,15 +1,14 @@
 # Original values for everything this plugin knows about Muse.
 # The owner overrides individual keys under [harness.muse] in
 # config.toml; this document is the fallback for every key not written
-# there. Keep it in step with the built-in dictionaries in
-# capabilities.rs and profile_config.rs, which seed the capability
-# declaration.
+# there.
 
 [install]
 launcher_dir = "C:\\Tools\\MuseCode"
 version_files = ["muse-version", ".muse-version"]
 searched_version_file = ".muse-version"
 exe_stem = "muse"
+version_prefixes = ["muse-code", "muse"]
 payload_prefix = "muse-bin-"
 payload_suffix = ".exe"
 payload_max_version_chars = 64
@@ -38,6 +37,9 @@ eliot_home_env = "ELIOT_HOME"
 approvals = ["onRequest", "promptUnmatched", "denyUnmatched", "allowAll"]
 permissions = ["workspace-write", "danger-full-access"]
 efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+ask_modes = ["onRequest", "denyUnmatched"]
+auto_modes = ["promptUnmatched", "allowAll"]
+adhoc_modes = ["onRequest", "promptUnmatched", "allowAll"]
 
 [files]
 data_home_env = "XDG_DATA_HOME"
@@ -47,6 +49,7 @@ userprofile_env = "USERPROFILE"
 local_share_path = [".local", "share"]
 config_fallback_dir = ".config"
 muse_dir = "muse"
+home_dir = ".muse"
 settings_file = "settings.json"
 max_settings_bytes = 1048576
 
@@ -63,6 +66,7 @@ owner_key = "eliot"
 
 [models]
 args = ["exec", "--list-models"]
+catalogue_provider = "meta"
 timeout_secs = 15
 max_output_bytes = 65536
 catalog_dir = "model-catalog"
@@ -117,6 +121,10 @@ key = "weekly"
 duration_mins = 10080
 
 [env]
+auth_scope = ["MUSE_AUTH_PATH", "META_API_KEY"]
+managed_update = ["MUSE_NO_AUTO_UPDATE", "MUSE_UPDATE_INTERVAL_SECONDS"]
+forwarded_update = "MUSE_UPDATE_INTERVAL_SECONDS"
+protected_env = ["MUSE_CONFIG_DIR"]
 alternate_route = [
     "MUSE_AUTH_PATH",
     "MUSE_CONFIG_DIR",
@@ -127,3 +135,7 @@ alternate_route = [
     "TBH_API_KEY",
     "TBH_BASE_URL",
 ]
+
+[instructions]
+agents_file = "AGENTS.md"
+override_file = "AGENTS.override.md"

@@ -9,87 +9,86 @@ use eliot_core::api::harness::{
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
-use eliot_plugin::capabilities::{adhoc_launch, sandbox_permissions};
+use eliot_plugin::capabilities::{
+    adhoc_launch, leak_one, leak_str, leak_strs, sandbox_permissions,
+};
 use serde_json::Value;
 
-pub fn declaration() -> HarnessCapabilities {
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let dictionaries = &settings.dictionaries;
+    let efforts = crate::profile_config::efforts();
+    let permission_modes = crate::profile_config::permission_modes();
+    let instruction_files = crate::instructions::declare(&settings);
+    let adhoc_modes = &dictionaries.adhoc_modes;
+    let adhoc = [
+        adhoc_modes.first().map(String::as_str).unwrap_or_default(),
+        adhoc_modes.get(1).map(String::as_str).unwrap_or_default(),
+        adhoc_modes.get(2).map(String::as_str).unwrap_or_default(),
+    ];
+    let config_env = leak_str(&settings.files.config_dir_env);
+    let home_dir = leak_str(&settings.files.home_dir);
     HarnessCapabilities {
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SteerContextRendering],
         skill_wrapper: Some(eliot_core::api::harness::NativeSkillWrapper {
-            directory: ".claude-plugin",
-            filename: "plugin.json",
+            directory: leak_str(&settings.files.skill_plugin_dir),
+            filename: leak_str(&settings.files.skill_plugin_manifest),
             manifest: skill_manifest,
         }),
-        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("anthropic"),
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
+        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(leak_str(
+            &settings.models.catalogue_provider,
+        )),
+        instruction_inventory: instruction_files.inventory,
         native_route: NativeRoute::FixedCredential("claude-cli-oauth"),
         detached_runtime: true,
         agent_runtime_deadlines: true,
         profile: ProfileCapabilities {
-            fields: Box::leak(Box::new([
-                ProfileFieldDeclaration {
-                    key: "effort",
-                    label: "Effort",
-                    values: crate::profile_config::efforts(),
-                    use_catalogue_efforts: false,
-                },
-                ProfileFieldDeclaration {
-                    key: "approval",
-                    label: "Permission mode",
-                    values: crate::profile_config::permission_modes(),
-                    use_catalogue_efforts: false,
-                },
-            ])) as &'static [ProfileFieldDeclaration],
+            fields: Box::leak(
+                vec![
+                    ProfileFieldDeclaration {
+                        key: "effort",
+                        label: "Effort",
+                        values: efforts,
+                        use_catalogue_efforts: false,
+                    },
+                    ProfileFieldDeclaration {
+                        key: "approval",
+                        label: "Permission mode",
+                        values: permission_modes,
+                        use_catalogue_efforts: false,
+                    },
+                ]
+                .into_boxed_slice(),
+            ),
             owner_subscription_reserve: true,
-            read_only_markers: &[("permission_mode", "plan")],
+            read_only_markers: Box::leak(
+                vec![("permission_mode", leak_str(&dictionaries.read_only_mode))]
+                    .into_boxed_slice(),
+            ),
             named_profile: Some(crate::profile_config::mapping()),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,
             environment: eliot_core::api::harness::ProfileEnvironment {
-                store_paths: &["CLAUDE_CONFIG_DIR"],
-                legacy_captured_paths: &["CLAUDE_CONFIG_DIR"],
-                route_values: &[
-                    "ANTHROPIC_BASE_URL",
-                    "ANTHROPIC_AWS_BASE_URL",
-                    "ANTHROPIC_BEDROCK_BASE_URL",
-                    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
-                    "ANTHROPIC_FOUNDRY_BASE_URL",
-                    "ANTHROPIC_FOUNDRY_RESOURCE",
-                    "ANTHROPIC_VERTEX_BASE_URL",
-                    "ANTHROPIC_VERTEX_PROJECT_ID",
-                ],
-                binary_modes: &[
-                    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-                    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
-                    "CLAUDE_CODE_USE_BEDROCK",
-                    "CLAUDE_CODE_USE_VERTEX",
-                    "CLAUDE_CODE_USE_FOUNDRY",
-                    "CLAUDE_CODE_USE_MANTLE",
-                ],
-                credential_presence: &[
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                ],
-                model_pins: &[
-                    "ANTHROPIC_MODEL",
-                    "ANTHROPIC_DEFAULT_MODEL",
-                    "ANTHROPIC_DEFAULT_FABLE_MODEL",
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                    "ANTHROPIC_CUSTOM_MODEL_OPTION",
-                ],
-                credential_directory: Some("CLAUDE_CONFIG_DIR"),
-                auth_scope: &["CLAUDE_CONFIG_DIR"],
-                cleanup_roots: &["CLAUDE_CONFIG_DIR"],
-                protected_env: &["CLAUDE_CONFIG_DIR"],
-                protected_home_paths: &[".claude"],
-                protected_cleanup_names: &[".claude"],
+                store_paths: leak_one(config_env),
+                legacy_captured_paths: leak_one(config_env),
+                route_values: leak_strs(&settings.env.route_values),
+                binary_modes: leak_strs(&settings.env.binary_modes),
+                credential_presence: leak_strs(&settings.env.credential_presence),
+                model_pins: leak_strs(&settings.env.model_pins),
+                credential_directory: Some(config_env),
+                auth_scope: leak_one(config_env),
+                cleanup_roots: leak_one(config_env),
+                protected_env: leak_one(config_env),
+                protected_home_paths: leak_one(home_dir),
+                protected_cleanup_names: leak_one(home_dir),
                 ..Default::default()
             },
             approval_field: Some("permission_mode"),
             route_selectors_resolved: true,
-            route_scope_secret_names: &["CLAUDE_CODE_OAUTH_TOKEN"],
+            route_scope_secret_names: leak_strs(&settings.env.route_scope_secret_names),
             latest_cmd: true,
             command_refusal: Some(eliot_plugin::capabilities::absolute_native_command_refusal),
             native_subagents_policy: Some(NativeSubagentsPolicy {
@@ -110,17 +109,17 @@ pub fn declaration() -> HarnessCapabilities {
             empty_native_inventory: "Claude model.list returned no usable ids in its projected inventory",
         }),
         adhoc_effort: Some(AdhocEffort::Choices {
-            values: crate::profile_config::efforts(),
+            values: efforts,
             refusal: crate::profile_config::effort_refusal(),
         }),
         adhoc_launch: Some(AdhocLaunchDefaults {
             mcp: McpPolicy::Minimal,
-            pass_env: &["CLAUDE_CONFIG_DIR"],
+            pass_env: leak_one(config_env),
             ..adhoc_launch(
                 sandbox_permissions(
                     false,
                     "permission_mode",
-                    ["manual", "auto", "bypassPermissions"],
+                    [leak_str(adhoc[0]), leak_str(adhoc[1]), leak_str(adhoc[2])],
                 ),
                 McpPolicy::Minimal,
             )
@@ -134,16 +133,16 @@ pub fn declaration() -> HarnessCapabilities {
         native_access_bounds: Some(native_access_bounds),
         effort: true,
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::AppendSystemPromptFile,
-        project_instruction_read: crate::instructions::PROJECT_READ,
-        user_instruction_files: crate::instructions::USER_FILES,
+        project_instruction_read: instruction_files.project_read,
+        user_instruction_files: instruction_files.user_files,
         resume_config: true,
         compact: true,
         accepts_send_during_native_turn: true,
         configure_reports_accepted_model: true,
         configure_session_mode: ConfigureSessionMode::WhenModelPresent,
         configure_requires_idle_turn: true,
-        executable_stems: &["claude"],
-        version_prefixes: &["claude-code", "claude"],
+        executable_stems: leak_one(&settings.install.exe_stem),
+        version_prefixes: leak_strs(&settings.install.version_prefixes),
         legacy_result_status: Some(terminal_outcome),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         ..HarnessCapabilities::default()
@@ -151,17 +150,23 @@ pub fn declaration() -> HarnessCapabilities {
 }
 
 fn external_route(_: &Value, environment: &Value) -> Option<&'static str> {
-    eliot_plugin::quota::has_nonempty_env_marker(environment, EXTERNAL_ROUTE_MARKERS).then_some(
+    let markers = crate::settings::load_or_defaults()
+        .env
+        .external_route_markers;
+    let names: Vec<&str> = markers.iter().map(String::as_str).collect();
+    eliot_plugin::quota::has_nonempty_env_marker(environment, &names).then_some(
         "Claude profile route is external or ambiguous; CLI OAuth quota would describe an unverified route",
     )
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
-    match snapshot["permission_mode"].as_str() {
-        Some("plan") => Some((0, 0)),
-        Some("manual" | "dontAsk") => Some((1, 1)),
-        Some("acceptEdits" | "auto") => Some((2, 2)),
-        Some("bypassPermissions") => Some((3, 3)),
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let mode = snapshot["permission_mode"].as_str();
+    match mode {
+        Some(mode) if dictionaries.read_only_mode.as_str() == mode => Some((0, 0)),
+        Some(mode) if dictionaries.ask_modes.iter().any(|known| known == mode) => Some((1, 1)),
+        Some(mode) if dictionaries.auto_modes.iter().any(|known| known == mode) => Some((2, 2)),
+        Some(mode) if dictionaries.full_modes.iter().any(|known| known == mode) => Some((3, 3)),
         // The CLI default can come from settings outside the frozen profile.
         None => Some((1, 3)),
         Some(_) => None,
@@ -189,19 +194,6 @@ pub(crate) fn terminal_outcome(status: Option<&str>) -> eliot_core::TurnOutcome 
         _ => TurnOutcome::Interrupted,
     }
 }
-
-/// Environment markers that select an external Claude route.
-pub(crate) const EXTERNAL_ROUTE_MARKERS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_MANTLE",
-];
 
 fn skill_manifest() -> eliot_core::Result<String> {
     serde_json::to_string_pretty(&serde_json::json!({

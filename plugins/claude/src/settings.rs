@@ -22,6 +22,7 @@ pub struct ClaudeSettings {
     pub env: Env,
     pub protocol: Protocol,
     pub install: Install,
+    pub instructions: Instructions,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -51,6 +52,7 @@ pub struct Models {
     pub args: Vec<String>,
     pub initialize_timeout_secs: u64,
     pub terminate_timeout_secs: u64,
+    pub catalogue_provider: String,
     pub claudeai_mcp_env: String,
     pub documented_aliases: Vec<String>,
     pub documented_ids: Vec<String>,
@@ -60,6 +62,11 @@ pub struct Models {
 pub struct Dictionaries {
     pub permission_modes: Vec<String>,
     pub efforts: Vec<String>,
+    pub read_only_mode: String,
+    pub ask_modes: Vec<String>,
+    pub auto_modes: Vec<String>,
+    pub full_modes: Vec<String>,
+    pub adhoc_modes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -107,11 +114,19 @@ pub struct Files {
     pub managed_dir_macos: String,
     pub managed_dir_linux: String,
     pub history_timeout_secs: u64,
+    pub skill_plugin_dir: String,
+    pub skill_plugin_manifest: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Env {
     pub mcp_token: String,
+    pub route_values: Vec<String>,
+    pub binary_modes: Vec<String>,
+    pub credential_presence: Vec<String>,
+    pub model_pins: Vec<String>,
+    pub external_route_markers: Vec<String>,
+    pub route_scope_secret_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -142,7 +157,21 @@ pub struct Install {
     pub home_bin: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Instructions {
+    pub agents_file: String,
+    pub claude_md: String,
+    pub claude_local_md: String,
+}
+
 pub fn load() -> Result<ClaudeSettings> {
+    let settings = read_settings()?;
+    crate::instructions::validate_local(&settings)?;
+    crate::instructions::validate_duplicates(&settings)?;
+    Ok(settings)
+}
+
+fn read_settings() -> Result<ClaudeSettings> {
     eliot_plugin::harness_settings::load("claude", DEFAULTS)
 }
 
@@ -154,7 +183,10 @@ pub fn defaults() -> ClaudeSettings {
 }
 
 pub fn load_or_defaults() -> ClaudeSettings {
-    load().unwrap_or_else(|_| defaults())
+    read_settings()
+        .ok()
+        .filter(|settings| crate::instructions::validate_local(settings).is_ok())
+        .unwrap_or_else(defaults)
 }
 
 pub const DECLARATION: eliot_plugin::harness_settings::Declaration =

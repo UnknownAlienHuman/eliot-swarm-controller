@@ -1,8 +1,7 @@
 # Original values for everything this plugin knows about OpenCode.
 # The owner overrides individual keys under [harness.opencode] in
 # config.toml; this document is the fallback for every key not written
-# there. Keep it in step with the built-in dictionaries in
-# capabilities.rs, which seed the capability declaration.
+# there.
 
 [launch]
 args = ["acp"]
@@ -74,6 +73,8 @@ schema_url = "https://opencode.ai/config.json"
 agents_file = "AGENTS.md"
 skills_dir = "skills"
 private_config_dir = "config"
+config_fallback_dir = ".config"
+plugins_dir = "plugins"
 project_config_files = ["opencode.json", "opencode.jsonc"]
 project_dir = ".opencode"
 max_project_ancestors = 32
@@ -102,6 +103,7 @@ mcp_credential_names = ["ELIOT_TASK_CREDENTIAL", "ELIOT_AGENT_TOKEN"]
 mcp_challenge = "ELIOT_MCP_CHALLENGE"
 
 [protocol]
+session_id_meta = "ai.opencode/sessionID"
 child_session_meta = "opencode/child-session"
 compaction_meta = "opencode/compaction"
 retry_meta = "opencode/retry"
@@ -131,6 +133,7 @@ steer_mechanism = "_session/steering"
 
 [install]
 exe_stem = "opencode"
+version_prefixes = ["opencode"]
 shim_file = "opencode.cmd"
 exe_file = "opencode.exe"
 package_segments = ["node_modules", "@opencode", "cli"]
@@ -144,6 +147,9 @@ unix_opt_root = "/opt/opencode/.opencode/bin"
 home_dir = ".opencode"
 home_bin_dir = "bin"
 not_found_message = "opencode native executable was not found; searched {}"
+
+[instructions]
+claude_file = "CLAUDE.md"
 
 [local_provider]
 schema_key = "$schema"

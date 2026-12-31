@@ -8,14 +8,59 @@ use eliot_core::api::harness::{
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
+use eliot_plugin::capabilities::{adhoc_launch, leak_one, leak_str, leak_strs, quota_readback};
 
-pub fn declaration() -> HarnessCapabilities {
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let env = &settings.env;
+    let files = &settings.files;
+    let store_paths = leak_strs([
+        env.xdg_config_home.as_str(),
+        env.xdg_data_home.as_str(),
+        env.xdg_state_home.as_str(),
+        env.xdg_cache_home.as_str(),
+        env.config.as_str(),
+        env.config_dir.as_str(),
+    ]);
+    let mut reserved: Vec<&str> = env
+        .local_provider_overrides
+        .iter()
+        .map(String::as_str)
+        .collect();
+    reserved.push(env.password.as_str());
+    reserved.push(env.xdg_config_home.as_str());
+    reserved.push(env.xdg_data_home.as_str());
+    let local_provider_reserved_env = leak_strs(reserved);
+    let legacy_captured_paths =
+        leak_strs([env.xdg_config_home.as_str(), env.xdg_data_home.as_str()]);
+    let auth_scope = leak_strs([
+        env.xdg_config_home.as_str(),
+        env.xdg_data_home.as_str(),
+        env.config_content.as_str(),
+    ]);
+    let protected_env = leak_strs([
+        env.config_dir.as_str(),
+        env.xdg_config_home.as_str(),
+        env.xdg_data_home.as_str(),
+    ]);
+    let instructions = crate::instructions::declare(&settings);
+    let directories = leak_strs([
+        files.private_config_dir.as_str(),
+        files.config_dir_name.as_str(),
+        files.plugins_dir.as_str(),
+    ]);
     HarnessCapabilities {
-        task_caller_identity: Some(("ai.opencode/sessionID", "OPENCODE_SESSION_ID")),
+        task_caller_identity: Some((
+            leak_str(&settings.protocol.session_id_meta),
+            leak_str(&env.session_id),
+        )),
         windows_powershell_custody: true,
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelPrefix,
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
+        instruction_inventory: instructions.inventory,
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
         ),
@@ -37,34 +82,15 @@ pub fn declaration() -> HarnessCapabilities {
                 crate::profile_config::launch_model_stays_on_route,
             ),
             environment: eliot_core::api::harness::ProfileEnvironment {
-                store_paths: &[
-                    "XDG_CONFIG_HOME",
-                    "XDG_DATA_HOME",
-                    "XDG_STATE_HOME",
-                    "XDG_CACHE_HOME",
-                    "OPENCODE_CONFIG",
-                    "OPENCODE_CONFIG_DIR",
-                ],
-                local_provider_reserved_env: &[
-                    "OPENCODE_CONFIG",
-                    "OPENCODE_CONFIG_CONTENT",
-                    "OPENCODE_CONFIG_DIR",
-                    "OPENCODE_CONFIG_PROJECT_DISABLE",
-                    "OPENCODE_PASSWORD",
-                    "XDG_CONFIG_HOME",
-                    "XDG_DATA_HOME",
-                ],
-                legacy_captured_paths: &["XDG_CONFIG_HOME", "XDG_DATA_HOME"],
-                auth_scope: &[
-                    "XDG_CONFIG_HOME",
-                    "XDG_DATA_HOME",
-                    "OPENCODE_CONFIG_CONTENT",
-                ],
-                protected_env: &["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"],
-                protected_cleanup_names: &[".opencode"],
+                store_paths,
+                local_provider_reserved_env,
+                legacy_captured_paths,
+                auth_scope,
+                protected_env,
+                protected_cleanup_names: leak_one(&files.project_dir),
                 ..Default::default()
             },
-            route_scope_secret_names: &["OPENCODE_CONFIG_CONTENT"],
+            route_scope_secret_names: leak_one(&env.config_content),
             local_provider: Some(crate::local_provider::PROFILE),
             native_subagents_policy: Some(NativeSubagentsPolicy {
                 default_allowed: true,
@@ -78,7 +104,7 @@ pub fn declaration() -> HarnessCapabilities {
         },
         quota_readback: Some(NativeQuotaReadback {
             runs_profile_command: Some(crate::quota::runs_profile_command),
-            adhoc_integration: Some("opencode"),
+            adhoc_integration: Some(leak_str(&settings.auth.integration)),
             ..quota_readback(
                 crate::quota::quota_evidence,
                 eliot_plugin::quota::projection::account_usage_windows,
@@ -100,13 +126,13 @@ pub fn declaration() -> HarnessCapabilities {
         native_access_bounds: Some(|_| Some((1, 3))),
         effort: true,
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::SessionInstructionsFile,
-        project_instruction_read: crate::instructions::PROJECT_READ,
-        user_instruction_files: crate::instructions::USER_FILES,
+        project_instruction_read: instructions.project_read,
+        user_instruction_files: instructions.user_files,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::Workspace),
         native_delete: true,
         // Verbatim native/eliot-context.ts blobs from ebece3895 and 16319c88e.
         retired_instance_file: Some(eliot_core::api::RetiredInstanceFile {
-            directories: &["config", "opencode", "plugins"],
+            directories,
             name: "eliot-context.ts",
             sha256: &[
                 "dbd738a12f58469e4c673e887b4e8bc3b0f2aabe35839ae7c40a244ffc431290",
@@ -124,10 +150,10 @@ pub fn declaration() -> HarnessCapabilities {
         configure_session_mode: ConfigureSessionMode::Always,
         turn_completed_reports_effective_model: true,
         backfill_failed_turn_readback: true,
-        executable_stems: &["opencode"],
+        executable_stems: leak_one(&settings.install.exe_stem),
         detached_runtime: true,
         agent_runtime_deadlines: true,
-        version_prefixes: &["opencode"],
+        version_prefixes: leak_strs(&settings.install.version_prefixes),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         output_excludes_reasoning: true,
         ..HarnessCapabilities::default()

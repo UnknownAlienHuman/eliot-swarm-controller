@@ -21,7 +21,9 @@ static CONFIG_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// Record where `config.toml` lives. The daemon records it for its own
 /// process; a plugin records the path the daemon passes at initialize.
 pub fn set_config_file(path: impl Into<PathBuf>) {
-    let _ = CONFIG_FILE.set(path.into());
+    let path = path.into();
+    let _ = CONFIG_FILE.set(path.clone());
+    eliot_core::api::HarnessCapabilities::set_config_file(path);
 }
 
 pub fn config_file() -> Option<PathBuf> {

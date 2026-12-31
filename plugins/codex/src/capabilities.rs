@@ -4,12 +4,15 @@ use eliot_core::api::harness::{
     AdhocEffort, LaunchDefaultPolicy, LegacyPreWriteRefusal, NativeAccessBounds,
     NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
-use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
+use eliot_core::api::native_profile::{
+    NativeSubagentsPolicy, SandboxApprovalPolicy, SandboxPermissions,
+};
 use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
 use eliot_core::{InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
+use eliot_plugin::capabilities::{
+    adhoc_launch, leak_one, leak_str, leak_strs, quota_readback, sandbox_permissions,
+};
 use serde_json::Value;
-use std::sync::OnceLock;
 
 const ROUTE_ACCOUNT_KEY: &str = "account";
 const ROUTE_BINDING_KEY: &str = "route_binding";
@@ -17,110 +20,6 @@ pub(crate) const SEND_SOURCE_GATE_LOCATION: &str = "plugin.codex.command.send";
 pub(crate) const SEND_SOURCE_GATE_EVIDENCE: &str = "send gate refused on event-source failure";
 const ROUTE_KIND_RESPONSES: &str = "codex_responses";
 const ROUTE_KIND_CHATGPT: &str = "codex_chatgpt";
-
-fn leak_str(value: &str) -> &'static str {
-    Box::leak(value.to_owned().into_boxed_str())
-}
-
-fn leak_strs(values: &[String]) -> &'static [&'static str] {
-    Box::leak(
-        values
-            .iter()
-            .map(|value| leak_str(value))
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-    )
-}
-
-/// The declaration is registered before the data directory is known,
-/// so its fields must be `'static`. It reads the same
-/// `[harness.codex]` settings as every other call site: the first
-/// read is cached and leaked into the static slices the core types
-/// hold, so no dictionary literal lives here a second time.
-struct Declared {
-    reserved_providers: &'static [&'static str],
-    version_prefixes: &'static [&'static str],
-    env_names: &'static [&'static str],
-    home_paths: &'static [&'static str],
-    executable_stems: &'static [&'static str],
-    endpoint_keys: &'static [&'static str],
-    account_identity_keys: &'static [(&'static str, &'static str)],
-    catalogue_provider: &'static str,
-    private_directory: &'static str,
-    guard_file: &'static str,
-    state_selector: &'static str,
-    rate_limits_method: &'static str,
-    unsupported_note: &'static str,
-    quota_note: &'static str,
-    fields: &'static [ProfileFieldDeclaration],
-    read_only_markers: &'static [(&'static str, &'static str)],
-}
-
-fn declared() -> &'static Declared {
-    static DECLARED: OnceLock<Declared> = OnceLock::new();
-    DECLARED.get_or_init(|| {
-        let settings = crate::settings::load_or_defaults();
-        let dictionaries = &settings.dictionaries;
-        let permissions = leak_strs(&dictionaries.permissions);
-        let approval_policies = leak_strs(&dictionaries.approval_policies);
-        let plan_mode = leak_str(&dictionaries.collaboration_modes[1]);
-        Declared {
-            reserved_providers: leak_strs(&settings.route.reserved_providers),
-            version_prefixes: leak_strs(&settings.install.version_prefixes),
-            env_names: leak_strs(&[
-                settings.files.home_env.clone(),
-                settings.files.sqlite_home_env.clone(),
-            ]),
-            home_paths: leak_strs(std::slice::from_ref(&settings.files.home_dir)),
-            executable_stems: leak_strs(std::slice::from_ref(&settings.install.exe_stem)),
-            endpoint_keys: leak_strs(std::slice::from_ref(&settings.install.name)),
-            account_identity_keys: Box::leak(Box::new([
-                ("codex_home", leak_str(&settings.files.home_env)),
-                (
-                    "codex_sqlite_home",
-                    leak_str(&settings.files.sqlite_home_env),
-                ),
-            ])),
-            catalogue_provider: leak_str(&settings.route.catalogue_provider),
-            private_directory: leak_str(&settings.files.private_directory),
-            guard_file: leak_str(&settings.files.guard_file),
-            state_selector: leak_str(&settings.files.sqlite_home_env),
-            rate_limits_method: leak_str(&settings.protocol.rate_limits_method),
-            unsupported_note: leak_str(&format!(
-                "Installed Codex app-server does not support {}",
-                settings.protocol.rate_limits_method
-            )),
-            quota_note: leak_str(&format!(
-                "Codex {}; provider read-only values",
-                settings.protocol.rate_limits_method
-            )),
-            fields: Box::leak(
-                vec![
-                    ProfileFieldDeclaration {
-                        key: "effort",
-                        label: "Effort",
-                        values: &COMMON_EFFORTS,
-                        use_catalogue_efforts: true,
-                    },
-                    ProfileFieldDeclaration {
-                        key: "permissions",
-                        label: "Permissions",
-                        values: permissions,
-                        use_catalogue_efforts: false,
-                    },
-                    ProfileFieldDeclaration {
-                        key: "approval_policy",
-                        label: "Approval policy",
-                        values: approval_policies,
-                        use_catalogue_efforts: false,
-                    },
-                ]
-                .into_boxed_slice(),
-            ),
-            read_only_markers: Box::leak(Box::new([("collaboration_mode", plan_mode)])),
-        }
-    })
-}
 
 /// Extracts only the nonsecret fields declared above and in Codex's frozen
 /// route binding. Core owns canonical serialization and digesting.
@@ -155,23 +54,92 @@ fn response_route_identity(snapshot: &Value) -> Option<Value> {
 }
 
 pub(super) fn is_route_selector_env_name(name: &str) -> bool {
-    declared().env_names.iter().any(|selector| {
-        if cfg!(windows) {
-            name.eq_ignore_ascii_case(selector)
-        } else {
-            name == *selector
-        }
-    })
+    let files = crate::settings::load_or_defaults().files;
+    [files.home_env, files.sqlite_home_env]
+        .into_iter()
+        .any(|selector| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(&selector)
+            } else {
+                name == selector
+            }
+        })
 }
 
 fn quota_note(_: &Value) -> &'static str {
-    declared().quota_note
+    let method = crate::settings::load_or_defaults()
+        .protocol
+        .rate_limits_method;
+    Box::leak(format!("Codex {method}; provider read-only values").into_boxed_str())
 }
 
-pub fn declaration() -> HarnessCapabilities {
-    let declared = declared();
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let dictionaries = &settings.dictionaries;
+    let permissions = leak_strs(&dictionaries.permissions);
+    let approval_policies = leak_strs(&dictionaries.approval_policies);
+    let efforts = leak_strs(&dictionaries.efforts);
+    let plan_mode = leak_str(&dictionaries.collaboration_modes[1]);
+    let reserved_providers = leak_strs(&settings.route.reserved_providers);
+    let version_prefixes = leak_strs(&settings.install.version_prefixes);
+    let env_names = leak_strs([
+        settings.files.home_env.as_str(),
+        settings.files.sqlite_home_env.as_str(),
+    ]);
+    let home_paths = leak_one(&settings.files.home_dir);
+    let executable_stems = leak_one(&settings.install.exe_stem);
+    let endpoint_keys = leak_one(&settings.install.name);
+    let account_identity_keys: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("codex_home", leak_str(&settings.files.home_env)),
+        (
+            "codex_sqlite_home",
+            leak_str(&settings.files.sqlite_home_env),
+        ),
+    ]));
+    let catalogue_provider = leak_str(&settings.route.catalogue_provider);
+    let private_directory = leak_str(&settings.files.private_directory);
+    let guard_file = leak_str(&settings.files.guard_file);
+    let state_selector = leak_str(&settings.files.sqlite_home_env);
+    let rate_limits_method = leak_str(&settings.protocol.rate_limits_method);
+    let unsupported_note = leak_str(&format!(
+        "Installed Codex app-server does not support {}",
+        settings.protocol.rate_limits_method
+    ));
+    let fields: &'static [ProfileFieldDeclaration] = Box::leak(
+        vec![
+            ProfileFieldDeclaration {
+                key: "effort",
+                label: "Effort",
+                values: efforts,
+                use_catalogue_efforts: true,
+            },
+            ProfileFieldDeclaration {
+                key: "permissions",
+                label: "Permissions",
+                values: permissions,
+                use_catalogue_efforts: false,
+            },
+            ProfileFieldDeclaration {
+                key: "approval_policy",
+                label: "Approval policy",
+                values: approval_policies,
+                use_catalogue_efforts: false,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    let read_only_markers: &'static [(&'static str, &'static str)] =
+        Box::leak(vec![("collaboration_mode", plan_mode)].into_boxed_slice());
+    let instructions = crate::instructions::declare(&settings);
     HarnessCapabilities {
-        task_caller_identity: Some(("threadId", "CODEX_THREAD_ID")),
+        task_caller_identity: Some((
+            leak_str(&settings.protocol.caller_identity_meta),
+            leak_str(&settings.env.thread_id),
+        )),
         windows_powershell_custody: true,
         stream_failure_closes_input: true,
         agent_runtime_deadlines: true,
@@ -179,25 +147,23 @@ pub fn declaration() -> HarnessCapabilities {
             location: SEND_SOURCE_GATE_LOCATION,
             origin_evidence: SEND_SOURCE_GATE_EVIDENCE,
         }],
-        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(
-            declared.catalogue_provider,
-        ),
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
+        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(catalogue_provider),
+        instruction_inventory: instructions.inventory,
         native_route: NativeRoute::ResponsesProxy {
-            endpoint_keys: declared.endpoint_keys,
-            reserved_providers: declared.reserved_providers,
+            endpoint_keys,
+            reserved_providers,
         },
         profile: ProfileCapabilities {
-            fields: declared.fields,
-            read_only_markers: declared.read_only_markers,
+            fields,
+            read_only_markers,
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,
             environment: eliot_core::api::harness::ProfileEnvironment {
-                auth_scope: declared.env_names,
-                cleanup_roots: declared.env_names,
-                protected_env: declared.env_names,
-                protected_home_paths: declared.home_paths,
-                protected_cleanup_names: declared.home_paths,
+                auth_scope: env_names,
+                cleanup_roots: env_names,
+                protected_env: env_names,
+                protected_home_paths: home_paths,
+                protected_cleanup_names: home_paths,
                 ..Default::default()
             },
             script_wrapper_cmd: true,
@@ -211,8 +177,8 @@ pub fn declaration() -> HarnessCapabilities {
         },
         quota_readback: Some(NativeQuotaReadback {
             runs_profile_command: Some(|_| true),
-            method: declared.rate_limits_method,
-            unsupported_note: Some(declared.unsupported_note),
+            method: rate_limits_method,
+            unsupported_note: Some(unsupported_note),
             ..quota_readback(
                 crate::discovery::quota_evidence,
                 crate::discovery::quota_usage_windows,
@@ -220,13 +186,24 @@ pub fn declaration() -> HarnessCapabilities {
             )
         }),
         external_route: Some(|profile, _| {
-            profile.get("route_binding").is_some_and(|value| !value.is_null()).then_some(
-                "Codex profile routes through an adopted proxy; ChatGPT account limits would describe the direct route",
-            )
+            profile
+                .get("route_binding")
+                .is_some_and(|value| !value.is_null())
+                .then_some(
+                    "Codex profile routes through an adopted proxy; ChatGPT account limits would describe the direct route",
+                )
         }),
         adhoc_effort: Some(AdhocEffort::Freeform),
         adhoc_launch: Some(adhoc_launch(
-            sandbox_permissions(true, "approval_policy", ["on-request", "never", "never"]),
+            sandbox_permissions(
+                true,
+                "approval_policy",
+                [
+                    SandboxApprovalPolicy::OnRequest.as_str(),
+                    SandboxApprovalPolicy::Never.as_str(),
+                    SandboxApprovalPolicy::Never.as_str(),
+                ],
+            ),
             McpPolicy::Minimal,
         )),
         documentation_section: Some("docs/harnesses/codex.md#sources"),
@@ -238,16 +215,16 @@ pub fn declaration() -> HarnessCapabilities {
         provider_response_route_identity: Some(response_route_identity),
         route_client_key_env_selector: Some(is_route_selector_env_name),
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::DeveloperInstructions,
-        project_instruction_read: crate::instructions::PROJECT_READ,
-        user_instruction_files: crate::instructions::USER_FILES,
+        project_instruction_read: instructions.project_read,
+        user_instruction_files: instructions.user_files,
         requires_pass_env: true,
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",
-            selectors: declared.env_names,
-            state_selector: declared.state_selector,
-            account_identity_keys: declared.account_identity_keys,
-            private_directory: declared.private_directory,
-            guard_file: declared.guard_file,
+            selectors: env_names,
+            state_selector,
+            account_identity_keys,
+            private_directory,
+            guard_file,
             binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
         native_discovery: true,
@@ -262,24 +239,31 @@ pub fn declaration() -> HarnessCapabilities {
         observed_families: eliot_core::OBSERVED_ROLLOUT_FAMILIES,
         observed_live_families: eliot_core::OBSERVED_ROLLOUT_FAMILIES,
         native_child_families: NATIVE_CHILD_FAMILIES,
-        executable_stems: declared.executable_stems,
+        executable_stems,
         detached_runtime: true,
-        version_prefixes: declared.version_prefixes,
+        version_prefixes,
         input_token_accounting: InputTokenAccounting::IncludesCacheReads,
         ..HarnessCapabilities::default()
     }
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
-    match (
-        snapshot["permissions"].as_str()?,
-        snapshot["approval_policy"].as_str()?,
-    ) {
-        ("read-only", _) => Some((0, 0)),
-        ("workspace-write", "on-request") => Some((1, 1)),
-        ("workspace-write", "never") => Some((2, 2)),
-        ("danger-full-access", _) => Some((3, 3)),
-        _ => None,
+    let permissions = snapshot["permissions"].as_str()?;
+    let approval = snapshot["approval_policy"].as_str()?;
+    if permissions == SandboxPermissions::ReadOnly.as_str() {
+        Some((0, 0))
+    } else if permissions == SandboxPermissions::WorkspaceWrite.as_str() {
+        if approval == SandboxApprovalPolicy::OnRequest.as_str() {
+            Some((1, 1))
+        } else if approval == SandboxApprovalPolicy::Never.as_str() {
+            Some((2, 2))
+        } else {
+            None
+        }
+    } else if permissions == SandboxPermissions::DangerFullAccess.as_str() {
+        Some((3, 3))
+    } else {
+        None
     }
 }
 

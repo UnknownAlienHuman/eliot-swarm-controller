@@ -12,6 +12,66 @@ use eliot_core::{Error, McpPolicy, Result, api::InstructionReadStatus};
 use serde_json::{Map, Value};
 use std::path::Path;
 
+pub fn leak_str(value: &str) -> &'static str {
+    Box::leak(value.to_owned().into_boxed_str())
+}
+
+pub fn leak_strs(values: impl IntoIterator<Item = impl AsRef<str>>) -> &'static [&'static str] {
+    Box::leak(
+        values
+            .into_iter()
+            .map(|value| leak_str(value.as_ref()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
+
+pub fn leak_one(value: &str) -> &'static [&'static str] {
+    Box::leak(vec![leak_str(value)].into_boxed_slice())
+}
+
+pub fn check_instruction_path(harness: &str, key: &str, path: &str) -> eliot_core::Result<()> {
+    if eliot_core::api::instructions::safe_relative_path(path) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::ProfileError,
+        format!(
+            "config.toml: harness.{harness}.{key}: instruction file path {path:?} is not a safe relative path"
+        ),
+    ))
+}
+
+pub fn duplicate_instruction_error(harness: &str, key: &str, path: &str) -> Error {
+    Error::new(
+        ErrorCode::ProfileError,
+        format!(
+            "config.toml: harness.{harness}.{key}: instruction file path {path:?} duplicates another harness path"
+        ),
+    )
+}
+
+pub fn check_other_instruction_path(
+    harness: &str,
+    key: &str,
+    path: &str,
+) -> eliot_core::Result<()> {
+    if eliot_core::api::HarnessCapabilities::require_registered().is_err() {
+        return Ok(());
+    }
+    for (name, capabilities) in eliot_core::api::HarnessCapabilities::declarations() {
+        if *name != harness
+            && capabilities
+                .instruction_inventory
+                .iter()
+                .any(|entry| entry.path == path)
+        {
+            return Err(duplicate_instruction_error(harness, key, path));
+        }
+    }
+    Ok(())
+}
+
 pub const fn quota_readback(
     evidence: QuotaEvidenceReader,
     usage_windows: QuotaUsageWindows,

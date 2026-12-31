@@ -2,63 +2,50 @@
 
 use eliot_core::api::harness::{
     AdhocLaunchDefaults, AdhocModel, AdhocPermissions, LegacyPreWriteRefusal, NativeAccessBounds,
-    NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
+    NativeMcpSources, NativeQuotaReadback, NativeRoute, ProfileCapabilities,
+    ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
+use eliot_plugin::capabilities::{adhoc_launch, leak_str, leak_strs, quota_readback};
 use serde_json::Value;
 
-/// Mode values for the declaration, read from the same settings the
-/// runtime validation reads (`settings::load_or_defaults()`).
-/// `HarnessCapabilities` holds `&'static` slices, so the first read is
-/// leaked into a process-lifetime cache; later edits apply to the next
-/// process, exactly as for the other leaked declaration values.
-fn declared_modes() -> &'static [&'static str] {
-    static MODES: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
-    MODES.get_or_init(|| {
-        let modes = crate::settings::load_or_defaults().dictionaries.modes;
-        let leaked: Vec<&'static str> = modes
-            .into_iter()
-            .map(|mode| &*Box::leak(mode.into_boxed_str()))
-            .collect();
-        Box::leak(leaked.into_boxed_slice())
-    })
-}
-
-/// The field slice itself is also `&'static`, so it is built once
-/// from `declared_modes` and leaked with it.
-fn declared_fields() -> &'static [ProfileFieldDeclaration] {
-    static FIELDS: std::sync::OnceLock<&'static [ProfileFieldDeclaration]> =
-        std::sync::OnceLock::new();
-    FIELDS.get_or_init(|| {
-        let fields: Box<[ProfileFieldDeclaration]> = Box::new([ProfileFieldDeclaration {
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let modes = leak_strs(&settings.dictionaries.modes);
+    let fields: &'static [ProfileFieldDeclaration] = Box::leak(
+        vec![ProfileFieldDeclaration {
             key: "mode",
             label: "Mode",
-            values: declared_modes(),
+            values: modes,
             use_catalogue_efforts: false,
-        }]);
-        Box::leak(fields)
-    })
-}
-
-/// The read-only marker is the first declared mode, from the same
-/// settings read as `declared_modes`.
-fn declared_read_only_markers() -> &'static [(&'static str, &'static str)] {
-    static MARKERS: std::sync::OnceLock<&'static [(&'static str, &'static str)]> =
-        std::sync::OnceLock::new();
-    MARKERS.get_or_init(|| match declared_modes().first() {
-        Some(plan) => {
-            let markers: Box<[(&'static str, &'static str)]> = Box::new([("mode", *plan)]);
-            Box::leak(markers)
-        }
+        }]
+        .into_boxed_slice(),
+    );
+    let read_only_markers: &'static [(&'static str, &'static str)] = match modes.first() {
+        Some(plan) => Box::leak(vec![("mode", *plan)].into_boxed_slice()),
         None => &[],
-    })
-}
-
-pub fn declaration() -> HarnessCapabilities {
-    let settings = crate::settings::load_or_defaults();
+    };
+    let steer_turn_refusal = leak_str(&settings.protocol.steer_turn_refusal);
+    let legacy_pre_write_refusals: &'static [LegacyPreWriteRefusal] = Box::leak(
+        vec![
+            LegacyPreWriteRefusal::StaleTurn(
+                CommandVerb::Interrupt,
+                eliot_plugin::acp::vendor::CANCEL_TURN_REFUSAL,
+            ),
+            LegacyPreWriteRefusal::StaleTurn(CommandVerb::Steer, steer_turn_refusal),
+            LegacyPreWriteRefusal::SendStreamUnresolved("Antigravity stream is unresolved"),
+        ]
+        .into_boxed_slice(),
+    );
+    let files = &settings.files;
+    let mcp_config_file = leak_str(&files.mcp_config_file);
+    let instructions = crate::instructions::declare(&settings);
     HarnessCapabilities {
         detached_runtime: true,
         agent_runtime_deadlines: true,
@@ -66,43 +53,29 @@ pub fn declaration() -> HarnessCapabilities {
         // per turn, instead of a dedicated verb. Explicit `swarm compact`
         // fails with "Agent plugin does not advertise compact".
         compact: false,
-        legacy_pre_write_refusals: Box::leak(Box::new([
-            LegacyPreWriteRefusal::StaleTurn(
-                CommandVerb::Interrupt,
-                eliot_plugin::acp::vendor::CANCEL_TURN_REFUSAL,
-            ),
-            LegacyPreWriteRefusal::StaleTurn(
-                CommandVerb::Steer,
-                Box::leak(
-                    settings
-                        .protocol
-                        .steer_turn_refusal
-                        .clone()
-                        .into_boxed_str(),
-                ),
-            ),
-            LegacyPreWriteRefusal::SendStreamUnresolved("Antigravity stream is unresolved"),
-        ])),
+        legacy_pre_write_refusals,
         oversized_frame_prefixes: &[
             "Antigravity stream ended on an oversized frame (frame_oversized ",
             "Antigravity stream contained an invalid frame (frame_oversized ",
         ],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelFamily,
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        project_instruction_read: crate::instructions::PROJECT_READ,
+        instruction_inventory: instructions.inventory,
+        project_instruction_read: None,
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
         ),
         // Installed AGY help exposes neither a standalone sign-in command nor sign-in status.
         native_auth: None,
-        native_route: NativeRoute::FixedCredential("antigravity-cli-keyring"),
+        native_route: NativeRoute::FixedCredential(leak_str(
+            &settings.install.fixed_credential_route,
+        )),
         profile: ProfileCapabilities {
-            fields: declared_fields(),
-            read_only_markers: declared_read_only_markers(),
+            fields,
+            read_only_markers,
             named_profile: Some(crate::profile_config::MAPPING),
             environment: eliot_core::api::harness::ProfileEnvironment {
-                protected_home_paths: &[".gemini", ".antigravity", ".agy"],
-                protected_cleanup_names: &[".antigravity"],
+                protected_home_paths: leak_strs(&files.protected_home_paths),
+                protected_cleanup_names: leak_strs(&files.protected_cleanup_names),
                 ..Default::default()
             },
             command_refusal: Some(|cmd| {
@@ -129,7 +102,7 @@ pub fn declaration() -> HarnessCapabilities {
             )
         }),
         quota_readback: Some(NativeQuotaReadback {
-            method: "usage --json",
+            method: leak_str(&settings.quota.args.join(" ")),
             ..quota_readback(
                 crate::install::quota_evidence,
                 crate::install::quota_usage_windows,
@@ -146,30 +119,30 @@ pub fn declaration() -> HarnessCapabilities {
         documentation_section: Some("docs/harnesses/antigravity.md#native-identity-and-transport"),
         native_access_bounds: Some(native_access_bounds),
         effort: true,
-        prepared_mcp_config: Some(eliot_core::api::harness::NativeMcpSources {
-            name: "Antigravity",
-            file: Box::leak(settings.files.mcp_config_file.clone().into_boxed_str()),
-            global_dir: ".gemini/config",
-            workspace_layers: &[".agents", ".agent", "_agents", "_agent"],
-            workspace_settings: ".gemini/config.json",
-            redirected_home_key: "personal_customization_dir",
-            plugins_directory: "plugins",
-            plugins_manifest: "plugins.json",
-            redirect_keys: &["entries", "inherits"],
-            servers_key: "mcpServers",
-            disabled_key: "disabled",
-            http_keys: &["serverUrl", "url", "httpUrl"],
+        prepared_mcp_config: Some(NativeMcpSources {
+            name: leak_str(&files.mcp_name),
+            file: mcp_config_file,
+            global_dir: leak_str(&files.mcp_global_dir),
+            workspace_layers: leak_strs(&files.mcp_workspace_layers),
+            workspace_settings: leak_str(&files.mcp_workspace_settings),
+            redirected_home_key: leak_str(&files.mcp_redirected_home_key),
+            plugins_directory: leak_str(&files.mcp_plugins_directory),
+            plugins_manifest: leak_str(&files.mcp_plugins_manifest),
+            redirect_keys: leak_strs(&files.mcp_redirect_keys),
+            servers_key: leak_str(&files.mcp_servers_key),
+            disabled_key: leak_str(&files.mcp_disabled_key),
+            http_keys: leak_strs(&files.mcp_http_keys),
         }),
         owner_rules_delivery: OwnerRulesDeliveryMethod::AntigravitySystemPromptAppend,
-        user_instruction_files: crate::instructions::USER_FILES,
+        user_instruction_files: instructions.user_files,
         reader_executable_discovery: true,
         resume_config: true,
         native_delete: true,
         guard_refusal_point: Some(InjectPoint::TurnSafePoint),
         configure_session_mode: ConfigureSessionMode::Always,
         configure_reports_effort_verification: true,
-        executable_stems: &["agy", "antigravity"],
-        version_prefixes: &["antigravity", "agy"],
+        executable_stems: leak_strs(&settings.install.exe_stems),
+        version_prefixes: leak_strs(&settings.install.version_prefixes),
         ..HarnessCapabilities::default()
     }
 }
@@ -195,7 +168,7 @@ mod tests {
     #[test]
     fn declaration_statics_match_settings_defaults() {
         let defaults = crate::settings::defaults();
-        let declaration = declaration();
+        let declaration = declaration(false);
         assert_eq!(
             declaration
                 .profile

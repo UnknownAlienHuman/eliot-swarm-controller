@@ -18,7 +18,7 @@ use eliot_core::api::{
 use eliot_core::{Error, Result};
 use std::{
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -32,23 +32,35 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
         eliot_plugin_antigravity::settings::DECLARATION,
         eliot_plugin_qwen_code::settings::DECLARATION,
     ]);
-    eliot_core::api::register_harness_capabilities([
-        ("codex", eliot_plugin_codex::capabilities::declaration()),
-        ("claude", eliot_plugin_claude::capabilities::declaration()),
-        (
-            "opencode",
-            eliot_plugin_opencode::capabilities::declaration(),
-        ),
-        ("muse", eliot_plugin_muse::capabilities::declaration()),
+    type Builder = eliot_core::api::harness::HarnessCapabilitiesBuilder;
+    let declarations: [(&str, Builder); 6] = [
+        ("codex", eliot_plugin_codex::capabilities::declaration),
+        ("claude", eliot_plugin_claude::capabilities::declaration),
+        ("opencode", eliot_plugin_opencode::capabilities::declaration),
+        ("muse", eliot_plugin_muse::capabilities::declaration),
         (
             "antigravity",
-            eliot_plugin_antigravity::capabilities::declaration(),
+            eliot_plugin_antigravity::capabilities::declaration,
         ),
         (
             "qwen-code",
-            eliot_plugin_qwen_code::capabilities::declaration(),
+            eliot_plugin_qwen_code::capabilities::declaration,
         ),
-    ])
+    ];
+    eliot_core::api::register_harness_capabilities(declarations)
+}
+
+/// Record the owner's `config.toml` and rebuild the declarations from it.
+pub fn configure_harness_capabilities(data_dir: &Path) -> Result<()> {
+    let config_file = data_dir.join("config.toml");
+    eliot_plugin::harness_settings::set_config_file(config_file.clone());
+    HarnessCapabilities::set_config_file(config_file);
+    HarnessCapabilities::refresh()
+}
+
+fn register_and_configure_harness_capabilities(data_dir: &Path) -> Result<()> {
+    register_harness_capabilities()?;
+    configure_harness_capabilities(data_dir)
 }
 
 /// Answer one local helper request, delimited by stdin EOF.
@@ -159,14 +171,14 @@ fn desktop_recovery_reply(
     }
     Ok(match operation {
         DesktopRecoveryOperation::ReadSettings => {
-            register_harness_capabilities()?;
+            register_and_configure_harness_capabilities(&data_dir)?;
             DesktopRecoveryHelperReply::ReadSettings {
                 protocol_version,
                 response: eliot_daemon::read_settings_for_repair(&data_dir)?,
             }
         }
         DesktopRecoveryOperation::SaveSettings(request) => {
-            register_harness_capabilities()?;
+            register_and_configure_harness_capabilities(&data_dir)?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -211,13 +223,13 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
             ),
         ));
     }
-    register_harness_capabilities()?;
     if !data_dir.is_absolute() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "native auth helper data directory must be absolute",
         ));
     }
+    register_and_configure_harness_capabilities(&data_dir)?;
     let capabilities = HarnessCapabilities::for_harness(&harness).ok_or_else(|| {
         Error::new(
             ErrorCode::Unsupported,

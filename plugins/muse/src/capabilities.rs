@@ -4,72 +4,75 @@ use eliot_core::api::harness::{
     AdhocEffort, ModelReaderOptions, NativeAccessBounds, NativeQuotaReadback, NativeRoute,
     ProfileCapabilities, ProfileFieldDeclaration,
 };
-use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
+use eliot_core::api::native_profile::{NativeSubagentsPolicy, SandboxPermissions};
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
+use eliot_plugin::capabilities::{
+    adhoc_launch, leak_one, leak_str, leak_strs, quota_readback, sandbox_permissions,
+};
 use serde_json::Value;
 
-/// The profile dictionaries are settings, not constants: the owner can
-/// extend them under `[harness.muse]` in `config.toml` without a rebuild.
-/// `HarnessCapabilities` holds `&'static` slices, so the first read is
-/// cached for the process lifetime by leaking its strings once.
-fn profile_fields() -> &'static [ProfileFieldDeclaration] {
-    static FIELDS: std::sync::OnceLock<&'static [ProfileFieldDeclaration]> =
-        std::sync::OnceLock::new();
-    FIELDS.get_or_init(|| {
-        let dictionaries = crate::settings::load_or_defaults().dictionaries;
-        let approvals = leak_values(dictionaries.approvals);
-        let permissions = leak_values(dictionaries.permissions);
-        Box::leak(
-            vec![
-                ProfileFieldDeclaration {
-                    key: "effort",
-                    label: "Effort",
-                    values: &COMMON_EFFORTS,
-                    use_catalogue_efforts: true,
-                },
-                ProfileFieldDeclaration {
-                    key: "approval",
-                    label: "Approval",
-                    values: approvals,
-                    use_catalogue_efforts: false,
-                },
-                ProfileFieldDeclaration {
-                    key: "permissions",
-                    label: "Permissions",
-                    values: permissions,
-                    use_catalogue_efforts: false,
-                },
-            ]
-            .into_boxed_slice(),
-        )
-    })
+fn profile_fields(settings: &crate::settings::MuseSettings) -> &'static [ProfileFieldDeclaration] {
+    let approvals = leak_strs(&settings.dictionaries.approvals);
+    let permissions = leak_strs(&settings.dictionaries.permissions);
+    let efforts = leak_strs(&settings.dictionaries.efforts);
+    Box::leak(
+        vec![
+            ProfileFieldDeclaration {
+                key: "effort",
+                label: "Effort",
+                values: efforts,
+                use_catalogue_efforts: true,
+            },
+            ProfileFieldDeclaration {
+                key: "approval",
+                label: "Approval",
+                values: approvals,
+                use_catalogue_efforts: false,
+            },
+            ProfileFieldDeclaration {
+                key: "permissions",
+                label: "Permissions",
+                values: permissions,
+                use_catalogue_efforts: false,
+            },
+        ]
+        .into_boxed_slice(),
+    )
 }
 
-fn leak_values(values: Vec<String>) -> &'static [&'static str] {
-    let strings: &'static [String] = Box::leak(values.into_boxed_slice());
-    let values: Vec<&'static str> = strings.iter().map(String::as_str).collect();
-    Box::leak(values.into_boxed_slice())
-}
-
-pub fn declaration() -> HarnessCapabilities {
+pub fn declaration(defaults: bool) -> HarnessCapabilities {
+    let settings = if defaults {
+        crate::settings::defaults()
+    } else {
+        crate::settings::load_or_defaults()
+    };
+    let instructions = crate::instructions::project_read(&settings);
+    let adhoc_modes = &settings.dictionaries.adhoc_modes;
+    let adhoc = [
+        adhoc_modes.first().map(String::as_str).unwrap_or_default(),
+        adhoc_modes.get(1).map(String::as_str).unwrap_or_default(),
+        adhoc_modes.get(2).map(String::as_str).unwrap_or_default(),
+    ];
+    let quota_method = settings.quota.args.join(" ");
     HarnessCapabilities {
         steer_next_turn: true,
         task_external_adoption: cfg!(windows),
-        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
+        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(leak_str(
+            &settings.models.catalogue_provider,
+        )),
+        instruction_inventory: &[],
         native_route: NativeRoute::FixedCredential("ambient"),
         profile: ProfileCapabilities {
-            fields: profile_fields(),
+            fields: profile_fields(&settings),
             named_profile: Some(crate::profile_config::MAPPING),
             environment: eliot_core::api::harness::ProfileEnvironment {
-                auth_scope: &["MUSE_AUTH_PATH", "META_API_KEY"],
-                managed_update: &["MUSE_NO_AUTO_UPDATE", "MUSE_UPDATE_INTERVAL_SECONDS"],
-                forwarded_update: Some("MUSE_UPDATE_INTERVAL_SECONDS"),
-                protected_env: &["MUSE_CONFIG_DIR"],
-                protected_home_paths: &[".muse"],
-                protected_cleanup_names: &[".muse"],
+                auth_scope: leak_strs(&settings.env.auth_scope),
+                managed_update: leak_strs(&settings.env.managed_update),
+                forwarded_update: Some(leak_str(&settings.env.forwarded_update)),
+                protected_env: leak_strs(&settings.env.protected_env),
+                protected_home_paths: leak_one(&settings.files.home_dir),
+                protected_cleanup_names: leak_one(&settings.files.home_dir),
                 ..Default::default()
             },
             approval_field: Some("approval"),
@@ -81,10 +84,10 @@ pub fn declaration() -> HarnessCapabilities {
             ..ModelReaderOptions::default()
         },
         quota_readback: Some(NativeQuotaReadback {
-            method: "usage --json",
-            unsupported_note: Some(
-                "Muse usage --json requires the installed Windows vendor launcher",
-            ),
+            method: leak_str(&quota_method),
+            unsupported_note: Some(leak_str(&format!(
+                "Muse {quota_method} requires the installed Windows vendor launcher"
+            ))),
             ..quota_readback(
                 crate::quota::quota_evidence,
                 crate::quota::quota_usage_windows,
@@ -97,19 +100,19 @@ pub fn declaration() -> HarnessCapabilities {
             sandbox_permissions(
                 true,
                 "approval",
-                ["onRequest", "promptUnmatched", "allowAll"],
+                [leak_str(adhoc[0]), leak_str(adhoc[1]), leak_str(adhoc[2])],
             ),
             McpPolicy::Inherit,
         )),
         documentation_section: Some("docs/harnesses/muse.md#usage-attribution"),
         native_access_bounds: Some(native_access_bounds),
         owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
-        project_instruction_read: crate::instructions::PROJECT_READ,
+        project_instruction_read: instructions,
         defer_harness_check: true, // #949
         resume_config: true,
         effort: true,
         compact: true,
-        compact_prompt: Some("/compact"),
+        compact_prompt: Some(leak_str(&settings.protocol.compact_command)),
         guard_refusal_point: Some(InjectPoint::Soonest),
         configure_session_mode: ConfigureSessionMode::Always,
         configure_requires_idle_turn: true,
@@ -117,8 +120,8 @@ pub fn declaration() -> HarnessCapabilities {
             "Muse ACP sets reasoning effort at launch; select the effort in the profile",
         ),
         configure_reports_effort_verification: true,
-        executable_stems: &["muse"],
-        version_prefixes: &["muse-code", "muse"],
+        executable_stems: leak_one(&settings.install.exe_stem),
+        version_prefixes: leak_strs(&settings.install.version_prefixes),
         session_input_includes_cache_reads: true,
         detached_runtime: true,
         agent_runtime_deadlines: true,
@@ -127,14 +130,22 @@ pub fn declaration() -> HarnessCapabilities {
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
-    match (
-        snapshot["permissions"].as_str()?,
-        snapshot["approval"].as_str(),
-    ) {
-        ("danger-full-access", _) => Some((3, 3)),
-        ("workspace-write", Some("onRequest" | "denyUnmatched")) => Some((1, 1)),
-        ("workspace-write", Some("promptUnmatched" | "allowAll")) => Some((2, 2)),
-        ("workspace-write", None) => Some((1, 2)),
-        _ => None,
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let permissions = snapshot["permissions"].as_str()?;
+    if permissions == SandboxPermissions::DangerFullAccess.as_str() {
+        return Some((3, 3));
+    }
+    if permissions != SandboxPermissions::WorkspaceWrite.as_str() {
+        return None;
+    }
+    match snapshot["approval"].as_str() {
+        Some(approval) if dictionaries.ask_modes.iter().any(|mode| mode == approval) => {
+            Some((1, 1))
+        }
+        Some(approval) if dictionaries.auto_modes.iter().any(|mode| mode == approval) => {
+            Some((2, 2))
+        }
+        None => Some((1, 2)),
+        Some(_) => None,
     }
 }

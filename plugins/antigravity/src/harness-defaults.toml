@@ -1,9 +1,7 @@
 # Original values for everything this plugin knows about Antigravity.
 # The owner overrides individual keys under [harness.antigravity] in
 # config.toml; this document is the fallback for every key not written
-# there. Keep it in step with the built-in dictionaries in
-# profile_config.rs, install.rs and capabilities.rs, which seed the
-# capability declaration.
+# there.
 
 [launch]
 args = ["acp", "--stdio", "--include-default-customizations=false"]

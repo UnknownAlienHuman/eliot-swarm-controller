@@ -1,9 +1,7 @@
 # Original values for everything this plugin knows about Qwen Code.
 # The owner overrides individual keys under [harness.qwen-code] in
 # config.toml; this document is the fallback for every key not written
-# there. Keep it in step with the built-in dictionaries in profile.rs
-# and the vendor declaration in vendor.rs, which seed the capability
-# declaration.
+# there.
 
 [launch]
 args = ["--acp"]

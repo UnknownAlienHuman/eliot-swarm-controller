@@ -147,6 +147,13 @@ pub struct Install {
 }
 
 pub fn load() -> Result<AntigravitySettings> {
+    let settings = read_settings()?;
+    crate::instructions::validate_local(&settings)?;
+    crate::instructions::validate_duplicates(&settings)?;
+    Ok(settings)
+}
+
+fn read_settings() -> Result<AntigravitySettings> {
     eliot_plugin::harness_settings::load("antigravity", DEFAULTS)
 }
 
@@ -159,7 +166,10 @@ pub fn defaults() -> AntigravitySettings {
 }
 
 pub fn load_or_defaults() -> AntigravitySettings {
-    load().unwrap_or_else(|_| defaults())
+    read_settings()
+        .ok()
+        .filter(|settings| crate::instructions::validate_local(settings).is_ok())
+        .unwrap_or_else(defaults)
 }
 
 pub const DECLARATION: eliot_plugin::harness_settings::Declaration =

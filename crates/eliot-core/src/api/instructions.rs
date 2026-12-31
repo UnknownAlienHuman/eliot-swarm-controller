@@ -193,7 +193,7 @@ impl InstructionDeliveryView {
     }
 }
 
-fn safe_relative_path(path: &str) -> bool {
+pub fn safe_relative_path(path: &str) -> bool {
     !path.trim().is_empty()
         && !path.starts_with('/')
         && !path.starts_with('\\')

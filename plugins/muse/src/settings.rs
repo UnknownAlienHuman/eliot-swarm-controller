@@ -22,6 +22,7 @@ pub struct MuseSettings {
     pub models: Models,
     pub quota: Quota,
     pub env: Env,
+    pub instructions: Instructions,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -30,6 +31,7 @@ pub struct Install {
     pub version_files: Vec<String>,
     pub searched_version_file: String,
     pub exe_stem: String,
+    pub version_prefixes: Vec<String>,
     pub payload_prefix: String,
     pub payload_suffix: String,
     pub payload_max_version_chars: usize,
@@ -62,6 +64,9 @@ pub struct Dictionaries {
     pub approvals: Vec<String>,
     pub permissions: Vec<String>,
     pub efforts: Vec<String>,
+    pub ask_modes: Vec<String>,
+    pub auto_modes: Vec<String>,
+    pub adhoc_modes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,6 +78,7 @@ pub struct Files {
     pub local_share_path: Vec<String>,
     pub config_fallback_dir: String,
     pub muse_dir: String,
+    pub home_dir: String,
     pub settings_file: String,
     pub max_settings_bytes: u64,
 }
@@ -95,6 +101,7 @@ pub struct Mcp {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Models {
     pub args: Vec<String>,
+    pub catalogue_provider: String,
     pub timeout_secs: u64,
     pub max_output_bytes: usize,
     pub catalog_dir: String,
@@ -151,10 +158,26 @@ pub struct QuotaWindowDef {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Env {
+    pub auth_scope: Vec<String>,
+    pub managed_update: Vec<String>,
+    pub forwarded_update: String,
+    pub protected_env: Vec<String>,
     pub alternate_route: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Instructions {
+    pub agents_file: String,
+    pub override_file: String,
+}
+
 pub fn load() -> Result<MuseSettings> {
+    let settings = read_settings()?;
+    crate::instructions::validate_local(&settings)?;
+    Ok(settings)
+}
+
+fn read_settings() -> Result<MuseSettings> {
     eliot_plugin::harness_settings::load("muse", DEFAULTS)
 }
 
@@ -166,7 +189,10 @@ pub fn defaults() -> MuseSettings {
 }
 
 pub fn load_or_defaults() -> MuseSettings {
-    load().unwrap_or_else(|_| defaults())
+    read_settings()
+        .ok()
+        .filter(|settings| crate::instructions::validate_local(settings).is_ok())
+        .unwrap_or_else(defaults)
 }
 
 pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
