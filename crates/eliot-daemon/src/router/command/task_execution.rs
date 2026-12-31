@@ -383,9 +383,12 @@ impl Router {
                 format!(
                     "First read each file listed in definition.required_sources and docs/swarm/ARCHITECTURE.md (if present) in full, using a separate Read, cat or Get-Content -Raw call per file. \
                  Plan from the original request and goal below without editing project files. \
-                 Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
+                 Use swarm_run with task.plan for the full next set of children. Omit id (Swarm assigns it). \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include the original criterion IDs each child covers. \
+                 Set each child's criteria to the parent IDs it covers (e.g. [\"C1\"]); put full criteria in definition. Report children need review=true for automatic acceptance. \
+                 Answer each child question by retaining its task_id and expected_rev with a revised full definition: widen scope within the goal, correct criteria or put the answer in constraints. \
+                 Retain working siblings without a definition. Only for an architecture change, login or extra spending, submit task.blocked instead with rev, one question and your proposal for the Owner Inbox; end the turn. \
+                 If owner_resumed_after contains a question, the Owner resumed after it. Do not ask it again. Revise the child's definition so it can recheck the blocker and continue. \
                  If rev differs from planned_rev, reassess coverage and retain the child only at its current rev. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
                  Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
@@ -556,6 +559,17 @@ impl Router {
         };
         let change = store.claim_task(input, now_ms())?;
         self.publish_locked(&change.events);
+        if change
+            .events
+            .iter()
+            .any(|e| e.kind == "task.claim_blocked" && e.data["reason"] == "definition")
+            && let Some(parent) = self
+                .inner
+                .store
+                .read(|s| s.task_aggregate_parent_for_child(&task.task_id))?
+        {
+            self.publish_locked(&store.replan_after_child_change(&parent, now_ms())?);
+        }
         Ok(())
     }
 

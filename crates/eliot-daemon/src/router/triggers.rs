@@ -307,10 +307,13 @@ fn repair_event(event: &Event) -> bool {
     event.source == "daemon"
         && match event.kind.as_str() {
             "task.claim_blocked" => event.data["reason"] == "definition",
-            "task.stop" => matches!(
-                event.data["reason"].as_str(),
-                Some("blocked:cant" | "blocked:input")
-            ),
+            "task.stop" => {
+                event.data["role"] != "manager"
+                    && matches!(
+                        event.data["reason"].as_str(),
+                        Some("blocked:cant" | "blocked:input")
+                    )
+            }
             "task.route_wait"
             | "task.launch_failed"
             | "task.result_rejected"

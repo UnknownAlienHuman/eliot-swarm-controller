@@ -1,5 +1,25 @@
 use super::*;
 
+pub(crate) fn attempt_edit_tx(
+    tx: &Transaction<'_>,
+    principal: &str,
+    task: &str,
+    rev: i64,
+    definition: TaskDefinition,
+    now: i64,
+) -> Result<Change<TaskMutationResponse>> {
+    let edit = TaskEditRequest {
+        id: Ulid::generate().to_string(),
+        task_id: task.to_owned(),
+        expected_rev: rev,
+        definition,
+        field_intent: None,
+    };
+    let policy = core::SecretPolicy::default();
+    let admission = TaskAdmission::prepare(principal, &edit.id, "task.edit", &edit, &policy, now)?;
+    Store::commit_task_edit_tx(tx, admission, principal, &edit, (Ok(()), None), None, now)
+}
+
 fn edit_task_execution_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,

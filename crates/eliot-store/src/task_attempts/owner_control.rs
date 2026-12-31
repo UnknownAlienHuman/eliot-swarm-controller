@@ -481,6 +481,10 @@ pub(super) fn resume_tx(
                 "Task Runtime custody is unresolved. Swarm will keep reconciling it before resume.",
             ));
         }
+        let manager = state
+            .current_attempt
+            .as_ref()
+            .is_some_and(|a| a.role == AttemptRole::Manager);
         let operation = format!("owner-resume-{}", request.id);
         let reply = tasks::repair_reply_on(tx, task)?;
         let text = reply.map(|answer| {
@@ -525,12 +529,14 @@ pub(super) fn resume_tx(
             &state,
             &TaskExecutionEvent::OwnerResume {
                 expected_rev: request.expected_rev,
-                target: if resume.is_some() {
+                target: if manager {
+                    TaskStatus::Held
+                } else if resume.is_some() {
                     TaskStatus::Running
                 } else {
                     TaskStatus::Ready
                 },
-                held_reason: None,
+                held_reason: manager.then(|| "children".into()),
                 resume,
             },
         )?;

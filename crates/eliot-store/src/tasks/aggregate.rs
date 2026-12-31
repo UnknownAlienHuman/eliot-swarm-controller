@@ -25,8 +25,29 @@ pub(super) struct TaskPlanMember {
     pub(super) criteria: Vec<String>,
 }
 
-pub(super) const STALE_PLAN_CHILD: &str = "
-    (child.status='cancelled' OR child.rev<>json_extract(member.value,'$.rev'))";
+// The same current question belongs in the plan, not in repair or the Owner Inbox.
+pub(crate) const PLAN_QUESTION: &str = "
+    CASE WHEN child.mode='direct' AND EXISTS (
+        SELECT 1 FROM tasks p JOIN task_attempts a ON a.attempt_id=p.split_by_attempt_id
+        WHERE p.id=child.parent AND p.mode='aggregate' AND p.status='held' AND a.role='manager'
+    ) THEN CASE
+        WHEN child.status='held' AND child.held_reason IN ('blocked:input','blocked:cant')
+        THEN (SELECT detail FROM task_blockers WHERE attempt_id=child.current_attempt_id
+              AND rev=child.rev AND reason=child.held_reason)
+        WHEN child.status='ready' THEN (
+            SELECT CASE WHEN json_extract(receipt,'$.task.rev')=child.rev
+                       AND json_extract(receipt,'$.claim_blocker.reason')='definition'
+                   THEN COALESCE(json_extract(receipt,'$.claim_blocker.detail'),'Invalid Task definition') END
+            FROM task_admissions WHERE task_id=child.id AND method='task.claim'
+            ORDER BY created_at DESC,id DESC LIMIT 1)
+    END END";
+
+pub(super) fn stale_plan_child() -> String {
+    format!(
+        "(child.status='cancelled' OR child.rev<>json_extract(member.value,'$.rev')
+        OR {PLAN_QUESTION} IS NOT NULL)"
+    )
+}
 
 pub(super) const WAITING_CHILDREN: &str = "
     parent.mode='aggregate' AND parent.status='held' AND parent.plan_ready
@@ -44,8 +65,9 @@ impl Store {
              WHERE child.id=?1 AND {WAITING_CHILDREN}
              AND EXISTS (SELECT 1 FROM json_each(parent.children) member
                  WHERE json_extract(member.value,'$.task_id')=child.id
-                 AND (child.status='done' OR {STALE_PLAN_CHILD}))
-             UNION ALL SELECT t.id {REPAIRED_FROM} AND repair.id=?1 AND repair.mode='aggregate'"
+                 AND (child.status='done' OR {}))
+             UNION ALL SELECT t.id {REPAIRED_FROM} AND repair.id=?1 AND repair.mode='aggregate'",
+            stale_plan_child()
         );
         self.connection
             .prepare_cached(&sql)
@@ -62,7 +84,7 @@ impl Store {
              OR ({WAITING_CHILDREN} AND EXISTS (
                  SELECT 1 FROM json_each(parent.children) member
                  JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
-                 WHERE child.parent=parent.id AND {STALE_PLAN_CHILD}))
+                 WHERE child.parent=parent.id AND {}))
              OR (parent.mode='aggregate' AND parent.status='review'
                  AND parent.plan_ready AND parent.result IS NOT NULL
                  AND parent.current_attempt_id IS NULL)
@@ -76,7 +98,8 @@ impl Store {
                      WHERE child.id IS NULL OR child.parent<>parent.id
                         OR child.rev<>json_extract(member.value,'$.rev')
                         OR child.status<>'done'
-                 )) UNION ALL SELECT t.id {REPAIRED_FROM} ORDER BY 1"
+                 )) UNION ALL SELECT t.id {REPAIRED_FROM} ORDER BY 1",
+            stale_plan_child()
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));

@@ -195,7 +195,7 @@ pub(crate) fn task_owner_wait_on(
                 "SELECT json_extract(s.evidence,'$.stop.detail') FROM task_analysis_subjects s
              JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
              WHERE t.id=?1 AND s.closed_at IS NULL
-               AND json_extract(s.evidence,'$.stop.reason')='blocked:cant'",
+               AND json_extract(s.evidence,'$.stop.reason') IN ('blocked:cant','blocked:input')",
                 [task],
                 |row| row.get::<_, String>(0),
             )
@@ -210,7 +210,7 @@ pub(crate) fn task_owner_wait_on(
     if core::TaskBlocker::is_hold(reason)
         && let Some(text) = blocker_text_on(conn, task, reason)?
     {
-        wait.next_step = format!("The executor reported a blocker.\n\n{text}");
+        wait.next_step = format!("The Task needs an answer.\n\n{text}");
         wait.owner_action = Some(
             "Resolve the blocker and resume the Task, or edit the Task to provide new instructions.".into()
         );

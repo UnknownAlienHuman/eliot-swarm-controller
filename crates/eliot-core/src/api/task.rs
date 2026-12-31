@@ -1326,6 +1326,9 @@ pub enum TaskPlanChild {
     Retained {
         task_id: String,
         expected_rev: i64,
+        /// Supply the revised definition to answer a stopped child. Omit to keep it unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<TaskDefinition>,
         criteria: Vec<String>,
         #[serde(
             default,
@@ -1402,10 +1405,14 @@ impl TaskPlanBody {
                 TaskPlanChild::Retained {
                     task_id,
                     expected_rev,
+                    definition,
                     criteria,
                     ..
                 } => {
                     validate_ulid(task_id)?;
+                    if let Some(definition) = definition {
+                        definition.validate()?;
+                    }
                     if task_id == parent_id || *expected_rev < 1 || !retained.insert(task_id) {
                         return Err(Error::invalid_field(
                             "full_next_child_set",

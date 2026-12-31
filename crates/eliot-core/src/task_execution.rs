@@ -1024,7 +1024,8 @@ lifecycle_rules! {
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         PROVIDER_RECLAIM: [Held] "hold_lifted" ["provider_absent_start"] => Some(TaskStatus::Ready);
         RESULT_BLOCKED: [Running] "blocked" ["executor_blocked"] => Some(TaskStatus::Held);
-        RESULT_CANT_ANALYSIS: [Running] "blocked" ["repeated_cant"] => Some(TaskStatus::Held), "analysis";
+        MANAGER_BLOCKED: [Held] "blocked" ["manager_needs_owner"] => Some(TaskStatus::Held);
+        RESULT_BLOCKER_ANALYSIS: [Running] "blocked" ["repeated_blocker"] => Some(TaskStatus::Held), "analysis";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
         RESULT_MISSING: [Running] "result_report" ["missing_report"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_report" ["repeated_missing_report"] => Some(TaskStatus::Held), "analysis";
@@ -2180,7 +2181,15 @@ pub fn reduce_task_execution(
             held_reason,
             resume,
         } => {
-            let executor_wait = state.executor_blocked();
+            let manager = state
+                .current_attempt
+                .as_ref()
+                .is_some_and(|a| a.role == AttemptRole::Manager);
+            let executor_wait = state.executor_blocked() && !manager;
+            let manager_resume = state.executor_blocked()
+                && manager
+                && *target == TaskStatus::Held
+                && held_reason.as_deref() == Some("children");
             if *expected_rev != state.rev
                 || (publication
                     && !matches!(
@@ -2189,6 +2198,7 @@ pub fn reduce_task_execution(
                     ))
                 || (!publication
                     && !executor_wait
+                    && !manager_resume
                     && state.held_reason.as_deref() != Some("blocked:owner_stop"))
                 || (executor_wait
                     && !matches!(

@@ -40,7 +40,8 @@ pub use claim::{TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome};
 use claim_admission::*;
 pub(crate) use detector::settle_observed_report_tx;
 pub(crate) use edits::{
-    decide_dependency_gate_tx, decide_verdict_gate_tx, task_held_resume_on, verdict_task_gate_on,
+    attempt_edit_tx, decide_dependency_gate_tx, decide_verdict_gate_tx, task_held_resume_on,
+    verdict_task_gate_on,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,

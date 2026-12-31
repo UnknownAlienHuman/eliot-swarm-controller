@@ -307,12 +307,24 @@ pub(crate) fn settle_observed_report_tx(
     let event = if let Some((seq, text)) = pending_blocker(tx, scope, turn_id)? {
         let (blocker, explanation) = TaskBlocker::parse(&text);
         let mut counters = read_detector_counters(tx, &scope.task)?;
-        let repeated = blocker == TaskBlocker::Cant
+        let repeated_cant = blocker == TaskBlocker::Cant
             && counters.cant > 0
             && crate::tasks::blocker_text_on(tx, &scope.task, blocker.reason())?.is_some_and(
                 |last| explanation.is_empty() || TaskBlocker::parse(&last).1 == explanation,
             );
-        counters.cant = if repeated {
+        let repeated = repeated_cant
+            || (scope.rev > 1
+                && matches!(blocker, TaskBlocker::Input | TaskBlocker::Cant)
+                && db!(tx.query_row(
+                "SELECT b.detail FROM task_admissions e JOIN task_attempts a ON a.task_id=e.task_id
+                 JOIN task_blockers b ON b.attempt_id=a.attempt_id
+                 WHERE e.task_id=?1 AND e.method='task.edit' AND e.principal GLOB 'manager:*'
+                   AND json_extract(e.receipt,'$.rev')=?2 AND b.rev=?2-1
+                   AND b.reason IN ('blocked:input','blocked:cant') ORDER BY b.gen DESC LIMIT 1",
+                params![scope.task, scope.rev], |r| r.get::<_, String>(0)
+            ).optional())
+                .is_some_and(|last| TaskBlocker::parse(&last).1 == explanation));
+        counters.cant = if repeated_cant {
             counters.cant.saturating_add(1)
         } else {
             u32::from(blocker == TaskBlocker::Cant)

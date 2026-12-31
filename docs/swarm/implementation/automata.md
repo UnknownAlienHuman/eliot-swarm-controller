@@ -56,9 +56,9 @@ merged_oid = ""
 
 #### План менеджера
 
-Встроенный `on_event` передаёт менеджеру постоянные ошибки маршрута по причине `definition`, а не по отсутствию срока повтора. Если программы нет, контроллер каждые пять секунд проверяет её и для исполнителя, и для менеджера. Когда программа возвращается, запуск продолжается без правки настроек. Временная нехватка места не дублирует открытое исправление той же ревизии.
+Если план составил менеджер, вопрос ребёнка (`blocked:input`, `blocked:cant`) или отказ claim по `definition` снимает `plan_ready`. Менеджер получает слова ребёнка и его определение. В `task.plan` он сохраняет id и expected_rev, добавляя к `retained` исправленную `definition`: расширяет scope в пределах цели, меняет критерий или отвечает в constraints. Обычный edit продолжает работу на той же ветке. Повтор вопроса после ответа идёт на разбор другой модели.
 
-Занятость, проба провайдера и единичный отказ ревью не запускают исправление. Отсутствие маршрута менеджера, ревьюера или аналитика даёт одно `task.repair_needed` в начале ожидания. Остальные причины используют существующие события. Приёмка исправления снимает только исходное ожидание, но не паузу владельца.
+Смену архитектуры, вход или дополнительные расходы менеджер выносит через `task.blocked` в Inbox владельца. После Resume следующий менеджер видит этот вопрос в `owner_resumed_after` и новой ревизией поручает ребёнку перепроверить препятствие. Без менеджера цели `on_event` создаёт отдельную задачу исправления.
 
 `definition.mode=direct` — обычная Task, создаётся в ready. `mode=aggregate` допускает только kind=report и создаётся в held(children) с пустым набором детей и plan_ready=false. Такой родитель не получает executor и не считается выполненным из-за пустого списка. Mode сохраняется при обычном edit; перевод direct → aggregate разрешён только принятым split. Цель остаётся Task, отдельного автомата Goal нет.
 
@@ -141,7 +141,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `step_blocked` | Интегратор установил препятствие до публикации либо сверкой доказал отсутствие отправки. | integrating, held |
 | `edit` | task.edit владельца, менеджера или согласованный вердикт edit разборщика | НЕФИНАЛЬНЫЕ |
 | `cancel` | swarm task cancel владельца | НЕФИНАЛЬНЫЕ |
-| `blocked` | агент: swarm task blocked [текст] | running |
+| `blocked` | исполнитель или менеджер: swarm task blocked [текст] | running, held |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
 | `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |
@@ -164,6 +164,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `verdict` | разборщик (Verdict kind = analysis) | held |
 | `children_done` | task controller: plan_ready=true, непустой текущий набор children done, зависимости и child rev актуальны, manager и pending plan завершены | held |
 | `child_cancelled` | task controller: дочерняя cancelled | held |
+| `child_blocked` | task controller: ребёнку нужен ответ в плане | held |
 | `child_revised` | task controller: ревизия неотменённого ребёнка отличается от принятой в плане | held |
 | `reconcile_reachable` | сверка: IntegrationStep.new_oid достижим из origin/main | held |
 | `reconcile_absent` | сверка: эффект шага отсутствует на origin/main | held |

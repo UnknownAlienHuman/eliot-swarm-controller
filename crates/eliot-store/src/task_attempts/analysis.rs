@@ -1126,23 +1126,12 @@ fn apply_analysis_proposal_tx(
     {
         // The authenticated proposal was secret-checked before recording.
         let principal = format!("attempt:{}:{}", analyst.id, scope.rev);
-        let edit = TaskEditRequest {
-            id: Ulid::generate().to_string(),
-            task_id: scope.task.clone(),
-            expected_rev: scope.rev,
-            definition: edited_definition_on(tx, scope, proposed)?,
-            field_intent: None,
-        };
-        let policy = core::SecretPolicy::default();
-        let admission =
-            TaskAdmission::prepare(&principal, &edit.id, "task.edit", &edit, &policy, now)?;
-        let change = Store::commit_task_edit_tx(
+        let change = attempt_edit_tx(
             tx,
-            admission,
             &principal,
-            &edit,
-            (Ok(()), None),
-            None,
+            &scope.task,
+            scope.rev,
+            edited_definition_on(tx, scope, proposed)?,
             now,
         )?;
         return analysis_resolved_tx(

@@ -226,12 +226,14 @@ impl Store {
     /// Recheck membership and the committed child outcome before changing the parent.
     pub fn replan_after_child_change(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let Some((reason, child, cancelled)) = stale_plan_child_on(tx, task_id)? else {
+            let Some((reason, child, event)) = stale_plan_child_on(tx, task_id)? else {
                 return Ok(Vec::new());
             };
             // A revised child can keep running. Only a new plan can bind its
             // current revision to the parent's criteria.
-            if cancelled && settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
+            if event == "task.child_cancelled"
+                && settled_plan_child_subtree_on(tx, task_id, &child)?.is_none()
+            {
                 return Ok(Vec::new());
             }
             db!(tx.execute(
@@ -239,12 +241,15 @@ impl Store {
                 params![task_id, now],
             ));
             let mut wait = task_owner_wait(&reason);
-            let (event, message) = if cancelled {
-                ("task.child_cancelled", "was cancelled.")
-            } else {
-                ("task.child_revised", "changed revision.")
-            };
-            wait.reason = format!("Child Task {child} {message}");
+            match event.as_str() {
+                "task.child_cancelled" => {
+                    wait.reason = format!("Child Task {child} was cancelled.")
+                }
+                "task.child_revised" => {
+                    wait.reason = format!("Child Task {child} changed revision.")
+                }
+                _ => wait.next_step = format!("The manager will answer child Task {child}."),
+            }
             if reason == "blocked:owner_stop" {
                 wait.next_step = "Recheck the plan after the owner resumes the Task.".into();
                 wait.owner_action = Some("Resume the Task when replanning may continue.".into());
@@ -253,7 +258,7 @@ impl Store {
             Ok(vec![insert_task_event(
                 tx,
                 now,
-                event,
+                &event,
                 task_id,
                 json!({"task_id":task_id,"child_task_id":child}),
             )?])
@@ -261,13 +266,16 @@ impl Store {
     }
 }
 
-fn stale_plan_child_on(conn: &Connection, task: &str) -> Result<Option<(String, String, bool)>> {
+fn stale_plan_child_on(conn: &Connection, task: &str) -> Result<Option<(String, String, String)>> {
     let sql = format!(
-        "SELECT parent.held_reason,child.id,child.status='cancelled'
+        "SELECT parent.held_reason,child.id,CASE
+            WHEN child.status='cancelled' THEN 'task.child_cancelled'
+            WHEN child.rev<>json_extract(member.value,'$.rev') THEN 'task.child_revised'
+            ELSE 'task.child_blocked' END
          FROM tasks parent JOIN json_each(parent.children) member
          JOIN tasks child ON child.id=json_extract(member.value,'$.task_id') AND child.parent=parent.id
-         WHERE parent.id=?1 AND {WAITING_CHILDREN} AND {STALE_PLAN_CHILD}
-         ORDER BY child.id LIMIT 1"
+         WHERE parent.id=?1 AND {WAITING_CHILDREN} AND {}
+         ORDER BY child.id LIMIT 1", stale_plan_child()
     );
     conn.query_row(&sql, [task], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -365,12 +373,27 @@ pub(crate) fn commit_task_plan_tx(
             TaskPlanChild::Retained {
                 task_id,
                 expected_rev,
+                definition,
                 criteria,
                 ..
             } => {
+                let rev = if let Some(answer) = definition {
+                    let change = crate::task_attempts::attempt_edit_tx(
+                        tx,
+                        &format!("manager:{}", request.attempt_id),
+                        task_id,
+                        *expected_rev,
+                        answer.clone(),
+                        now,
+                    )?;
+                    events.extend(change.events);
+                    change.value.rev
+                } else {
+                    *expected_rev
+                };
                 members.push(TaskPlanMember {
                     task_id: task_id.clone(),
-                    rev: *expected_rev,
+                    rev,
                     criteria: criteria.clone(),
                 });
             }

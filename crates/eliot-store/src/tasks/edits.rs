@@ -32,6 +32,7 @@ pub(crate) fn task_request_history_on(
     // Match the applied revision, not a later pending or rejected edit.
     let editor: Option<String> = db!(db.query_row(
         "SELECT CASE
+           WHEN a.principal GLOB 'manager:*' THEN 'Manager ' || substr(a.principal,9)
            WHEN a.method='task.plan' AND a.principal GLOB 'attempt:*' THEN 'Manager ' || a.principal
            WHEN a.principal GLOB 'attempt:*' OR a.principal GLOB 'analysis:*' THEN 'Analyst ' || a.principal
            WHEN a.principal GLOB 'agent:*' THEN 'Project manager ' || a.principal

@@ -75,6 +75,19 @@ impl TaskResultTransition {
         park_op_id: &str,
     ) -> Result<TaskExecutionIntent> {
         let attempt = validate_current_attempt(state, scope)?;
+        if let Self::Blocked { blocker, .. } = self
+            && attempt.role == AttemptRole::Manager
+            && attempt.status == AttemptStatus::Running
+            && state.held_reason.as_deref() == Some("children")
+        {
+            MANAGER_BLOCKED.apply_task(state)?;
+            state.held_reason = Some(blocker.reason().to_owned());
+            return request_stop(
+                current_attempt_mut(state, scope)?,
+                park_op_id,
+                "manager_blocked",
+            );
+        }
         if attempt.role != AttemptRole::Executor || attempt.status != AttemptStatus::Running {
             return Err(invalid_transition(
                 "A result requires the running executor Attempt",
@@ -86,9 +99,9 @@ impl TaskResultTransition {
             Self::ReportOwnerGate => RESULT_REPORT_GATE,
             Self::Rejected => RESULT_REJECTED,
             Self::Blocked {
-                blocker: TaskBlocker::Cant,
+                blocker: TaskBlocker::Cant | TaskBlocker::Input,
                 repeated: true,
-            } => RESULT_CANT_ANALYSIS,
+            } => RESULT_BLOCKER_ANALYSIS,
             Self::Blocked { blocker, .. } => {
                 state.held_reason = Some(blocker.reason().to_owned());
                 RESULT_BLOCKED

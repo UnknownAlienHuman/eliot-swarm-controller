@@ -427,19 +427,20 @@ pub(super) fn validate_task_plan_children(
             TaskPlanChild::Retained {
                 task_id,
                 expected_rev,
+                definition,
                 criteria,
                 ..
             } => {
-                let retained: Option<(i64, String)> = db!(conn
+                let retained: Option<(i64, String, bool)> = db!(conn
                     .query_row(
-                        "SELECT t.rev,p.definition FROM tasks t JOIN export_pending p
-                         ON p.task_id=t.id AND p.rev=t.rev
-                         WHERE t.id=?1 AND t.parent=?2 AND t.status<>'cancelled'",
+                        &format!("SELECT child.rev,d.definition,{} IS NOT NULL
+                         FROM tasks child JOIN export_pending d ON d.task_id=child.id AND d.rev=child.rev
+                         WHERE child.id=?1 AND child.parent=?2 AND child.status<>'cancelled'", tasks::PLAN_QUESTION),
                         params![task_id, request.task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional());
-                let (rev, raw) = retained.ok_or_else(|| {
+                let (rev, raw, question) = retained.ok_or_else(|| {
                     Error::new(
                         ErrorCode::StaleRevision,
                         "Retained child must belong to this goal and remain uncancelled",
@@ -451,7 +452,23 @@ pub(super) fn validate_task_plan_children(
                         format!("Retained child {task_id} is now at revision {rev}"),
                     ));
                 }
-                (tasks::decode(&raw)?, criteria)
+                let current = tasks::decode(&raw)?;
+                if let Some(answer) = definition {
+                    if !question
+                        || answer == &current
+                        || tasks::task_infra_custody_open_on(conn, task_id)?
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Conflict,
+                            format!(
+                                "Only a stopped child with a question can receive a revised definition: {task_id}"
+                            ),
+                        ));
+                    }
+                    (answer.clone(), criteria)
+                } else {
+                    (current, criteria)
+                }
             }
             TaskPlanChild::New {
                 definition,
@@ -671,44 +688,51 @@ impl Store {
     /// as input to the next manager Attempt.
     pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
         self.ensure_committed_reads()?;
-        let (definition, children, rejected_review, rejected_acceptance): (
+        // After a manager blocks, only Resume reopens planning at the same revision.
+        let (definition, children, rejected_review, rejected_acceptance, resumed_question): (
             String,
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
         ) = db!(self.connection.query_row(
-            "SELECT d.definition, (SELECT json_group_array(json_object(
-                     'task_id', c.id, 'rev', c.rev, 'status', c.status,
+            &format!("SELECT d.definition, (SELECT json_group_array(json_object(
+                     'task_id', child.id, 'rev', child.rev, 'status', child.status,
                      'planned_rev', json_extract(member.value,'$.rev'),
-                     'definition', json(CASE WHEN c.rev<>json_extract(member.value,'$.rev')
-                         THEN (SELECT definition FROM export_pending WHERE task_id=c.id AND rev=c.rev) END),
+                     'question', {question},
+                     'definition', json(CASE WHEN child.rev<>json_extract(member.value,'$.rev') OR {question} IS NOT NULL
+                         THEN (SELECT definition FROM export_pending WHERE task_id=child.id AND rev=child.rev) END),
                      'criteria', json_extract(member.value,'$.criteria'),
                      'terminal_event', json(CASE
-                         WHEN c.status='cancelled'
-                           AND c.terminal_kind IN ('task.cancelled','task.integration_cancel_applied')
-                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
-                         WHEN c.status='done' AND c.rev=json_extract(member.value,'$.rev')
-                           AND c.terminal_rev=c.rev AND c.terminal_kind='task.done'
-                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
-                         WHEN c.status='done' AND c.rev=json_extract(member.value,'$.rev')
-                           AND c.terminal_rev=c.rev AND c.terminal_gen=c.gen
-                           AND c.terminal_kind='task.step_merged'
-                         THEN json_object('seq',c.terminal_seq,'kind',c.terminal_kind)
+                         WHEN child.status='cancelled'
+                           AND child.terminal_kind IN ('task.cancelled','task.integration_cancel_applied')
+                         THEN json_object('seq',child.terminal_seq,'kind',child.terminal_kind)
+                         WHEN child.status='done' AND child.rev=json_extract(member.value,'$.rev')
+                           AND child.terminal_rev=child.rev AND child.terminal_kind='task.done'
+                         THEN json_object('seq',child.terminal_seq,'kind',child.terminal_kind)
+                         WHEN child.status='done' AND child.rev=json_extract(member.value,'$.rev')
+                           AND child.terminal_rev=child.rev AND child.terminal_gen=child.gen
+                           AND child.terminal_kind='task.step_merged'
+                         THEN json_object('seq',child.terminal_seq,'kind',child.terminal_kind)
                          ELSE NULL END)))
                  FROM json_each(t.children) member
-                 JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
+                 JOIN tasks child ON child.id=json_extract(member.value,'$.task_id') AND child.parent=t.id),
                CASE WHEN t.rejected_review_rev=t.rev
                     THEN json(t.rejected_review) END,
                CASE WHEN t.rejected_acceptance_rev=t.rev
                       AND t.rejected_acceptance_gen=t.gen
-                    THEN json(t.rejected_acceptance) END
+                    THEN json(t.rejected_acceptance) END,
+               (SELECT b.detail FROM task_attempts m JOIN task_blockers b USING(attempt_id)
+                WHERE m.task_id=t.id AND m.role='manager' AND m.gen=t.gen AND b.rev=t.rev
+                ORDER BY m.n DESC LIMIT 1)
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
              JOIN export_pending d ON d.task_id=t.id AND d.rev=t.rev
              WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
                AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
                AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
+               question=tasks::PLAN_QUESTION),
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ));
         let decode = |raw: &str| {
             serde_json::from_str::<Value>(raw).map_err(|_| {
@@ -723,6 +747,7 @@ impl Store {
             "children": decode(&children)?,
             "rejected_review": rejected_review.as_deref().map(decode).transpose()?,
             "rejected_acceptance": rejected_acceptance.as_deref().map(decode).transpose()?,
+            "owner_resumed_after": resumed_question,
         }))
     }
 

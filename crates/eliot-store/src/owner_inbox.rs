@@ -2370,7 +2370,7 @@ fn project_task_owner_waits(
         let full = rows.len() == limit;
         after = rows.last().map(|row| row.task_id.clone());
         for row in rows {
-            if exact.is_none() && row.repair_open == Some(true) {
+            if exact.is_none() && (row.plan_question || row.repair_open == Some(true)) {
                 continue;
             }
             match project_task_owner_wait(db, now, &row) {
