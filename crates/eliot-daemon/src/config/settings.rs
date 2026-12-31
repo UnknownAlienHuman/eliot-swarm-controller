@@ -7,6 +7,7 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::SecretPolicy;
 use eliot_core::api::harness::profile_blocks::{Block, split_blocks};
+use eliot_core::api::local_settings::{CliSettings, invalid, overlay};
 use eliot_core::api::{
     DEFAULT_CHATS_ROOT, OWNER_RULES_WARNING_BYTES, SettingsClientSource, SettingsHistoryStatus,
     SettingsReadIssue, SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest,
@@ -24,17 +25,18 @@ use toml::de::{DeTable, Deserializer};
 
 const HISTORY_LIMIT: usize = 100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsAuthor {
     Owner(SettingsClientSource),
+    Agent(String),
     Bootstrap,
     ProjectDiscovery,
     ProjectCleanup,
 }
 
 impl SettingsAuthor {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &str {
         match self {
+            Self::Agent(name) => name,
             Self::Owner(SettingsClientSource::Cli) => "owner:cli",
             Self::Owner(SettingsClientSource::Desktop) => "owner:desktop",
             Self::Bootstrap => "bootstrap",
@@ -90,6 +92,108 @@ fn setting_section(name: &str) -> Option<SettingsSection> {
     SettingsSection::ALL
         .into_iter()
         .find(|section| section_name(*section) == name)
+}
+
+/// These sections are not daemon startup configuration. Resolve only the
+/// requested sections, using the same defaults and checks as their readers.
+fn local_defaults(section: SettingsSection) -> core::Result<JsonValue> {
+    match section {
+        SettingsSection::Harness => eliot_plugin::harness_settings::defaults(),
+        SettingsSection::Cli => Ok(serde_json::json!(CliSettings::default())),
+        SettingsSection::Client => {
+            let defaults = eliot_client::settings::ClientSettings::default();
+            Ok(serde_json::json!({
+                "call_timeout_secs": defaults.call_timeout().as_secs(),
+                "startup_wait_secs": defaults.startup_wait().as_secs(),
+                "startup_rpc_timeout_secs": defaults.startup_rpc_timeout().as_secs(),
+                "acl_repair_wait_secs": defaults.acl_repair_wait().as_secs(),
+                "ipc_probe_secs": defaults.ipc_probe().as_secs(),
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn validate_local(
+    root: &Path,
+    section: SettingsSection,
+    effective: &JsonValue,
+    saving: bool,
+) -> core::Result<()> {
+    match section {
+        SettingsSection::Harness => eliot_plugin::harness_settings::validate(effective),
+        SettingsSection::Cli => CliSettings::parse(effective).map(drop),
+        SettingsSection::Client => {
+            for (key, seconds) in effective.as_object().unwrap() {
+                if seconds.as_i64().is_none_or(|n| n < 0) {
+                    return Err(invalid(&format!("client.{key}"), "expected whole seconds"));
+                }
+            }
+            if saving {
+                // The client exports a directory reader, not a draft parser.
+                // Stage only the numeric client table, never the whole config.
+                let dir = root.join(format!(".client-{}", ulid::Ulid::generate()));
+                let source = toml::to_string(&serde_json::json!({"client": effective}))
+                    .map_err(|_| invalid("client", "invalid settings"))?;
+                std::fs::create_dir(&dir)
+                    .map_err(|e| core::Error::new(ErrorCode::PlatformIo, e.to_string()))?;
+                let check = crate::platform::data_dir::replace_private_file(
+                    &dir,
+                    "config.toml",
+                    source.as_bytes(),
+                )
+                .and_then(|()| eliot_client::settings::load_client_settings(&dir));
+                let _ = std::fs::remove_file(dir.join("config.toml"));
+                let _ = std::fs::remove_dir(dir);
+                check?;
+            } else {
+                eliot_client::settings::load_client_settings(root)?;
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Patch only the submitted leaves. Returning a leaf to its build value
+/// removes the override, including now-empty parent tables.
+fn patch_overrides(
+    path: &str,
+    stored: &mut JsonValue,
+    patch: &JsonValue,
+    defaults: &JsonValue,
+) -> core::Result<()> {
+    if !defaults.is_object() {
+        // Arrays are atomic. An unchanged array may include newer table fields.
+        if defaults.is_array() && patch != stored {
+            overlay(path, &mut defaults.clone(), patch, &mut |field| {
+                Err(invalid(field, "unknown setting"))
+            })?;
+        }
+        *stored = patch.clone();
+        return Ok(());
+    }
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| invalid(path, "expected a table"))?;
+    if !stored.is_object() {
+        *stored = serde_json::json!({});
+    }
+    let table = stored.as_object_mut().unwrap();
+    for (key, value) in fields {
+        let field = format!("{path}.{key}");
+        let default = defaults
+            .get(key)
+            .ok_or_else(|| invalid(&field, "unknown setting"))?;
+        let entry = table.entry(key).or_insert(JsonValue::Null);
+        patch_overrides(&field, entry, value, default)?;
+        if entry == default
+            || (default.is_object() && entry.as_object().is_some_and(JsonMap::is_empty))
+        {
+            table.remove(key);
+        }
+    }
+    Ok(())
 }
 
 fn source_offset_from_message(source: &str, message: &str) -> Option<usize> {
@@ -564,6 +668,7 @@ pub(crate) fn read_snapshot(
     }
 
     let mut values = BTreeMap::new();
+    let mut warnings = Vec::new();
     for section in &sections {
         let name = section_name(*section);
         let section_has_issue = issues.iter().any(|issue| issue.section == Some(*section));
@@ -644,7 +749,10 @@ pub(crate) fn read_snapshot(
                 }
             }
         }
-        if policy.contains_value(&value) {
+        if policy.contains_value(&value)
+            || (section.is_local_reader()
+                && (policy.contains_native_key(&value) || policy.redact_values(&mut value)))
+        {
             add_issue(
                 &mut issues,
                 SettingsReadIssue {
@@ -658,6 +766,32 @@ pub(crate) fn read_snapshot(
                 },
             );
             continue;
+        }
+        if section.is_local_reader() {
+            let mut effective = local_defaults(*section)?;
+            let mut unknown = None;
+            let result = overlay(name, &mut effective, &value, &mut |field| {
+                unknown.get_or_insert_with(|| field.to_owned());
+                Ok(())
+            })
+            .and_then(|()| {
+                // Keep the editable view even when a stored value fails its decoder.
+                value = effective;
+                validate_local(data_root, *section, &value, false)
+            });
+            if let Some(field) = unknown {
+                warnings.push(SettingsReadWarning {
+                    section: *section,
+                    code: "unknown_setting".into(),
+                    message: policy.redact_bounded(
+                        &format!("Unknown settings such as {field} are ignored and preserved."),
+                        4096,
+                    ),
+                });
+            }
+            if let Err(error) = result {
+                add_section_error_issue(&mut issues, &error, *section, &requested, policy);
+            }
         }
         values.insert(*section, value);
     }
@@ -681,22 +815,21 @@ pub(crate) fn read_snapshot(
                     })
                     .is_err());
     }
-    let warnings = values
+    if let Some(bytes) = values
         .get(&SettingsSection::OwnerRules)
         .and_then(|value| value.get("text"))
         .and_then(JsonValue::as_str)
         .map(|text| text.len())
         .filter(|bytes| *bytes > OWNER_RULES_WARNING_BYTES)
-        .map(|bytes| {
-            vec![SettingsReadWarning {
+    {
+        warnings.push(SettingsReadWarning {
                 section: SettingsSection::OwnerRules,
                 code: "owner_rules_over_budget".to_owned(),
                 message: format!(
                     "owner rules use {bytes} UTF-8 bytes; the recommended shared budget is {OWNER_RULES_WARNING_BYTES} bytes"
                 ),
-            }]
-        })
-        .unwrap_or_default();
+            });
+    }
     Ok(SettingsSnapshot {
         revision,
         sections,
@@ -712,6 +845,7 @@ pub(crate) async fn save(
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
     projects: Option<&[eliot_store::ProjectRegistrationInput]>,
+    agent: Option<String>,
 ) -> core::Result<(SettingsSaveResponse, bool)> {
     if !request.dry_run
         && let Some(projects) = projects
@@ -728,7 +862,7 @@ pub(crate) async fn save(
         store,
         request.expected_revision.as_deref(),
         &request.sections,
-        SettingsAuthor::Owner(request.client),
+        agent.map_or(SettingsAuthor::Owner(request.client), SettingsAuthor::Agent),
         request.dry_run,
         policy,
     )
@@ -997,7 +1131,7 @@ pub(crate) fn prepare_candidate(
     let candidate = splice_sections(
         original,
         &blocks,
-        &replacements(sections, policy, original)?,
+        &replacements(data_root, sections, policy, original)?,
     );
     if candidate.len() > MAX_CONFIG_BYTES {
         return Err(core::Error::new(
@@ -1250,6 +1384,7 @@ async fn commit_candidate_locked(
 }
 
 fn replacements(
+    data_root: &Path,
     sections: &BTreeMap<SettingsSection, JsonValue>,
     policy: &SecretPolicy,
     original: &str,
@@ -1296,7 +1431,10 @@ fn replacements(
         {
             validate_owner_rules_text(text, policy)?;
         }
-        if policy.contains_value(value) {
+        if policy.contains_value(value)
+            || (section.is_local_reader()
+                && (policy.contains_native_key(value) || policy.contains_payload_secret(value)))
+        {
             return Err(core::Error::new(
                 ErrorCode::NotAllowed,
                 "settings draft contains a value withheld by the current secret policy",
@@ -1308,16 +1446,25 @@ fn replacements(
                 "settings draft contains a redaction marker",
             ));
         }
-        // Retired daemon keys are not read, so a save must drop them
-        // instead of persisting a stale draft back into the file.
-        let stripped_daemon;
-        let value = if *section == SettingsSection::Daemon && value.is_object() {
+        let normalized;
+        let value = if section.is_local_reader() {
+            let name = section_name(*section);
+            let defaults = local_defaults(*section)?;
+            let mut stored = section_json(original, name)?;
+            patch_overrides(name, &mut stored, value, &defaults)?;
+            let mut effective = defaults;
+            overlay(name, &mut effective, &stored, &mut |_| Ok(()))?;
+            validate_local(data_root, *section, &effective, true)?;
+            normalized = stored;
+            &normalized
+        } else if *section == SettingsSection::Daemon && value.is_object() {
+            // Do not write retired daemon keys back from a stale draft.
             let mut owned = value.clone();
             if let Some(daemon) = owned.as_object_mut() {
                 strip_retired_daemon_keys(daemon);
             }
-            stripped_daemon = owned;
-            &stripped_daemon
+            normalized = owned;
+            &normalized
         } else {
             value
         };
@@ -1390,6 +1537,9 @@ fn validation_dependencies(section: SettingsSection) -> &'static [&'static str] 
         SettingsSection::CloudMcp => &["cloud_mcp"],
         SettingsSection::Desktop => &["desktop"],
         SettingsSection::OwnerRules => &["owner_rules"],
+        SettingsSection::Harness => &["harness"],
+        SettingsSection::Client => &["client"],
+        SettingsSection::Cli => &["cli"],
         SettingsSection::Proxies => &[
             "proxies",
             "profiles",

@@ -12,7 +12,7 @@ use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ConfigEditRequest, ConfigExtensionRequest, ConfigExtensionResponse, ConfigGetRequest,
-    ConfigGetResponse,
+    ConfigGetResponse, SettingsSection,
 };
 use eliot_core::{
     Error, Result,
@@ -278,9 +278,16 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::SettingsReadRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::SettingsReadResponse>> {
-        require_owner(principal)?;
         let request: SettingsReadRequest = params.decode()?;
         request.validate()?;
+        let agent = settings_agent(
+            principal,
+            request
+                .sections
+                .as_ref()
+                .is_some_and(|s| s.iter().all(SettingsSection::is_local_reader)),
+            &self.inner.store,
+        )?;
         let policy = self.secret_policy_snapshot();
         // File read, parses and validation run before the Store lock; only
         // the author history is read under it.
@@ -289,10 +296,19 @@ impl Router {
             request.sections.as_deref(),
             &policy,
         )?;
-        let reply = self
+        let mut reply = self
             .inner
             .store
             .read(|reader| snapshot.into_response(reader))?;
+        if agent.is_some() {
+            reply.issues.retain(|issue| issue.section.is_some());
+            reply.history.retain_mut(|entry| {
+                entry
+                    .changed_sections
+                    .retain(SettingsSection::is_local_reader);
+                !entry.changed_sections.is_empty()
+            });
+        }
         request.validate_response(&reply)?;
         encode(reply, "settings read")
     }
@@ -302,9 +318,16 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::SettingsSaveRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::SettingsSaveResponse>> {
-        require_owner(principal)?;
         let request: SettingsSaveRequest = params.decode()?;
         request.validate()?;
+        let agent = settings_agent(
+            principal,
+            request
+                .sections
+                .keys()
+                .all(SettingsSection::is_local_reader),
+            &self.inner.store,
+        )?;
         let policy = self.secret_policy_snapshot();
         // Resolve the candidate before publication, including dry runs. Keep
         // Git I/O outside the Store lock and bind its result to the source CAS.
@@ -314,7 +337,9 @@ impl Router {
             &policy,
         )
         .await?;
-        let reply = self.publish_settings(&request, &policy, projects).await?;
+        let reply = self
+            .publish_settings(&request, &policy, projects, agent)
+            .await?;
         encode(reply, "settings save")
     }
 
@@ -330,7 +355,7 @@ impl Router {
         let (save, projects) =
             super::settings_repair::prepare_move(self, &request, &policy).await?;
         let reply = self
-            .publish_settings(&save, &policy, Some(projects))
+            .publish_settings(&save, &policy, Some(projects), None)
             .await?;
         request
             .validate_response(&reply)
@@ -343,6 +368,7 @@ impl Router {
         request: &SettingsSaveRequest,
         policy: &eliot_core::SecretPolicy,
         projects: Option<super::settings_repair::PreparedProjects>,
+        agent: Option<String>,
     ) -> Result<eliot_core::api::SettingsSaveResponse> {
         let publication = self.inner.store.settings.write().await;
         let saved = super::settings_repair::save(
@@ -351,6 +377,7 @@ impl Router {
             request,
             policy,
             projects,
+            agent,
         )
         .await;
         // Pending history fences claims for every section, even if the
@@ -453,4 +480,33 @@ impl Router {
             .map_err(|error| post_write_validation("settings save", error))?;
         Ok(reply)
     }
+}
+
+fn settings_agent(
+    principal: &Principal,
+    repair_only: bool,
+    store: &crate::rpc_latency::StoreLock,
+) -> Result<Option<String>> {
+    if matches!(principal, Principal::Owner) {
+        return Ok(None);
+    }
+    if repair_only {
+        let agent = store.read(|reader| match principal {
+            Principal::Agent { .. } => {
+                let name = super::principal_name(principal);
+                Ok(reader.project_manager_task_project(&name)?.map(|_| name))
+            }
+            Principal::Attempt(scope, _) if reader.is_repair_task(&scope.task)? => Ok(reader
+                .task_agent(&scope.attempt_id)?
+                .map(|agent| format!("agent:{}:{}", agent.id, agent.generation))),
+            _ => Ok(None),
+        })?;
+        if agent.is_some() {
+            return Ok(agent);
+        }
+    }
+    Err(Error::new(
+        ErrorCode::NotAllowed,
+        "only a local project manager or repair Attempt can access harness, client and cli; select these sections explicitly",
+    ))
 }

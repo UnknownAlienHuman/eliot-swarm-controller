@@ -14,6 +14,7 @@ pub use cleanup::*;
 pub mod auth_login;
 mod config_views;
 pub mod definitions;
+pub mod local_settings;
 pub use definitions::*;
 mod coordination;
 pub mod desktop_recovery;

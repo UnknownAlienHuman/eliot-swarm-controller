@@ -115,3 +115,6 @@ pub fn defaults() -> ClaudeSettings {
 pub fn load_or_defaults() -> ClaudeSettings {
     load().unwrap_or_else(|_| defaults())
 }
+
+pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
+    eliot_plugin::harness_settings::Declaration::new::<ClaudeSettings>("claude", DEFAULTS);

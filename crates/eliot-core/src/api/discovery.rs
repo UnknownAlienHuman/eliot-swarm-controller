@@ -1006,11 +1006,11 @@ macro_rules! swarm_methods {
                 false, [Owner], false, 30, direct profile_list(request, principal),
                 checked, "List configured profiles as sanitized summaries with resolvability.", {};
             SettingsRead: "settings.read", $crate::api::SettingsReadRequest => $crate::api::SettingsReadResponse,
-                false, [Owner], false, 30, direct settings_read(request, principal),
-                checked, "Read typed settings sections, revision, restart classification and bounded metadata history.", {};
+                false, [Owner, Agent, Attempt], false, 30, direct settings_read(request, principal),
+                checked, "Read typed settings sections; local project managers and repair Attempts are limited to harness, client and cli, including history.", {};
             SettingsSave: "settings.save", $crate::api::SettingsSaveRequest => $crate::api::SettingsSaveResponse,
-                true, [Owner], false, 30, direct settings_save(request, principal),
-                checked, "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
+                true, [Owner, Agent, Attempt], false, 30, direct settings_save(request, principal),
+                checked, "Validate (dry_run) or save typed settings sections; local project managers and repair Attempts are limited to harness, client and cli.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
             RoutesGet: "routes.get", $crate::api::RoutesGetRequest => $crate::api::RoutesGetResponse,
                 false, [Owner], false, 30, direct routes_get(request, principal),
                 checked, "Read the accepted routes definition and revision.", {};

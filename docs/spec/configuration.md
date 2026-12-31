@@ -1413,7 +1413,7 @@ resolved-configuration distinction.
 `<data_dir>/config.toml` is the single settings source. `settings.read` and
 `settings.save` expose typed, explicitly named sections: profiles, routing, projects,
 daemon (including limits and retention), automation, mail, cloud_mcp, desktop,
-accounts, proxies and owner_rules.
+accounts, proxies, owner_rules, harness, client and cli.
 Rules/scripts remain files owned by their existing APIs; settings references and
 automation policy do not create a second executor. Desktop preferences use
 `[desktop]`: `theme` (`system`, `light` or `dark`, `system` following Windows
@@ -1532,8 +1532,18 @@ its draft for correction.
 Every actual save records old/new revisions, changed sections, time and authenticated
 author in bounded Store history. Public callers cannot claim `bootstrap` or another
 principal. Owner CLI and desktop identify their client source; Agent/automation
-identity comes from authentication. Settings mutation remains Owner-only in S1;
-machine bootstrap/project registration is an internal authorized operation. History
+identity comes from authentication. Only the Owner can read or save settings,
+with one exception: a local project manager with Task authority and Attempts of
+a Swarm-created repair Task or its direct children may explicitly select
+`harness`, `client` and `cli`. Their history shows only these sections.
+Reads of these sections include build defaults and show invalid overrides
+alongside their issues. Saves update only the supplied keys. Setting a key
+to its build default removes its override. Unknown file keys are ignored
+with a warning and preserved. New unknown keys and invalid values are rejected
+by full path. Changes apply on the next harness launch, client call or CLI
+command without restarting the daemon.
+
+Machine bootstrap/project registration is an internal authorized operation. History
 contains metadata, not raw settings, credentials or environment values. Retain at most
 100 entries. Prepare a pending history row before file publication, then settle it
 after replacement. Reconcile pending rows against the exact old/new file hashes;
@@ -1738,7 +1748,8 @@ with `swarm settings save request.json` (add `--dry-run` to validate only):
 }
 ```
 
-Each named section is a complete replacement except `owner_rules`, which merges supplied keys. Leave unmodified sections out of the
+Each named section is a complete replacement except `owner_rules`, `harness`,
+`client` and `cli`, which merge supplied keys. Leave unmodified sections out of the
 request. The desktop Settings screen uses the same read/save contract and follows the
 stale-revision rule of [unified settings](#unified-settings).
 Desktop profile creation and duplication omit `cmd`. The Owner can add or remove
@@ -1785,7 +1796,7 @@ section itself. The revision remains the hash of the complete `config.toml`,
 including while another section is invalid.
 
 `settings.save` checks the source revision before replacing selected sections or merging
-Owner rules keys. The daemon validates the changed section and its dependencies with the same strict parser
+supplied keys. The daemon validates the changed section and its dependencies with the same strict parser
 and validators used for launch configuration. Parsed table headers identify source
 blocks, so bracket-like text inside a value does not affect which bytes are replaced.
 Profile blocks that cannot be separated safely are withheld with `not_allowed` and

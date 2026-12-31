@@ -82,6 +82,19 @@ fn problem_on(db: &Connection, seq: i64) -> Result<Option<TaskOwnerWaitRow>> {
 }
 
 impl Store {
+    /// Only link_repair_tx records a repair; a user-written brief cannot grant access.
+    pub fn is_repair_task(&self, task: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(db!(self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM tasks WHERE json_extract(counters,'$.repair.id')
+                IN (?1, (SELECT parent FROM tasks WHERE id=?1))
+            )",
+            [task],
+            |row| row.get(0)
+        )))
+    }
+
     pub fn repair_task(
         &self,
         seq: i64,

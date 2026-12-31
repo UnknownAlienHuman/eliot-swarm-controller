@@ -24,6 +24,14 @@ use std::{
 
 /// Register the built-in adapters' capabilities before using profile policy.
 pub fn register_harness_capabilities() -> eliot_core::Result<()> {
+    eliot_plugin::harness_settings::register(&[
+        eliot_plugin_codex::settings::DECLARATION,
+        eliot_plugin_claude::settings::DECLARATION,
+        eliot_plugin_opencode::settings::DECLARATION,
+        eliot_plugin_muse::settings::DECLARATION,
+        eliot_plugin_antigravity::settings::DECLARATION,
+        eliot_plugin_qwen_code::settings::DECLARATION,
+    ]);
     eliot_core::api::register_harness_capabilities([
         ("codex", eliot_plugin_codex::capabilities::declaration()),
         ("claude", eliot_plugin_claude::capabilities::declaration()),

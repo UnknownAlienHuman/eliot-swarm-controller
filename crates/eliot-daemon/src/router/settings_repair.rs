@@ -44,7 +44,7 @@ pub async fn save_settings_for_repair(
     );
     // No controller owns this stopped Store. It will read any committed
     // resource deadlines when the daemon starts.
-    let (reply, _) = save(root.path(), &store, request, &policy, projects).await?;
+    let (reply, _) = save(root.path(), &store, request, &policy, projects, None).await?;
     request.validate_response(&reply).map_err(|_| {
         Error::new(
             ErrorCode::Unknown,
@@ -184,6 +184,7 @@ pub(super) async fn save(
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
     mut projects: Option<PreparedProjects>,
+    agent: Option<String>,
 ) -> Result<(SettingsSaveResponse, bool)> {
     let _admissions =
         if !request.dry_run && projects.as_ref().is_some_and(|p| p.relocation.is_some()) {
@@ -215,5 +216,5 @@ pub(super) async fn save(
         retain_unavailable(&reader, inputs, missing)?;
     }
     let resolved = projects.as_ref().map(|projects| projects.inputs.as_slice());
-    settings::save(data_root, store, request, policy, resolved).await
+    settings::save(data_root, store, request, policy, resolved, agent).await
 }

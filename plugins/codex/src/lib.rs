@@ -10,7 +10,7 @@ mod mcp;
 mod native;
 mod profile_config;
 mod route;
-pub(crate) mod settings;
+pub mod settings;
 mod task_hooks;
 
 pub use host::run_codex;

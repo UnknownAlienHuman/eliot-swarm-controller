@@ -697,17 +697,9 @@ pub fn save_note(
 pub fn section_label(section: eliot_core::api::SettingsSection) -> &'static str {
     use eliot_core::api::SettingsSection as S;
     match section {
-        S::Profiles => "profiles",
-        S::Routing => "routing",
-        S::Projects => "projects",
-        S::Daemon => "daemon",
-        S::Automation => "automation",
-        S::Mail => "mail",
         S::CloudMcp => "Cloud MCP",
-        S::Desktop => "desktop",
-        S::Accounts => "accounts",
-        S::Proxies => "proxies",
         S::OwnerRules => "owner rules",
+        other => eliot_core::api::section_name(other),
     }
 }
 

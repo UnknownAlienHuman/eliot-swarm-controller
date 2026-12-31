@@ -161,3 +161,9 @@ pub fn defaults() -> AntigravitySettings {
 pub fn load_or_defaults() -> AntigravitySettings {
     load().unwrap_or_else(|_| defaults())
 }
+
+pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
+    eliot_plugin::harness_settings::Declaration::new::<AntigravitySettings>(
+        "antigravity",
+        DEFAULTS,
+    );

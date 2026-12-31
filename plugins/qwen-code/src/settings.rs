@@ -97,3 +97,6 @@ pub fn defaults() -> QwenSettings {
 pub fn load_or_defaults() -> QwenSettings {
     load().unwrap_or_else(|_| defaults())
 }
+
+pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
+    eliot_plugin::harness_settings::Declaration::new::<QwenSettings>("qwen-code", DEFAULTS);

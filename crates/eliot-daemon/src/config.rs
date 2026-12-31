@@ -592,15 +592,9 @@ struct FileConfig {
     _extensions: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "process_profiles")]
     _process_profiles: Option<serde::de::IgnoredAny>,
-    // The `[harness.<name>]` sections belong to the plugins, which read
-    // this file themselves; the daemon only keeps the section from being
-    // reported as an unknown field.
+    // Validated by the settings API and the local readers, not at daemon startup.
     #[serde(default, rename = "harness")]
     _harness: Option<serde::de::IgnoredAny>,
-    // The `[client]` section belongs to the client library, which reads
-    // this file itself for the CLI and the desktop; the `[cli]` section
-    // belongs to the CLI. The daemon only keeps both sections from being
-    // reported as unknown fields.
     #[serde(default, rename = "client")]
     _client: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "cli")]

@@ -317,6 +317,9 @@ pub fn section_name(section: SettingsSection) -> &'static str {
         SettingsSection::Accounts => "accounts",
         SettingsSection::Proxies => "proxies",
         SettingsSection::OwnerRules => "owner_rules",
+        SettingsSection::Harness => "harness",
+        SettingsSection::Client => "client",
+        SettingsSection::Cli => "cli",
     }
 }
 
@@ -717,10 +720,17 @@ pub enum SettingsSection {
     Accounts,
     Proxies,
     OwnerRules,
+    Harness,
+    Client,
+    Cli,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 11] = [
+    pub fn is_local_reader(&self) -> bool {
+        matches!(self, Self::Harness | Self::Client | Self::Cli)
+    }
+
+    pub const ALL: [Self; 14] = [
         Self::Profiles,
         Self::Routing,
         Self::Projects,
@@ -732,6 +742,9 @@ impl SettingsSection {
         Self::Accounts,
         Self::Proxies,
         Self::OwnerRules,
+        Self::Harness,
+        Self::Client,
+        Self::Cli,
     ];
 }
 
@@ -925,7 +938,8 @@ pub struct SettingsReadWarning {
     pub message: String,
 }
 
-/// Request for `settings.save`. Each supplied section is a complete replacement.
+/// Request for `settings.save`. Sections replace the stored table except
+/// `owner_rules`, `harness`, `client` and `cli`, which update supplied keys.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsSaveRequest {
@@ -943,7 +957,7 @@ impl SettingsSaveRequest {
         if self.sections.is_empty() || self.sections.len() > 16 {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "settings save must replace one or more bounded sections",
+                "settings save must update one or more bounded sections",
             ));
         }
         let encoded = serde_json::to_vec(&self.sections).map_err(|_| {
@@ -955,11 +969,11 @@ impl SettingsSaveRequest {
                 "settings sections exceed 128 KiB",
             ));
         }
-        for value in self.sections.values() {
+        for (section, value) in &self.sections {
             if !value.is_object() {
                 return Err(Error::new(
                     ErrorCode::Invalid,
-                    "each settings section must be an object",
+                    format!("{} must be an object", section_name(*section)),
                 ));
             }
         }

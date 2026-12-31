@@ -215,3 +215,6 @@ pub fn load_or_defaults() -> CodexSettings {
 pub fn rpc_timeout() -> Duration {
     Duration::from_secs(load_or_defaults().timeouts.rpc_secs)
 }
+
+pub const DECLARATION: eliot_plugin::harness_settings::Declaration =
+    eliot_plugin::harness_settings::Declaration::new::<CodexSettings>("codex", DEFAULTS);

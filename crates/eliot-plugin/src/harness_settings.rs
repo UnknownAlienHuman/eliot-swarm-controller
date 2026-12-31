@@ -10,8 +10,10 @@
 //! warning on stderr (an older build must survive a file written by a
 //! newer one); a value of the wrong type is an error naming the full key.
 
+use eliot_core::api::local_settings::{decode, overlay};
 use eliot_core::{Error, ErrorCode, Result};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
 
 static CONFIG_FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -26,99 +28,69 @@ pub fn config_file() -> Option<PathBuf> {
     CONFIG_FILE.get().cloned()
 }
 
-fn key_error(harness: &str, key: &str, detail: impl std::fmt::Display) -> Error {
-    Error::new(
-        ErrorCode::ProfileError,
-        format!("config.toml: harness.{harness}.{key}: {detail}"),
-    )
+/// The same defaults and typed decoder used by the plugin at launch.
+pub struct Declaration {
+    name: &'static str,
+    defaults: &'static str,
+    check: fn(&str, &Value) -> Result<()>,
 }
 
-/// Load the settings for one harness: the plugin's original values
-/// (`defaults`, a TOML document holding the section body) overlaid with
-/// the `[harness.<name>]` section of `config.toml`, key by key.
-pub fn load<T: DeserializeOwned>(harness: &str, defaults: &str) -> Result<T> {
-    let mut merged: toml::Value = toml::from_str(defaults).map_err(|error| {
-        Error::new(
-            ErrorCode::Internal,
-            format!("built-in harness defaults for {harness} are invalid: {error}"),
-        )
-    })?;
-    if let Some(section) = file_section(harness)? {
-        let table = section
-            .as_table()
-            .ok_or_else(|| key_error(harness, "", "the section must be a table"))?;
-        for (key, value) in table {
-            let defaults_table = merged.as_table_mut().expect("defaults are a table");
-            if !defaults_table.contains_key(key) {
-                warn_unknown(harness, key);
-                continue;
-            }
-            let value = &filter_keys(harness, defaults_table, key, value.clone());
-            // Validate this one key against the original values so a bad
-            // value names its key instead of failing the whole section.
-            let mut probe = merged.clone();
-            overlay(
-                probe.as_table_mut().expect("defaults are a table"),
-                key,
-                value.clone(),
-            );
-            if let Err(error) = probe.clone().try_into::<T>() {
-                return Err(key_error(harness, key, error));
-            }
-            merged = probe;
+impl Declaration {
+    pub const fn new<T: DeserializeOwned>(name: &'static str, defaults: &'static str) -> Self {
+        Self {
+            name,
+            defaults,
+            check: |path, value| decode::<T>(path, value).map(drop),
         }
     }
-    merged.try_into().map_err(|error| {
+}
+
+static DECLARATIONS: OnceLock<&[Declaration]> = OnceLock::new();
+
+pub fn register(declarations: &'static [Declaration]) {
+    let _ = DECLARATIONS.set(declarations);
+}
+
+fn original(name: &str, defaults: &str) -> Result<Value> {
+    toml::from_str(defaults).map_err(|_| {
         Error::new(
-            ErrorCode::ProfileError,
-            format!("config.toml: harness.{harness}: {error}"),
+            ErrorCode::Internal,
+            format!("invalid built-in defaults for {name}"),
         )
     })
 }
 
-fn warn_unknown(harness: &str, key: &str) {
-    eprintln!("config.toml: harness.{harness}.{key}: unknown setting, ignored");
+pub fn defaults() -> Result<Value> {
+    let mut effective = serde_json::json!({});
+    for d in DECLARATIONS.get().copied().unwrap_or_default() {
+        effective[d.name] = original(d.name, d.defaults)?;
+    }
+    Ok(effective)
 }
 
-/// Drop keys inside a nested table that the original values do not
-/// define, warning with the dotted key; known keys keep their values.
-fn filter_keys(
-    harness: &str,
-    defaults: &toml::map::Map<String, toml::Value>,
-    key: &str,
-    value: toml::Value,
-) -> toml::Value {
-    if let (Some(toml::Value::Table(known)), toml::Value::Table(incoming)) =
-        (defaults.get(key), &value)
-    {
-        let mut kept = toml::map::Map::new();
-        for (inner_key, inner_value) in incoming {
-            if !known.contains_key(inner_key) {
-                warn_unknown(harness, &format!("{key}.{inner_key}"));
-                continue;
-            }
-            kept.insert(
-                inner_key.clone(),
-                filter_keys(harness, known, inner_key, inner_value.clone()),
+pub fn validate(effective: &Value) -> Result<()> {
+    for d in DECLARATIONS.get().copied().unwrap_or_default() {
+        (d.check)(&format!("harness.{}", d.name), &effective[d.name])?;
+    }
+    Ok(())
+}
+
+pub fn load<T: DeserializeOwned>(harness: &str, defaults: &str) -> Result<T> {
+    let path = format!("harness.{harness}");
+    let mut merged = original(harness, defaults)?;
+    if let Some(section) = file_section(harness)? {
+        overlay(&path, &mut merged, &section, &mut |field| {
+            eprintln!(
+                "config.toml: {}: unknown setting, ignored",
+                eliot_core::redact_secret_shapes(field)
             );
-        }
-        return toml::Value::Table(kept);
+            Ok(())
+        })?;
     }
-    value
+    decode(&path, &merged)
 }
 
-fn overlay(table: &mut toml::map::Map<String, toml::Value>, key: &str, value: toml::Value) {
-    match (table.get_mut(key), value) {
-        (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
-            for (inner_key, inner_value) in incoming {
-                overlay(existing, &inner_key, inner_value);
-            }
-        }
-        (slot, value) => *slot.expect("key checked by caller") = value,
-    }
-}
-
-fn file_section(harness: &str) -> Result<Option<toml::Value>> {
+fn file_section(harness: &str) -> Result<Option<Value>> {
     let Some(path) = config_file() else {
         return Ok(None);
     };
@@ -132,7 +104,7 @@ fn file_section(harness: &str) -> Result<Option<toml::Value>> {
             ));
         }
     };
-    let document: toml::Value = toml::from_str(&text).map_err(|error| {
+    let document: Value = toml::from_str(&text).map_err(|error| {
         Error::new(
             ErrorCode::ProfileError,
             format!("config.toml: harness.{harness}: {error}"),

@@ -42,6 +42,10 @@ routes.toml             харнессы, модели, аккаунты, при
 
 Настройки: один записываемый источник. У каждого параметра один владелец: запуск/локальное окружение в config.toml, конвейер в workflow.toml, ёмкость и маршруты в routes.toml. Старый записываемый источник удаляется одновременно с подключением нового.
 
+`settings.read` показывает действующие значения `harness`, `client` и `cli`, включая исходные значения сборки. Владелец имеет доступ ко всем разделам. Локальный менеджер проекта с правом управления Task и агенты задачи ремонта, созданной Swarm, и её дочерних задач могут читать и менять только эти три раздела, явно указав их в запросе.
+
+В этих разделах `settings.save` меняет только переданные ключи по ревизии и записывает автора в историю; `dry_run` только проверяет. Возврат к значению сборки удаляет переопределение из файла. При ошибке чтения значения видны вместе с диагностикой, а неизвестные ключи более новой версии сохраняются с предупреждением. Запись неизвестного ключа или неверного значения отклоняется с полным путём поля. Изменения действуют со следующего запуска харнесса, вызова клиента или команды CLI без перезапуска демона.
+
 config.toml without config_version uses version 1. Additive settings keep that version and older releases warn when they ignore an unknown file field. A release must bump the version for changes that require it to understand a setting or change the meaning of an existing one. A release that cannot support the declared version reports the supported version and the upgrade or rollback action.
 
 ## Минимальные определения до первого запуска

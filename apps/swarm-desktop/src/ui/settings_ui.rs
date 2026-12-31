@@ -258,13 +258,12 @@ fn settings_issue_visible(page: Page, section: Option<Section>) -> bool {
         Some(Section::Profiles) => page == Page::Presets,
         Some(Section::Routing) => page == Page::Routing,
         Some(Section::Projects) => page == Page::Projects,
-        Some(Section::Automation) => false,
         Some(Section::CloudMcp) => page == Page::CloudMcp,
         Some(Section::Desktop) => page == Page::General,
         Some(Section::Daemon) => matches!(page, Page::Attention | Page::Daemon | Page::Retention),
         Some(Section::Accounts | Section::Proxies) => page == Page::Accounts,
         Some(Section::OwnerRules) => page == Page::OwnerRules,
-        Some(Section::Mail) => false,
+        Some(_) => false,
         None => page.has_config(),
     }
 }
