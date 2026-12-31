@@ -86,7 +86,7 @@ pub(crate) fn agent_native_sessions(
             "SELECT ?2, ?3 WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL
              UNION
              SELECT json_extract(data, '$.native_scope'), json_extract(data, '$.native_ref')
-               FROM events WHERE agent = ?1 AND kind = 'session.ready'
+               FROM events INDEXED BY events_agent WHERE agent = ?1 AND kind = 'session.ready'
                AND json_extract(data, '$.native_scope') IS NOT NULL
                AND json_extract(data, '$.native_ref') IS NOT NULL",
         )

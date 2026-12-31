@@ -69,7 +69,7 @@ pub(super) fn new_note_paths(
     paths: &[ContextEditPath],
 ) -> Result<Vec<ContextEditPath>> {
     let mut query=db!(tx.prepare_cached(
-        "SELECT json_extract(e.data,'$.paths') FROM events e JOIN commands c ON c.id=json_extract(e.data,'$.command_id')
+        "SELECT json_extract(e.data,'$.paths') FROM events e INDEXED BY events_agent JOIN commands c ON c.id=json_extract(e.data,'$.command_id')
          WHERE e.agent=?1 AND e.generation=?2 AND e.kind='command.accepted'
            AND json_extract(e.data,'$.note_kind')='outside_worktree' AND c.expected_turn_id=?3 LIMIT ?4"));
     let rows = db!(query.query_map(
