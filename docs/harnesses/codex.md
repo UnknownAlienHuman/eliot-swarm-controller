@@ -102,7 +102,8 @@ filters exclude Agent credentials without removing them from managed MCP.
 
 ## Access levels (`--access ask|auto|full`)
 
-Ad-hoc mapping, frozen in the snapshot and reported in effective settings:
+The snapshot uses the profile names below; effective settings report the
+native names from `harness.codex.dictionaries`:
 `ask` is `approval_policy=on-request` + `workspace-write` (tool calls produce
 pending requests decided with `swarm approve`/`deny`); `auto` is
 `approval_policy=never` + `workspace-write`; `full` is

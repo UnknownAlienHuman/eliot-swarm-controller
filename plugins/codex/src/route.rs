@@ -200,10 +200,10 @@ fn models_catalog_url(provider_base_url: &str) -> String {
 }
 
 pub(super) fn native_subagents_argv(native_subagents: Option<&str>) -> Vec<OsString> {
-    let settings = crate::settings::load_or_defaults();
-    if native_subagents == Some(&settings.launch.native_subagents_allow) {
+    if native_subagents == Some("allow") {
         return Vec::new();
     }
+    let settings = crate::settings::load_or_defaults();
     let mut args = Vec::with_capacity(4);
     push_override(
         &mut args,

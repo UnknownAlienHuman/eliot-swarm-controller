@@ -44,7 +44,6 @@ pub struct Launch {
     pub plugins_enabled_suffix: String,
     pub mcp_servers_prefix: String,
     pub disabled_value: String,
-    pub native_subagents_allow: String,
     pub reasoning_effort_key: String,
 }
 
@@ -117,8 +116,8 @@ pub struct Files {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Dictionaries {
-    pub permissions: Vec<String>,
-    pub approval_policies: Vec<String>,
+    pub permissions: [String; 3],
+    pub approval_policies: [String; 2],
     pub efforts: Vec<String>,
     pub sandbox_types: [String; 3],
     pub source_kinds: Vec<String>,

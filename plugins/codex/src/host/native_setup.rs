@@ -7,45 +7,43 @@ pub(super) struct SelectedModel {
 }
 
 impl ProfileFields {
-    pub(super) fn thread_params(
+    pub(super) fn thread_params<'a>(
         &self,
+        settings: &'a crate::settings::CodexSettings,
         route: &CodexRoute,
         cwd: &Path,
         selected: &SelectedModel,
         instructions: Option<&str>,
         thread: Option<&str>,
-    ) -> (&'static str, Value) {
+    ) -> (&'a str, Value) {
         let mut config = json!({});
-        let settings = crate::settings::load_or_defaults();
         if let Some(effort) = &selected.effort {
             config[&settings.launch.reasoning_effort_key] = json!(effort);
         }
-        if self.native_subagents.as_deref() != Some(&settings.launch.native_subagents_allow) {
+        if self.native_subagents.as_deref() != Some("allow") {
             config[&settings.launch.agents_enabled_key] = json!(false);
             config[&settings.launch.multi_agent_v2_key] = json!(false);
         }
-        let mut request = json!({"cwd":cwd,"model":selected.id,"modelProvider":route.provider(),
-        "sandbox":self.permissions.as_str(),"approvalPolicy":self.approval_policy.as_str(),"config":config});
+        let mut request = json!({
+            "cwd": cwd, "model": selected.id, "modelProvider": route.provider(),
+            "sandbox": settings.dictionaries.permissions[self.permissions as usize],
+            "approvalPolicy": settings.dictionaries.approval_policies[self.approval_policy as usize],
+            "config": config,
+        });
         if let Some(text) = instructions {
             request["developerInstructions"] = json!(text);
         }
-        let settings = crate::settings::load_or_defaults();
         if let Some(id) = thread {
             request["threadId"] = json!(id);
             request["excludeTurns"] = json!(true);
-            (
-                Box::leak(settings.protocol.thread_resume_method.into_boxed_str()) as &str,
-                request,
-            )
+            (&settings.protocol.thread_resume_method, request)
         } else {
-            (
-                Box::leak(settings.protocol.thread_start_method.into_boxed_str()) as &str,
-                request,
-            )
+            (&settings.protocol.thread_start_method, request)
         }
     }
     pub(super) fn check_thread(
         &self,
+        dictionaries: &crate::settings::Dictionaries,
         response: &Value,
         selected: &SelectedModel,
         route: &CodexRoute,
@@ -64,7 +62,8 @@ impl ProfileFields {
         if reply.model != selected.id
             || reply.model_provider != route.provider()
             || !paths_equal(Path::new(&reply.cwd), workspace)
-            || reply.approval_policy != self.approval_policy.as_str()
+            || reply.approval_policy
+                != dictionaries.approval_policies[self.approval_policy as usize]
             || (selected.effort.is_some() && reply.reasoning_effort != selected.effort)
         {
             return Err(Error::new(
@@ -72,16 +71,10 @@ impl ProfileFields {
                 "Codex thread settings differ from the profile",
             ));
         }
-        let sandbox_types = crate::settings::load_or_defaults()
-            .dictionaries
-            .sandbox_types;
-        let sandbox = match self.permissions {
-            SandboxPermissions::ReadOnly => sandbox_types[0].as_str(),
-            SandboxPermissions::WorkspaceWrite => sandbox_types[1].as_str(),
-            SandboxPermissions::DangerFullAccess => sandbox_types[2].as_str(),
-        };
+        let sandbox = dictionaries.sandbox_types[self.permissions as usize].as_str();
         if reply.sandbox["type"] != sandbox
-            || (sandbox != sandbox_types[2] && reply.sandbox["networkAccess"] == true)
+            || (self.permissions != SandboxPermissions::DangerFullAccess
+                && reply.sandbox["networkAccess"] == true)
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,

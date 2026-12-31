@@ -209,6 +209,7 @@ impl CodexPlugin {
             None
         };
         let (thread_method, thread_params) = fields.thread_params(
+            &settings,
             &route,
             &workspace,
             &selected,
@@ -219,7 +220,14 @@ impl CodexPlugin {
             .call(thread_method, thread_params, Instant::now() + rpc_timeout())
             .await?;
 
-        let thread = fields.check_thread(&response, &selected, &route, &workspace, resume)?;
+        let thread = fields.check_thread(
+            &settings.dictionaries,
+            &response,
+            &selected,
+            &route,
+            &workspace,
+            resume,
+        )?;
         let native_ref = &thread.thread.id;
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.

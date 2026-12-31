@@ -193,6 +193,7 @@ impl CodexPlugin {
                         program,
                     )?;
                 }
+                let settings = crate::settings::load_or_defaults();
                 let request = NativeTurnStartParams {
                     thread_id: thread.to_owned(),
                     input: input(&text),
@@ -200,7 +201,7 @@ impl CodexPlugin {
                     effort,
                     collaboration_mode: session.collaboration_mode.map(|mode| {
                         NativeCollaborationMode {
-                            mode,
+                            mode: settings.dictionaries.collaboration_modes[mode as usize].clone(),
                             settings: NativeCollaborationSettings {
                                 model: model.clone(),
                                 reasoning_effort: native_effort.clone(),
@@ -213,9 +214,7 @@ impl CodexPlugin {
                 };
                 let response = match client
                     .call(
-                        &crate::settings::load_or_defaults()
-                            .protocol
-                            .turn_start_method,
+                        &settings.protocol.turn_start_method,
                         json!(request),
                         deadline,
                     )

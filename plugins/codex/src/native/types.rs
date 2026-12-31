@@ -101,7 +101,7 @@ pub struct NativeCollaborationSettings {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeCollaborationMode {
-    pub mode: eliot_core::api::native_profile::CollaborationMode,
+    pub mode: String,
     pub settings: NativeCollaborationSettings,
 }
 

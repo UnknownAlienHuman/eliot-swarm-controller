@@ -237,7 +237,9 @@ impl CodexPlugin {
         } = prepared;
 
         let thread = plan.resume_subject.as_ref().map(|s| s.native_ref.as_str());
+        let settings = crate::settings::load_or_defaults();
         let (method, mut request) = plan.worker.fields.thread_params(
+            &settings,
             &plan.worker.route,
             &plan.worker.workspace,
             &selected,
@@ -307,6 +309,7 @@ impl CodexPlugin {
         };
         let ready = async {
             let readback = plan.worker.fields.check_thread(
+                &settings.dictionaries,
                 &response,
                 &selected,
                 &plan.worker.route,

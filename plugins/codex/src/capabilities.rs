@@ -5,7 +5,7 @@ use eliot_core::api::harness::{
     NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::{
-    NativeSubagentsPolicy, SandboxApprovalPolicy, SandboxPermissions,
+    CollaborationMode, NativeSubagentsPolicy, SandboxApprovalPolicy, SandboxPermissions,
 };
 use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
 use eliot_core::{InjectPoint, McpPolicy};
@@ -79,11 +79,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
     } else {
         crate::settings::load_or_defaults()
     };
-    let dictionaries = &settings.dictionaries;
-    let permissions = leak_strs(&dictionaries.permissions);
-    let approval_policies = leak_strs(&dictionaries.approval_policies);
-    let efforts = leak_strs(&dictionaries.efforts);
-    let plan_mode = leak_str(&dictionaries.collaboration_modes[1]);
     let reserved_providers = leak_strs(&settings.route.reserved_providers);
     let version_prefixes = leak_strs(&settings.install.version_prefixes);
     let env_names = leak_strs([
@@ -109,31 +104,30 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         "Installed Codex app-server does not support {}",
         settings.protocol.rate_limits_method
     ));
-    let fields: &'static [ProfileFieldDeclaration] = Box::leak(
-        vec![
-            ProfileFieldDeclaration {
-                key: "effort",
-                label: "Effort",
-                values: efforts,
-                use_catalogue_efforts: true,
-            },
-            ProfileFieldDeclaration {
-                key: "permissions",
-                label: "Permissions",
-                values: permissions,
-                use_catalogue_efforts: false,
-            },
-            ProfileFieldDeclaration {
-                key: "approval_policy",
-                label: "Approval policy",
-                values: approval_policies,
-                use_catalogue_efforts: false,
-            },
-        ]
-        .into_boxed_slice(),
-    );
-    let read_only_markers: &'static [(&'static str, &'static str)] =
-        Box::leak(vec![("collaboration_mode", plan_mode)].into_boxed_slice());
+    let fields = Box::leak(Box::new([
+        ProfileFieldDeclaration {
+            key: "effort",
+            label: "Effort",
+            values: leak_strs(&settings.dictionaries.efforts),
+            use_catalogue_efforts: true,
+        },
+        ProfileFieldDeclaration {
+            key: "permissions",
+            label: "Permissions",
+            values: Box::leak(Box::new(
+                SandboxPermissions::ALL.map(SandboxPermissions::as_str),
+            )),
+            use_catalogue_efforts: false,
+        },
+        ProfileFieldDeclaration {
+            key: "approval_policy",
+            label: "Approval policy",
+            values: Box::leak(Box::new(
+                SandboxApprovalPolicy::ALL.map(SandboxApprovalPolicy::as_str),
+            )),
+            use_catalogue_efforts: false,
+        },
+    ]));
     let instructions = crate::instructions::declare(&settings);
     HarnessCapabilities {
         task_caller_identity: Some((
@@ -155,7 +149,10 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         },
         profile: ProfileCapabilities {
             fields,
-            read_only_markers,
+            read_only_markers: Box::leak(Box::new([(
+                "collaboration_mode",
+                CollaborationMode::Plan.as_str(),
+            )])),
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,
             environment: eliot_core::api::harness::ProfileEnvironment {

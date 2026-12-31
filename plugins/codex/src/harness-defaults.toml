@@ -15,7 +15,6 @@ project_doc_max_bytes_key = "project_doc_max_bytes"
 plugins_enabled_suffix = ".enabled"
 mcp_servers_prefix = "mcp_servers."
 disabled_value = "false"
-native_subagents_allow = "allow"
 reasoning_effort_key = "model_reasoning_effort"
 
 [route]
@@ -90,10 +89,12 @@ private_directory = "codex-home"
 sqlite_home_key = "sqlite_home"
 
 [dictionaries]
+# Native names in SandboxPermissions, SandboxApprovalPolicy and CollaborationMode order.
 permissions = ["read-only", "workspace-write", "danger-full-access"]
 approval_policies = ["never", "on-request"]
-efforts = ["low", "medium", "high", "xhigh"]
+collaboration_modes = ["default", "plan"]
 sandbox_types = ["readOnly", "workspaceWrite", "dangerFullAccess"]
+efforts = ["low", "medium", "high", "xhigh"]
 source_kinds = [
     "cli",
     "vscode",
@@ -109,7 +110,6 @@ source_kinds = [
 active_waiting_flags = ["waitingOnApproval", "waitingOnUserInput"]
 sort_key = "updated_at"
 sort_direction = "desc"
-collaboration_modes = ["default", "plan"]
 
 [env]
 thread_id = "CODEX_THREAD_ID"
