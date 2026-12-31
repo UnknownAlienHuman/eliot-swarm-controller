@@ -233,7 +233,10 @@ impl Session {
             self.state.lock().await.catalogue = (ext.catalogue)(options);
         }
         self.advertised_models = advertised_option_values(Some(options), "model");
-        self.advertised_levels = advertised_option_values(Some(options), vendor().effort_option);
+        self.advertised_levels = advertised_option_values(
+            Some(options),
+            super::vendor::settings().effort_option.as_str(),
+        );
     }
 
     fn ready_for_dispatch(&self) -> bool {
@@ -623,7 +626,7 @@ impl Session {
             .get("thought_level")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let effort_option = vendor().effort_option;
+        let effort_option = super::vendor::settings().effort_option.as_str();
         // Keep the advertised values as metadata for the observed selectors.
         self.refresh_advertised_options(session.config_options.as_deref().unwrap_or_default())
             .await;
@@ -646,7 +649,9 @@ impl Session {
                     .iter()
                     .any(|id| id == &self.current_base);
                 if (model_is_advertised
-                    || vendor().always_checked_efforts.contains(&value.as_str()))
+                    || super::vendor::settings()
+                        .always_checked_efforts
+                        .contains(&value))
                     && !self.advertised_levels.iter().any(|id| id == &value)
                 {
                     return Err(Error::new(
@@ -849,8 +854,9 @@ impl Session {
                     && params.turn_id.is_none()
                     && params.request_id.is_none() =>
             {
-                let command = vendor()
+                let command = super::vendor::settings()
                     .compact_command
+                    .as_deref()
                     .ok_or_else(|| Error::new(ErrorCode::Unsupported, "No ACP compact command"))?;
                 let (turn_id, receiver) = self
                     .dispatch_text(
@@ -996,7 +1002,7 @@ impl Session {
             return false;
         };
         self.refresh_advertised_options(&options).await;
-        let effort_option = vendor().effort_option;
+        let effort_option = super::vendor::settings().effort_option.as_str();
         if let Some(effort) = effort
             && current_option_value(&options, effort_option).as_deref() != Some(effort)
         {
@@ -1059,8 +1065,8 @@ impl Session {
         // (the resolver is pure and nothing has been written yet), so the
         // settings lane stays free. Only an ambiguous outcome at or after
         // the first write is unknown.
-        let effort_option = vendor().effort_option;
-        let always_checked = vendor().always_checked_efforts;
+        let effort_option = super::vendor::settings().effort_option.as_str();
+        let always_checked = &super::vendor::settings().always_checked_efforts;
         let target = match (vendor().resolve_configure_target)(
             &params.args,
             &self.current_base,
@@ -1090,7 +1096,8 @@ impl Session {
         let target_model_advertised = !catalogue_omits_model;
         if target.base == old_base
             && target.level.as_deref().is_some_and(|level| {
-                (target_model_advertised || always_checked.contains(&level))
+                (target_model_advertised
+                    || always_checked.iter().any(|known| known.as_str() == level))
                     && !self.advertised_levels.iter().any(|id| id == level)
             })
         {
@@ -1163,7 +1170,7 @@ impl Session {
             ));
         }
         if target.level.as_deref().is_some_and(|level| {
-            (always_checked.contains(&level)
+            (always_checked.iter().any(|known| known.as_str() == level)
                 || self.advertised_models.iter().any(|id| id == &target.base))
                 && !self.advertised_levels.iter().any(|id| id == level)
         }) {
@@ -1366,8 +1373,9 @@ impl Session {
             )
             .with_where(super::vendor::site("send.prepare")));
         }
-        let manual_compaction_requested = vendor()
+        let manual_compaction_requested = super::vendor::settings()
             .compact_command
+            .as_deref()
             .is_some_and(|command| text.split_whitespace().next() == Some(command));
         let combined = with_claimed_context(text, context, super::vendor::label())
             .map_err(send_preparation_error)?;
@@ -1526,7 +1534,16 @@ impl Session {
             ));
         }
 
-        if let Some(ext) = super::vendor::extensions() {
+        if super::vendor::extensions().is_some() {
+            let steer_method = super::vendor::settings()
+                .steer_mechanism
+                .as_deref()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unsupported,
+                        format!("{} does not support steer", vendor().label),
+                    )
+                })?;
             {
                 let state = self.state.lock().await;
                 if state.source_unknown
@@ -1542,7 +1559,7 @@ impl Session {
             let (reply, rx) = oneshot::channel();
             let deadline = Instant::now() + TIMEOUT;
             let request = self.client.prepare_fenced(
-                ext.steer,
+                steer_method,
                 prompt_params(&self.conversation, text, self.image_prompts),
                 FencedKind::Steer(turn_id.into(), reply),
             )?;
@@ -1564,7 +1581,7 @@ impl Session {
                     self.readiness = Readiness::ControlUnknown;
                     return Ok(DispatchOutcome::Immediate(json!({
                         "state":"unknown","turn_id":turn_id,"command_id":params.command_id,
-                        "mechanism":ext.steer,"reason":"ACP steer delivery unconfirmed"
+                        "mechanism":steer_method,"reason":"ACP steer delivery unconfirmed"
                     })));
                 }
             };

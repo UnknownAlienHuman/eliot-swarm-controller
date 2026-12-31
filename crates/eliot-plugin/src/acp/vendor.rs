@@ -3,9 +3,10 @@
 //! The driver (session setup, prompt fences, permission bridge, cancel,
 //! configure, Task source and host RPC) is one implementation for every ACP
 //! harness. A vendor contributes only what differs: its names, its launch
-//! plan, its session-option ids, optional command hooks, and its read-only
-//! side commands. One plugin process serves exactly one harness, so the
-//! vendor is installed once, at the plugin entry, before any request is read.
+//! plan, its settings, optional command hooks, and its read-only side
+//! commands. One plugin process serves exactly one harness, so the vendor is
+//! installed once, at the plugin entry, before any request is read. Its
+//! settings are read once at initialize, after config.toml is known.
 
 use std::{path::Path, sync::OnceLock};
 
@@ -207,10 +208,25 @@ pub struct HookVendor {
     ) -> Result<Box<dyn OwnedNativeConfig>>,
     /// Map a native `Stop` reason to a turn outcome.
     pub stop_outcome: fn(reason: &str, has_error: bool) -> TurnOutcome,
-    /// The steer mechanism named in steer receipts.
-    pub steer_mechanism: &'static str,
+}
+
+/// Native vocabulary the shared ACP driver reads from the plugin settings.
+#[derive(Debug)]
+pub struct AcpSettings {
+    /// The ACP config option id of the effort selector.
+    pub effort_option: String,
+    /// Effort values that must be advertised even when the selected model is
+    /// absent from the catalogue.
+    pub always_checked_efforts: Vec<String>,
+    /// The native prompt text that asks for manual compaction.
+    pub compact_command: Option<String>,
+    /// Native tool names that mutate files.
+    pub file_edit_tools: Vec<String>,
+    /// The native steer mechanism named in receipts and used as the request
+    /// method when ACP steering is enabled.
+    pub steer_mechanism: Option<String>,
     /// The refusal for a steer that does not match the live prompt.
-    pub steer_turn_refusal: &'static str,
+    pub steer_turn_refusal: Option<String>,
 }
 
 /// A bounded read-only native command over a frozen profile snapshot.
@@ -230,17 +246,8 @@ pub struct AcpVendor {
     pub labels: NativeLabels,
     /// Prefix of native request ids and Swarm turn ids.
     pub id_prefix: &'static str,
-    /// The ACP config option id of the effort selector.
-    pub effort_option: &'static str,
-    /// Effort values that must be advertised even when the selected model is
-    /// absent from the catalogue.
-    pub always_checked_efforts: &'static [&'static str],
     /// Whether the effective model id carries the effort as `<base>-<level>`.
     pub effort_in_model_name: bool,
-    /// The native prompt text that asks for manual compaction.
-    pub compact_command: Option<&'static str>,
-    /// Native tool names that mutate files.
-    pub file_edit_tools: &'static [&'static str],
     /// Whether tool calls left open at a turn end become native background tasks.
     pub background_open_tools: bool,
     /// Text quota warning in a complete assistant answer.
@@ -256,6 +263,8 @@ pub struct AcpVendor {
     pub native_delete: fn(NativeDeleteParams, String) -> BoxFuture<'static, Result<Value>>,
     pub quota_read: Option<NativeRead>,
     pub hooks: Option<HookVendor>,
+    /// Read the native vocabulary from this plugin's settings.
+    pub settings: fn() -> Result<AcpSettings>,
 }
 
 /// Manual compaction marker: opaque message ID, lifecycle status, and the
@@ -274,9 +283,9 @@ pub struct Extensions {
     /// failed marker's error object when it carries one.
     pub manual_compaction: ManualCompactionMarkerFn,
     pub notice: fn(&Value, &str, &SecretPolicy) -> Option<Value>,
-    pub steer: &'static str,
 }
 static VENDOR: OnceLock<(&'static AcpVendor, Option<&'static Extensions>)> = OnceLock::new();
+static SETTINGS: OnceLock<AcpSettings> = OnceLock::new();
 
 pub(crate) fn extensions() -> Option<&'static Extensions> {
     VENDOR.get().and_then(|(_, extensions)| *extensions)
@@ -311,6 +320,26 @@ pub fn vendor() -> &'static AcpVendor {
         .get()
         .map(|(vendor, _)| *vendor)
         .expect("ACP vendor is installed at the plugin entry")
+}
+
+/// Read this plugin's ACP settings once, after the config path is known.
+pub(crate) fn load_settings() -> Result<()> {
+    if SETTINGS.get().is_some() {
+        return Ok(());
+    }
+    let settings = (vendor().settings)()?;
+    let _ = SETTINGS.set(settings);
+    Ok(())
+}
+
+/// The settings of this plugin process.
+///
+/// # Panics
+/// Before [`load_settings`]: every driver entry point loads them in `initialize`.
+pub fn settings() -> &'static AcpSettings {
+    SETTINGS
+        .get()
+        .expect("ACP vendor settings are loaded at initialize")
 }
 
 /// The vendor's display name.

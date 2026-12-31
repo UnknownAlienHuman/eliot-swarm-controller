@@ -41,7 +41,7 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "qwen-code",
         model_hold_revision: None,
-        exe_stems: &["qwen"],
+        exe_stems: &[],
         strategy: InstallStrategy::MetadataVersion(package_version),
         allow_script_wrapper: false,
         ide_hint_subpath: None,

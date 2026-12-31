@@ -5,8 +5,8 @@ use eliot_plugin::{
     acp::{
         InitializeResult,
         vendor::{
-            AcpPlan, AcpVendor, BoxFuture, Checkpoints, ConfigureTarget, FutureExt, HookVendor,
-            PlanInput, RuntimeQuota,
+            AcpPlan, AcpSettings, AcpVendor, BoxFuture, Checkpoints, ConfigureTarget, FutureExt,
+            HookVendor, PlanInput, RuntimeQuota,
         },
     },
     native_transport::{NativeLabels, NativeLaunch},
@@ -15,21 +15,6 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
-
-/// Static copy for the vendor declaration; keep in step with
-/// `protocol.steer_turn_refusal` in `harness-defaults.toml`.
-pub(crate) const STEER_TURN_REFUSAL: &str =
-    "Antigravity steer does not match the exact active prompt";
-
-/// Native file mutation tool names documented by the AGY CLI. Static
-/// copy for the vendor declaration; keep in step with
-/// `protocol.file_edit_tools` in `harness-defaults.toml`.
-const NATIVE_FILE_EDIT_TOOLS: &[&str] = &[
-    "write_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-];
 
 pub(crate) static VENDOR: AcpVendor = AcpVendor {
     harness: "antigravity",
@@ -40,11 +25,7 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
         server: "Antigravity ACP server",
     },
     id_prefix: "agy",
-    effort_option: "thought_level",
-    always_checked_efforts: &["max"],
     effort_in_model_name: true,
-    compact_command: Some("/compact"),
-    file_edit_tools: NATIVE_FILE_EDIT_TOOLS,
     background_open_tools: true,
     text_quota_hint: Some(quota_warning_hint),
     runtime_quota: Some(runtime_quota),
@@ -59,10 +40,22 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
         checkpoints,
         stage: crate::hook_config::stage,
         stop_outcome,
-        steer_mechanism: "antigravity.PreInvocation.injectSteps.systemMessage",
-        steer_turn_refusal: STEER_TURN_REFUSAL,
     }),
+    settings: driver_settings,
 };
+
+fn driver_settings() -> Result<AcpSettings> {
+    let settings = crate::settings::load()?;
+    let protocol = settings.protocol;
+    Ok(AcpSettings {
+        effort_option: settings.launch.thought_level_option,
+        always_checked_efforts: protocol.always_checked_efforts,
+        compact_command: Some(protocol.compact_command),
+        file_edit_tools: protocol.file_edit_tools,
+        steer_mechanism: Some(protocol.steer_mechanism),
+        steer_turn_refusal: Some(protocol.steer_turn_refusal),
+    })
+}
 
 fn checkpoints(path: &std::path::Path, first_step: u64) -> Option<Checkpoints> {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -340,12 +333,13 @@ mod native_exit_config_tests {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
-                for leaf in [
-                    "hooks/hook.json",
-                    "mcp/config/mcp_config.json",
-                    "mcp/retained.json",
+                let mcp_file = crate::settings::defaults().files.mcp_config_file;
+                for path in [
+                    self.0.join("hooks").join("hook.json"),
+                    self.0.join("mcp").join("config").join(mcp_file),
+                    self.0.join("mcp").join("retained.json"),
                 ] {
-                    let _ = fs::remove_file(self.0.join(leaf));
+                    let _ = fs::remove_file(path);
                 }
                 for dir in ["hooks", "mcp/config", "mcp"] {
                     let _ = fs::remove_dir(self.0.join(dir));
@@ -362,7 +356,7 @@ mod native_exit_config_tests {
         let mcp_root = root.0.join("mcp");
         let hook_file = hooks_root.join("hook.json");
         let mcp_dir = mcp_root.join("config");
-        let mcp_file = mcp_dir.join(crate::mcp::MCP_CONFIG_FILE);
+        let mcp_file = mcp_dir.join(crate::settings::defaults().files.mcp_config_file);
         let retained = mcp_root.join("retained.json");
         fs::create_dir(&hooks_root).unwrap();
         fs::create_dir_all(&mcp_dir).unwrap();

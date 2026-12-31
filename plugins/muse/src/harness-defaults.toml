@@ -50,6 +50,11 @@ muse_dir = "muse"
 settings_file = "settings.json"
 max_settings_bytes = 1048576
 
+[protocol]
+always_checked_efforts = []
+compact_command = "/compact"
+file_edit_tools = ["apply_patch", "delete_file", "edit_file", "write_file"]
+
 [mcp]
 file = ".mcp.json"
 servers_key = "mcpServers"
@@ -88,6 +93,7 @@ schema_field = "schemaVersion"
 schema_version = 1
 allowance_field = "allowance"
 reason_field = "reason"
+limit_kind_field = "limitKind"
 used_percent_field = "usedPercent"
 resets_at_field = "resetsAtMs"
 as_of_field = "asOfMs"

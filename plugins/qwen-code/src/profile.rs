@@ -31,7 +31,6 @@ pub(crate) fn must_be(values: &[String]) -> String {
     }
 }
 
-pub(crate) const EFFORT_OPTION: &str = "reasoning_effort";
 const LABEL: &str = "Qwen Code";
 
 pub(crate) struct Plan {

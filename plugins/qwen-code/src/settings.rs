@@ -68,6 +68,9 @@ pub struct Protocol {
     pub model_category: String,
     pub effort_category: String,
     pub select_kind: String,
+    pub always_checked_efforts: Vec<String>,
+    pub compact_command: String,
+    pub file_edit_tools: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

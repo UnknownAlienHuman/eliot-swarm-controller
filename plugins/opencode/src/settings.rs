@@ -148,6 +148,10 @@ pub struct Protocol {
     pub retry_after_field: String,
     pub auth_error_code: i64,
     pub session_error_code: i64,
+    pub always_checked_efforts: Vec<String>,
+    pub compact_command: String,
+    pub file_edit_tools: Vec<String>,
+    pub steer_mechanism: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -29,17 +29,6 @@ pub(crate) fn matches_cli_name(cmd: &str) -> bool {
                 .is_some_and(|name| name == install.linux_alias.as_str()))
 }
 
-/// Local-roots-relative IDE subpath, named for guidance only when no CLI is
-/// found. The IDE is never returned, executed or version-probed. Static
-/// copy for the install declaration; keep in step with `install.ide_hint`
-/// in `harness-defaults.toml`.
-pub const IDE_HINT_SUBPATH: &[&str] = &["Programs", "Antigravity", "Antigravity.exe"];
-
-/// Static copy for the shared quota projection, whose groups type is
-/// `&'static`; keep in step with `quota.group_families` /
-/// `quota.group_markers` in `harness-defaults.toml`.
-const QUOTA_GROUPS: &[(&str, &[&str])] = &[("gemini", &["gemini"]), ("claude", &["claude", "gpt"])];
-
 /// The native executable and platform environment of the accepted Runtime.
 /// Callback credentials and arbitrary profile environment stay out of the
 /// account metadata process.
@@ -377,8 +366,28 @@ fn quota_group_index(name: &str, families: &[String]) -> Option<usize> {
 }
 
 pub fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
-    let label = crate::settings::load_or_defaults().quota.short_window_label;
-    quota::projection::window_evidence(details, QUOTA_GROUPS, &[label.as_str()], model)
+    let settings = crate::settings::load_or_defaults();
+    let quota = &settings.quota;
+    let groups: Vec<(&'static str, &'static [&'static str])> = quota
+        .group_families
+        .iter()
+        .zip(&quota.group_markers)
+        .map(|(family, markers)| {
+            let family: &'static str = Box::leak(family.clone().into_boxed_str());
+            let markers: Vec<&'static str> = markers
+                .iter()
+                .map(|marker| Box::leak(marker.clone().into_boxed_str()) as &'static str)
+                .collect();
+            let markers: &'static [&'static str] = Box::leak(markers.into_boxed_slice());
+            (family, markers)
+        })
+        .collect();
+    quota::projection::window_evidence(
+        details,
+        Box::leak(groups.into_boxed_slice()),
+        &[quota.short_window_label.as_str()],
+        model,
+    )
 }
 
 pub fn quota_usage_windows(
@@ -394,14 +403,14 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "antigravity",
         model_hold_revision: None,
-        exe_stems: &["agy"],
+        exe_stems: &[],
         strategy: InstallStrategy::FirstExisting,
         allow_script_wrapper: false,
-        ide_hint_subpath: Some(IDE_HINT_SUBPATH),
+        ide_hint_subpath: None,
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
-        ide_missing: Some(ide_missing_error),
+        ide_missing: None,
     }
 }
 
@@ -412,6 +421,16 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
         let path = found.to_string_lossy().into_owned();
         if !is_script_wrapper(&path) && Path::new(&path).is_absolute() {
             return Ok(vec![found]);
+        }
+    }
+    let searched = searched_locations();
+    for local in local_roots() {
+        let mut ide = local;
+        for segment in &install.ide_hint {
+            ide = ide.join(segment);
+        }
+        if ide.is_file() {
+            return Err(ide_missing_error(&ide.to_string_lossy(), &searched));
         }
     }
     Ok(Vec::new())
@@ -455,40 +474,4 @@ fn ide_missing_error(ide: &str, searched: &[String]) -> core::Error {
             searched.join(", ")
         ),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn static_quota_groups_and_ide_hint_match_settings_defaults() {
-        let defaults = crate::settings::defaults();
-        let groups: Vec<(&str, Vec<&str>)> = QUOTA_GROUPS
-            .iter()
-            .map(|(family, markers)| (*family, markers.to_vec()))
-            .collect();
-        let expected: Vec<(&str, Vec<&str>)> = defaults
-            .quota
-            .group_families
-            .iter()
-            .zip(defaults.quota.group_markers.iter())
-            .map(|(family, markers)| {
-                (
-                    family.as_str(),
-                    markers.iter().map(String::as_str).collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        assert_eq!(groups, expected);
-        assert_eq!(
-            defaults
-                .install
-                .ide_hint
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            IDE_HINT_SUBPATH.to_vec()
-        );
-    }
 }

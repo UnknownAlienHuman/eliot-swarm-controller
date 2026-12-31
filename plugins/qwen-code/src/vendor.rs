@@ -4,16 +4,13 @@ use eliot_core::{Error, ErrorCode, Result};
 use eliot_plugin::{
     acp::{
         InitializeResult,
-        vendor::{AcpVendor, BoxFuture, FutureExt},
+        vendor::{AcpSettings, AcpVendor, BoxFuture, FutureExt},
     },
     native_transport::NativeLabels,
     protocol::NativeDeleteParams,
     session::required_native_cmd,
 };
 use serde_json::{Value, json};
-
-/// Native file mutation tools of Qwen Code.
-const FILE_EDIT_TOOLS: &[&str] = &["edit", "write_file", "replace", "multi_edit"];
 
 pub(crate) static VENDOR: AcpVendor = AcpVendor {
     harness: "qwen-code",
@@ -24,11 +21,7 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
         server: "Qwen Code ACP server",
     },
     id_prefix: "qwen",
-    effort_option: crate::profile::EFFORT_OPTION,
-    always_checked_efforts: &[],
     effort_in_model_name: false,
-    compact_command: Some("/compress"),
-    file_edit_tools: FILE_EDIT_TOOLS,
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
@@ -40,7 +33,21 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     native_delete,
     quota_read: None,
     hooks: None,
+    settings: driver_settings,
 };
+
+fn driver_settings() -> Result<AcpSettings> {
+    let settings = crate::settings::load()?;
+    let protocol = settings.protocol;
+    Ok(AcpSettings {
+        effort_option: protocol.effort_option,
+        always_checked_efforts: protocol.always_checked_efforts,
+        compact_command: Some(protocol.compact_command),
+        file_edit_tools: protocol.file_edit_tools,
+        steer_mechanism: None,
+        steer_turn_refusal: None,
+    })
+}
 
 /// Owner rules reach Qwen Code as the first input, never as session `_meta`.
 fn owner_rules_meta(_: &InitializeResult, _: Option<&str>) -> Result<Option<Value>> {

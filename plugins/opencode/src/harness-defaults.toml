@@ -124,6 +124,10 @@ model_unavailable_prefix = "Model unavailable: "
 retry_after_field = "retryAfterMs"
 auth_error_code = -32000
 session_error_code = -32603
+always_checked_efforts = []
+compact_command = "/compact"
+file_edit_tools = ["edit", "write", "apply_patch"]
+steer_mechanism = "_session/steering"
 
 [install]
 exe_stem = "opencode"

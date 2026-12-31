@@ -81,10 +81,10 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
 
 /// The native mechanism named in steer acknowledgements.
 pub(crate) fn steer_mechanism() -> &'static str {
-    super::vendor::vendor().hooks.as_ref().map_or_else(
-        || super::vendor::extensions().map_or("", |ext| ext.steer),
-        |hooks| hooks.steer_mechanism,
-    )
+    super::vendor::settings()
+        .steer_mechanism
+        .as_deref()
+        .unwrap_or("")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1212,12 +1212,10 @@ impl State {
         if !self.hook_turn_is_live(&self.conversation, &turn_id) {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                super::vendor::vendor()
-                    .hooks
-                    .as_ref()
-                    .map_or("steer does not match the exact active prompt", |hooks| {
-                        hooks.steer_turn_refusal
-                    }),
+                super::vendor::settings()
+                    .steer_turn_refusal
+                    .as_deref()
+                    .unwrap_or("steer does not match the exact active prompt"),
             ));
         }
         let (reply, receiver) = oneshot::channel();
@@ -3046,7 +3044,10 @@ impl State {
         if let Some(name) = tool_name {
             known.native_file_edit_tool = Some(
                 known.native_file_edit_tool.unwrap_or(true)
-                    && super::vendor::vendor().file_edit_tools.contains(&name),
+                    && super::vendor::settings()
+                        .file_edit_tools
+                        .iter()
+                        .any(|known| known.as_str() == name),
             );
             known.read_kind |= matches!(
                 name.to_ascii_lowercase().as_str(),

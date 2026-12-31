@@ -201,6 +201,7 @@ async fn inventory(
     let mut cursor: Option<String> = None;
     let mut sessions = BTreeMap::new();
     let mut cursors = HashSet::new();
+    let settings = crate::settings::load()?;
     loop {
         // Do not pass ACP's optional cwd filter: session/list must prove the
         // entire retained store, including sessions outside the target tree.
@@ -209,11 +210,7 @@ async fn inventory(
             params["cursor"] = json!(value);
         }
         let page = reader
-            .call(
-                &crate::settings::load()?.launch.session_list_method,
-                params,
-                deadline,
-            )
+            .call(&settings.launch.session_list_method, params, deadline)
             .await?;
         let rows = page
             .get("sessions")
@@ -250,7 +247,7 @@ async fn inventory(
             }
             let child = value
                 .get("_meta")
-                .and_then(|meta| meta.get("opencode/child-session"));
+                .and_then(|meta| meta.get(settings.protocol.child_session_meta.as_str()));
             let parent = child
                 .map(|meta| {
                     if meta["id"] != id {

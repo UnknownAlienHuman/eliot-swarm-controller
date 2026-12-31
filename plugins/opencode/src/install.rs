@@ -15,7 +15,7 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "opencode",
         model_hold_revision: None,
-        exe_stems: &["opencode"],
+        exe_stems: &[],
         strategy: InstallStrategy::FirstExisting,
         allow_script_wrapper: false,
         ide_hint_subpath: None,

@@ -9,7 +9,7 @@ use eliot_core::{
     SecretPolicy,
 };
 use eliot_plugin::{
-    acp::vendor::{self, AcpVendor, ConfigureTarget, Extensions},
+    acp::vendor::{self, AcpSettings, AcpVendor, ConfigureTarget, Extensions},
     native_transport::NativeLabels,
     session::{
         attach_failure_origin, attach_native_error_with_code, attach_provider_restriction,
@@ -36,11 +36,7 @@ static VENDOR: AcpVendor = AcpVendor {
         server: "OpenCode ACP server",
     },
     id_prefix: "oc",
-    effort_option: "effort",
-    always_checked_efforts: &[],
     effort_in_model_name: false,
-    compact_command: Some("/compact"),
-    file_edit_tools: &["edit", "write", "apply_patch"],
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
@@ -66,7 +62,21 @@ static VENDOR: AcpVendor = AcpVendor {
     },
     quota_read: Some(|raw| Box::pin(async move { crate::quota::read(&raw).await })),
     hooks: None,
+    settings: driver_settings,
 };
+
+fn driver_settings() -> Result<AcpSettings> {
+    let settings = crate::settings::load()?;
+    let protocol = settings.protocol;
+    Ok(AcpSettings {
+        effort_option: settings.launch.effort_option,
+        always_checked_efforts: protocol.always_checked_efforts,
+        compact_command: Some(protocol.compact_command),
+        file_edit_tools: protocol.file_edit_tools,
+        steer_mechanism: Some(protocol.steer_mechanism),
+        steer_turn_refusal: None,
+    })
+}
 
 static EXTENSIONS: Extensions = Extensions {
     verbs: &[
@@ -146,7 +156,6 @@ static EXTENSIONS: Extensions = Extensions {
             truncated: text.len() > limit,
         }))
     },
-    steer: "_session/steering",
 };
 
 fn configure(args: &Value, old: &str, _: Option<&str>) -> Result<ConfigureTarget> {

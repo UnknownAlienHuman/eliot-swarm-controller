@@ -51,6 +51,9 @@ effort_option = "reasoning_effort"
 model_category = "model"
 effort_category = "thought_level"
 select_kind = "select"
+always_checked_efforts = []
+compact_command = "/compress"
+file_edit_tools = ["edit", "write_file", "replace", "multi_edit"]
 
 [install]
 exe_stem = "qwen"

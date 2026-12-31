@@ -58,6 +58,7 @@ fn declared_read_only_markers() -> &'static [(&'static str, &'static str)] {
 }
 
 pub fn declaration() -> HarnessCapabilities {
+    let settings = crate::settings::load_or_defaults();
     HarnessCapabilities {
         detached_runtime: true,
         agent_runtime_deadlines: true,
@@ -65,17 +66,23 @@ pub fn declaration() -> HarnessCapabilities {
         // per turn, instead of a dedicated verb. Explicit `swarm compact`
         // fails with "Agent plugin does not advertise compact".
         compact: false,
-        legacy_pre_write_refusals: &[
+        legacy_pre_write_refusals: Box::leak(Box::new([
             LegacyPreWriteRefusal::StaleTurn(
                 CommandVerb::Interrupt,
                 eliot_plugin::acp::vendor::CANCEL_TURN_REFUSAL,
             ),
             LegacyPreWriteRefusal::StaleTurn(
                 CommandVerb::Steer,
-                crate::acp_vendor::STEER_TURN_REFUSAL,
+                Box::leak(
+                    settings
+                        .protocol
+                        .steer_turn_refusal
+                        .clone()
+                        .into_boxed_str(),
+                ),
             ),
             LegacyPreWriteRefusal::SendStreamUnresolved("Antigravity stream is unresolved"),
-        ],
+        ])),
         oversized_frame_prefixes: &[
             "Antigravity stream ended on an oversized frame (frame_oversized ",
             "Antigravity stream contained an invalid frame (frame_oversized ",
@@ -141,7 +148,7 @@ pub fn declaration() -> HarnessCapabilities {
         effort: true,
         prepared_mcp_config: Some(eliot_core::api::harness::NativeMcpSources {
             name: "Antigravity",
-            file: crate::mcp::MCP_CONFIG_FILE,
+            file: Box::leak(settings.files.mcp_config_file.clone().into_boxed_str()),
             global_dir: ".gemini/config",
             workspace_layers: &[".agents", ".agent", "_agents", "_agent"],
             workspace_settings: ".gemini/config.json",

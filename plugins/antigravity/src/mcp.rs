@@ -6,10 +6,6 @@ use std::{
 };
 
 use eliot_core::{Error, Result};
-/// Static copy for the capability declaration; keep in step with
-/// `files.mcp_config_file` in `harness-defaults.toml`, which the
-/// runtime reads through settings.
-pub(super) const MCP_CONFIG_FILE: &str = "mcp_config.json";
 
 fn files() -> crate::settings::Files {
     crate::settings::load_or_defaults().files

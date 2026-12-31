@@ -28,7 +28,7 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "muse",
         model_hold_revision: Some(model_hold_revision),
-        exe_stems: &["muse"],
+        exe_stems: &[],
         strategy: InstallStrategy::MetadataVersion(payload_version),
         allow_script_wrapper: false,
         ide_hint_subpath: None,

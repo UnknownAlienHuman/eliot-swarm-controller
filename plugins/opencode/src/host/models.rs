@@ -77,7 +77,7 @@ pub(crate) async fn model_list(instance: &Path, raw: &Value) -> Result<Value> {
 
     let until = Instant::now() + std::time::Duration::from_secs(settings.models.read_timeout_secs);
     let config_home = base.join(&settings.files.private_config_dir);
-    let data_home = base.join("data");
+    let data_home = base.join(&settings.archive.stable_data_dir);
     let store = SessionStore::fresh(profile.get("pass_env"));
     let scoped = model.is_some() || store == SessionStore::Environment;
     let data_home = store.data_home(&data_home);

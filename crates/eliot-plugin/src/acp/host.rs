@@ -651,6 +651,7 @@ impl Plugin {
         if let Some(config_file) = &params.config_file {
             crate::harness_settings::set_config_file(config_file.clone());
         }
+        super::vendor::load_settings()?;
         let instance_dir = PathBuf::from(&params.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(

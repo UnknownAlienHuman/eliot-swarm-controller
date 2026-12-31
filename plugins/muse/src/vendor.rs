@@ -10,7 +10,8 @@ use eliot_plugin::{
         InitializeResult, SessionResult,
         mcp::SwarmMcp,
         vendor::{
-            AcpPlan, AcpVendor, BoxFuture, ConfigureTarget, FutureExt, OwnedNativeConfig, PlanInput,
+            AcpPlan, AcpSettings, AcpVendor, BoxFuture, ConfigureTarget, FutureExt,
+            OwnedNativeConfig, PlanInput,
         },
     },
     native_cli::{BoundedReadLabels, run_bounded_utf8, unique_environment_value, valid_model_id},
@@ -31,20 +32,21 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
         server: "Muse ACP server",
     },
     id_prefix: "muse",
-    effort_option: "reasoning_effort",
-    always_checked_efforts: &[],
     effort_in_model_name: false,
-    compact_command: Some("/compact"),
-    file_edit_tools: &["apply_patch", "delete_file", "edit_file", "write_file"],
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
     prompt_failure: |error, policy| {
+        let quota_settings = crate::settings::load_or_defaults().quota;
         let quota = &error["data"]["error"]["quota"];
         let restriction = eliot_core::ProviderRestriction {
             kind: eliot_core::ProviderRestrictionKind::Quota,
-            retry_after: quota["resetsAtMs"].as_i64(),
-            code: Some(quota["limitKind"].as_str()?.into()),
+            retry_after: quota[quota_settings.resets_at_field.as_str()].as_i64(),
+            code: Some(
+                quota[quota_settings.limit_kind_field.as_str()]
+                    .as_str()?
+                    .into(),
+            ),
             http_status: None,
         };
         let mut fields = json!({});
@@ -85,7 +87,21 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
         async move { crate::quota::read(eliot_plugin::quota::decode(&raw)?).await }.boxed()
     }),
     hooks: None,
+    settings: driver_settings,
 };
+
+fn driver_settings() -> Result<AcpSettings> {
+    let settings = crate::settings::load()?;
+    let protocol = settings.protocol;
+    Ok(AcpSettings {
+        effort_option: settings.launch.effort_config_key,
+        always_checked_efforts: protocol.always_checked_efforts,
+        compact_command: Some(protocol.compact_command),
+        file_edit_tools: protocol.file_edit_tools,
+        steer_mechanism: None,
+        steer_turn_refusal: None,
+    })
+}
 
 struct Plan {
     launch: NativeLaunch,

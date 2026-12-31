@@ -17,6 +17,7 @@ pub struct MuseSettings {
     pub launch: Launch,
     pub dictionaries: Dictionaries,
     pub files: Files,
+    pub protocol: Protocol,
     pub mcp: Mcp,
     pub models: Models,
     pub quota: Quota,
@@ -77,6 +78,13 @@ pub struct Files {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Protocol {
+    pub always_checked_efforts: Vec<String>,
+    pub compact_command: String,
+    pub file_edit_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Mcp {
     pub file: String,
     pub servers_key: String,
@@ -119,6 +127,7 @@ pub struct Quota {
     pub schema_version: u64,
     pub allowance_field: String,
     pub reason_field: String,
+    pub limit_kind_field: String,
     pub used_percent_field: String,
     pub resets_at_field: String,
     pub as_of_field: String,
