@@ -658,8 +658,9 @@ endpoints stay `unsupported`. See the
 Every profile selects a worker MCP policy in `mcp`: `minimal` (the default
 where the harness maps it) or `inherit` (explicit opt-in), plus an optional
 `mcp_allow` list of native server names. Antigravity, Claude, Codex, and
-OpenCode scan MCP configuration as a
-best-effort guard for direct Owner entries. The daemon enforces the
+OpenCode scan MCP configuration as a best-effort guard for direct Owner
+entries. Muse maps the policy by server name without scanning for Owner
+transports. The daemon enforces the
 [local Owner process boundary](api.md#transport-and-principal-identity) using
 its own Agent custody. Windows checks exact Job membership and Linux uses
 degraded process-group and ancestry checks. The shared scan checks the
@@ -722,6 +723,10 @@ Agent-scoped server and the explicitly allowed native servers.
   `~/.claude.json` -- are scanned pre-spawn for owner-identity entries
   and a match refuses the start (`profile_error`, naming the server and
   the source kind).
+- Muse `minimal` reads server names from `settings.json`, not their transports.
+  It disables names outside `mcp_allow` with `enabled: false` in a temporary
+  workspace `.mcp.json` and removes the file after the session opens. It
+  refuses to overwrite a project's own file; use `inherit` to keep it.
 - OpenCode serves the isolated per-Agent config (only the Agent-scoped
   server) under isolated `XDG_CONFIG_HOME`/`XDG_DATA_HOME`, but the
   workspace project layer (`opencode.json`/`opencode.jsonc`) still merges
@@ -754,7 +759,8 @@ Agent-scoped server and the explicitly allowed native servers.
   path when it cannot be filtered. The staged MCP file is removed after native
   exit. ACP does not expose the effective MCP inventory.
 
-The file-based MCP scans read regular files only, with a 256 KiB cap per source.
+The file-based Owner entry scans read regular files only, with a 256 KiB cap
+per source.
 Missing sources contribute no entries. Unreadable, oversized or malformed sources
 fail startup with `profile_error`. Plugin reads of materialized skill text use the
 same regular-file check with a 64 KiB cap.
