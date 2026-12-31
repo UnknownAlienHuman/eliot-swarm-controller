@@ -316,7 +316,154 @@ impl WorkspaceGit {
             directory_absent_before_remove: matches!(branch, RemovalBranch::Absent),
             branch_absent_before_remove: branch_tip.is_none()
                 && matches!(branch, RemovalBranch::Absent),
+            reason: None,
         })
+    }
+
+    /// Observe an old failed removal after its managed folder has vanished.
+    /// Settle only when nothing remains to decide: either the source
+    /// repository is absent at its recorded paths, or the folder, its Git
+    /// registration and the branch are all absent in a live repository.
+    /// A present or unreadable folder leaves None.
+    pub(crate) async fn inspect_settled_missing_removal(
+        &self,
+        preparation: &WorkspacePreparation,
+        recorded_tip: Option<&str>,
+        project_checkout: Option<&str>,
+    ) -> Result<Option<WorkspaceRemovalOutcome>> {
+        let path = Path::new(&preparation.worktree_path);
+        let parent = match observe_worktree_absence(path) {
+            Ok(Some(parent)) => parent,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let target = destination_path(&preparation.worktree_path)?;
+        if !git_path_matches(path, &target) {
+            return Ok(None);
+        }
+        let source_absent = match frozen_worktree_repository_absent(preparation) {
+            Ok(absent) => absent,
+            Err(_) => return Ok(None),
+        };
+        if source_absent {
+            self.archive_recorded_commit(recorded_tip, project_checkout)
+                .await?;
+            confirm_worktree_absence(path, &parent)?;
+            return Ok(Some(WorkspaceRemovalOutcome::Removed {
+                repo_common_dir: preparation.repo_common_dir.clone(),
+                worktree_path: preparation.worktree_path.clone(),
+                branch: preparation.requested_branch.clone(),
+                branch_retained: false,
+                directory_absent_before_remove: true,
+                branch_absent_before_remove: false,
+                reason: Some("source_repository_absent".to_owned()),
+            }));
+        }
+        let (source, missing_source_parent) = match self.removal_source(preparation, None).await {
+            Ok(source) => source,
+            Err(_) => return Ok(None),
+        };
+        separate_target(&source, &target)?;
+        let entries = match self.entries(&source.root, None).await {
+            Ok(entries) => entries,
+            Err(_) => return Ok(None),
+        };
+        if entries
+            .iter()
+            .any(|entry| git_path_matches(&entry.path, &target))
+            || require_no_hidden_admin(&source.common_dir, &target, &entries).is_err()
+        {
+            return Ok(None);
+        }
+        let branch_absent = match self
+            .branch_oid(&source.root, &preparation.requested_branch, None)
+            .await
+        {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => false,
+        };
+        if !branch_absent {
+            return Ok(None);
+        }
+        let fallback_checkout = path_text(&source.root)?;
+        let checkout = project_checkout.unwrap_or(fallback_checkout.as_str());
+        self.archive_recorded_commit(recorded_tip, Some(checkout))
+            .await?;
+        confirm_worktree_absence(path, &parent)?;
+        confirm_missing_source(preparation, missing_source_parent.as_ref())?;
+        Ok(Some(WorkspaceRemovalOutcome::Removed {
+            repo_common_dir: preparation.repo_common_dir.clone(),
+            worktree_path: preparation.worktree_path.clone(),
+            branch: preparation.requested_branch.clone(),
+            branch_retained: false,
+            directory_absent_before_remove: true,
+            branch_absent_before_remove: true,
+            reason: Some("worktree_registration_and_branch_absent".to_owned()),
+        }))
+    }
+
+    async fn archive_recorded_commit(
+        &self,
+        recorded_tip: Option<&str>,
+        checkout: Option<&str>,
+    ) -> Result<()> {
+        let (Some(tip), Some(checkout)) = (recorded_tip, checkout) else {
+            return Ok(());
+        };
+        if !is_git_oid(tip) || !Path::new(checkout).is_dir() {
+            return Ok(());
+        }
+        let repository = self.repository(checkout, None).await?;
+        let commit = format!("{tip}^{{commit}}");
+        let present = self
+            .git
+            .workspace_command(
+                &repository.root,
+                &["rev-parse", "--verify", "--end-of-options", &commit],
+                None,
+            )
+            .await?;
+        if present.code != 0 {
+            return Ok(());
+        }
+        let refs = self
+            .git
+            .workspace_command(
+                &repository.root,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--contains",
+                    tip,
+                    "--format=%(refname)",
+                ],
+                None,
+            )
+            .await?;
+        if refs.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Git could not read refs for the recorded commit",
+            ));
+        }
+        if refs.stdout.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            return Ok(());
+        }
+        let archive = format!("refs/eliot/archive/{tip}");
+        let created = self
+            .git
+            .workspace_command(
+                &repository.root,
+                &["update-ref", "--no-deref", &archive, tip],
+                None,
+            )
+            .await?;
+        if created.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Git could not archive the recorded workspace commit",
+            ));
+        }
+        Ok(())
     }
 
     /// Removal readback may outlive the source checkout that originally

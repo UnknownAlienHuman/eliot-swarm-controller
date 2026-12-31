@@ -772,24 +772,35 @@ impl Store {
                 }
             }
             WorkspaceAction::Removal(outcome) => {
+                let active = matches!(
+                    command.state,
+                    CommandState::Dispatched | CommandState::Interrupted
+                ) && matches!(
+                    workspace.phase,
+                    WorkspacePhase::Removing | WorkspacePhase::Unknown
+                );
+                let old_failed = matches!(&outcome, WorkspaceRemovalOutcome::Removed { .. })
+                    && command.state == CommandState::Failed
+                    && previous.result["state"] == "failed"
+                    && matches!(
+                        workspace.phase,
+                        WorkspacePhase::Ready | WorkspacePhase::Failed | WorkspacePhase::Unknown
+                    )
+                    && matches!(
+                        previous.previous_phase,
+                        Some(WorkspacePhase::Ready | WorkspacePhase::Failed)
+                    );
                 if command.verb != "worktree.remove"
                     || command.generation != Some(owner.generation)
                     || removal_target(command) != Some(target)
                     || !previous.matches_removal_scope(&old.start_command_id, target)
                     || !owner.is_terminal()
-                    || !matches!(
-                        command.state,
-                        CommandState::Dispatched | CommandState::Interrupted
-                    )
-                    || !matches!(
-                        workspace.phase,
-                        WorkspacePhase::Removing | WorkspacePhase::Unknown
-                    )
+                    || !(active || old_failed)
                     || previous.removal_id() != Some(command_id)
                 {
                     return Err(Error::new(
                         ErrorCode::BadState,
-                        "removal settlement requires its exact removing/unknown marker",
+                        "removal settlement requires its exact removing, unknown or observed failed marker",
                     ));
                 }
                 let state = match outcome {

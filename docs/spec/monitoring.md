@@ -610,6 +610,12 @@ keeps removal unsettled. An already absent target registration settles without
 a Git write. Both the removal probe and its final readback compare Git paths
 using the platform's workspace identity rules. Branch readback still follows
 the retained-tip or prior-absence rules above.
+An old failed or interrupted removal whose folder is gone settles at daemon
+start when the folder, its Git registration and the branch are all absent, or
+when the source repository is absent at its recorded paths; the outcome records
+the reason and the Inbox entry leaves. A present or unreadable folder stays
+visible. A recorded tip that the project's present checkout still has and no
+ref holds is pinned under `refs/eliot/archive/` first.
 A `worktree.remove` that a previous daemon left `queued` behind the
 repository write lane is re-admitted by restart recovery, so it is
 dispatched in order and never strands later launches in the same

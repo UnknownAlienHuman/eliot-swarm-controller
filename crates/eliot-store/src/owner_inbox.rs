@@ -1627,7 +1627,7 @@ fn project_worktree_receipts(
                 .unwrap_or("Cleanup failed");
             blocked.detail = Some(format!("{branch}: {cause}"));
             blocked.instructions = Some(format!(
-                "Run swarm cmd show {id}. Locate the original repository (recorded at {repo}). Verify the branch tip and archive ref, then check {worktree} with git worktree list --porcelain. Preserve any work before further cleanup."
+                "Run swarm cmd show {id} to inspect the failed cleanup."
             ));
             blocked.blocks_work = true;
             blocked.outcome_unknown =

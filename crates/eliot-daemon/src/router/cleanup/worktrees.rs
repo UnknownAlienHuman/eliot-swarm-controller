@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::WorkspacePreparation;
 
 pub(crate) enum WorktreeWait {
     Event,
@@ -37,6 +38,7 @@ impl Router {
                 self.signal_progress();
                 return Ok(WorktreeWait::Event);
             }
+            self.settle_missing_removal(&workspace).await?;
             return Ok(WorktreeWait::Event);
         }
         if workspace.phase != WorkspacePhase::Ready {
@@ -51,6 +53,9 @@ impl Router {
                     .map_or(WorktreeWait::Event, |p| WorktreeWait::Parent(p.to_owned())));
             }
             Ok(Some(_)) => {}
+        }
+        if self.settle_missing_removal(&workspace).await? {
+            return Ok(WorktreeWait::Event);
         }
         match self
             .inner
@@ -73,6 +78,56 @@ impl Router {
             return Err(error);
         }
         Ok(WorktreeWait::Event)
+    }
+
+    async fn settle_missing_removal(&self, workspace: &WorkspacePreparation) -> Result<bool> {
+        let pending: Option<(String, Option<String>)> = self.inner.store.read(|store| {
+            let Some(id) = store.failed_worktree_removal(workspace)? else {
+                return Ok(None);
+            };
+            let tip = match workspace.marker().branch_tip_before_remove {
+                Some(tip) => Some(tip.to_owned()),
+                None => store.get_command(&id)?.and_then(|command| {
+                    command
+                        .args
+                        .get("expected_tip")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                }),
+            };
+            Ok(Some((id, tip)))
+        })?;
+        let Some((id, tip)) = pending else {
+            return Ok(false);
+        };
+        let project_checkout = if tip.is_some() {
+            self.inner.store.read(|store| {
+                let Some(project) = store
+                    .get_agent(&workspace.agent)?
+                    .map(|agent| agent.project)
+                else {
+                    return Ok(None);
+                };
+                Ok(store
+                    .get_project_registration("owner", &project)?
+                    .map(|project| project.checkout))
+            })?
+        } else {
+            None
+        };
+        let git = crate::workspace_git::WorkspaceGit::new()?;
+        let Some(outcome) = git
+            .inspect_settled_missing_removal(workspace, tip.as_deref(), project_checkout.as_deref())
+            .await?
+        else {
+            return Ok(false);
+        };
+        let mut store = self.inner.store.admission().await;
+        let change =
+            store.settle_workspace_removal(&id, workspace.target_generation, outcome, now_ms())?;
+        self.publish_locked(&change.events);
+        self.signal_progress();
+        Ok(true)
     }
 
     pub(super) async fn remove_worktree(

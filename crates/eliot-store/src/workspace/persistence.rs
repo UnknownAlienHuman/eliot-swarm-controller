@@ -220,6 +220,7 @@ pub(super) fn apply_removed_workspace(
         branch_retained,
         directory_absent_before_remove,
         branch_absent_before_remove,
+        reason,
     } = outcome
     else {
         return Err(Error::new(
@@ -227,15 +228,16 @@ pub(super) fn apply_removed_workspace(
             "workspace removal has no definite readback",
         ));
     };
-    // An unretained branch with a proven-absent checkout and no Git write
-    // also settles when the branch itself was never verified: the frozen
-    // repository that owned its refs is proven absent, so there is nothing
-    // to retain and nothing left to check. No live-repository readback
-    // produces this shape, so it stays distinguishable from a branch
-    // absence verified in a live repository.
+    // An unretained branch with a proven-absent checkout also settles when
+    // the branch itself was never verified: the frozen repository that owned
+    // its refs is proven absent, or an old interrupted observation proves the
+    // registration and branch are gone. branch_retained stays false so the
+    // unchecked branch is never presented as merged.
     let absent_before_remove = !branch_retained
         && *directory_absent_before_remove
-        && workspace.marker().native_git_write_dispatched == Some(false);
+        && (workspace.marker().native_git_write_dispatched == Some(false)
+            || *branch_absent_before_remove
+            || reason.as_deref() == Some("source_repository_absent"));
     if repo_common_dir != &workspace.repo_common_dir
         || worktree_path != &workspace.worktree_path
         || branch != &workspace.requested_branch
@@ -243,7 +245,7 @@ pub(super) fn apply_removed_workspace(
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "removal readback must prove exact absence and either retain the branch or close it unretained with a proven-absent checkout and no Git write",
+            "removal readback must prove exact absence and either retain the branch or close it unretained with a proven-absent checkout and a recorded reason",
         ));
     }
     workspace.phase = WorkspacePhase::Removed;

@@ -384,6 +384,8 @@ pub enum WorkspaceRemovalOutcome {
         directory_absent_before_remove: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         branch_absent_before_remove: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Proven no destructive effect: the registered checkout remains intact.
     Failed {

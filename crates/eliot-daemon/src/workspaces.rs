@@ -1097,6 +1097,7 @@ impl WorkspaceManager {
                 branch_retained: false,
                 directory_absent_before_remove: true,
                 branch_absent_before_remove: false,
+                reason: Some("source_repository_absent".to_owned()),
             };
         }
         let expected_tip = command.args.get("expected_tip").and_then(Value::as_str);
