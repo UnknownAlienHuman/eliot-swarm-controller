@@ -8,21 +8,59 @@ use eliot_core::api::native_profile::{
 use eliot_plugin::capabilities::reject_unmapped_native_fields;
 use serde_json::{Map as JsonMap, Value};
 
-pub(super) const MAPPING: NativeProfileMapping = NativeProfileMapping {
-    name: "Claude",
-    model: None,
-    effort: ProfileEffort::Choices {
-        allowed: CLAUDE_EFFORT_LEVELS,
-        refusal: "unknown Claude effort level (low, medium, high, xhigh, or max)",
-    },
-    fields,
-    route: None,
-    mcp_minimal: true,
-    mcp_allow: true,
-    control_before_mcp: true,
-};
+pub(crate) fn mapping() -> NativeProfileMapping {
+    NativeProfileMapping {
+        name: "Claude",
+        model: None,
+        effort: ProfileEffort::Choices {
+            allowed: efforts(),
+            refusal: effort_refusal(),
+        },
+        fields,
+        route: None,
+        mcp_minimal: true,
+        mcp_allow: true,
+        control_before_mcp: true,
+    }
+}
 
 use eliot_plugin::capabilities::validated_native_choice;
+
+fn leaked_list(values: Vec<String>) -> &'static [&'static str] {
+    let refs: Vec<&'static str> = values
+        .into_iter()
+        .map(|value| Box::leak(value.into_boxed_str()) as &'static str)
+        .collect();
+    Box::leak(refs.into_boxed_slice())
+}
+
+fn choices(values: &[&str]) -> String {
+    match values {
+        [] => "no choices".to_owned(),
+        [only] => (*only).to_owned(),
+        _ => format!(
+            "{}, or {}",
+            values[..values.len() - 1].join(", "),
+            values[values.len() - 1]
+        ),
+    }
+}
+
+pub(crate) fn permission_modes() -> &'static [&'static str] {
+    leaked_list(
+        crate::settings::load_or_defaults()
+            .dictionaries
+            .permission_modes,
+    )
+}
+
+pub(crate) fn efforts() -> &'static [&'static str] {
+    leaked_list(crate::settings::load_or_defaults().dictionaries.efforts)
+}
+
+pub(crate) fn effort_refusal() -> &'static str {
+    Box::leak(format!("unknown Claude effort level ({})", choices(efforts())).into_boxed_str())
+}
 
 fn fields(
     entry: &NativeProfileInput<'_>,
@@ -33,16 +71,14 @@ fn fields(
     // override the original dictionary keeps working and the fallible
     // reads report the bad key.
     let dictionaries = crate::settings::load_or_defaults().dictionaries;
-    let modes: Vec<&str> = dictionaries
-        .permission_modes
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let mode_names = dictionaries.permission_modes;
+    let modes: Vec<&str> = mode_names.iter().map(String::as_str).collect();
+    let permission_refusal = format!("unknown Claude permission mode ({})", choices(&modes));
     let permission_mode = validated_native_choice(
         "approval",
         entry.approval.filter(|value| !value.trim().is_empty()),
         &modes,
-        "unknown Claude permission mode (acceptEdits, auto, bypassPermissions, manual, dontAsk, or plan)",
+        &permission_refusal,
         ErrorCode::ProfileError,
     )?;
     reject_unmapped_native_fields(&[(
@@ -89,18 +125,3 @@ fn fields(
     }
     Ok(())
 }
-
-/// Claude Code `--permission-mode` values (profile key `approval`).
-pub const CLAUDE_PERMISSION_MODES: [&str; 6] = [
-    "manual",
-    "auto",
-    "acceptEdits",
-    "plan",
-    "dontAsk",
-    "bypassPermissions",
-];
-
-/// Claude Code `--effort` levels: the CLI's closed vocabulary.
-pub const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-pub const CLAUDE_EFFORT_LEVELS: &[&str] = &CLAUDE_EFFORTS;

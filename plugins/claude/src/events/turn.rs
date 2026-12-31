@@ -69,6 +69,7 @@ impl Events {
         let message = &r["message"];
         let blocks = || message["content"].as_array().into_iter().flatten();
         let policy = &self.client.policy;
+        let protocol = crate::settings::load_or_defaults().protocol;
         let mut tools = Vec::new();
         let mut has_tool = false;
         for b in blocks() {
@@ -123,7 +124,10 @@ impl Events {
                         session::attach_native_error(&mut data, output, policy);
                     } else {
                         data["status"] = json!("completed");
-                        if tool.name == "Read"
+                        if protocol
+                            .file_read_tools
+                            .iter()
+                            .any(|name| name == &tool.name)
                             && let Some(ContextEditPath::Relative { path }) = &tool.path
                         {
                             let result = &r["tool_use_result"];
@@ -160,10 +164,8 @@ impl Events {
                             }
                             data["file_reads"] = json!([read]);
                         }
-                        if matches!(
-                            tool.name.as_str(),
-                            "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
-                        ) && let Some(ContextEditPath::Relative { path }) = tool.path
+                        if protocol.write_tools.iter().any(|name| name == &tool.name)
+                            && let Some(ContextEditPath::Relative { path }) = tool.path
                             && eliot_core::api::valid_diff_path(&path)
                         {
                             data["changed_paths"] = json!([path]);
@@ -178,7 +180,7 @@ impl Events {
             };
             data["item_id"] = json!(id);
             data["tool"] = json!(name);
-            if name == "Bash" {
+            if protocol.shell_tools.iter().any(|known| known == &name) {
                 data["tool_kind"] = json!("shell");
             }
             if let Some(at) = eliot_plugin::quota::rfc3339_ms(r.get("timestamp")) {
@@ -253,10 +255,18 @@ impl Events {
             }
             _ => crate::capabilities::terminal_outcome(Some(reason)),
         };
-        let mut restriction = turn
-            .failure
-            .as_ref()
-            .and_then(|(kind, _)| claude_provider_restriction(kind));
+        let settings = crate::settings::load_or_defaults();
+        let errors = &settings.errors;
+        let mut restriction = turn.failure.as_ref().and_then(|(code_kind, _)| {
+            classify_failure(errors, code_kind).and_then(|(_, _, restriction)| {
+                restriction.map(|restriction_kind| ProviderRestriction {
+                    kind: restriction_kind,
+                    retry_after: None,
+                    code: Some(code_kind.clone()),
+                    http_status: None,
+                })
+            })
+        });
         let outcome =
             eliot_plugin::settle::terminal_outcome(reported, restriction.as_ref().map(|r| r.kind));
         let mut data = turn.data();
@@ -287,6 +297,7 @@ impl Events {
             attach_failure(
                 &mut data,
                 turn.failure.as_ref(),
+                errors,
                 restriction,
                 &self.client.policy,
             );
@@ -339,33 +350,22 @@ impl Events {
 fn attach_failure(
     data: &mut Value,
     failure: Option<&(String, String)>,
+    errors: &crate::settings::Errors,
     restriction: Option<ProviderRestriction>,
     policy: &SecretPolicy,
 ) {
     use FailureOrigin::*;
     let (kind, message) = failure.map_or(("", ""), |(k, m)| (k.as_str(), m.as_str()));
-    let (code, origin) = match kind {
-        "billing_error" => (ErrorCode::QuotaExhausted, Provider),
-        "authentication_failed" => (ErrorCode::AuthenticationFailed, Provider),
-        "oauth_org_not_allowed" => (ErrorCode::OauthOrgNotAllowed, Provider),
-        "account_on_hold" => (ErrorCode::AccountOnHold, Provider),
-        "rate_limit" => (ErrorCode::RateLimit, Provider),
-        "overloaded" => (ErrorCode::Overloaded, Provider),
-        "model_not_found" => (ErrorCode::ModelNotFound, Provider),
-        "server_error" => (ErrorCode::ServerError, Provider),
-        "cloud_credential_error" => (ErrorCode::CloudCredentialError, Environment),
-        "invalid_request" => (ErrorCode::InvalidRequest, Harness),
-        "max_output_tokens" => (ErrorCode::MaxOutputTokens, Harness),
-        "api_error" => (ErrorCode::ApiError, Unknown),
-        _ => (
+    let (code, origin) = classify_failure(errors, kind)
+        .map(|(code, origin, _)| (code, origin))
+        .unwrap_or((
             ErrorCode::Unknown,
             if restriction.is_some() {
                 Provider
             } else {
                 Unknown
             },
-        ),
-    };
+        ));
     if code != ErrorCode::Unknown {
         let message = if message.is_empty() { kind } else { message };
         session::attach_native_error_with_code(data, Some(message), Some(code.as_str()), policy);
@@ -381,21 +381,59 @@ fn attach_failure(
     session::attach_failure_origin(data, "claude", origin, evidence, policy);
 }
 
-fn claude_provider_restriction(kind: &str) -> Option<ProviderRestriction> {
-    let restriction_kind = match kind {
-        "billing_error" => ProviderRestrictionKind::Quota,
-        "rate_limit" => ProviderRestrictionKind::RateLimit,
-        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" => {
-            ProviderRestrictionKind::Auth
-        }
-        _ => return None,
-    };
-    Some(ProviderRestriction {
-        kind: restriction_kind,
-        retry_after: None,
-        code: Some(kind.to_owned()),
-        http_status: None,
-    })
+fn classify_failure(
+    errors: &crate::settings::Errors,
+    kind: &str,
+) -> Option<(ErrorCode, FailureOrigin, Option<ProviderRestrictionKind>)> {
+    use FailureOrigin::*;
+    let has = |codes: &[String]| codes.iter().any(|code| code == kind);
+    if has(&errors.quota) {
+        Some((
+            ErrorCode::QuotaExhausted,
+            Provider,
+            Some(ProviderRestrictionKind::Quota),
+        ))
+    } else if has(&errors.auth_failed) {
+        Some((
+            ErrorCode::AuthenticationFailed,
+            Provider,
+            Some(ProviderRestrictionKind::Auth),
+        ))
+    } else if has(&errors.oauth_org) {
+        Some((
+            ErrorCode::OauthOrgNotAllowed,
+            Provider,
+            Some(ProviderRestrictionKind::Auth),
+        ))
+    } else if has(&errors.account_hold) {
+        Some((
+            ErrorCode::AccountOnHold,
+            Provider,
+            Some(ProviderRestrictionKind::Auth),
+        ))
+    } else if has(&errors.rate) {
+        Some((
+            ErrorCode::RateLimit,
+            Provider,
+            Some(ProviderRestrictionKind::RateLimit),
+        ))
+    } else if has(&errors.overload) {
+        Some((ErrorCode::Overloaded, Provider, None))
+    } else if has(&errors.model_missing) {
+        Some((ErrorCode::ModelNotFound, Provider, None))
+    } else if has(&errors.server) {
+        Some((ErrorCode::ServerError, Provider, None))
+    } else if has(&errors.cloud_credential) {
+        Some((ErrorCode::CloudCredentialError, Environment, None))
+    } else if has(&errors.invalid) {
+        Some((ErrorCode::InvalidRequest, Harness, None))
+    } else if has(&errors.max_output) {
+        Some((ErrorCode::MaxOutputTokens, Harness, None))
+    } else if has(&errors.api) {
+        Some((ErrorCode::ApiError, Unknown, None))
+    } else {
+        None
+    }
 }
 
 fn call_input(usage: &Value) -> Option<i64> {

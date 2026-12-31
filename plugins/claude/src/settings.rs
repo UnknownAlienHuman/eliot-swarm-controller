@@ -16,6 +16,8 @@ pub struct ClaudeSettings {
     pub launch: Launch,
     pub models: Models,
     pub dictionaries: Dictionaries,
+    pub hooks: Hooks,
+    pub errors: Errors,
     pub files: Files,
     pub env: Env,
     pub protocol: Protocol,
@@ -61,8 +63,36 @@ pub struct Dictionaries {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Hooks {
+    pub default_timeout_ms: u64,
+    pub max_timeout_ms: u64,
+    pub callback_timeout_secs: u64,
+    pub pre_tool_use_event: String,
+    pub post_tool_use_event: String,
+    pub post_tool_use_failure_event: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Errors {
+    pub quota: Vec<String>,
+    pub auth_failed: Vec<String>,
+    pub oauth_org: Vec<String>,
+    pub account_hold: Vec<String>,
+    pub rate: Vec<String>,
+    pub overload: Vec<String>,
+    pub model_missing: Vec<String>,
+    pub server: Vec<String>,
+    pub cloud_credential: Vec<String>,
+    pub invalid: Vec<String>,
+    pub max_output: Vec<String>,
+    pub api: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Files {
     pub config_dir_env: String,
+    pub home_env_windows: String,
+    pub home_env_unix: String,
     pub home_dir: String,
     pub user_config_file: String,
     pub settings_file: String,
@@ -88,10 +118,21 @@ pub struct Env {
 pub struct Protocol {
     pub rate_limit_rejected_status: String,
     pub rate_limit_ok_statuses: Vec<String>,
+    pub compact_command: String,
+    pub manual_permission_mode: String,
+    pub auto_permission_mode: String,
+    pub default_permission_mode: String,
+    pub compact_trigger_manual: String,
+    pub compact_trigger_auto: String,
+    pub read_tools: Vec<String>,
+    pub file_read_tools: Vec<String>,
+    pub write_tools: Vec<String>,
+    pub shell_tools: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Install {
+    pub name: String,
     pub exe_stem: String,
     pub version_prefixes: Vec<String>,
     pub roaming_versioned: Vec<String>,

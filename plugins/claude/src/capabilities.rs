@@ -1,6 +1,5 @@
 //! Claude native adapter capability declaration.
 
-use crate::CLAUDE_EFFORT_LEVELS;
 use eliot_core::ErrorCode;
 use eliot_core::McpPolicy;
 use eliot_core::api::harness::{
@@ -27,23 +26,23 @@ pub fn declaration() -> HarnessCapabilities {
         detached_runtime: true,
         agent_runtime_deadlines: true,
         profile: ProfileCapabilities {
-            fields: &[
+            fields: Box::leak(Box::new([
                 ProfileFieldDeclaration {
                     key: "effort",
                     label: "Effort",
-                    values: &crate::CLAUDE_EFFORTS,
+                    values: crate::profile_config::efforts(),
                     use_catalogue_efforts: false,
                 },
                 ProfileFieldDeclaration {
                     key: "approval",
                     label: "Permission mode",
-                    values: &crate::CLAUDE_PERMISSION_MODES,
+                    values: crate::profile_config::permission_modes(),
                     use_catalogue_efforts: false,
                 },
-            ],
+            ])) as &'static [ProfileFieldDeclaration],
             owner_subscription_reserve: true,
             read_only_markers: &[("permission_mode", "plan")],
-            named_profile: Some(crate::profile_config::MAPPING),
+            named_profile: Some(crate::profile_config::mapping()),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,
             environment: eliot_core::api::harness::ProfileEnvironment {
                 store_paths: &["CLAUDE_CONFIG_DIR"],
@@ -111,8 +110,8 @@ pub fn declaration() -> HarnessCapabilities {
             empty_native_inventory: "Claude model.list returned no usable ids in its projected inventory",
         }),
         adhoc_effort: Some(AdhocEffort::Choices {
-            values: CLAUDE_EFFORT_LEVELS,
-            refusal: "unknown Claude effort level (low, medium, high, xhigh, or max)",
+            values: crate::profile_config::efforts(),
+            refusal: crate::profile_config::effort_refusal(),
         }),
         adhoc_launch: Some(AdhocLaunchDefaults {
             mcp: McpPolicy::Minimal,

@@ -248,28 +248,37 @@ impl Events {
             .as_str()
             .or(request["tool_use_id"].as_str())
             .unwrap_or_default();
-        let before = name == "PreToolUse";
-        let success = name == "PostToolUse";
+        let settings = crate::settings::load_or_defaults();
+        let hooks = &settings.hooks;
+        let before = name == hooks.pre_tool_use_event.as_str();
+        let success = name == hooks.post_tool_use_event.as_str();
         let deadline = Instant::now()
             + std::time::Duration::from_millis(
-                request["deadline_ms"].as_u64().unwrap_or(3000).min(3000),
+                request["deadline_ms"]
+                    .as_u64()
+                    .unwrap_or(hooks.default_timeout_ms)
+                    .min(hooks.max_timeout_ms),
             );
         let Some(turn) = self.turn.as_mut().filter(|t| {
             self.task.is_none()
                 && main_thread(input)
-                && (before || success || name == "PostToolUseFailure")
+                && (before || success || name == hooks.post_tool_use_failure_event.as_str())
                 && t.tools.contains_key(tool_id)
         }) else {
             return self.client.respond(id, json!({}), deadline).await;
         };
         let tool = turn.tools.get_mut(tool_id).unwrap();
-        let operation = match tool.name.as_str() {
-            "Read" | "Glob" | "Grep" => Some("read"),
-            "Write" | "Edit" | "NotebookEdit" | "MultiEdit" => Some("write"),
-            "Bash" => Some("exec"),
-            _ => None,
+        let protocol = &settings.protocol;
+        let operation = if protocol.read_tools.iter().any(|name| name == &tool.name) {
+            Some("read")
+        } else if protocol.write_tools.iter().any(|name| name == &tool.name) {
+            Some("write")
+        } else if protocol.shell_tools.iter().any(|name| name == &tool.name) {
+            Some("exec")
+        } else {
+            None
         };
-        if success && tool.name == "Bash" {
+        if success && protocol.shell_tools.iter().any(|name| name == &tool.name) {
             tool.cwd = input["cwd"]
                 .as_str()
                 .map(|dir| self.client.policy.redact_text(dir));

@@ -78,7 +78,10 @@ pub(super) async fn serve_task_facts(
             NativeFrame::Request { id, method, params } => {
                 let response = match method.as_str() {
                     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                        json!({"decision": "decline"})
+                        json!({"decision": crate::settings::load_or_defaults()
+                            .protocol
+                            .approval_decisions[1]
+                            .clone()})
                     }
                     "item/tool/requestUserInput" => {
                         let answers = params

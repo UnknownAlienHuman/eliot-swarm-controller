@@ -288,13 +288,17 @@ pub(super) async fn initialize(
     requested: &session::StartRequestedPlan,
     resume: bool,
 ) -> Result<Value> {
-    let hooks = json!([{"hookCallbackIds":["tool"],"timeout":3}]);
+    let settings = crate::settings::load_or_defaults();
+    let hooks = &settings.hooks;
+    let callback = json!([{"hookCallbackIds":["tool"],"timeout":hooks.callback_timeout_secs}]);
     let request = if events.task.is_some() {
         json!({})
     } else {
-        json!({"hooks":{
-            "PreToolUse":hooks,"PostToolUse":hooks,"PostToolUseFailure":hooks
-        }})
+        let mut map = serde_json::Map::new();
+        map.insert(hooks.pre_tool_use_event.clone(), callback.clone());
+        map.insert(hooks.post_tool_use_event.clone(), callback.clone());
+        map.insert(hooks.post_tool_use_failure_event.clone(), callback);
+        json!({"hooks": map})
     };
     let mut init = events
         .client
@@ -315,12 +319,12 @@ pub(super) async fn initialize(
                 .await?;
         }
         if let Some(Some(mode_name)) = &requested.permission_mode {
-            let wanted = if mode_name == "manual" {
-                "default"
+            let wanted = if mode_name == &settings.protocol.manual_permission_mode {
+                settings.protocol.default_permission_mode.as_str()
             } else {
-                mode_name
+                mode_name.as_str()
             };
-            if mode != wanted {
+            if mode.as_str() != Some(wanted) {
                 mode = events
                     .client
                     .control("set_permission_mode", json!({"mode":wanted}), deadline())
@@ -330,7 +334,7 @@ pub(super) async fn initialize(
         }
     }
     events.models = init["models"].take();
-    events.auto_mode = mode == "auto";
+    events.auto_mode = mode.as_str() == Some(settings.protocol.auto_permission_mode.as_str());
     Ok(session::start_effective_readback(
         session::StartEffectiveReadback {
             mcp_servers: Some((Value::Null, false)),

@@ -7,12 +7,32 @@ use eliot_plugin::install::{
     parse_cli_version, path_search_dirs, roaming_roots, user_profile,
 };
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+fn leaked(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+fn install_name() -> &'static str {
+    static NAME: OnceLock<&'static str> = OnceLock::new();
+    NAME.get_or_init(|| leaked(crate::settings::load_or_defaults().install.name))
+}
+
+fn exe_stems() -> &'static [&'static str] {
+    static STEMS: OnceLock<&'static [&'static str]> = OnceLock::new();
+    STEMS.get_or_init(|| {
+        let stems: &'static [&'static str] = Box::leak(Box::new([leaked(
+            crate::settings::load_or_defaults().install.exe_stem,
+        )]));
+        stems
+    })
+}
 
 pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
-        name: "claude",
+        name: install_name(),
         model_hold_revision: None,
-        exe_stems: &["claude"],
+        exe_stems: exe_stems(),
         strategy: InstallStrategy::NewestVerified,
         allow_script_wrapper: false,
         ide_hint_subpath: None,

@@ -515,17 +515,21 @@ impl Events {
                 }
             }
             Some("compact_boundary") if main_thread(r) => {
+                let protocol = crate::settings::load_or_defaults().protocol;
                 let trigger = &r["compact_metadata"]["trigger"];
                 let mut data = json!({});
                 if let Some(turn) = &mut self.turn {
                     data["turn_id"] = json!(turn.id);
-                    turn.manual_compact = trigger == "manual";
+                    turn.manual_compact =
+                        trigger.as_str() == Some(protocol.compact_trigger_manual.as_str());
                 }
                 if !trigger.is_null() {
                     data["trigger"] = trigger.clone();
                 }
                 self.emit("session.context.compacted", uuid, data).await?;
-                if trigger != "auto" && self.pending.as_ref().is_some_and(|p| p.compact) {
+                if trigger.as_str() != Some(protocol.compact_trigger_auto.as_str())
+                    && self.pending.as_ref().is_some_and(|p| p.compact)
+                {
                     let p = self.pending.take().unwrap();
                     p.reply
                         .send(Ok(json!({

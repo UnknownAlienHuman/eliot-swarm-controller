@@ -32,10 +32,14 @@ fn roots_with(
         }
         return Ok((root.clone(), root.join(&settings.files.user_config_file)));
     }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| invalid("Claude home unavailable"))?;
+    let home = std::env::var_os(if cfg!(windows) {
+        settings.files.home_env_windows.as_str()
+    } else {
+        settings.files.home_env_unix.as_str()
+    })
+    .map(PathBuf::from)
+    .filter(|p| p.is_absolute())
+    .ok_or_else(|| invalid("Claude home unavailable"))?;
     Ok((
         home.join(&settings.files.home_dir),
         home.join(&settings.files.user_config_file),

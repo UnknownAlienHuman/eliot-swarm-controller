@@ -270,6 +270,6 @@ fn codex_manifest() -> PluginManifest {
             "controlled".to_owned(),
             stream_sources(&["message", "request", "session", "tool", "turn"]),
         )]),
-        "responses",
+        &crate::settings::load_or_defaults().route.wire_api,
     )
 }

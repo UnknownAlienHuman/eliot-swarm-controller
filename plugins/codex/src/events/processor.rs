@@ -108,7 +108,10 @@ impl EventProcessor {
                 params,
                 gap,
             } => {
-                if method == "item/agentMessage/delta"
+                if method
+                    == crate::settings::load_or_defaults()
+                        .protocol
+                        .best_effort_notification
                     && params["threadId"].as_str() == self.status.thread_id.as_deref()
                     && let (Some(turn), Some(message), Some(text)) = (
                         params["turnId"].as_str(),

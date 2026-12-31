@@ -23,5 +23,3 @@ pub async fn run_attached_claude(
 ) -> eliot_core::Result<()> {
     host::run_attached(requests, Some((binding, attachment))).await
 }
-
-pub use profile_config::{CLAUDE_EFFORT_LEVELS, CLAUDE_EFFORTS, CLAUDE_PERMISSION_MODES};

@@ -147,12 +147,18 @@ impl CodexPlugin {
         let mut launch = worker.launch(&server).await?;
         let mut args = Vec::new();
         use crate::route::push_override;
+        let settings = crate::settings::load_or_defaults();
+        let mcp = &settings.agent_mcp;
         push_override(
             &mut args,
-            &format!("mcp_servers.{server}"),
+            &format!("{}{server}", settings.launch.mcp_servers_prefix),
             format!(
-                r#"{{ command = {}, args = ["mcp","--require-attempt"], env_vars = ["ELIOT_TASK_CREDENTIAL","ELIOT_TASK_DATA_SCOPE","ELIOT_HOME"], tools = {{ swarm_run = {{ approval_mode = "approve" }} }} }}"#,
-                json!(worker.executable)
+                r#"{{ command = {}, args = [{}, {}], env_vars = ["ELIOT_TASK_CREDENTIAL","ELIOT_TASK_DATA_SCOPE","ELIOT_HOME"], tools = {{ {} = {{ approval_mode = {} }} }} }}"#,
+                json!(worker.executable),
+                json!(mcp.subcommand),
+                json!(mcp.require_attempt_flag),
+                mcp.tool,
+                json!(mcp.approval_mode),
             ),
         );
         launch.args.splice(..0, args);

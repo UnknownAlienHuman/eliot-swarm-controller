@@ -101,11 +101,14 @@ fn transcript_roots(environment: &Value, scope: &str) -> Option<Vec<PathBuf>> {
     let roots = if let Some(config) = config {
         vec![PathBuf::from(config)]
     } else {
-        ["HOME", "USERPROFILE"]
-            .into_iter()
-            .filter_map(get_env)
-            .map(|home| PathBuf::from(home).join(&settings.files.home_dir))
-            .collect()
+        [
+            settings.files.home_env_unix.as_str(),
+            settings.files.home_env_windows.as_str(),
+        ]
+        .into_iter()
+        .filter_map(get_env)
+        .map(|home| PathBuf::from(home).join(&settings.files.home_dir))
+        .collect()
     };
     Some(
         roots

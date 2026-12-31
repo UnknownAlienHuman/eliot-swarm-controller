@@ -399,10 +399,11 @@ impl CodexPlugin {
     }
 }
 fn is_archive_refusal(error: &Error, thread_id: &str) -> bool {
+    let template = crate::settings::load_or_defaults()
+        .errors
+        .archive_refusal_message;
+    let message = template.replace("{thread_id}", thread_id);
     error.code == ErrorCode::NativeRejected
         && error.failure_where.as_deref() == Some("plugin.codex.native.response")
-        && error.message.as_str()
-            == format!(
-                "session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first."
-            )
+        && error.message.as_str() == message
 }

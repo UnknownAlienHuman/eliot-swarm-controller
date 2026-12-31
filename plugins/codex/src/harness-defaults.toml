@@ -1,8 +1,7 @@
 # Original values for everything this plugin knows about Codex.
 # The owner overrides individual keys under [harness.codex] in
 # config.toml; this document is the fallback for every key not written
-# there. The capability declaration in capabilities.rs reads these
-# same values, so there is no second copy to keep in step.
+# there.
 
 [launch]
 args = ["app-server", "--listen", "stdio://"]
@@ -70,6 +69,10 @@ ignored_notifications = [
 ]
 best_effort_notification = "item/agentMessage/delta"
 approval_decisions = ["accept", "decline"]
+
+[readback]
+turns_limit = 8
+turns_items_view = "full"
 
 [timeouts]
 rpc_secs = 30
@@ -143,6 +146,7 @@ id_header = "x-eliot-agent-id"
 generation_header = "x-eliot-agent-generation"
 subcommand = "mcp"
 require_agent_flag = "--require-agent"
+require_attempt_flag = "--require-attempt"
 data_dir_flag = "--data-dir"
 tool = "swarm_run"
 approval_mode = "approve"
@@ -186,6 +190,7 @@ stream_disconnected_kind = "responseStreamDisconnected"
 too_many_attempts_kind = "responseTooManyFailedAttempts"
 history_missing_prefix = "Custom tool call output is missing for call id "
 withheld_suffix = "re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys. Please re-authenticate with your hardware key and try your request again."
+archive_refusal_message = 'session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first.'
 
 [instructions]
 default_max_bytes = 32768

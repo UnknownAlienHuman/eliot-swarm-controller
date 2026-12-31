@@ -1,8 +1,7 @@
 # Original values for everything this plugin knows about Claude Code.
 # The owner overrides individual keys under [harness.claude] in
 # config.toml; this document is the fallback for every key not written
-# there. Keep it in step with the built-in dictionaries in
-# profile_config.rs, which seed the capability declaration.
+# there.
 
 [launch]
 args = [
@@ -85,6 +84,7 @@ documented_ids = [
 ]
 
 [dictionaries]
+efforts = ["low", "medium", "high", "xhigh", "max"]
 permission_modes = [
     "manual",
     "auto",
@@ -93,10 +93,33 @@ permission_modes = [
     "dontAsk",
     "bypassPermissions",
 ]
-efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[hooks]
+default_timeout_ms = 3000
+max_timeout_ms = 3000
+callback_timeout_secs = 3
+pre_tool_use_event = "PreToolUse"
+post_tool_use_event = "PostToolUse"
+post_tool_use_failure_event = "PostToolUseFailure"
+
+[errors]
+quota = ["billing_error"]
+auth_failed = ["authentication_failed"]
+oauth_org = ["oauth_org_not_allowed"]
+account_hold = ["account_on_hold"]
+rate = ["rate_limit"]
+overload = ["overloaded"]
+model_missing = ["model_not_found"]
+server = ["server_error"]
+cloud_credential = ["cloud_credential_error"]
+invalid = ["invalid_request"]
+max_output = ["max_output_tokens"]
+api = ["api_error"]
 
 [files]
 config_dir_env = "CLAUDE_CONFIG_DIR"
+home_env_windows = "USERPROFILE"
+home_env_unix = "HOME"
 home_dir = ".claude"
 user_config_file = ".claude.json"
 settings_file = "settings.json"
@@ -118,8 +141,19 @@ mcp_token = "ELIOT_CLAUDE_MCP_TOKEN"
 [protocol]
 rate_limit_rejected_status = "rejected"
 rate_limit_ok_statuses = ["allowed", "allowed_warning"]
+compact_command = "/compact"
+manual_permission_mode = "manual"
+auto_permission_mode = "auto"
+default_permission_mode = "default"
+compact_trigger_manual = "manual"
+compact_trigger_auto = "auto"
+read_tools = ["Read", "Glob", "Grep"]
+file_read_tools = ["Read"]
+write_tools = ["Write", "Edit", "NotebookEdit", "MultiEdit"]
+shell_tools = ["Bash"]
 
 [install]
+name = "claude"
 exe_stem = "claude"
 version_prefixes = ["claude-code", "claude"]
 roaming_versioned = ["Claude", "claude-code"]

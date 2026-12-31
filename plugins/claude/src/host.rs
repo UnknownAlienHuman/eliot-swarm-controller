@@ -443,7 +443,7 @@ impl Session {
             AgentCommandVerb::Send | AgentCommandVerb::Compact => {
                 let compact = matches!(p.verb, AgentCommandVerb::Compact);
                 let text = if compact {
-                    "/compact".into()
+                    crate::settings::load_or_defaults().protocol.compact_command
                 } else {
                     let text = p.input_text().ok_or_else(|| {
                         Error::new(ErrorCode::Invalid, "Claude send requires text")

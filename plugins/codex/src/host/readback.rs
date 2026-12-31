@@ -18,10 +18,13 @@ pub(crate) async fn find_task_detector_turn(
     operation_id: &str,
     previous_turn_id: &str,
 ) -> Result<Option<String>> {
+    let settings = crate::settings::load_or_defaults();
     let response = client
         .call(
-            &crate::settings::load_or_defaults().protocol.thread_turns_list_method,
-            json!({"threadId": thread_id, "limit": 8, "sortDirection": "desc", "itemsView": "full"}),
+            &settings.protocol.thread_turns_list_method,
+            json!({"threadId": thread_id, "limit": settings.readback.turns_limit,
+                "sortDirection": settings.dictionaries.sort_direction,
+                "itemsView": settings.readback.turns_items_view}),
             Instant::now() + rpc_timeout(),
         )
         .await?;
@@ -52,7 +55,16 @@ pub(crate) async fn find_owned_turn(
 ) -> Result<Option<Value>> {
     let mut cursor = Value::Null;
     loop {
-        let page=client.call(&crate::settings::load_or_defaults().protocol.thread_turns_list_method,json!({"threadId":thread_id,"limit":8,"cursor":cursor,"sortDirection":"desc","itemsView":"full"}),deadline).await?;
+        let settings = crate::settings::load_or_defaults();
+        let page = client
+            .call(
+                &settings.protocol.thread_turns_list_method,
+                json!({"threadId":thread_id,"limit":settings.readback.turns_limit,"cursor":cursor,
+                    "sortDirection":settings.dictionaries.sort_direction,
+                    "itemsView":settings.readback.turns_items_view}),
+                deadline,
+            )
+            .await?;
         let turns = page["data"]
             .as_array()
             .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted turn list"))?;

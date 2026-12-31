@@ -71,6 +71,7 @@ pub(super) fn native_error_notice_kind(
     if !will_retry {
         return NativeNoticeKind::Error;
     }
+    let errors = crate::settings::load_or_defaults().errors;
     let reconnecting = error
         .codex_error_info
         .as_ref()
@@ -78,12 +79,11 @@ pub(super) fn native_error_notice_kind(
         .filter(|variants| variants.len() == 1)
         .is_some_and(|variants| {
             variants.keys().any(|variant| {
-                matches!(
-                    variant.as_str(),
-                    "httpConnectionFailed"
-                        | "responseStreamConnectionFailed"
-                        | "responseStreamDisconnected"
-                )
+                variant != errors.too_many_attempts_kind.as_str()
+                    && errors
+                        .http_failure_kinds
+                        .iter()
+                        .any(|known| known == variant)
             })
         });
     if reconnecting {

@@ -17,6 +17,7 @@ pub struct CodexSettings {
     pub launch: Launch,
     pub route: Route,
     pub protocol: Protocol,
+    pub readback: Readback,
     pub timeouts: Timeouts,
     pub files: Files,
     pub dictionaries: Dictionaries,
@@ -86,6 +87,12 @@ pub struct Protocol {
     pub ignored_notifications: Vec<String>,
     pub best_effort_notification: String,
     pub approval_decisions: [String; 2],
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Readback {
+    pub turns_limit: u64,
+    pub turns_items_view: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -159,6 +166,7 @@ pub struct AgentMcp {
     pub generation_header: String,
     pub subcommand: String,
     pub require_agent_flag: String,
+    pub require_attempt_flag: String,
     pub data_dir_flag: String,
     pub tool: String,
     pub approval_mode: String,
@@ -190,6 +198,7 @@ pub struct Errors {
     pub too_many_attempts_kind: String,
     pub history_missing_prefix: String,
     pub withheld_suffix: String,
+    pub archive_refusal_message: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
