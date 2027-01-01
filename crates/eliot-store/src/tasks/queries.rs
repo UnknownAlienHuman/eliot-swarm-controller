@@ -83,11 +83,11 @@ impl Store {
             "SELECT {TASK_SUMMARY_COLUMNS},
                     CASE WHEN {titled} THEN json_extract(p.definition,'$.goal') END
              FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
-             WHERE t.id>?1
+             WHERE (?1='' OR t.id<?1)
                AND (?3 IS NULL OR t.project_id IN (
                    SELECT r.id FROM project_registrations r JOIN json_each(?3) g ON r.id=g.value))
                AND (?4 IS NULL OR t.updated_at>=?4 OR t.status NOT IN ('done','cancelled'))
-             ORDER BY t.id LIMIT ?2"
+             ORDER BY t.id DESC LIMIT ?2"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let mut rows = db!(statement.query(params![

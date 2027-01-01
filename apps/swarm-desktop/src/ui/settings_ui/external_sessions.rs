@@ -185,8 +185,8 @@ impl DesktopApp {
         let mut rows = vec![KeyedView::new(
             "profile",
             controls::setting_row(
-                "Native profile",
-                "Read session metadata through the selected harness.",
+                "Preset",
+                "Shows the sessions its app has on this computer.",
                 View::from(picker),
             ),
         )];
@@ -275,11 +275,7 @@ impl DesktopApp {
         StackPanel::new()
             .spacing(tokens::spacing::SM)
             .children((
-                controls::section_heading(
-                    "External sessions",
-                    "Native identities and activity time from the selected reader.",
-                    None,
-                ),
+                super::super::page_ui::quiet("Sessions started outside of Swarm."),
                 controls::settings_card(rows),
             ))
             .into()

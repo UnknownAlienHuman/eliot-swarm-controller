@@ -1160,10 +1160,11 @@ fn who_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> Vi
             page_ui::error_line(format!("Not read: {error}")),
         )),
         Some(Ok(who)) => {
-            if who.workers.is_empty() && who.shared.is_empty() {
+            let nobody = who.workers.is_empty() && who.shared.is_empty();
+            if nobody {
                 rows.push(KeyedView::new(
                     "none",
-                    page_ui::quiet("No Agent works here now."),
+                    page_ui::quiet("No agent works here now."),
                 ));
             }
             for (index, worker) in who.workers.iter().enumerate() {
@@ -1213,16 +1214,12 @@ fn who_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> Vi
                 }
                 rows.push(KeyedView::new(format!("shared:{index}"), who_entry(parts)));
             }
-            if who.truncated {
+            if who.truncated && !nobody {
                 rows.push(KeyedView::new(
                     "truncated",
-                    page_ui::quiet("More Agents work here than listed."),
+                    page_ui::quiet("There may be more than listed."),
                 ));
             }
-            rows.push(KeyedView::new(
-                "source",
-                page_ui::quiet("From Git, not from what agents say."),
-            ));
         }
     }
     page_ui::panel(tokens::spacing::SM, rows)

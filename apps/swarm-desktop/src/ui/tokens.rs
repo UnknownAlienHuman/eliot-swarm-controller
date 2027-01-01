@@ -156,7 +156,7 @@ pub mod layout {
     /// A panel's drag handle, and one arrow-key step of it.
     pub const SPLITTER: f64 = 6.0;
     pub const SPLIT_STEP: f64 = 10.0;
-    /// The §6.2 size classes by client width: Medium from 900, Wide from
+    /// The §6.2 size classes by client width: Medium from 1008, Wide from
     /// 1280, Wider from 1520.
     pub const MEDIUM_FROM: f64 = 1008.0;
     pub const WIDE_FROM: f64 = 1280.0;
