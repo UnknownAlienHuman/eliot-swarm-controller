@@ -21,12 +21,11 @@ impl DesktopApp {
                         report.usage.counts.as_ref().and_then(|u| u.observed_tokens) =>
                 {
                     let total = crate::monitor::group(total as i64);
-                    let suffix = if report.usage.coverage == AutonomyCoverage::Complete {
-                        ""
+                    if report.usage.coverage == AutonomyCoverage::Complete {
+                        format!("Chats used {total} tokens today.")
                     } else {
-                        " (unknown)"
-                    };
-                    format!("Chats used {total} tokens today.{suffix}")
+                        format!("Chats used at least {total} tokens today.")
+                    }
                 }
                 Ok(report) if report.usage.coverage == AutonomyCoverage::Complete => {
                     "Chats used 0 tokens today.".to_owned()

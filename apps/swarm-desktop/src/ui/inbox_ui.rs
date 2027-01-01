@@ -49,7 +49,6 @@ struct Draft {
 pub(super) struct InboxState {
     /// Visible items by kind (`daemon.sidebar`).
     pub(super) counts: BTreeMap<Kind, usize>,
-    pub(super) queued_commands_count: Option<usize>,
     pub(super) profile_command_issues: Vec<ProfileCommandIssue>,
     items: Option<Vec<OwnerInboxItem>>,
     error: Option<String>,
@@ -400,15 +399,12 @@ impl DesktopApp {
                 if let Ok(status) = read {
                     let before = self.panel_counts();
                     self.inbox.counts = status.owner_inbox;
-                    self.inbox.queued_commands_count = status.queued_commands_count;
                     // A decision appeared or left: the open conversation's
                     // panel reads the inbox again.
                     if self.panel_counts() != before {
                         self.refresh_chat(context);
                     }
                     self.inbox.profile_command_issues = status.profile_command_issues;
-                } else {
-                    self.inbox.queued_commands_count = None;
                 }
                 if again {
                     self.read_inbox_counts(context);

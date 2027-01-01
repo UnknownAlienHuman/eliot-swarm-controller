@@ -231,6 +231,9 @@ impl DesktopApp {
             .and_then(|id| self.nav.projects.iter().find(|project| project.id == id));
         let place = match project {
             Some(project) => self.project_label(project),
+            None if row.is_some_and(|row| row.chat && row.project_id.is_empty()) => {
+                crate::nav::NO_PROJECT_NAME.to_owned()
+            }
             None => self.place_title(&workspace),
         };
         let subtitle = match detail.and_then(|detail| detail.agent().branch.as_deref()) {

@@ -65,6 +65,7 @@
 | [implementation/plugins/muse-gadget.md](implementation/plugins/muse-gadget.md) | Оценка Muse Gadget SDK/Home Link как отдельного chat/device пути, не harness |
 | [implementation/plugins/notify.md](implementation/plugins/notify.md) | Плагин notify (уведомления владельцу) |
 | [implementation/plugins/opencode.md](implementation/plugins/opencode.md) | Плагин OpenCode (нативный, первая волна) |
+| [implementation/plugins/qwen-code.md](implementation/plugins/qwen-code.md) | Плагин Qwen Code |
 | [implementation/remote-mcp.md](implementation/remote-mcp.md) | Удалённый MCP: внешний агент вызывает Swarm |
 | [implementation/routing.md](implementation/routing.md) | Маршруты, провайдеры, квоты и Hold |
 | [implementation/runtime.md](implementation/runtime.md) | Runtime агента и eliot-plugin |

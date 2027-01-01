@@ -163,7 +163,6 @@ pub(super) struct ManagerView {
     busy: bool,
     outcome: Option<(String, bool)>,
     team: Option<String>,
-    queued_commands_count: Option<usize>,
     read_error: Option<String>,
 }
 
@@ -1052,19 +1051,11 @@ impl DesktopApp {
             .collect()
         };
         let team = group.totals.as_ref().map(|totals| {
-            [
-                eliot_core::count_words(totals.live as u64, "live Agent", "live Agents"),
-                eliot_core::count_words(
-                    totals.active_turns as u64,
-                    "running turn",
-                    "running turns",
-                ),
-                format!(
-                    "{} retained after lost, stopped or failed",
-                    totals.retained_unknown
-                ),
-            ]
-            .join(" · ")
+            format!(
+                "{}, {} working",
+                eliot_core::count_words(totals.live as u64, "agent", "agents"),
+                totals.active_turns
+            )
         });
         let busy = self.assignment_busy(project);
         let active =
@@ -1106,7 +1097,6 @@ impl DesktopApp {
                 .get(project)
                 .map(|(text, error, _)| (text.clone(), *error)),
             team,
-            queued_commands_count: self.inbox.queued_commands_count,
             read_error: self.nav.organization.errors.first().cloned(),
         })
     }
@@ -1873,15 +1863,5 @@ pub(super) fn summary_panel(
             page_ui::kv_text("Team", team.clone()),
         ));
     }
-    rows.push(KeyedView::new(
-        "fleet-queue",
-        page_ui::kv_text(
-            "Fleet",
-            manager.queued_commands_count.map_or_else(
-                || "Queued command count unavailable".to_owned(),
-                |n| eliot_core::count_words(n as u64, "queued command", "queued commands"),
-            ),
-        ),
-    ));
     page_ui::panel(tokens::spacing::SM, rows)
 }

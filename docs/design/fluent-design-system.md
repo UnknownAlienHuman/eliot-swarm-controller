@@ -300,8 +300,8 @@
 
 | Доступная ширина | Раскладка |
 |---|---|
-| Менее 900 DIP | Sidebar закрыт; открывается штатным navigation pane. Context pane отображается как отдельное содержимое Main; её Close возвращает к беседе. |
-| 900–1279 DIP | Sidebar 264 + Main. Context pane по запросу занимает Main; состояние чата сохраняется. |
+| Менее 1008 DIP | Sidebar закрыт; открывается штатным navigation pane. Context pane отображается как отдельное содержимое Main; её Close возвращает к беседе. |
+| 1008–1279 DIP | Sidebar 264 + Main. Context pane по запросу занимает Main; состояние чата сохраняется. |
 | От 1280 DIP | Возможно одновременное Sidebar 264 + Main не уже 520 + pane 480 + разделение. Если text scale/контент требуют больше, применить режим предыдущей строки. |
 | От 1520 DIP | Доступен pane Wide 720 при сохранении Main минимум 520. |
 
@@ -918,7 +918,6 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Owner requests и Inbox | Backend/UI; текущий bulk UI выполняет последовательные решения | Новый общий bulk flow может подключить `owner.decide.bulk`: 1–100 refs, до 16 KiB; per-item result. |
 | Native menus/flyouts | Настоящие WinUI controls + bridge | Сохранить native lifecycle, placement, focus и action identity; проверять их на Windows. |
 | Transcript/work log/Markdown | Реальные bounded model/render/cache | Визуальная миграция без потери selection/anchor и без whole-history rewrite. |
-| Real diff | `agent.diff` зарегистрирован и реализован; desktop caller отсутствует | Подключить существующий DTO/handler, не создавать второй diff API. |
 | Git digest/check/integration | Реальные backend paths и metadata UI | Показать actual commands/results и policy; не создавать IDE staging. |
 | Project manager/transfer | Backend и UI | Assignment conflict, progress, successor и recovery. |
 | Fleet/resources/diagnostics | Backend и monitor UI | Сохранить freshness/coverage, bounded reads и понятные колонки. |

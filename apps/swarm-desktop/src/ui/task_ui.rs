@@ -436,7 +436,7 @@ pub(super) fn status_label(status: TaskStatus) -> &'static str {
         TaskStatus::Integrating => "Publishing",
         TaskStatus::Held => "Held",
         TaskStatus::Done => "Done",
-        TaskStatus::Cancelled => "Cancelled",
+        TaskStatus::Cancelled => "Discarded",
     }
 }
 

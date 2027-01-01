@@ -540,20 +540,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
 
     let request = DaemonSidebarRequest::default();
     let status: DaemonSidebarResponse =
-        match eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await {
-            Err(error)
-                if error.code == ErrorCode::Unsupported
-                    && error.message.starts_with("Method unavailable.") =>
-            {
-                let status = call(data_dir, &DaemonStatusRequest::default()).await?;
-                DaemonSidebarResponse {
-                    owner_inbox: status.owner_inbox,
-                    profile_command_issues: status.profile_command_issues,
-                    queued_commands_count: status.queued_commands_count,
-                }
-            }
-            result => result?,
-        };
+        eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await?;
     ProfileCommandIssue::validate_list(&status.profile_command_issues)?;
     Ok(status)
 }

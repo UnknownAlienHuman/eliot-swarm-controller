@@ -575,7 +575,7 @@ impl DesktopApp {
         const RESTART: &[(&str, &str)] = RESTART_CHOICES;
         const LOG: &[(&str, &str)] = LOG_CHOICES;
         let daemon = &self.settings.daemon;
-        let chats = model::daemon_text(daemon, "/chats_root");
+        let chats = crate::nav::display_path(&model::daemon_text(daemon, "/chats_root"));
         StackPanel::new()
             .spacing(tokens::spacing::SM)
             .children((
