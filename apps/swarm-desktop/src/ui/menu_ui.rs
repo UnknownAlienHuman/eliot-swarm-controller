@@ -1666,6 +1666,7 @@ impl DesktopApp {
     pub(super) fn agent_label(&self, agent: &UiAgent) -> String {
         self.prefs
             .display_name(&format!("agent:{}", agent.id))
+            .or_else(|| self.task_title(agent.task.as_deref()?))
             .map_or_else(|| agent.title.clone(), str::to_owned)
     }
 }

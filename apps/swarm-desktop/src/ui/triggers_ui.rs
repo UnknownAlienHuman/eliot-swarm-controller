@@ -1,9 +1,11 @@
-//! Accepted cron and event triggers shown in the Automations place.
+//! Automations: what starts by itself, each in one row, a form for one of
+//! them and, folded, the whole definition as text.
 
+use super::automation_form::{self, Field, Form};
 use super::*;
 use eliot_core::api::{
-    TriggerCheckpointView, TriggerDefinition, TriggersDefinition, TriggersEditResponse,
-    TriggersGetResponse, sha256_hex,
+    TriggerAction, TriggerCheckpointView, TriggerDefinition, TriggersDefinition,
+    TriggersEditResponse, TriggersGetResponse, sha256_hex,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -14,11 +16,18 @@ pub(super) enum TriggersMsg {
     Loaded(u64, PathBuf, Fallible<TriggersGetResponse>),
     DraftChanged(String),
     Save,
+    /// Open the form: for this automation, or for a new one.
+    Open(Option<String>),
+    Field(Field),
+    SaveForm,
+    CloseForm,
+    Enabled(String, bool),
+    Remove(String),
+    SourceToggled(bool),
     Saved(String, eliot_core::Result<TriggersEditResponse>),
     ReloadAccepted,
     RunFolder(PathBuf, String, i64),
     FolderRunFinished(PathBuf, String, i64, String),
-    Refresh,
 }
 
 #[derive(Default)]
@@ -29,6 +38,8 @@ pub(super) struct TriggersState {
     pub(super) checkpoints: Vec<TriggerCheckpointView>,
     pub(super) status: Option<String>,
     pub(super) folder_run_status: std::collections::HashMap<String, String>,
+    form: Option<Form>,
+    source_open: bool,
     saving: Option<String>,
     /// Revision the unsaved draft edits, independent of later reads.
     draft_revision: Option<i64>,
@@ -145,6 +156,52 @@ impl DesktopApp {
                 }
             }
             TriggersMsg::Save => self.save_triggers(context),
+            TriggersMsg::Open(id) => {
+                let known = self
+                    .triggers
+                    .definition
+                    .iter()
+                    .flat_map(|all| &all.triggers);
+                let trigger = known
+                    .into_iter()
+                    .find(|trigger| Some(&trigger.id) == id.as_ref());
+                self.triggers.form = Some(trigger.map_or_else(Form::new, Form::of));
+                self.triggers.status = None;
+            }
+            TriggersMsg::Field(field) => {
+                if let Some(form) = &mut self.triggers.form {
+                    form.set(field);
+                    self.triggers.status = None;
+                }
+            }
+            TriggersMsg::CloseForm => {
+                self.triggers.form = None;
+                self.triggers.status = None;
+            }
+            TriggersMsg::SaveForm => {
+                let Some(form) = &self.triggers.form else {
+                    return;
+                };
+                let was = form.base.as_ref().map(|base| base.id.clone());
+                match form.definition() {
+                    Ok(trigger) => self.change_triggers(context, |all| {
+                        match all.iter_mut().find(|old| Some(&old.id) == was.as_ref()) {
+                            Some(old) => *old = trigger,
+                            None => all.push(trigger),
+                        }
+                    }),
+                    Err(missing) => self.triggers.status = Some(missing),
+                }
+            }
+            TriggersMsg::Enabled(id, on) => self.change_triggers(context, |all| {
+                all.iter_mut()
+                    .filter(|trigger| trigger.id == id)
+                    .for_each(|trigger| trigger.enabled = on);
+            }),
+            TriggersMsg::Remove(id) => {
+                self.change_triggers(context, |all| all.retain(|trigger| trigger.id != id));
+            }
+            TriggersMsg::SourceToggled(open) => self.triggers.source_open = open,
             TriggersMsg::Saved(key, result) => {
                 if self.triggers.saving.as_deref() != Some(&key) {
                     return;
@@ -155,19 +212,18 @@ impl DesktopApp {
                     Ok(receipt) => {
                         self.triggers.folder_read = None;
                         self.triggers.apply_receipt(receipt);
-                        self.triggers.status =
-                            Some("Accepted trigger definition saved.".to_owned());
+                        self.triggers.form = None;
+                        self.triggers.status = None;
                         self.load_triggers(context);
                     }
                     Err(error) if crate::state::uncertain(&error) => {
                         self.triggers.status = Some(format!(
-                            "Save not confirmed: {}. Saving this definition again keeps the same receipt ID.",
+                            "It is not known whether this was saved: {}. Save again; nothing happens twice.",
                             error.user_message()
                         ));
                     }
                     Err(error) => {
-                        self.triggers.status =
-                            Some(format!("Save refused: {}", error.user_message()));
+                        self.triggers.status = Some(format!("Not saved: {}", error.user_message()));
                     }
                 }
             }
@@ -201,7 +257,6 @@ impl DesktopApp {
                 };
                 self.triggers.folder_run_status.insert(trigger_id, status);
             }
-            TriggersMsg::Refresh => self.load_triggers(context),
         }
     }
 
@@ -239,26 +294,24 @@ impl DesktopApp {
         let _task = context.spawn_background(move |_| {
             let status = match PendingFolderIntake::open(&data_dir, &trigger_id, revision) {
                 Ok(mut pending) => {
-                    let id = pending.id.clone();
                     match client::block_on(eliot_client::folder_intake(
                         &data_dir,
-                        id.clone(),
+                        pending.id.clone(),
                         trigger_id.clone(),
                         revision,
                         None,
                     )) {
-                        Ok(receipt) => {
-                            let admitted =
-                                format!("Admitted Task {} with receipt {id}.", receipt.task_id);
+                        Ok(_) => {
+                            let admitted = "The task is created.".to_owned();
                             match pending.clear() {
                                 Ok(()) => admitted,
                                 Err(warning) => {
-                                    format!("{admitted} Local cleanup warning: {warning}.")
+                                    format!("{admitted} {warning}")
                                 }
                             }
                         }
                         Err(error) => format!(
-                            "Folder intake did not settle: {}. Retry keeps receipt {id}.",
+                            "The folder was not taken: {}. Run it again; nothing happens twice.",
                             error.user_message(),
                         ),
                     }
@@ -279,20 +332,20 @@ impl DesktopApp {
             return;
         };
         let Some(expected_rev) = self.triggers.edit_revision() else {
-            self.triggers.status = Some("Read the accepted definition before saving.".to_owned());
+            self.triggers.status = Some("The automations are not read yet.".to_owned());
             return;
         };
         let definition = match serde_json::from_str::<TriggersDefinition>(&self.triggers.draft) {
             Ok(definition) => definition,
             Err(error) => {
-                self.triggers.status = Some(format!("Definition is not valid JSON: {error}"));
+                self.triggers.status = Some(format!("This is not valid JSON: {error}"));
                 return;
             }
         };
         let key = match edit_key(expected_rev, &definition) {
             Ok(key) => key,
             Err(error) => {
-                self.triggers.status = Some(format!("Definition could not be encoded: {error}"));
+                self.triggers.status = Some(format!("This could not be saved: {error}"));
                 return;
             }
         };
@@ -313,204 +366,195 @@ impl DesktopApp {
         });
     }
 
+    /// Save the automations with one change, by the same path as the text.
+    fn change_triggers(
+        &mut self,
+        context: &ComponentContext<Self>,
+        change: impl FnOnce(&mut Vec<TriggerDefinition>),
+    ) {
+        if self.triggers.busy() {
+            return;
+        }
+        let mut definition = self.triggers.definition.clone().unwrap_or_default();
+        change(&mut definition.triggers);
+        if let Ok(draft) = serde_json::to_string_pretty(&definition) {
+            self.triggers.draft_revision = self.triggers.revision;
+            self.triggers.draft = draft;
+            self.save_triggers(context);
+        }
+    }
+
     pub(super) fn triggers_page(&self, context: &mut ViewContext<Self>) -> View {
+        let state = &self.triggers;
+        let new = controls::filled()
+            .is_enabled(!state.busy() && state.loaded() && state.form.is_none())
+            .on_click(context.message(Message::Triggers(TriggersMsg::Open(None))))
+            .content(controls::text("New automation", tokens::text::BUTTON));
         let mut items = vec![KeyedView::new(
             "title",
             page_ui::toolbar(
-                page_ui::title("Scheduled and event triggers"),
-                vec![KeyedView::new(
-                    "refresh",
-                    controls::outlined()
-                        .is_enabled(!self.triggers.busy())
-                        .content(controls::text("Refresh", tokens::text::BUTTON))
-                        .on_click(context.message(Message::Triggers(TriggersMsg::Refresh))),
-                )],
+                page_ui::title("Automations"),
+                vec![KeyedView::new("new", new)],
             ),
         )];
-        items.push(KeyedView::new(
-            "summary",
-            page_ui::panel(
-                tokens::spacing::SM,
-                vec![KeyedView::new(
-                    "help",
-                    controls::text(
-                        "Triggers create Tasks or send messages through ordinary admission. Edit the complete accepted definition as JSON. Saves use the revision shown below.",
-                        tokens::text::BODY,
-                    )
-                    .text_wrapping(TextWrapping::Wrap),
-                )],
-            ),
-        ));
-        let editor = TextBox::new()
-            .is_enabled(!self.triggers.busy() && self.triggers.loaded())
-            .text(self.triggers.draft.clone())
-            .placeholder_text("{ \"trigger\": [] }")
-            .automation_name("Accepted trigger definition JSON")
-            .accepts_return(true)
-            .text_wrapping(TextWrapping::Wrap)
-            .min_height(360.0)
-            .on_text_changed(crate::views::text_edits(
-                context.callback(|text| Message::Triggers(TriggersMsg::DraftChanged(text))),
-            ));
-        let rev = self
-            .triggers
-            .edit_revision()
-            .map_or_else(|| "Not loaded".to_owned(), |rev| rev.to_string());
-        items.push(KeyedView::new(
-            "definition",
-            page_ui::panel(
-                tokens::spacing::SM,
-                vec![
-                    KeyedView::new("heading", page_ui::panel_head("Accepted definition", None)),
-                    KeyedView::new(
-                        "revision",
-                        controls::text(format!("Revision {rev}"), tokens::text::BODY),
-                    ),
-                    KeyedView::new("editor", editor),
-                    KeyedView::new(
-                        "save",
-                        controls::filled()
-                            .content(controls::text(
-                                if self.triggers.busy() {
-                                    "Saving…"
-                                } else {
-                                    "Save accepted definition"
-                                },
-                                tokens::text::BUTTON,
-                            ))
-                            .is_enabled(!self.triggers.busy() && self.triggers.loaded())
-                            .on_click(context.message(Message::Triggers(TriggersMsg::Save))),
-                    ),
-                ],
-            ),
-        ));
-        let checkpoints: Vec<KeyedView> = self
-            .triggers
-            .checkpoints
-            .iter()
-            .map(|checkpoint| {
-                let state = if let Some(reason) = &checkpoint.disabled_reason {
-                    format!("Disabled: {reason}")
-                } else if let Some(pending) = &checkpoint.pending {
-                    format!("Pending firing {} at cursor {}", pending.id, pending.cursor)
-                } else {
-                    format!(
-                        "Cursor {} · revision {}",
-                        checkpoint.cursor, checkpoint.revision
-                    )
-                };
-                KeyedView::new(
-                    checkpoint.trigger_id.clone(),
-                    page_ui::kv(
-                        &checkpoint.trigger_id,
-                        controls::text(state, tokens::text::BODY),
-                    ),
-                )
-            })
-            .collect();
-        let checkpoints = if checkpoints.is_empty() && self.triggers.loaded() {
-            vec![KeyedView::new(
-                "none",
-                page_ui::quiet("No accepted trigger has run or been scheduled yet."),
-            )]
-        } else {
-            checkpoints
-        };
-        items.push(KeyedView::new(
-            "checkpoints",
-            page_ui::panel(
-                tokens::spacing::SM,
-                vec![
-                    KeyedView::new("heading", page_ui::panel_head("Scheduler status", None)),
-                    KeyedView::new(
-                        "rows",
-                        StackPanel::new()
-                            .spacing(tokens::spacing::SM)
-                            .keyed_children(checkpoints),
-                    ),
-                ],
-            ),
-        ));
-        if let Some(definition) = &self.triggers.definition {
-            let cards: Vec<KeyedView> = definition
-                .triggers
-                .iter()
-                .map(|trigger| self.trigger_card(trigger, context))
-                .collect();
-            items.push(KeyedView::new(
-                "triggers",
-                page_ui::panel(tokens::spacing::SM, cards),
-            ));
-        }
-        if self.triggers.can_reload_accepted(&self.ledger) {
-            items.push(KeyedView::new(
-                "reload-accepted",
-                controls::outlined()
-                    .content(controls::text(
-                        "Discard draft and load accepted definition",
-                        tokens::text::BUTTON,
-                    ))
-                    .on_click(context.message(Message::Triggers(TriggersMsg::ReloadAccepted))),
-            ));
-        }
-        if let Some(error) = &self.triggers.read_error {
+        if let Some(error) = &state.read_error {
             items.push(KeyedView::new(
                 "read-error",
-                page_ui::error_line(format!("Accepted triggers could not be refreshed: {error}")),
+                page_ui::error_line(format!("The automations could not be read: {error}")),
             ));
         }
-        if let Some(status) = &self.triggers.status {
+        if let Some(form) = &state.form {
+            let save = controls::filled()
+                .is_enabled(!state.busy())
+                .on_click(context.message(Message::Triggers(TriggersMsg::SaveForm)))
+                .content(controls::text(
+                    if state.busy() { "Saving…" } else { "Save" },
+                    tokens::text::BUTTON,
+                ));
+            let cancel = Button::new()
+                .is_enabled(!state.busy())
+                .on_click(context.message(Message::Triggers(TriggersMsg::CloseForm)))
+                .content("Cancel");
+            let remove = form.base.as_ref().map(|base| {
+                controls::destructive()
+                    .is_enabled(!state.busy())
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .on_click(
+                        context.message(Message::Triggers(TriggersMsg::Remove(base.id.clone()))),
+                    )
+                    .content("Remove this automation")
+            });
+            let heading = if form.base.is_some() {
+                "Change the automation"
+            } else {
+                "New automation"
+            };
             items.push(KeyedView::new(
-                "status",
+                "form",
                 page_ui::panel(
-                    tokens::spacing::SM,
-                    vec![KeyedView::new(
-                        "text",
-                        controls::text(status, tokens::text::BODY)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .is_text_selection_enabled(true),
-                    )],
+                    tokens::spacing::MD,
+                    vec![
+                        KeyedView::new("head", page_ui::panel_head(heading, None)),
+                        KeyedView::new("fields", self.automation_form(form, context)),
+                        KeyedView::new(
+                            "remove",
+                            Border::new().maybe_content(remove.map(View::from)),
+                        ),
+                        KeyedView::new(
+                            "actions",
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(tokens::spacing::SM)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .children((save, cancel)),
+                        ),
+                    ],
                 ),
             ));
         }
-        page_ui::page("Accepted triggers", tokens::layout::READING_WIDTH, items)
+        if let Some(status) = &state.status {
+            items.push(KeyedView::new(
+                "status",
+                page_ui::error_line(status.clone()),
+            ));
+        }
+        let rows: Vec<KeyedView> = state
+            .definition
+            .iter()
+            .flat_map(|definition| &definition.triggers)
+            .map(|trigger| self.automation_row(trigger, context))
+            .collect();
+        if !rows.is_empty() {
+            items.push(KeyedView::new("rows", controls::settings_card(rows)));
+        } else if state.loaded() && state.form.is_none() {
+            items.push(KeyedView::new(
+                "none",
+                page_ui::quiet(
+                    "Nothing starts by itself yet. An automation gives a task or sends a message at a time or after an event.",
+                ),
+            ));
+        }
+        if state.loaded() {
+            items.push(KeyedView::new("source", self.automation_source(context)));
+        }
+        page_ui::page("Automations", tokens::layout::READING_WIDTH, items)
     }
 
-    fn trigger_card(
+    /// All automations as text, for what the form does not show.
+    fn automation_source(&self, context: &mut ViewContext<Self>) -> View {
+        let state = &self.triggers;
+        let mut card = Expander::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .automation_name("Edit as text")
+            .is_expanded(state.source_open)
+            .on_is_expanded_changed(
+                context.callback(|open| Message::Triggers(TriggersMsg::SourceToggled(open))),
+            )
+            .header(controls::text("Edit as text (JSON)", tokens::text::BODY));
+        if state.source_open {
+            let editor = TextBox::new()
+                .is_enabled(!state.busy())
+                .text(state.draft.clone())
+                .automation_name("Automations as JSON")
+                .accepts_return(true)
+                .text_wrapping(TextWrapping::Wrap)
+                .on_text_changed(crate::views::text_edits(
+                    context.callback(|text| Message::Triggers(TriggersMsg::DraftChanged(text))),
+                ));
+            let save = Button::new()
+                .is_enabled(!state.busy() && state.draft_revision.is_some())
+                .on_click(context.message(Message::Triggers(TriggersMsg::Save)))
+                .content("Save the text");
+            let mut parts = vec![
+                KeyedView::new("editor", editor),
+                KeyedView::new("save", save),
+            ];
+            if state.can_reload_accepted(&self.ledger) {
+                parts.push(KeyedView::new(
+                    "reload",
+                    Button::new()
+                        .on_click(context.message(Message::Triggers(TriggersMsg::ReloadAccepted)))
+                        .content("Discard my text and load the saved one"),
+                ));
+            }
+            card = card.content(
+                StackPanel::new()
+                    .spacing(tokens::spacing::SM)
+                    .keyed_children(parts),
+            );
+        }
+        card.into()
+    }
+
+    fn automation_row(
         &self,
         trigger: &TriggerDefinition,
         context: &mut ViewContext<Self>,
     ) -> KeyedView {
-        let mut details = vec![format!(
-            "Revision {}",
-            self.triggers.revision.unwrap_or_default()
-        )];
-        if let Some(cron) = &trigger.cron {
-            details.push(format!("Cron {} ({})", cron.expression, cron.timezone));
-        }
-        if let Some(event) = &trigger.on_event {
-            details.push(format!("Event {}", event.kind));
-        }
-        if let Some(folder) = &trigger.folder {
-            details.push(format!("Folder {}", folder.path));
-        }
-        let checkpoint = self
-            .triggers
+        let state = &self.triggers;
+        let name = automation_form::title(&trigger.id);
+        let does = match &trigger.action {
+            TriggerAction::Task { definition } => {
+                let goal = definition.goal.lines().next().unwrap_or_default();
+                format!("gives the task: {goal}")
+            }
+            TriggerAction::Message { to, .. } => format!("writes to {}", self.agent_title(to)),
+        };
+        let mut words = format!("{} · {does}", automation_form::when_words(trigger));
+        let stopped = state
             .checkpoints
             .iter()
-            .find(|checkpoint| checkpoint.trigger_id == trigger.id);
-        if let Some(reason) =
-            checkpoint.and_then(|checkpoint| checkpoint.disabled_reason.as_deref())
-        {
-            details.push(format!("Disabled: {reason}"));
-        } else if let Some(pending) = checkpoint.and_then(|checkpoint| checkpoint.pending.as_ref())
-        {
-            details.push(format!("Pending firing {}", pending.id));
+            .find(|checkpoint| checkpoint.trigger_id == trigger.id)
+            .and_then(|checkpoint| checkpoint.disabled_reason.as_deref());
+        if let Some(reason) = stopped {
+            words = format!("Switched off after an error: {reason}");
+        } else if let Some(status) = state.folder_run_status.get(&trigger.id) {
+            words = format!("{words}\n{status}");
         }
-        if !trigger.enabled {
-            details.push("Disabled by owner".to_owned());
-        }
-        let run = trigger.folder.as_ref().map(|_| {
+        let idle = !state.busy();
+        let mut cells: Vec<KeyedView> = Vec::new();
+        if trigger.folder.is_some() {
             let basis = self.folder_run_basis();
             let clicked = basis.map_or(Message::Menu(MenuMsg::Ignored), |(root, revision)| {
                 Message::Triggers(TriggersMsg::RunFolder(
@@ -519,37 +563,56 @@ impl DesktopApp {
                     revision,
                 ))
             });
-            let button = controls::outlined()
-                .automation_name(format!("Run folder intake for {}", trigger.id))
-                .is_enabled(
-                    trigger.enabled
-                        && basis.is_some()
-                        && !self.triggers.busy()
-                        && self.triggers.folder_run_busy.is_none(),
-                )
-                .on_click(context.message(clicked))
-                .content(controls::label("Run now"));
-            button.into()
-        });
-        let mut children = vec![KeyedView::new(
-            "head",
-            page_ui::panel_head(&trigger.id, run),
-        )];
-        for (index, detail) in details.into_iter().enumerate() {
-            children.push(KeyedView::new(
-                format!("detail-{index}"),
-                controls::text(detail, tokens::text::BODY),
+            cells.push(KeyedView::new(
+                "run",
+                Button::new()
+                    .automation_name(format!("Take the folder of {name} now"))
+                    .is_enabled(
+                        trigger.enabled
+                            && basis.is_some()
+                            && idle
+                            && state.folder_run_busy.is_none(),
+                    )
+                    .on_click(context.message(clicked))
+                    .content("Run now"),
             ));
         }
-        if let Some(status) = self.triggers.folder_run_status.get(&trigger.id) {
-            children.push(KeyedView::new(
-                "folder-run-status",
-                controls::text(status.clone(), tokens::text::BODY),
-            ));
-        }
+        cells.push(KeyedView::new(
+            "edit",
+            Button::new()
+                .automation_name(format!("Change {name}"))
+                .is_enabled(idle)
+                .on_click(context.message(Message::Triggers(TriggersMsg::Open(Some(
+                    trigger.id.clone(),
+                )))))
+                .content("Change"),
+        ));
+        let id = trigger.id.clone();
+        cells.push(KeyedView::new(
+            "on",
+            ToggleSwitch::new()
+                .is_on(trigger.enabled)
+                .is_enabled(idle)
+                .on_content("")
+                .off_content("")
+                .min_width(0.0)
+                .automation_name(format!("{name} is on"))
+                .on_toggled(context.callback(move |on: bool| {
+                    Message::Triggers(TriggersMsg::Enabled(id.clone(), on))
+                })),
+        ));
         KeyedView::new(
             trigger.id.clone(),
-            page_ui::panel(tokens::spacing::SM, children),
+            controls::setting_row(
+                &name,
+                &words,
+                View::from(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(tokens::spacing::SM)
+                        .keyed_children(cells),
+                ),
+            ),
         )
     }
 }

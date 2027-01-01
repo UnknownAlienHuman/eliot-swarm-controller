@@ -1702,7 +1702,7 @@ impl DesktopApp {
             return name.to_owned();
         }
         if let Some(found) = self.find_agent(agent) {
-            return found.title.clone();
+            return self.agent_label(found);
         }
         self.monitor
             .data

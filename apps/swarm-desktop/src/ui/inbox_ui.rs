@@ -99,7 +99,7 @@ pub(super) fn choice_words(choice: &str) -> String {
         "cancel" | "cancel_task" => "Discard",
         "edit_task_goal" => "Change the goal",
         "approve_removal" => "Remove the files",
-        "keep_workspace" => "Keep the files",
+        "keep" | "keep_workspace" => "Keep the files",
         "reconcile" | "verify_commit" => "Check again",
         "sign_in_provider" | "sign_in" => "Sign in",
         "resume" | "clear_hold" => "Try again",
@@ -180,7 +180,7 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
         }
         (_, "resume_task") => "This task was stopped. Continue starts it from where it was.",
         (_, "edit_task_goal") => "The task cannot go on as it is written. Change what you ask for.",
-        (_, "keep_workspace") => {
+        (_, "keep" | "keep_workspace") => {
             "The work is over and its files are still there. Decide whether to keep them."
         }
         (_, "approve_removal") => {
@@ -195,6 +195,9 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
             "The task waits for your approval. After it, the work goes on by itself."
         }
         (_, "cancel" | "cancel_task") => "This cannot go on by itself. Discard ends it.",
+        (Kind::Hold, _) if item.reason == "auth" => {
+            "You were signed out. Sign in there again, then let its agents go on."
+        }
         (Kind::Hold, _) => {
             "The maker refused to work. When the cause is fixed, let its agents try again."
         }
@@ -353,8 +356,15 @@ impl DesktopApp {
                 }
             }
             (None, None, Kind::HarnessAuth | Kind::HarnessCheck | Kind::Hold) => {
-                let harness = item.subject.split([':', '/']).next().unwrap_or_default();
-                crate::picker::harness_label(harness).to_owned()
+                // A hold of one route names its app only in the next step.
+                let first = item.subject.split([':', '/']).next().unwrap_or_default();
+                let step = item.wait.as_ref().map_or("", |wait| &wait.next_step);
+                let harness = crate::picker::HARNESSES.into_iter().find(|harness| {
+                    *harness == first || step.split([' ', '.']).any(|word| word == *harness)
+                });
+                harness
+                    .map_or("A model", crate::picker::harness_label)
+                    .to_owned()
             }
             (None, None, Kind::TriggerWait) => "Automation".to_owned(),
             (None, None, Kind::LaunchQueue) => "A new chat".to_owned(),

@@ -290,6 +290,9 @@ pub struct AgentSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 256))]
     pub preview: Option<String>,
+    /// The Task this Agent works for; a chat has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub state: AgentState,
     #[serde(deserialize_with = "nullable")]
     pub parent: Option<String>,

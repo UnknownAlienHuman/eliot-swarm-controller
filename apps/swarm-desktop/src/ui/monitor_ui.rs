@@ -1398,6 +1398,7 @@ pub(super) fn row_agent(row: &MonitorRow) -> UiAgent {
         updated_at: 0,
         title: row.title.clone(),
         native_child: row.activity.is_some(),
+        task: None,
         chat: row.chat,
         archived: false,
         pending: false,
