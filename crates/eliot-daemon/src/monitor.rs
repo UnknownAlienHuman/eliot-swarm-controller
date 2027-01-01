@@ -2476,7 +2476,7 @@ impl Monitoring {
                 return outcome.map(|_| ());
             }
         };
-        let (pulse_at_sample, quiet_ms) = {
+        let pulse_at_sample = {
             let mut sample = target.turn_progress.lock_recover();
             let pulse_at_sample = sample.0;
             if sample.1.as_ref().is_some_and(|p| p.turn_id != turn.turn_id) {
@@ -2495,8 +2495,7 @@ impl Monitoring {
             {
                 return Ok(());
             }
-            let quiet = progress.detector.observed_quiet_duration(observed_at);
-            (pulse_at_sample, quiet.as_millis() as u64)
+            pulse_at_sample
         };
         let (Some(cpu_time_ns), Some(read_bytes), Some(written_bytes)) = (
             activity.cpu_time_ns,
@@ -2507,7 +2506,6 @@ impl Monitoring {
         };
         let evidence = TurnStallEvidence {
             process: root.record.identity.clone(),
-            quiet_ms,
             cpu_time_ns,
             read_bytes,
             written_bytes,
