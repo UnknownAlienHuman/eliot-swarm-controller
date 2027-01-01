@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::task_attempts::{
-    RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
-    TaskRestartCleanReleaseAuthorization, task_cleanup_workspace_on,
+    RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
+    task_cleanup_workspace_on,
 };
 use crate::workspace::settle_task_cleanup_workspace_tx;
 use eliot_core::api::{
@@ -139,7 +139,7 @@ impl Store {
         self.task_write(|tx| {
             let task = &candidate.task;
             let mut due = db!(tx.prepare_cached(&format!(
-                "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUP_FOR_START})
+                "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUPS})
                  WHERE task_id=?1 AND deadline<=?2 AND json_extract(scope_json,'$.op_id')=?3
                  ORDER BY deadline,scope_json LIMIT 1"
             ).replace(":cleanup_root", "?4")));
@@ -165,13 +165,30 @@ impl Store {
             let released = released_workspace_on(tx, &scope, rev)?;
             let mut removal_wip = None;
             let inherited_authorization = if let Some(id) = id {
-                let (input, raw): (String, String) = db!(tx.query_row(
-                    "SELECT input,admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
+                let (input, raw, sent): (String, String, bool) = db!(tx.query_row(
+                    "SELECT input,admissions,
+                            sender_armed OR sender_started OR sender_process IS NOT NULL
+                     FROM integration_steps WHERE id=?1 AND kind='cleanup'",
                     [&id],
-                    |row| Ok((row.get(0)?,row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ));
                 if decode_step::<CleanupInput>(&input)?.scope != scope {
                     return Err(cleanup_integrity());
+                }
+                // Arming a sender sets both flags at once: without them the
+                // effect was never sent and the step starts anew.
+                if state.as_deref() == Some("unknown")
+                    && !sent
+                {
+                    advance(
+                        tx,
+                        StepFrom::CleanupPending,
+                        "planned",
+                        "sender_boot=NULL,outcome=NULL,updated_at=?2",
+                        params![id.as_str(), now],
+                    )?;
+                    crate::tasks::sync_task_notice_tx(tx, &wait_key(&scope), None, now)?;
+                    return Ok(Some(id));
                 }
                 let previous = decode_step::<CleanupAdmission>(&raw)?;
                 let authorization = previous.restart_clean_release;
@@ -1210,6 +1227,68 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .unwrap()
             .is_none()
     );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_unstarted_unknown_step_replans_on_plan() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-replan-{}.db", ulid::Ulid::generate()));
+    let mut store = Store::open(&path).unwrap();
+    store.connection.execute_batch(
+        r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
+              budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)
+           VALUES ('t',1,1,'done','fixture','[]','report','direct',0,'[]','project','t',1,0,0,'{}',1,1,'a');
+           INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+           VALUES ('t',1,'a',1,'executor',1,'parked','spent','observed',1,'{}',1,1);
+           INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+              requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+           VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
+           UPDATE task_attempts SET workspace_id='task:a',start_op_id='start' WHERE attempt_id='a';
+           INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
+           SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
+              'null','{"effect":"remove_worktree"}',2 FROM task_assignment_history;"#,
+    ).unwrap();
+    let (candidate, _, _) = store
+        .due_task_cleanup("t", 10, "", |id| id == "step")
+        .unwrap()
+        .unwrap();
+    let state_of = |store: &Store| {
+        store
+            .connection
+            .query_row(
+                "SELECT state,outcome,sender_boot FROM integration_steps WHERE id='step'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    // The effect was journaled as begun (sender_boot set) but its sender
+    // never armed or started: the step is waiting for nothing.
+    store.connection.execute_batch(
+        "UPDATE integration_steps SET state='unknown',outcome='unknown',sender_boot='boot',updated_at=3",
+    )
+    .unwrap();
+    let planned = store.plan_task_cleanup(&candidate, 1_000_000, "").unwrap();
+    assert_eq!(planned.as_deref(), Some("step"));
+    assert_eq!(state_of(&store), ("planned".to_owned(), None, None));
+    // A sender that did start keeps the step in reconcile: no replan.
+    store.connection.execute_batch(
+        "UPDATE integration_steps SET state='unknown',outcome='unknown',sender_boot='boot',sender_started=1,updated_at=4",
+    )
+    .unwrap();
+    let kept = store.plan_task_cleanup(&candidate, 1_000_000, "").unwrap();
+    assert_eq!(kept.as_deref(), Some("step"));
+    assert_eq!(state_of(&store).0, "unknown");
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
