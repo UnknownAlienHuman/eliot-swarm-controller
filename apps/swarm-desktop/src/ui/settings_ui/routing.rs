@@ -49,9 +49,13 @@ impl DesktopApp {
                 ("simple", _) => "Runs tasks marked simple.",
                 ("heavy", _) => "Runs tasks marked heavy.",
                 ("manager" | "review", true) if configured => "Tasks wait until you add a profile.",
-                ("manager", true) => "Uses project routes to plan work and assign subtasks.",
+                ("manager", true) => {
+                    "Plans work and assigns subtasks. Not set: any model of the project may do it."
+                }
                 ("manager", false) => "Plans work and assigns subtasks.",
-                ("review", true) => "Uses project routes for reviews, analysis and acceptance.",
+                ("review", true) => {
+                    "Reviews and accepts work. Not set: any model of the project may do it."
+                }
                 ("review", false) => {
                     "Reviews, analyzes and accepts work. Tries another model family first."
                 }
@@ -63,7 +67,7 @@ impl DesktopApp {
                     .on_click(
                         context.message(Message::Settings(SettingsMsg::RoutingReset(role.clone()))),
                     )
-                    .content(controls::label("Use project routes"))
+                    .content(controls::label("Any model of the project"))
                     .into()
             });
             let mut rows: Vec<KeyedView> = Vec::new();

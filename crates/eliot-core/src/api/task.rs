@@ -1892,14 +1892,6 @@ impl TaskListRequest {
                 .project_id
                 .as_ref()
                 .is_some_and(|project| reply.tasks.iter().any(|task| &task.project_id != project))
-            || !reply
-                .tasks
-                .windows(2)
-                .all(|pair| pair[0].task_id < pair[1].task_id)
-            || self
-                .after
-                .as_ref()
-                .is_some_and(|after| reply.tasks.first().is_some_and(|row| row.task_id <= *after))
             || reply.next_after.as_ref().is_some_and(|after| {
                 reply.tasks.len() != self.limit
                     || reply.tasks.last().is_none_or(|row| row.task_id != *after)
