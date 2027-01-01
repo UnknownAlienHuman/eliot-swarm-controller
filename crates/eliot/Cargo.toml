@@ -1,5 +1,6 @@
 [package]
 name = "eliot"
+default-run = "swarm"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -28,6 +29,8 @@ eliot-daemon.workspace = true
 eliot-plugin.workspace = true
 eliot-plugin-codex.workspace = true
 eliot-plugin-muse.workspace = true
+eliot-plugin-muse-agent.workspace = true
+notify.workspace = true
 eliot-plugin-claude.workspace = true
 eliot-plugin-opencode.workspace = true
 eliot-plugin-antigravity.workspace = true

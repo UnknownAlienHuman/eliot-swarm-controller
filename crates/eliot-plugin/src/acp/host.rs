@@ -38,7 +38,7 @@ const START_ENVELOPE: Duration = Duration::from_secs(75);
 fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
     let verbs: &[&str] = if let Some(ext) = super::vendor::extensions() {
         ext.verbs
-    } else if vendor().hooks.is_some() {
+    } else if vendor().hooks.is_some() || super::vendor::settings().steer_mechanism.is_some() {
         &[
             "launch",
             "resume",

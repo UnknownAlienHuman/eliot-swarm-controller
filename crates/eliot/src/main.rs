@@ -45,6 +45,12 @@ fn bind_task_caller(
 }
 
 fn main() -> ExitCode {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == eliot_plugin_muse_agent::NAME)
+    {
+        return eliot::muse_agent::entry(env::args_os().skip(1));
+    }
     #[cfg(any(windows, target_os = "linux"))]
     if env::args_os()
         .nth(1)
@@ -173,6 +179,7 @@ fn main() -> ExitCode {
         eliot_plugin_codex::install::discovery(),
         eliot_plugin_claude::install::discovery(),
         eliot_plugin_muse::install::discovery(),
+        eliot_plugin_muse_agent::discovery(),
         eliot_plugin_opencode::install::discovery(),
         eliot_plugin_antigravity::install::discovery(),
         eliot_plugin_qwen_code::install::discovery(),
@@ -669,6 +676,9 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 PluginCommand::Muse => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_muse::run_attached_muse).await
                 }
+                PluginCommand::MuseAgent => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_muse_agent::run_attached).await
+                }
                 PluginCommand::QwenCode => {
                     eliot_daemon::run_detached_runtime(
                         eliot_plugin_qwen_code::run_attached_qwen_code,
@@ -700,6 +710,10 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)
         }
+        PluginCommand::MuseAgent => eliot_plugin::acp::host::run(&eliot_plugin_muse_agent::VENDOR)
+            .await
+            .map(|()| 0)
+            .map_err(|error| Failure::new(1, error.to_string())),
         PluginCommand::Claude => {
             eliot_plugin_claude::run_claude()
                 .await

@@ -33,6 +33,7 @@ pub const SUPPORTED_HARNESSES: &[&str] = &[
     "codex",
     "claude",
     "muse",
+    "muse-agent",
     "opencode",
     "antigravity",
     "qwen-code",

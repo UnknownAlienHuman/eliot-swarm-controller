@@ -410,12 +410,14 @@ dependencies = [
  "eliot-plugin-claude",
  "eliot-plugin-codex",
  "eliot-plugin-muse",
+ "eliot-plugin-muse-agent",
  "eliot-plugin-opencode",
  "eliot-plugin-qwen-code",
  "futures-util",
  "jiff",
  "jsonwebtoken",
  "libc",
+ "notify",
  "reqwest",
  "rmcp",
  "serde",
@@ -561,6 +563,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "eliot-plugin-muse-agent"
+version = "0.2.0-dev"
+dependencies = [
+ "eliot-core",
+ "eliot-plugin",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

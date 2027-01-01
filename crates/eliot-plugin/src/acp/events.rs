@@ -2595,7 +2595,9 @@ impl State {
         match update {
             // An empty chunk carries no output: Qwen Code marks its own
             // post-turn requests with empty chunks after the prompt reply.
-            AcpUpdate::MessageChunk { text } if self.pending.is_none() && text.is_empty() => Ok(()),
+            AcpUpdate::MessageChunk { text, .. } if self.pending.is_none() && text.is_empty() => {
+                Ok(())
+            }
             // AGY can continue natively when an asynchronous tool finishes
             // after the fenced terminal reply. An idle update has no Eliot turn.
             AcpUpdate::MessageChunk { .. } if self.pending.is_none() => {
@@ -2612,9 +2614,12 @@ impl State {
                 }
                 Ok(())
             }
-            AcpUpdate::MessageChunk { text } => {
+            AcpUpdate::MessageChunk { text, complete } => {
                 self.associate().await?;
                 self.append_assistant_text(&text);
+                if complete {
+                    self.finish_message_before_tool().await?;
+                }
                 Ok(())
             }
             AcpUpdate::CompactionSummaryChunk => {

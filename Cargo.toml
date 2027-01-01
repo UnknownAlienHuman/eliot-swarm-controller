@@ -8,6 +8,7 @@ members = [
     "crates/eliot-daemon",
     "plugins/codex",
     "plugins/muse",
+    "plugins/muse-agent",
     "plugins/claude",
     "plugins/opencode",
     "plugins/antigravity",
@@ -31,6 +32,7 @@ eliot-plugin = { path = "crates/eliot-plugin" }
 eliot-daemon = { path = "crates/eliot-daemon" }
 eliot-plugin-codex = { path = "plugins/codex" }
 eliot-plugin-muse = { path = "plugins/muse" }
+eliot-plugin-muse-agent = { path = "plugins/muse-agent" }
 eliot-plugin-claude = { path = "plugins/claude" }
 eliot-plugin-opencode = { path = "plugins/opencode" }
 eliot-plugin-antigravity = { path = "plugins/antigravity" }

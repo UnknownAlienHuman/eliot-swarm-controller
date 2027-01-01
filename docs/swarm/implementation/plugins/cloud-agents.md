@@ -56,7 +56,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 | Claude Code on the web | CLI запускает cloud session; follow-up через cloud session id | Отмена/terminal state и поиск по marker не подтверждены | Не входит в этап 11 acceptance |
 | OpenAI Codex cloud | Codex cloud CLI и OpenAI Agents API — разные интерфейсы. Agents API предоставляет managed Codex harness и sessions API | Agents API документирует input idempotency key, cancellation event, streaming events и immutable session artifacts; Git ref/PR Candidate handoff не квалифицирован | Отдельный потенциальный адаптер; не включать без OID import, auth, recovery и cancellation qualification |
 | Cursor / Cloud Agents API | Отдельный потенциальный адаптер; официальный прежний URL перенаправляет на новую документацию Cloud Agents | Версия API, auth, create/readback/cancel и выдача Git OID должны быть закреплены одним согласованным контрактом | Deferred: наличие названия в backlog не означает готовность; не prerequisite первого облачного среза |
-| Muse hosting | Нет пользовательского API задачи | — | Не поддерживается; Muse Code local описан в [muse-code.md](muse-code.md) |
+| Muse hosting | Нет API запуска; [Muse Agent](muse-agent.md) сам забирает Task из локальной оболочки | Локальный ACP Runtime, обычные stop и сдача Task | Не Remote Runtime; [Muse Code](muse-code.md) — отдельный харнесс |
 | Cloudflare Sandbox | Потенциальный способ запускать local harness удалённо | Жизненный цикл продукта и доставка не проверены | Позже, за пределами этого этапа |
 
 ### Предварительная таблица Jules

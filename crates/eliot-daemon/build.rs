@@ -9,12 +9,13 @@ const HARNESS_NAMES: &[&str] = &[
     "claude",
     "opencode",
     "muse",
+    "muse-agent",
     "antigravity",
     "qwen-code",
 ];
 // Exact allowances for remaining configuration identity and display vocabulary.
 const EXISTING: &[(&str, usize)] = &[
-    ("eliot-core/src/api/harness.rs", 7),
+    ("eliot-core/src/api/harness.rs", 8),
     ("eliot-daemon/src/config.rs", 9),
     ("eliot-daemon/src/router/discovery.rs", 5),
 ];

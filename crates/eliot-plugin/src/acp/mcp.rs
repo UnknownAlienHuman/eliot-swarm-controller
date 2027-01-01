@@ -115,6 +115,10 @@ impl SwarmMcp {
         &self.environment
     }
 
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
     /// The exact ACP `McpServer` stdio entry for `session/new` / `session/load`.
     pub fn entry(&self) -> Result<Value> {
         let command = self.command.to_str().ok_or_else(|| {

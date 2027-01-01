@@ -17,8 +17,8 @@ pub(super) fn is_process_loss(reason: &str) -> bool {
     PROCESS_LOSS_REASONS.contains(&reason)
 }
 
-/// A source recovery may have settled the active turn before the Host could
-/// commit the loss. Only the latest turn bound to this exact exit gap counts.
+/// Recovery can settle a turn on the stream gap before Host exit replaces
+/// source.gap_seq. Follow the terminal's own gap on that closed source.
 pub(super) fn process_exit_gap_turn(
     connection: &Connection,
     agent: i64,
@@ -27,9 +27,10 @@ pub(super) fn process_exit_gap_turn(
     connection
         .query_row(
             "SELECT t.turn_id FROM source_state source
-             JOIN events gap ON gap.seq = source.gap_seq
              JOIN events terminal INDEXED BY events_agent
-               ON terminal.agent = source.agent AND terminal.seq > gap.seq
+               ON terminal.agent = source.agent
+             JOIN events gap ON gap.seq = json_extract(terminal.data, '$.source_event_seq')
+               AND gap.seq <= source.gap_seq AND gap.seq < terminal.seq
              JOIN turns t ON t.agent = terminal.agent AND t.generation = terminal.generation
                AND t.turn_id = json_extract(terminal.data, '$.turn_id')
              WHERE source.agent = ?1 AND source.generation = ?2
@@ -37,10 +38,9 @@ pub(super) fn process_exit_gap_turn(
                AND gap.agent = ?1 AND gap.generation = ?2
                AND gap.kind = 'source.gap' AND gap.source = 'daemon'
                AND source.gap_id = 'host-root-exit:a' || ?1 || ':' || ?2 || ':' || source.source
-               AND json_extract(gap.data, '$.gap_id') = source.gap_id
+               AND json_extract(gap.data, '$.source') = source.source
                AND terminal.generation = ?2 AND terminal.kind = 'turn.completed' AND t.outcome = 'interrupted'
                AND terminal.source = 'daemon'
-               AND json_extract(terminal.data, '$.source_event_seq') = gap.seq
                AND t.insertion_seq = (SELECT MAX(latest.insertion_seq) FROM turns latest
                                       WHERE latest.agent = ?1 AND latest.generation = ?2)
              LIMIT 1",

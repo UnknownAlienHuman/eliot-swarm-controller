@@ -62,6 +62,7 @@
 | [implementation/plugins/codex.md](implementation/plugins/codex.md) | Плагин Codex (нативный, app-server, первая волна) |
 | [implementation/plugins/github.md](implementation/plugins/github.md) | Forge-плагин GitHub |
 | [implementation/plugins/muse-code.md](implementation/plugins/muse-code.md) | Тонкий мост Muse Code ACP к общему драйверу |
+| [implementation/plugins/muse-agent.md](implementation/plugins/muse-agent.md) | Muse Agent забирает и сдаёт Task через локальную оболочку |
 | [implementation/plugins/muse-gadget.md](implementation/plugins/muse-gadget.md) | Оценка Muse Gadget SDK/Home Link как отдельного chat/device пути, не harness |
 | [implementation/plugins/notify.md](implementation/plugins/notify.md) | Плагин notify (уведомления владельцу) |
 | [implementation/plugins/opencode.md](implementation/plugins/opencode.md) | Плагин OpenCode (нативный, первая волна) |

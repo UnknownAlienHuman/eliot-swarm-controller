@@ -1,5 +1,7 @@
 //! Composition and local helper entry points for the Swarm executable.
 
+pub mod muse_agent;
+
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessCapabilities,
@@ -29,15 +31,17 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
         eliot_plugin_claude::settings::DECLARATION,
         eliot_plugin_opencode::settings::DECLARATION,
         eliot_plugin_muse::settings::DECLARATION,
+        eliot_plugin_muse_agent::DECLARATION,
         eliot_plugin_antigravity::settings::DECLARATION,
         eliot_plugin_qwen_code::settings::DECLARATION,
     ]);
     type Builder = eliot_core::api::harness::HarnessCapabilitiesBuilder;
-    let declarations: [(&str, Builder); 6] = [
+    let declarations: [(&str, Builder); 7] = [
         ("codex", eliot_plugin_codex::capabilities::declaration),
         ("claude", eliot_plugin_claude::capabilities::declaration),
         ("opencode", eliot_plugin_opencode::capabilities::declaration),
         ("muse", eliot_plugin_muse::capabilities::declaration),
+        ("muse-agent", eliot_plugin_muse_agent::capabilities),
         (
             "antigravity",
             eliot_plugin_antigravity::capabilities::declaration,

@@ -1452,7 +1452,9 @@ impl Session {
     }
 
     async fn begin_steer(&mut self, params: AgentCommandParams) -> Result<DispatchOutcome> {
-        if vendor().hooks.is_none() && !(self.steering && super::vendor::extensions().is_some()) {
+        if vendor().hooks.is_none()
+            && !(self.steering && super::vendor::settings().steer_mechanism.is_some())
+        {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 format!("{} does not support steer", vendor().label),
@@ -1534,7 +1536,7 @@ impl Session {
             ));
         }
 
-        if super::vendor::extensions().is_some() {
+        if vendor().hooks.is_none() {
             let steer_method = super::vendor::settings()
                 .steer_mechanism
                 .as_deref()

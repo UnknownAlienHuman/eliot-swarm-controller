@@ -396,7 +396,7 @@ impl PromptResult {
 #[derive(Debug)]
 pub(crate) enum AcpUpdate {
     /// Assistant text chunk; appended to the current turn's final text.
-    MessageChunk { text: String },
+    MessageChunk { text: String, complete: bool },
     /// Thought chunk: bookkeeping, never assistant output.
     ThoughtChunk,
     /// Echo of the user's own input: bookkeeping.
@@ -617,6 +617,7 @@ pub(crate) fn classify_update(params: &Value) -> Option<(String, AcpUpdate)> {
         match kind {
             "agent_message_chunk" => AcpUpdate::MessageChunk {
                 text: content_text(),
+                complete: update["_meta"]["eliot/messageComplete"] == true,
             },
             "agent_thought_chunk" => AcpUpdate::ThoughtChunk,
             "user_message_chunk" => AcpUpdate::UserChunk,

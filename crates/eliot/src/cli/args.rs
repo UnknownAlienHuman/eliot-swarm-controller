@@ -538,7 +538,7 @@ pub(crate) struct DiscoverArgs {
 
 #[derive(Args)]
 pub(crate) struct ModelsArgs {
-    /// Harness code: codex|claude|muse|opencode|antigravity|qwen-code. Omitted lists
+    /// Harness code: codex|claude|muse|muse-agent|opencode|antigravity|qwen-code. Omitted lists
     /// every harness through the unified catalogue.
     #[arg(long, value_name = "HARNESS")]
     pub(crate) harness: Option<String>,
@@ -2347,6 +2347,8 @@ pub(crate) enum PluginCommand {
     /// Internal Muse plugin entry point (hidden).
     #[command(hide = true)]
     Muse,
+    #[command(hide = true)]
+    MuseAgent,
     /// Internal Claude plugin entry point (hidden).
     #[command(hide = true)]
     Claude,
