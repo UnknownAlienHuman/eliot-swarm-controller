@@ -801,8 +801,14 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let change = {
             let mut store = self.inner.store.control_admission().await;
-            crate::rpc_latency::measure_admission(|| store.cancel_task(&caller, &request, &policy))?
+            crate::rpc_latency::measure_admission(|| {
+                store.cancel_task(&caller, &request, &policy, params.audit)
+            })?
         };
+        if change.events.is_empty() {
+            self.audit_owner_submission("task.cancel", Some(&request.id), params.audit, true)
+                .await;
+        }
         self.publish_locked(&change.events);
         let mut response = change.value;
         clear_cancelled_held_reason(response.status, &mut response.held_reason);
@@ -819,8 +825,16 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let change = {
             let mut store = self.inner.store.control_admission().await;
-            crate::rpc_latency::measure_admission(|| store.stop_task(&caller, &request, &policy))?
+            crate::rpc_latency::measure_admission(|| {
+                store.stop_task(&caller, &request, &policy, params.audit)
+            })?
         };
+        // A closed writer can still return a retained receipt. Keep the
+        // standalone audit (or its diagnostic) when there was no commit.
+        if change.events.is_empty() {
+            self.audit_owner_submission("task.stop", Some(&request.id), params.audit, true)
+                .await;
+        }
         self.publish_locked(&change.events);
         task_reply(self.inner.store.enrich_stop(change.value))
     }
@@ -1281,13 +1295,7 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .inspect_task_workspace_result(
-                scope,
-                eliot_core::AttemptRole::Executor,
-                &input,
-                true,
-                rework.as_ref(),
-            )
+            .inspect_task_workspace_result(scope, &input, rework.as_ref())
             .await
         {
             Err(error) if error.code == ErrorCode::Conflict => {

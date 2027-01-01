@@ -499,13 +499,13 @@ mod writer {
         };
     }
         delegated! {
-            cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy; now) -> Result<Change<TaskMutationResponse>>;
+            cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy, audit: Option<&OwnerProcess>; now) -> Result<Change<TaskMutationResponse>>;
             decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             resume_task(principal: &str, request: &TaskResumeRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
             move_task(principal: &str, request: &TaskMoveRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
-            stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy; now) -> Result<Change<TaskControlResponse>>;
+            stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy, audit: Option<&OwnerProcess>; now) -> Result<Change<TaskControlResponse>>;
         }
 
         pub(crate) enum ManagerStart {

@@ -222,13 +222,11 @@ impl Store {
             // Freeze the original Start and its Workspace, without projecting
             // unrelated Runtime fields or scanning for live writers here.
             let (common, archive): (String, Option<String>) = db!(tx.query_row(
-                "SELECT w.repo_common_dir,w.archive_oid FROM task_assignment_history i
-                 JOIN task_attempts a USING(task_id,gen,attempt_id)
-                 JOIN task_custody_with_workspace c USING(task_id,gen,attempt_id)
-                 JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL AND w.target_generation=c.gen
-                 WHERE i.op_id=?1 AND i.kind='start' AND i.task_id=?2 AND i.gen=?3
-                   AND i.attempt_id=?4 AND i.rev=?5 AND i.rev<=a.authorized_rev
-                   AND (i.gen<>0 OR a.role<>'executor')",
+                "SELECT w.repo_common_dir,w.archive_oid FROM task_attempts a
+                 JOIN workspaces w ON w.id=a.workspace_id AND w.agent IS NULL AND w.target_generation=a.gen
+                 WHERE a.start_op_id=?1 AND a.task_id=?2 AND a.gen=?3
+                   AND a.attempt_id=?4 AND a.authorized_rev=?5
+                   AND (a.gen<>0 OR a.role<>'executor')",
                 params![scope.op_id, task, scope.r#gen, scope.attempt_id, scope.rev],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()).ok_or_else(cleanup_integrity)?;
@@ -585,24 +583,22 @@ impl Store {
             // no effect, so it needs no Runtime, WIP or quiescence projection.
             let row = db!(tx
                 .query_row(
-                    "SELECT s.input,s.state,i.scope_json
+                    "SELECT s.input,s.state,w.id IS NOT NULL
                  FROM integration_steps s
                  LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
+                   AND a.task_id=json_extract(s.input,'$.scope.task')
+                   AND a.gen=json_extract(s.input,'$.scope.gen')
                    AND a.attempt_id=json_extract(s.input,'$.scope.attempt_id')
-                 LEFT JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen
-                   AND c.attempt_id=a.attempt_id
-                 LEFT JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL
-                   AND w.repo_common_dir=s.common_dir AND w.target_generation=c.gen
-                 LEFT JOIN task_assignment_history i ON i.op_id=json_extract(s.input,'$.scope.op_id')
-                   AND w.id IS NOT NULL AND i.kind='start' AND i.task_id=c.task_id
-                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.rev<=a.authorized_rev
-                   AND i.rev=json_extract(s.input,'$.scope.rev')
+                   AND a.start_op_id=json_extract(s.input,'$.scope.op_id')
+                   AND a.authorized_rev=json_extract(s.input,'$.scope.rev')
+                 LEFT JOIN workspaces w ON w.id=a.workspace_id AND w.agent IS NULL
+                   AND w.repo_common_dir=s.common_dir AND w.target_generation=a.gen
                  WHERE s.id=?1 AND s.kind='cleanup' AND s.state IN ('planned','sending','unknown')",
                     [id],
                     |row| Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?
+                        row.get::<_, bool>(2)?
                     )),
                 )
                 .optional());
@@ -611,7 +607,7 @@ impl Store {
             };
             let CleanupInput { scope } = decode_step(&input)?;
             scope.validate()?;
-            if decode_step::<CommandScope>(&start.ok_or_else(cleanup_integrity)?)? != scope {
+            if !start {
                 return Err(cleanup_integrity());
             }
             record_cleanup_wait_tx(tx, id, &scope, &state, reason, now)

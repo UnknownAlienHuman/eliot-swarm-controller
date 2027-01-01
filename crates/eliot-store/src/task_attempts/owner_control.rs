@@ -25,12 +25,15 @@ impl Store {
         principal: &str,
         request: &TaskStopRequest,
         secrets: &core::SecretPolicy,
+        audit: Option<&OwnerProcess>,
         now: i64,
     ) -> Result<Change<TaskControlResponse>> {
         request.validate()?;
         let admission =
             self.owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
-        self.apply_owner_task_control(admission, |tx| stop_tx(tx, request, now))
+        admission.control(self, audit, |a, tx| {
+            a.commit_with(tx, |tx, _| stop_tx(tx, request, now))
+        })
     }
 
     pub fn move_task(

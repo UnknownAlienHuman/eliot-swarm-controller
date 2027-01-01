@@ -627,6 +627,7 @@ impl Store {
         principal: &str,
         request: &TaskCancelRequest,
         policy: &core::SecretPolicy,
+        audit: Option<&OwnerProcess>,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
         request.validate()?;
@@ -640,11 +641,7 @@ impl Store {
             self.task_admission(principal, &request.id, "task.cancel", request, policy, now)?;
         admission.check_cancel()?;
         super::tasks::RemoteFence::refuse_unfenced(principal)?;
-        self.ensure_committed_reads()?;
-        if let Some(value) = admission.replay_on(&self.connection)? {
-            return Ok(Change::without_events(value));
-        }
-        self.task_write(|tx| admission.commit_cancel(tx, request))
+        admission.control(self, audit, |a, tx| a.commit_cancel(tx, request))
     }
 
     pub(crate) fn commit_cancel_tx(

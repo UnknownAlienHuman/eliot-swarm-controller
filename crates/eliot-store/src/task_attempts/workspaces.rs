@@ -603,40 +603,35 @@ pub(crate) fn task_checkpoint_watch_on(
 ) -> Result<Option<TaskCheckpointWatch>> {
     type WatchRow = (i64, i64, String, String, String, String);
     let row: Option<WatchRow> = db!(conn.query_row(
-        "SELECT t.rev,t.gen,a.attempt_id,t.project_id,s.scope_json,c.workspace_json
+        "SELECT t.rev,t.gen,a.attempt_id,t.project_id,a.start_op_id,w.workspace_json
          FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
-         JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-         JOIN task_assignment_history s ON s.op_id=(SELECT i.op_id FROM task_assignment_history i
-            WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id AND i.kind='start'
-            ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
+         JOIN task_workspace_readback w ON w.id=a.workspace_id
          WHERE t.id=?1 AND t.kind='change' AND t.status='running'
            AND a.role='executor' AND a.status='running' AND a.authorized_rev=t.rev
-           AND s.state='applied' AND EXISTS(SELECT 1 FROM agents g WHERE g.attempt_id=a.attempt_id AND g.token IS NOT NULL)
-           AND json_extract(s.scope_json,'$.op_id')=s.op_id AND json_extract(s.scope_json,'$.rev')=s.rev
-           AND c.stop_proof_json IS NULL AND c.workspace_id='task:'||a.attempt_id
-           AND c.workspace_ready=1 AND c.workspace_state='ready'
-           AND NOT EXISTS(SELECT 1 FROM task_assignment_history i
-               WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
-                 AND i.kind='stop' AND i.state IN ('planned','sending','unknown'))",
+           AND a.start_op_id IS NOT NULL AND a.stop_op_id IS NULL AND a.stop_proof_json IS NULL
+           AND a.workspace_id='task:'||a.attempt_id AND w.workspace_ready=1
+           AND EXISTS(SELECT 1 FROM agents g WHERE g.attempt_id=a.attempt_id AND g.token IS NOT NULL)",
         [task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional());
-    let Some((revision, generation, attempt, project_id, scope_json, workspace_json)) = row else {
+    let Some((revision, generation, attempt_id, project_id, op_id, workspace_json)) = row else {
         return Ok(None);
     };
     if crate::tasks::integration_control_pending(conn, task)? {
         return Ok(None);
     }
-    let runtime: CommandScope = tasks::decode(&scope_json)?;
+    let runtime = CommandScope {
+        task: task.to_owned(),
+        r#gen: generation,
+        attempt_id,
+        op_id,
+        rev: revision,
+    };
     runtime.validate()?;
     let workspace: TaskWorkspaceReadback = tasks::decode(&workspace_json)?;
     let input = &workspace.preparation;
     let branch = runtime.workspace_branch(AttemptRole::Executor);
-    if runtime.task != task
-        || runtime.r#gen != generation
-        || runtime.attempt_id != attempt
-        || runtime.rev > revision
-        || input.project != project_id
+    if input.project != project_id
         || input.requested_branch != branch
         || !ulid::Ulid::from_string(task).is_ok_and(|id| id.to_string() == task)
     {

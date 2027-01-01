@@ -260,6 +260,15 @@ impl WorkspaceGit {
         })
     }
 
+    // The result reader compares this registered branch tip with git status.
+    // No workspace mutation here needs a second checkout inspection.
+    pub(crate) async fn task_result_head(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<String> {
+        Ok(self.subject(preparation, None).await?.head)
+    }
+
     pub(super) async fn subject(
         &self,
         preparation: &WorkspacePreparation,

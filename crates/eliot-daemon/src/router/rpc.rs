@@ -34,6 +34,7 @@ pub(super) enum Principal {
 /// gate decodes the registry's request type.
 pub(super) struct RpcParams<'a, T> {
     value: &'a Value,
+    pub(super) audit: Option<&'a OwnerProcess>,
     request: std::marker::PhantomData<fn() -> T>,
 }
 
@@ -41,6 +42,7 @@ impl<'a, T> RpcParams<'a, T> {
     pub(super) fn new(value: &'a Value) -> Self {
         Self {
             value,
+            audit: None,
             request: std::marker::PhantomData,
         }
     }
@@ -146,7 +148,7 @@ macro_rules! await_rpc {
 }
 
 macro_rules! dispatch_rpc {
-    ($router:ident, $binding:ident, $params:ident, $principal:ident, $context:ident,
+    ($router:ident, $binding:ident, $params:ident, $principal:ident, $context:ident, $audit:ident,
         $($(#[$attr:meta])* $variant:ident: $name:literal, $request:ty => $response:ty,
             $mutates:literal, [$($allowed:ident),+], $remote:literal, $deadline:literal,
             $style:ident $handler:ident($($argument:ident),*),
@@ -154,7 +156,7 @@ macro_rules! dispatch_rpc {
             $summary:literal, $example:tt;)*) => {{
         match $binding {
             $($(#[$attr])* MethodHandler::$variant => Box::pin(async move {
-                let request = RpcParams::<$request>::new($params);
+                let request = RpcParams { audit: $audit, ..RpcParams::<$request>::new($params) };
                 let response: Result<RpcReply<$response>> = await_rpc!(
                     $style,
                     $router.$handler($(rpc_argument!($argument, request, $principal, $context, $name)),*)
@@ -166,7 +168,7 @@ macro_rules! dispatch_rpc {
 }
 
 pub(super) enum DispatchTarget<'a> {
-    Registered(MethodHandler),
+    Registered(MethodHandler, Option<&'a OwnerProcess>),
     InboxLogin,
     InboxSubmit,
     InboxTaskGoal(&'a eliot_core::api::OwnerAction),
@@ -295,8 +297,16 @@ impl Router {
         // Bound choices can have narrower inputs or authority than a public RPC.
         // Only the Inbox can select these entry points.
         match target {
-            DispatchTarget::Registered(binding) => {
-                eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+            DispatchTarget::Registered(binding, audit) => {
+                eliot_core::swarm_methods!(
+                    dispatch_rpc,
+                    self,
+                    binding,
+                    params,
+                    principal,
+                    context,
+                    audit
+                )
             }
             DispatchTarget::InboxLogin => Box::pin(self.inbox_login(params, context)),
             DispatchTarget::InboxSubmit => Box::pin(self.submit_bound(params, principal, context)),
@@ -354,28 +364,39 @@ impl Router {
         } else {
             None
         };
-        if !window && let Some(process) = context.owner_process {
-            let mutation_id = params
+        // Direct Stop and Cancel append owner.submitted before the transition
+        // in the same transaction. Refusals still get a standalone audit.
+        let audit = context.owner_process.filter(|_| {
+            matches!(
+                operation.handler,
+                MethodHandler::TaskStop | MethodHandler::TaskCancel
+            )
+        });
+        let mutation_id = || {
+            params
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|id| ulid::Ulid::from_string(id).is_ok());
+                .filter(|id| ulid::Ulid::from_string(id).is_ok())
+        };
+        if !window
+            && audit.is_none()
+            && let Some(process) = context.owner_process
+        {
             let control = matches!(
                 operation.handler,
-                MethodHandler::TaskStop
-                    | MethodHandler::TaskCancel
-                    | MethodHandler::TaskGateDecide
+                MethodHandler::TaskGateDecide
                     | MethodHandler::OwnerDecide
                     | MethodHandler::OwnerDecideBulk
             ) || operation.handler == MethodHandler::CommandSubmit
                 && params["verb"] == "stop";
-            self.audit_owner_submission(method, mutation_id, Some(process), control)
+            self.audit_owner_submission(method, mutation_id(), Some(process), control)
                 .await;
         }
         // Debug mode times every RPC at this single choke point. Standard
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let target = DispatchTarget::Registered(operation.handler);
+        let target = DispatchTarget::Registered(operation.handler, audit);
         let dispatch = self.dispatch(target, &params, &principal, context);
         let result = if operation.mutates
             && let Principal::RemoteAccess(_, call) = &principal
@@ -394,6 +415,10 @@ impl Router {
         } else {
             dispatch.await
         };
+        if result.is_err() && audit.is_some() {
+            self.audit_owner_submission(method, mutation_id(), audit, true)
+                .await;
+        }
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && operation.handler == MethodHandler::AgentGet {
                 let id = match &principal {

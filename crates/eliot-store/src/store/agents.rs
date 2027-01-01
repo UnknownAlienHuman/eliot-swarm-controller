@@ -965,10 +965,12 @@ impl Store {
             };
             turn_recovery::apply_session_event(&tx, &agent, &end, now, &mut events)?;
         }
+        // Match commands_unsettled_created instead of sorting the command history.
         let mut dispatched_statement = tx
             .prepare(&format!(
                 "SELECT id, target, generation, verb, outcome FROM commands
-                 WHERE (state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
+                 WHERE state IN ('accepted','queued','dispatched')
+                   AND state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
                  ORDER BY created_at, rowid"
             ))
             .map_err(sql_error!())?;

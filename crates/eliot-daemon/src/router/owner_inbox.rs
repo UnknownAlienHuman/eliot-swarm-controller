@@ -213,7 +213,7 @@ impl Router {
                         | "provider.clear_hold"
                 ) =>
             {
-                registered.map(|entry| DispatchTarget::Registered(entry.handler))
+                registered.map(|entry| DispatchTarget::Registered(entry.handler, None))
             }
             _ => None,
         }

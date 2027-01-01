@@ -731,43 +731,43 @@ impl Store {
         // Only an exact Runtime adoption retains its child observation grant.
         // The old producer connections cannot publish into this daemon, but
         // the adopted Runtime can reattach and replay its retained child frames.
-        let keys = {
-            let mut statement = tx.prepare("SELECT DISTINCT producer, producer_generation FROM native_child_registrations ORDER BY producer, producer_generation").map_err(sql_error!())?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-                .map_err(sql_error!())?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?
-        };
-        for (producer_num, producer_generation) in keys {
-            if adopted_producers
-                .binary_search(&(producer_num, producer_generation))
-                .is_ok()
-            {
+        // Do not load an old Agent and its registration again once the
+        // exact producer loss is recorded and nothing is left to interrupt.
+        let mut statement = db!(tx.prepare(
+            "SELECT r.producer,r.producer_generation,r.child,r.ack
+             FROM native_child_registrations r
+             WHERE NOT EXISTS (
+               SELECT 1 FROM source_state s
+               WHERE s.agent=r.child AND s.generation=json_extract(r.ack,'$.agent.generation')
+                 AND s.source=?1 AND s.gap_seq>0 AND s.gap_digest IS NOT NULL
+                 AND s.gap_id='native-child-producer-unavailable:a'||r.producer||':'||
+                     r.producer_generation||':'||r.child||':'||s.generation
+                 AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent=s.agent
+                     AND t.generation=s.generation AND t.state='running')
+                 AND NOT EXISTS (SELECT 1 FROM source_state x WHERE x.agent=s.agent
+                     AND x.generation=s.generation AND (x.state='open' OR x.health<>'stale')))
+             ORDER BY r.producer,r.producer_generation,r.child"
+        ));
+        let rows = db!(statement.query_map([INITIAL_SOURCE], |row| {
+            Ok((
+                (row.get(0)?, row.get(1)?),
+                row.get(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        }));
+        for (key, child, ack) in db!(rows.collect::<rusqlite::Result<Vec<_>>>()) {
+            if adopted_producers.binary_search(&key).is_ok() {
                 continue;
             }
-            let producer = format_agent_id(producer_num);
-            let registrations = {
-                let mut statement = tx.prepare("SELECT child, ack FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2 ORDER BY child").map_err(sql_error!())?;
-                let rows = statement
-                    .query_map(params![producer_num, producer_generation], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(sql_error!())?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
-            for (child_num, ack) in registrations {
-                mark_one_native_child_unavailable_tx(
-                    tx,
-                    (&producer, producer_generation),
-                    (child_num, &ack),
-                    "daemon_restart",
-                    true,
-                    now,
-                    events,
-                )?;
-            }
+            mark_one_native_child_unavailable_tx(
+                tx,
+                (&format_agent_id(key.0), key.1),
+                (child, &ack),
+                "daemon_restart",
+                true,
+                now,
+                events,
+            )?;
         }
         Ok(())
     }

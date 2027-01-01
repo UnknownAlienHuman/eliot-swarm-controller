@@ -88,9 +88,9 @@ impl Router {
         credential_digest: &str,
         request: &eliot_core::TaskFactRequest,
     ) -> Result<()> {
-        use eliot_core::{AttemptRole, api::TaskKind};
+        use eliot_core::api::TaskKind;
 
-        let (input, rework, require_diff, require_clean) = {
+        let (input, rework, kind) = {
             let store = self.inner.store.readers().snapshot()?;
             // A replay can outlive its worktree.
             if store
@@ -99,39 +99,36 @@ impl Router {
             {
                 return Ok(());
             }
-            let task_kind = store.task_definition(&scope.task)?.0.kind;
-            let require_diff = !request.no_change && task_kind == TaskKind::Change;
-            // A dirty worktree is refused here, as the answer to task.done,
-            // for change and no_change alike. Only .swarm/task.md, which Swarm
-            // writes itself, does not count.
-            let require_clean = task_kind == TaskKind::Change;
+            let kind = store.task_definition(&scope.task)?.0.kind;
             let (input, rework) = store.task_submission_workspace(scope)?;
-            (input, rework, require_diff, require_clean)
+            (input, rework, kind)
         };
-        let workspace = self
-            .inner
-            .workspaces
-            .inspect_task_workspace_result(
-                scope,
-                AttemptRole::Executor,
-                &input,
-                require_clean,
-                rework.as_ref(),
-            )
-            .await?;
-        if workspace.tracked_dirty {
+        let workspaces = &self.inner.workspaces;
+        let tracked_dirty = match kind {
+            TaskKind::Report => {
+                let (_, state) = workspaces.task_result_checkout(scope, &input).await?;
+                state.tracked_dirty
+            }
+            TaskKind::Change => {
+                let workspace = workspaces
+                    .inspect_task_workspace_result(scope, &input, rework.as_ref())
+                    .await?;
+                if !workspace.tracked_dirty && !request.no_change && workspace.paths.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        format!(
+                            "No committed diff against the required base {}. Commit the changes in this worktree and submit task.done again.",
+                            workspace.base
+                        ),
+                    ));
+                }
+                workspace.tracked_dirty
+            }
+        };
+        if tracked_dirty {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Commit the changes in this worktree and submit task.done again.",
-            ));
-        }
-        if require_diff && workspace.paths.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!(
-                    "No committed diff against the required base {}. Commit the changes in this worktree and submit task.done again.",
-                    workspace.base
-                ),
             ));
         }
         Ok(())

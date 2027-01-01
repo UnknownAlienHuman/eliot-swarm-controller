@@ -196,16 +196,12 @@ impl WorkspaceManager {
         .await
     }
 
-    pub(crate) async fn inspect_task_workspace_result(
+    pub(crate) async fn task_result_checkout(
         &self,
         scope: &CommandScope,
-        role: eliot_core::AttemptRole,
         input: &WorkspacePreparationInput,
-        require_clean: bool,
-        rework: Option<&TaskIntegrationRework>,
-    ) -> Result<TaskWorkspaceResult> {
-        use crate::git_monitor::GitProbe;
-
+    ) -> Result<(String, crate::git_monitor::ScopeState)> {
+        let role = eliot_core::AttemptRole::Executor;
         let (branch, bound) = self.task_workspace_branch(scope, role).await?;
         if input.requested_branch != branch
             || !task_workspace_path_matches(
@@ -227,111 +223,14 @@ impl WorkspaceManager {
             WorkspacePhase::Ready,
             0,
         );
-        let readback = WorkspaceGit::new()?.inspect_retained(&preparation).await;
-        let (commit, _) = verified_checkout(&readback)?;
-        let git = GitProbe::new()?;
-        let state = git.scope_state(&input.worktree_path).await?;
-        if state.head.as_deref() != Some(commit) {
+        let commit = WorkspaceGit::new()?.task_result_head(&preparation).await?;
+        let state = GitProbe::new()?.scope_state(&input.worktree_path).await?;
+        if state.head.as_ref() != Some(&commit) {
             return Err(problem(
                 ErrorCode::IdentityChanged,
                 "Task Workspace HEAD changed during result observation",
             ));
         }
-        if require_clean {
-            let dirty = state
-                .changed
-                .iter()
-                .filter(|path| path.as_str() != ".swarm/task.md")
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            if !dirty.is_empty() {
-                const MAX_LISTED: usize = 10;
-                let mut listed = dirty
-                    .iter()
-                    .take(MAX_LISTED)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if dirty.len() > MAX_LISTED {
-                    listed.push_str(&format!(" and {} more", dirty.len() - MAX_LISTED));
-                }
-                let message = format!(
-                    "Task worktree is dirty: {listed}. {} Retry `swarm task done` once the worktree is clean.",
-                    crate::work_truth::COMMIT_GUIDANCE.trim()
-                );
-                return Err(problem(ErrorCode::Conflict, &message));
-            }
-        }
-        let tree_ref = format!("{commit}^{{tree}}");
-        let tree = git
-            .workspace_command(&state.root, &["rev-parse", "--verify", &tree_ref], None)
-            .await?;
-        let tree_oid = std::str::from_utf8(&tree.stdout).unwrap_or_default().trim();
-        if tree.code != 0 || !eliot_core::api::is_git_oid(tree_oid) {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Task result tree could not be resolved",
-            ));
-        }
-        let mut base = input.base_oid.clone();
-        if require_clean {
-            let ancestry = git
-                .workspace_command(
-                    &state.root,
-                    &["merge-base", "--is-ancestor", &base, commit],
-                    None,
-                )
-                .await?;
-            if ancestry.code == 1 || rework.is_some_and(|r| commit == r.rejected_commit) {
-                return Err(problem(
-                    ErrorCode::Conflict,
-                    &format!(
-                        "Merge {base} into this branch, correct the result and submit task.done again."
-                    ),
-                ));
-            }
-            if ancestry.code != 0 {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Git could not verify the Task result base",
-                ));
-            }
-            // The frozen base may itself be ahead of either local main ref.
-            // Git compares HEAD with the combined history of all three.
-            let refs = git
-                .workspace_command(
-                    &state.root,
-                    &[
-                        "for-each-ref",
-                        "--format=%(objectname)",
-                        "refs/remotes/origin/main",
-                        "refs/heads/main",
-                    ],
-                    None,
-                )
-                .await?;
-            if refs.code != 0 {
-                return Err(problem(ErrorCode::Unavailable, "Git could not read main"));
-            }
-            let mut args = vec!["merge-base", commit, &base];
-            args.extend(
-                std::str::from_utf8(&refs.stdout)
-                    .unwrap_or_default()
-                    .lines(),
-            );
-            let common = git.workspace_command(&state.root, &args, None).await?;
-            base = std::str::from_utf8(&common.stdout)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if common.code != 0 || !eliot_core::api::is_git_oid(&base) {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Git could not resolve the Task merge base with main",
-                ));
-            }
-        }
-        let paths = git.scope_committed(&state.root, &base, commit).await?;
         // A replacement can carry a copy of the original .git pointer.
         #[cfg(windows)]
         let creation_identity = {
@@ -353,8 +252,110 @@ impl WorkspaceManager {
                 "Task result directory is not the originally created worktree",
             ));
         }
+        Ok((commit, state))
+    }
+
+    pub(crate) async fn inspect_task_workspace_result(
+        &self,
+        scope: &CommandScope,
+        input: &WorkspacePreparationInput,
+        rework: Option<&TaskIntegrationRework>,
+    ) -> Result<TaskWorkspaceResult> {
+        let (commit, state) = self.task_result_checkout(scope, input).await?;
+        let git = GitProbe::new()?;
+        let dirty = state
+            .changed
+            .iter()
+            .filter(|path| path.as_str() != ".swarm/task.md")
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !dirty.is_empty() {
+            const MAX_LISTED: usize = 10;
+            let mut listed = dirty
+                .iter()
+                .take(MAX_LISTED)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if dirty.len() > MAX_LISTED {
+                listed.push_str(&format!(" and {} more", dirty.len() - MAX_LISTED));
+            }
+            let message = format!(
+                "Task worktree is dirty: {listed}. {} Retry `swarm task done` once the worktree is clean.",
+                crate::work_truth::COMMIT_GUIDANCE.trim()
+            );
+            return Err(problem(ErrorCode::Conflict, &message));
+        }
+        let tree_ref = format!("{commit}^{{tree}}");
+        let tree = git
+            .workspace_command(&state.root, &["rev-parse", "--verify", &tree_ref], None)
+            .await?;
+        let tree_oid = std::str::from_utf8(&tree.stdout).unwrap_or_default().trim();
+        if tree.code != 0 || !eliot_core::api::is_git_oid(tree_oid) {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Task result tree could not be resolved",
+            ));
+        }
+        let mut base = input.base_oid.clone();
+        let ancestry = git
+            .workspace_command(
+                &state.root,
+                &["merge-base", "--is-ancestor", &base, &commit],
+                None,
+            )
+            .await?;
+        if ancestry.code == 1 || rework.is_some_and(|r| commit == r.rejected_commit) {
+            return Err(problem(
+                ErrorCode::Conflict,
+                &format!(
+                    "Merge {base} into this branch, correct the result and submit task.done again."
+                ),
+            ));
+        }
+        if ancestry.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Git could not verify the Task result base",
+            ));
+        }
+        // The frozen base may itself be ahead of either local main ref.
+        // Git compares HEAD with the combined history of all three.
+        let refs = git
+            .workspace_command(
+                &state.root,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/remotes/origin/main",
+                    "refs/heads/main",
+                ],
+                None,
+            )
+            .await?;
+        if refs.code != 0 {
+            return Err(problem(ErrorCode::Unavailable, "Git could not read main"));
+        }
+        let mut args = vec!["merge-base", &commit, &base];
+        args.extend(
+            std::str::from_utf8(&refs.stdout)
+                .unwrap_or_default()
+                .lines(),
+        );
+        let common = git.workspace_command(&state.root, &args, None).await?;
+        base = std::str::from_utf8(&common.stdout)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if common.code != 0 || !eliot_core::api::is_git_oid(&base) {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Git could not resolve the Task merge base with main",
+            ));
+        }
+        let paths = git.scope_committed(&state.root, &base, &commit).await?;
         Ok(TaskWorkspaceResult {
-            commit: commit.to_owned(),
+            commit,
             tree: tree_oid.to_owned(),
             paths,
             tracked_dirty: state.tracked_dirty,

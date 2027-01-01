@@ -59,6 +59,35 @@ impl<'a> TaskAdmission<'a> {
         Ok(())
     }
 
+    pub(crate) fn control<T: serde::de::DeserializeOwned>(
+        self,
+        store: &mut Store,
+        audit: Option<&OwnerProcess>,
+        apply: impl FnOnce(Self, &Transaction<'_>) -> Result<Change<T>>,
+    ) -> Result<Change<T>> {
+        // Both commit paths check replay in the transaction. Only a closed
+        // writer needs the separate read of a previously committed receipt.
+        if let Err(error) = store.ensure_writer_healthy() {
+            store.ensure_committed_reads()?;
+            return self
+                .replay_on(&store.connection)?
+                .map(Change::without_events)
+                .ok_or(error);
+        }
+        store.task_write(|tx| {
+            let event = audit
+                .map(|process| {
+                    owner_submission_event_tx(tx, self.method, Some(self.id), process, self.now)
+                })
+                .transpose()?;
+            let mut change = apply(self, tx)?;
+            if let Some(event) = event {
+                change.events.insert(0, event);
+            }
+            Ok(change)
+        })
+    }
+
     pub(crate) fn commit_cancel(
         self,
         tx: &Transaction<'_>,

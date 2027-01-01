@@ -974,7 +974,7 @@ fn assigned_agent_uses_launch_and_owns_the_writer() {
         reason: "pause".into(),
     };
     store
-        .stop_task("owner", &stop, &core::SecretPolicy::default(), now)
+        .stop_task("owner", &stop, &core::SecretPolicy::default(), None, now)
         .unwrap();
     let (stopping, status) = store.task_agent_work(&scope.task).unwrap().unwrap();
     assert_eq!(status, AttemptStatus::Stopping);
