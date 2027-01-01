@@ -64,8 +64,7 @@ pub(crate) use launch::{agent_command_failed_tx, agent_start_result_tx};
 pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits};
 pub(crate) use providers::{provider_failed_tx, task_account_blocker_on};
 pub(crate) use restart_cleanup::{
-    CLEANUP_FACT_WAIT, CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE,
-    TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
+    CLEANUP_FACT_WAIT, CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUPS,
     TaskRestartCleanReleaseAuthorization, task_restart_clean_release_authorization_on,
     task_restart_clean_release_authorization_valid_on,
 };

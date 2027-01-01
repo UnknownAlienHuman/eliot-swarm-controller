@@ -191,6 +191,83 @@ impl WorkspaceGit {
             "missing worktree still has a Git registration; no checkout removal was attempted",
         ))
     }
+
+    /// Remove the one orphaned Git registration of a hand-deleted checkout.
+    /// prepare_missing_remove proves that state (folder absent past the
+    /// grace, exactly one prunable registration matching path, branch and
+    /// head, branch tip unmoved, no hidden admin) but never dispatches
+    /// against it, so such a step can neither execute nor reconcile. Like
+    /// the integration custody path, delete only the admin directory whose
+    /// gitdir backlink names this exact checkout, then prove from a fresh
+    /// listing that no registration for the path remains. Returns false
+    /// when the folder is present; the ordinary removal path owns it then.
+    pub(crate) async fn remove_missing_registration(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: Option<&str>,
+        deadline: Instant,
+    ) -> Result<bool> {
+        match self
+            .prepare_missing_remove(preparation, expected_tip, deadline)
+            .await
+        {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => return Ok(false),
+            Err(error) if error.code == ErrorCode::CustodyUnproven => {}
+            Err(error) => return Err(error),
+        }
+        let (source, _) = self.removal_source(preparation, Some(deadline)).await?;
+        let target = destination_path(&preparation.worktree_path)?;
+        let registry = source.common_dir.join("worktrees");
+        let unreadable = |_| {
+            problem(
+                ErrorCode::Unavailable,
+                "cannot read Git worktree admin directory",
+            )
+        };
+        let mut registration = None;
+        if !absent(&registry)? {
+            for entry in fs::read_dir(&registry).map_err(unreadable)? {
+                let admin = entry.map_err(unreadable)?.path();
+                if admin.is_dir()
+                    && metadata_line(&admin.join("gitdir"))
+                        .is_ok_and(|link| git_path_matches(Path::new(&link), &target.join(".git")))
+                {
+                    if registration.is_some() {
+                        return Err(problem(
+                            ErrorCode::SourceIntegrity,
+                            "missing worktree has more than one Git registration",
+                        ));
+                    }
+                    registration = Some(admin);
+                }
+            }
+        }
+        let Some(registration) = registration else {
+            return Err(problem(
+                ErrorCode::CustodyUnproven,
+                "missing worktree still has a Git registration; no checkout removal was attempted",
+            ));
+        };
+        remove_dir_all(&registry, &registration).map_err(|error| {
+            problem(
+                ErrorCode::Busy,
+                &format!("missing worktree registration removal is incomplete: {error}"),
+            )
+        })?;
+        let entries = self.entries(&source.root, Some(deadline)).await?;
+        if entries
+            .iter()
+            .any(|entry| git_path_matches(&entry.path, &target))
+        {
+            return Err(problem(
+                ErrorCode::Unknown,
+                "missing worktree registration remains after removal",
+            ));
+        }
+        require_no_hidden_admin(&source.common_dir, &target, &entries)?;
+        Ok(true)
+    }
     #[expect(
         clippy::disallowed_types,
         reason = "This builds a Git worktree removal command after exact checkout verification."

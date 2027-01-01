@@ -635,6 +635,20 @@ impl TaskCleanupGit {
                 {
                     return Ok(true);
                 }
+                // A folder deleted by hand leaves an orphaned Git
+                // registration that neither the removal command nor the
+                // readback above can settle. Remove only that proven
+                // registration and read the absence back once more.
+                if self
+                    .workspace
+                    .remove_missing_registration(&self.preparation, Some(branch_tip), deadline)
+                    .await?
+                    && self
+                        .checkout_absent(refs.branch.as_deref(), branch_tip)
+                        .await
+                {
+                    return Ok(true);
+                }
                 Err(unknown_effect())
             }
             Effect::RemoveBranch => {

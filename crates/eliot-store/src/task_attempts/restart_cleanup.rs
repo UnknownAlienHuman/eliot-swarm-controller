@@ -99,12 +99,20 @@ macro_rules! custody_blocked_cleanup {
 
 pub(crate) const CUSTODY_BLOCKED_CLEANUP: &str = custody_blocked_cleanup!();
 
-// Discovery finds the original Start in Runtime history. Admission binds
-// that exact receipt by key and rechecks the same live cleanup predicates.
+// The Start scope is a pure function of the Attempt row itself:
+// task_assignment_history derives its 'start' rows 1:1 from task_attempts
+// (scope_json = json_object of the Attempt's own columns, present exactly
+// when start_op_id IS NOT NULL). Joining that view back on the correlated
+// first-Start subquery forced SQLite to materialize the whole history and
+// build a transient op_id index on every call (measured 29 ms vs 0.1 ms
+// per Task on the M33 database copy, M34). Admission binds the exact
+// receipt by key and rechecks the same live cleanup predicates.
 macro_rules! task_workspace_cleanups {
-    ($start:literal) => {
+    () => {
         concat!("
-    SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
+    SELECT json_object('task',a.task_id,'gen',a.gen,'attempt_id',a.attempt_id,
+               'op_id',a.start_op_id,'rev',a.authorized_rev) AS scope_json,
+           c.task_id,j.id,j.state,t.rev,
            CASE WHEN j.state='planned'
                 THEN json_extract(j.admissions,'$.effect','$.removal_wip.commit')
                 ELSE j.state END AS dispatch_phase,
@@ -131,7 +139,6 @@ macro_rules! task_workspace_cleanups {
     FROM task_custody_with_workspace c
     JOIN tasks t ON t.id=c.task_id
     JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
-    JOIN task_assignment_history i ON ", $start, "
     LEFT JOIN integration_steps j ON j.id=(
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
@@ -139,6 +146,7 @@ macro_rules! task_workspace_cleanups {
           AND json_extract(s.admissions,'$.effect') IS NOT 'remove_remote_branch'
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
     WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND a.start_op_id IS NOT NULL
       AND (", released_task_workspace!(), " OR EXISTS (
         SELECT 1 FROM integration_steps retained
         WHERE retained.id=j.id AND retained.kind='cleanup'
@@ -198,15 +206,7 @@ macro_rules! task_workspace_cleanups {
     };
 }
 
-pub(crate) const TASK_WORKSPACE_CLEANUPS: &str = task_workspace_cleanups!(
-    "i.op_id=(
-        SELECT s.op_id FROM task_assignment_history s WHERE s.task_id=c.task_id AND s.gen=c.gen
-          AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)"
-);
-
-pub(crate) const TASK_WORKSPACE_CLEANUP_FOR_START: &str = task_workspace_cleanups!(
-    "i.op_id=?3 AND i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'"
-);
+pub(crate) const TASK_WORKSPACE_CLEANUPS: &str = task_workspace_cleanups!();
 
 /// An active replacement may release its exact stopped predecessor only after
 /// the accepted restart_clean resolution, while the replacement Start remains
