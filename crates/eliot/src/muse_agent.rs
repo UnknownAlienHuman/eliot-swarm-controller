@@ -1,6 +1,8 @@
 //! One ACP process per Swarm session. Only its unanswered prompt and local
 //! return address live in the mailbox; the Agent credential stays in memory.
 use clap::{Parser, Subcommand};
+use eliot_core::{ProviderHoldSource, api::ProviderHoldsResponse};
+use eliot_plugin_muse_agent::{NAME, PICKUP_TIMEOUT};
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +15,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    time::{Duration, Instant, sleep_until},
 };
 use ulid::Ulid;
 
@@ -90,6 +93,10 @@ impl Mail {
             "_meta":{"eliot/messageComplete":complete}}),
         );
     }
+
+    fn status(&self) -> String {
+        format!("{}  {}  {}\n", self.task, self.session, self.worktree)
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -107,10 +114,32 @@ async fn run(args: Args) -> Result<()> {
     let settings = eliot_plugin_muse_agent::settings()?;
     let dir = root.join(&settings.mailbox);
     fs::create_dir_all(&dir)?;
+    if matches!(args.command, Some(Command::Next { .. }))
+        && let Err(error) = clear_pickup_hold(&root).await
+    {
+        eprintln!("Could not clear Muse Agent hold: {error}");
+    }
     match args.command {
         Some(cmd) => shell(&dir, args.task.map(|id| id.to_string()).as_deref(), cmd).await,
         None => serve(&root, &dir, settings).await,
     }
+}
+
+async fn clear_pickup_hold(root: &Path) -> Result<()> {
+    let source = ProviderHoldSource::from_code(NAME, PICKUP_TIMEOUT);
+    let page: ProviderHoldsResponse =
+        eliot_client::client_call_typed(root, "provider.holds", &json!({})).await?;
+    for hold in page.holds {
+        if hold.source.as_ref() == Some(&source) {
+            eliot_client::client_call(
+                root,
+                "provider.clear_hold",
+                json!({"id":Ulid::generate().to_string(),"scope":hold.scope}),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn shell(dir: &Path, task: Option<&str>, cmd: Command) -> Result<()> {
@@ -181,9 +210,9 @@ async fn shell(dir: &Path, task: Option<&str>, cmd: Command) -> Result<()> {
         rx.recv()?;
     }
     pending.sort_by(|a, b| a.ticket.cmp(&b.ticket));
-    if matches!(cmd, Command::Status) {
+    if matches!(cmd, Command::Status) && task.is_none() {
         for m in pending {
-            println!("{}  {}  {}", m.task, m.session, m.worktree);
+            print!("{}", m.status());
         }
         return Ok(());
     }
@@ -228,6 +257,7 @@ struct Session {
     mail: Mail,
     env: HashMap<String, String>,
     request: Option<(Value, fs::File)>,
+    pickup: Option<Instant>,
     unread_steer: bool,
     pages: HashMap<String, io::BufReader<fs::File>>,
 }
@@ -275,6 +305,7 @@ impl Session {
             mail,
             env,
             request: None,
+            pickup: None,
             unread_steer: false,
             pages: HashMap::new(),
         })
@@ -320,6 +351,7 @@ impl Session {
     }
 
     fn finish(&mut self, dir: &Path, reason: Option<&str>) -> Result<()> {
+        self.pickup = None;
         let m = &mut self.mail;
         if !m.prompt.is_empty() {
             fs::remove_file(dir.join(format!("{}.json", m.task)))?;
@@ -375,6 +407,10 @@ impl Session {
         if ticket != m.ticket {
             return Err("Task changed; use next".into());
         }
+        self.pickup = None;
+        if matches!(cmd, Command::Status) {
+            return Ok(m.status());
+        }
         if matches!(cmd, Command::Next { .. }) {
             let card = fs::read_to_string(Path::new(&m.worktree).join(".swarm/task.md"))?;
             self.unread_steer = false;
@@ -422,9 +458,22 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut session: Option<Session> = None;
+    let timeout = Duration::from_secs(settings.pickup_timeout_secs.get().into());
     loop {
+        let pickup = session.as_ref().and_then(|s| s.pickup);
         let line = tokio::select! {
             line = stdin.next_line() => line?,
+            _ = async { sleep_until(pickup.unwrap()).await }, if pickup.is_some() => {
+                let s = session.as_mut().unwrap();
+                let (id, _) = s.request.take().unwrap();
+                s.finish(dir, None)?;
+                let retry_after = eliot_client::startup::daemon_now_ms() + timeout.as_millis();
+                println!("{}", json!({"jsonrpc":"2.0","id":id,"error":{
+                    "code":-32000,"message":"Muse Agent did not take the Task in time.",
+                    "data":{"retry_after":retry_after}
+                }}));
+                continue;
+            }
             accepted = listener.accept(), if session.is_some() => {
                 let (mut socket, _) = accepted?;
                 let mut bytes = Vec::new();
@@ -468,12 +517,12 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
                 return Ok(());
             }
             method if method == "session/prompt" || method == settings.steer_mechanism => {
-                session.as_mut().ok_or("Missing session")?.prompt(
-                    dir,
-                    id,
-                    params,
-                    method != "session/prompt",
-                )?;
+                let s = session.as_mut().ok_or("Missing session")?;
+                let steer = method != "session/prompt";
+                s.prompt(dir, id, params, steer)?;
+                if !steer {
+                    s.pickup = Some(Instant::now() + timeout);
+                }
             }
             _ if !id.is_null() => println!(
                 "{}",

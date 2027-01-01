@@ -1,4 +1,5 @@
 model = "meta"
 mailbox = "muse-agent"
 page_lines = 200
+pickup_timeout_secs = 2400
 steer_mechanism = "_session/steering"

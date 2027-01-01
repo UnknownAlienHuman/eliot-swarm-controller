@@ -21,6 +21,7 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 
 pub const NAME: &str = "muse-agent";
+pub const PICKUP_TIMEOUT: &str = "pickup_timeout";
 const LABEL: &str = "Muse Agent";
 const DEFAULTS: &str = include_str!("harness-defaults.toml");
 pub const DECLARATION: Declaration = Declaration::new::<Settings>(NAME, DEFAULTS);
@@ -30,6 +31,7 @@ pub struct Settings {
     pub mailbox: String,
     pub model: String,
     pub page_lines: std::num::NonZeroUsize,
+    pub pickup_timeout_secs: std::num::NonZeroU32,
     pub steer_mechanism: String,
 }
 
@@ -108,7 +110,24 @@ pub static VENDOR: AcpVendor = AcpVendor {
     runtime_quota: None,
     quota_read: None,
     hooks: None,
-    prompt_failure: |_, _| None,
+    prompt_failure: |error, policy| {
+        let restriction = eliot_core::ProviderRestriction {
+            kind: eliot_core::ProviderRestrictionKind::Outage,
+            retry_after: Some(error["data"]["retry_after"].as_i64()?),
+            code: Some(PICKUP_TIMEOUT.into()),
+            http_status: None,
+        };
+        let mut fields = json!({});
+        eliot_plugin::session::attach_provider_restriction(&mut fields, restriction, policy);
+        eliot_plugin::session::attach_failure_origin(
+            &mut fields,
+            NAME,
+            eliot_core::FailureOrigin::Provider,
+            error["message"].as_str()?,
+            policy,
+        );
+        Some(fields)
+    },
     owner_rules_meta: |_, _| Ok(None),
     plan,
     resolve_configure_target: |_, _, _| {
