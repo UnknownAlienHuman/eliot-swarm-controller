@@ -91,15 +91,16 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
     if request.kind == "user_input" {
         return Ok(("question".into(), json!({"questions":details["questions"]})));
     }
-    let mut summary = if request.kind == "command_execution_approval" {
-        "Command execution approval"
+    let question = if request.kind == "command_execution_approval" {
+        "Run this command?"
     } else {
-        "File change approval"
-    }
-    .to_owned();
-    for (key, separator) in [("command", ": "), ("cwd", " in "), ("reason", " — ")] {
-        if let Some(value) = details[key].as_str() {
-            summary.push_str(separator);
+        "Change these files?"
+    };
+    let text = |key: &str| details[key].as_str();
+    let mut summary = text("reason").unwrap_or(question).to_owned();
+    for (key, before) in [("command", "\n"), ("cwd", "\nFolder: ")] {
+        if let Some(value) = text(key) {
+            summary.push_str(before);
             summary.push_str(value);
         }
     }
