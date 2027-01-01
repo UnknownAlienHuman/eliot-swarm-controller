@@ -96,11 +96,6 @@ pub struct TaskIntegrationStep {
     pub origin_wait_expired: bool,
     pub access_unknown: bool,
     pub forge: Option<TaskForgeIntent>,
-    #[allow(
-        dead_code,
-        reason = "Step row keeps its write stamp; reads use phase and outcome."
-    )]
-    updated_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
