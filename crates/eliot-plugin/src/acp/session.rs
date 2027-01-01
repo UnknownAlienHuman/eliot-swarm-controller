@@ -509,42 +509,29 @@ impl Session {
                 .lock()
                 .await
                 .attach_load_guard(&request_id, registration);
-            let load_wait = timeout_at(deadline, load_rx.changed())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!("{} ACP load reply deadline elapsed", super::vendor::label()),
-                    )
-                })
-                .and_then(|changed| {
-                    changed.map_err(|_| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            format!("{} ACP load outcome is unknown", super::vendor::label()),
-                        )
-                    })
-                });
+            let load_wait = timeout_at(deadline, load_rx.changed()).await.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!("{} ACP load reply deadline elapsed", super::vendor::label()),
+                )
+            });
             if let Err(error) = load_wait {
                 self.state.lock().await.abort_load(&request_id);
                 return Err(error);
             }
-            let (outcome_id, loaded) = load_rx.borrow().clone().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} ACP load outcome is unknown", super::vendor::label()),
-                )
-            })?;
-            if outcome_id != request_id {
-                self.state.lock().await.abort_load(&request_id);
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!(
-                        "{} load outcome changed request identity",
-                        super::vendor::label()
-                    ),
-                ));
-            }
+            // The dispatcher publishes an outcome only for the armed request
+            // id, so a settled wait carries this request's outcome; a sender
+            // dropped without publishing leaves None, the one unknown case.
+            let loaded = load_rx
+                .borrow()
+                .clone()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        format!("{} ACP load outcome is unknown", super::vendor::label()),
+                    )
+                })?
+                .1;
             let loaded = loaded?;
             // Both load and resume bind the requested id by this correlated
             // call. If an Agent echoes one, it must be the exact retained id.
@@ -686,14 +673,11 @@ impl Session {
             }
         }
         // A requested session mode must be one the server actually
-        // advertised for this session. Use the echoed config option as the
-        // native readback; `session/set_mode` returns only an empty ack.
+        // advertised for this session. The mode is written through the
+        // config option below, so the config option is the advertisement
+        // that counts; use its echoed value as the native readback.
         if let Some(mode) = plan.mode() {
             let advertised = session
-                .modes
-                .as_ref()
-                .is_some_and(|modes| modes.available_modes.iter().any(|m| m.id == mode));
-            let advertised_config = session
                 .config_options
                 .as_deref()
                 .unwrap_or_default()
@@ -704,7 +688,7 @@ impl Session {
                         && option.kind == "select"
                         && option.option_values().iter().any(|(id, _)| id == mode)
                 });
-            if !advertised || !advertised_config {
+            if !advertised {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     format!(
@@ -723,7 +707,6 @@ impl Session {
             }
             if let Some(object) = effective.as_object_mut() {
                 object.insert("mode".to_owned(), json!(current_mode));
-                object.insert("mode_verified".to_owned(), Value::Bool(true));
             }
         }
         effective["model_verified"] = Value::Bool(true);

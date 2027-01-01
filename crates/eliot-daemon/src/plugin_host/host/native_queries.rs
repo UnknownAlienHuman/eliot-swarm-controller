@@ -348,7 +348,7 @@ impl PluginHost {
         );
         params.profile = Some(super::start_wire_profile(&agent));
         params.workspace = agent.workspace.clone();
-        params.target_environment = Some(environment.clone());
+        params.target_environment = Some(Value::Object(environment.clone()));
         params.mcp_environment = Some(mcp);
         params.agent_mcp_url = self.state.agent_mcp_url.clone();
         params.owner_rules = owner_rules;
@@ -371,8 +371,14 @@ impl PluginHost {
         }
         let registration = self.wait_launch_reader().await?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_start_plan(agent.harness, environment, params, is_resume, stop_rx)
-                .await
+            host.read_start_plan(
+                agent.harness,
+                Value::Object(environment),
+                params,
+                is_resume,
+                stop_rx,
+            )
+            .await
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unknown, "start-plan reader stopped"))?

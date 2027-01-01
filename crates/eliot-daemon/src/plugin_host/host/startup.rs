@@ -20,12 +20,7 @@ fn resume_source_generation(command: &Command) -> Result<i64> {
             "resume requires a positive retained generation",
         ));
     }
-    let previous_generation = dispatched_generation.checked_sub(1).ok_or_else(|| {
-        Error::new(
-            ErrorCode::StaleGeneration,
-            "resume has no previous generation",
-        )
-    })?;
+    let previous_generation = dispatched_generation - 1;
     if command
         .expected_generation
         .is_some_and(|expected| expected != previous_generation)
@@ -35,7 +30,7 @@ fn resume_source_generation(command: &Command) -> Result<i64> {
             "resume expected generation differs from the dispatched target",
         ));
     }
-    Ok(command.expected_generation.unwrap_or(previous_generation))
+    Ok(previous_generation)
 }
 
 impl PluginHost {
@@ -92,12 +87,15 @@ impl PluginHost {
                 "Agent launch workspace must be an existing directory",
             ));
         }
-        if HarnessCapabilities::for_harness(&agent.harness).is_none() || agent.generation <= 0 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("unsupported Agent harness {}", agent.harness),
-            ));
-        }
+        let capabilities = match HarnessCapabilities::for_harness(&agent.harness) {
+            Some(capabilities) if agent.generation > 0 => capabilities,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    format!("unsupported Agent harness {}", agent.harness),
+                ));
+            }
+        };
         if !agent.profile_snapshot.is_object() {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -113,11 +111,7 @@ impl PluginHost {
         if !agent.is_harness_check() {
             crate::local_model::up_for_agent(&self.state.store, &agent.profile_snapshot).await?;
         }
-        let deadlines = if HarnessCapabilities::for_harness(&agent.harness)
-            .is_some_and(|caps| caps.agent_runtime_deadlines)
-            && matches!(command.verb.as_str(), "launch" | "resume")
-            && !agent.is_harness_check()
-        {
+        let deadlines = if capabilities.agent_runtime_deadlines && !agent.is_harness_check() {
             let limits = self
                 .state
                 .store
@@ -257,9 +251,8 @@ impl PluginHost {
                 workspace.start_command_id == command.id
                     && workspace.target_generation == agent.generation
             })
-            && let Some(environment) = target_environment.as_object_mut()
         {
-            add_checkout_evidence_environment(environment, workspace, &command.id)?;
+            add_checkout_evidence_environment(&mut target_environment, workspace, &command.id)?;
         }
         let mcp_environment = Some(mcp_environment);
         let root = crate::router::cleanup::agent_artifact_root(
@@ -267,17 +260,10 @@ impl PluginHost {
             &agent.id,
             agent.generation,
         )?;
-        {
-            target_environment
-                .as_object_mut()
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "target environment is not an object")
-                })?
-                .insert(
-                    "ELIOT_ARTIFACT_ROOT".to_owned(),
-                    Value::String(eliot_core::display_path(&root.to_string_lossy())),
-                );
-        }
+        target_environment.insert(
+            "ELIOT_ARTIFACT_ROOT".to_owned(),
+            Value::String(eliot_core::display_path(&root.to_string_lossy())),
+        );
         // Cleanup closes admission, then waits for this gate before snapshotting
         // running. Cover the first filesystem effect through child ownership
         // handoff, including the awaits before registration; never hold Store.
@@ -322,9 +308,11 @@ impl PluginHost {
             Some(temp) => temp,
             None => self.ensure_agent_scratch(&agent.id, agent.generation)?,
         };
-        if let Some(environment) = target_environment.as_object_mut() {
-            apply_runtime_environment(environment, Path::new(workspace), Some(&scratch));
-        }
+        apply_runtime_environment(
+            &mut target_environment,
+            Path::new(workspace),
+            Some(&scratch),
+        );
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
@@ -332,7 +320,7 @@ impl PluginHost {
             &agent.harness,
             &agent.profile_snapshot,
             agent.workspace.as_deref().map(Path::new),
-            &target_environment,
+            &Value::Object(target_environment.clone()),
             &instance_dir,
         )?;
         let scope = self
@@ -427,7 +415,7 @@ impl PluginHost {
         let credential = starting.source_credential(credential);
         let source_credentials = source_secret_snapshot(
             &agent.profile_snapshot,
-            &target_environment,
+            &Value::Object(target_environment.clone()),
             vec![
                 self.state.owner_token.clone(),
                 agent_token,
@@ -525,7 +513,7 @@ impl PluginHost {
             store_root: self.state.data_root.join("plugins"),
             plugin_credential: credential.clone(),
             _prepared_mcp: prepared_mcp,
-            target_environment,
+            target_environment: Value::Object(target_environment),
             mcp_environment,
             pass_agent_identity_to_shell: agent
                 .profile_snapshot

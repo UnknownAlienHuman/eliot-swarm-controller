@@ -700,7 +700,7 @@ impl PluginHost {
         )?;
         let source_credentials = source_secret_snapshot(
             &agent.profile_snapshot,
-            &target_environment,
+            &Value::Object(target_environment),
             vec![
                 self.state.owner_token.clone(),
                 credential.clone(),

@@ -185,7 +185,7 @@ pub(super) fn build_target_environment(
     agent: &Agent,
     agent_token: &str,
     command_capable: bool,
-) -> Result<(Value, Value)> {
+) -> Result<(Map<String, Value>, Value)> {
     let mut environment = validate_managed_start_profile(agent)?;
     let mut mcp_environment = Map::new();
     let home = data_root
@@ -257,7 +257,7 @@ pub(super) fn build_target_environment(
         &agent.profile_snapshot,
         Some(&environment),
     )?;
-    Ok((Value::Object(environment), Value::Object(mcp_environment)))
+    Ok((environment, Value::Object(mcp_environment)))
 }
 
 pub(super) fn prepare_target_path(
