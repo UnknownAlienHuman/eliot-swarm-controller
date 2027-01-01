@@ -910,6 +910,9 @@ mod writer {
 
     pub(crate) struct StoreLock {
         writer: AsyncMutex<Store>,
+        /// Held while ordinary work waits for the writer: a control then finds
+        /// at most one ordinary write ahead of it.
+        ordinary: AsyncMutex<()>,
         mode_fence: tokio::sync::RwLock<()>,
         /// File publication excludes changes to project use and policy-dependent
         /// admission only. Always acquire before queueing for the SQL writer.
@@ -1002,7 +1005,7 @@ mod writer {
                     let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
                     match self.wait {
                         WriterWait::Immediate => None,
-                        _ => store.queue_writer(),
+                        _ => store.queue_writer(&self.wait),
                     }
                     .ok_or_else(|| {
                         eliot_core::Error::new(
@@ -1151,6 +1154,7 @@ mod writer {
                 readers: Arc::new(readers),
                 last_write_faulted: AtomicBool::new(store.is_write_faulted()),
                 writer: AsyncMutex::new(store),
+                ordinary: AsyncMutex::new(()),
                 mode_fence: tokio::sync::RwLock::new(()),
                 released: Notify::new(),
                 active: Mutex::default(),
@@ -1356,14 +1360,19 @@ mod writer {
         // Queue only synchronous work. A suspended future in a stream may
         // need its driver to finish another statement before polling again;
         // handing it the mutex on wake would deadlock that driver.
-        fn queue_writer(&self) -> Option<MutexGuard<'_, Store>> {
+        fn queue_writer(&self, wait: &WriterWait) -> Option<MutexGuard<'_, Store>> {
+            let lock = || {
+                let _turn =
+                    (!matches!(wait, WriterWait::Control)).then(|| self.ordinary.blocking_lock());
+                self.writer.blocking_lock()
+            };
             match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
                 {
-                    Some(tokio::task::block_in_place(|| self.writer.blocking_lock()))
+                    Some(tokio::task::block_in_place(lock))
                 }
-                Err(_) => Some(self.writer.blocking_lock()),
+                Err(_) => Some(lock()),
                 _ => None,
             }
         }
@@ -1378,7 +1387,7 @@ mod writer {
                     return guard;
                 }
                 released.await;
-                if let Some(guard) = self.queue_writer() {
+                if let Some(guard) = self.queue_writer(&WriterWait::Ordinary) {
                     return guard;
                 }
             }

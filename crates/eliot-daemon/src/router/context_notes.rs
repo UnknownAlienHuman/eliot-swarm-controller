@@ -160,6 +160,9 @@ fn append_git_conflicts(text: &mut String, conflicts: &[String]) {
     }
 }
 
+/// Events read at once.
+const PAGE: usize = 128;
+
 pub(crate) async fn run_context_notes(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
@@ -170,6 +173,10 @@ pub(crate) async fn run_context_notes(
         .inner
         .store
         .read(|snapshot| snapshot.context_notes_cursor())?;
+    // The saved cursor is only the place to go on after a restart, and a fact
+    // noted twice is recognized. So it follows once per page of events, and
+    // before a Git notice or a skip, which compare with it.
+    let mut saved = cursor;
     router.note_worker_task_running("context_notes");
     'consume: loop {
         tokio::select! {
@@ -186,7 +193,7 @@ pub(crate) async fn run_context_notes(
             .read_snapshot(move |store| {
                 let bounds = store.event_bounds()?;
                 let page =
-                    store.read_events(cursor.max(bounds.pruned_through), 128, Some(bounds.hi))?;
+                    store.read_events(cursor.max(bounds.pruned_through), PAGE, Some(bounds.hi))?;
                 Ok((bounds, page))
             })
             .await?;
@@ -211,16 +218,24 @@ pub(crate) async fn run_context_notes(
             if store.event_bounds()?.pruned_through != bounds.pruned_through {
                 continue;
             }
+            if saved < cursor
+                && (gap.is_some()
+                    || cursor - saved >= PAGE as i64
+                    || page.first().is_some_and(git_notice_event))
+            {
+                store.advance_context_notes_cursor(cursor)?;
+                saved = cursor;
+            }
             if let Some(reason) = gap {
                 let skipped =
                     store.skip_context_notes(cursor, bounds.pruned_through, &reason, now_ms())?;
                 router.publish_locked(&[skipped]);
                 router.signal_progress();
                 cursor = bounds.pruned_through;
+                saved = cursor;
             }
             if page.is_empty() && cursor < bounds.hi {
                 cursor = bounds.hi;
-                store.advance_context_notes_cursor(cursor)?;
             }
         }
         if !page.is_empty() {
@@ -240,9 +255,8 @@ pub(crate) async fn run_context_notes(
                     continue 'consume;
                 } else {
                     match router.note_committed_fact(&event).await {
-                        // Carry no-ops into the next checkpoint, but Git retries
-                        // need the durable cursor immediately before the notice.
-                        Ok(false) if page.peek().is_some_and(|next| !git_notice_event(next)) => {
+                        Ok(_) if !page.peek().is_some_and(git_notice_event) => {
+                            cursor = seq;
                             continue;
                         }
                         Ok(_) => {}
@@ -278,6 +292,7 @@ pub(crate) async fn run_context_notes(
                     store.advance_context_notes_cursor(seq)?;
                 }
                 cursor = seq;
+                saved = seq;
             }
             continue;
         }
