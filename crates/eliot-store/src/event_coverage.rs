@@ -1,5 +1,4 @@
 use super::*;
-use eliot_core::ErrorCode;
 
 impl Store {
     /// Maximum removed sequence visible to the same filter used for replay.
@@ -15,13 +14,6 @@ impl Store {
         if journal_floor == 0 || (agents.is_none() && kinds.is_empty() && sources.is_empty()) {
             return Ok(journal_floor);
         }
-        let legacy_uncertain = if let Some(agents) = agents {
-            let includes_variables =
-                !var_scopes.is_empty() && (kinds.is_empty() || kinds.contains(&"var.changed"));
-            self.legacy_uncertain_event_floor(agents, includes_variables)?
-        } else {
-            0
-        };
         let placeholders = |count: usize| vec!["?"; count].join(",");
         let mut sql = String::from("SELECT COALESCE(MAX(seq), 0) FROM event_prune_coverage WHERE ");
         let mut values = Vec::<rusqlite::types::Value>::new();
@@ -51,29 +43,6 @@ impl Store {
         }
         self.connection
             .query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
-            .map(|floor: i64| floor.max(legacy_uncertain))
-            .map_err(sql_error!())
-    }
-
-    // For pre-upgrade deletes we only have the journal floor. Surviving
-    // Agents and Agents with a recorded delete use their own coverage.
-    fn legacy_uncertain_event_floor(&self, agents: &[i64], variables: bool) -> Result<i64> {
-        let agents = serde_json::to_string(agents)
-            .map_err(|_| Error::new(ErrorCode::Internal, "event filter could not be encoded"))?;
-        self.connection
-            .prepare_cached(
-                "SELECT COALESCE((SELECT seq FROM event_prune_coverage
-                 WHERE agent = 0 AND kind = '' AND source = '' AND var_scope = ''
-                   AND (?1 OR EXISTS (
-                     SELECT 1 FROM json_each(?2) AS candidate
-                     WHERE candidate.value <= legacy_agent_hi AND NOT EXISTS (
-                         SELECT 1 FROM agents WHERE id = candidate.value
-                     ) AND NOT EXISTS (
-                         SELECT 1 FROM event_prune_coverage WHERE agent = candidate.value
-                     )
-                 ))), 0)",
-            )
-            .and_then(|mut stmt| stmt.query_row(params![variables, agents], |row| row.get(0)))
             .map_err(sql_error!())
     }
 }

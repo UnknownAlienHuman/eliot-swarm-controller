@@ -34,9 +34,9 @@ Stage check: stop one chat during setup and interrupt the daemon during another 
 
 ### Schema and compatibility
 
-An empty database receives schema 238, its initial rows and the complete migration receipt prefix in one immediate transaction. Later versions advance in order, one transaction per change and receipt. Schema 240 requires all legacy checkout permission changes to be settled. It discards obsolete Agent Goal check timings and route qualification results, not event coverage, Goal markers or checkpoint recovery evidence.
+An empty database receives schema 252, its initial rows and the complete migration receipt prefix in one immediate transaction. Later versions advance in order, one transaction per change and receipt.
 
-Writable and read-only opens verify the receipt sequence. The minimum supported version is 238. For an older Store, upgrade with 2acf2671 first. If the offline conversion left recovery pending, complete startup with that release before switching. Never replay a gap or open a newer schema with an older release.
+Writable and read-only opens verify the receipt sequence. The minimum supported version is 252; an older Store is refused, so restore a backup at schema 252 or newer. If the offline conversion left recovery pending, complete startup with the previous release before switching. Never replay a gap or open a newer schema with an older release.
 
 Логически Task и Attempt принадлежат task controller, ProjectAssignment — project API, Runtime и Hold — harness supervisor, CheckRun — check runner, IntegrationStep — интегратору, Workspace — workspace. Контроллер передаёт типизированное изменение владельцу таблицы. Межсущностный переход выполняется одной транзакцией через методы владельцев; прямого SQL из демона и вызова соседнего контроллера нет. Task-specific проверки применяются к TaskAttempt; обычный chat сохраняет существующие Agent command semantics.
 

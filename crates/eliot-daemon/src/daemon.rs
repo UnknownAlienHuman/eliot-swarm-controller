@@ -566,44 +566,14 @@ async fn initialize_runtime(
     let open_path = store_path.clone();
     let open_policy = policy.clone();
     let mut store = tokio::task::spawn_blocking(move || {
-        eliot_store::Store::open_with_observer(
-            &open_path,
-            |phase| {
-                let code = match phase {
-                    eliot_store::StoreOpenPhase::ConnectionOpened => {
-                        "daemon.store_connection_opened"
-                    }
-                    eliot_store::StoreOpenPhase::PragmasApplied => "daemon.store_pragmas_applied",
-                    eliot_store::StoreOpenPhase::Migrated => "daemon.store_migrated",
-                };
-                logging::record(&open_policy, code, &[], None);
-            },
-            |store, source| {
-                if (1..249).contains(&source) {
-                    for process in store.legacy_task_processes()? {
-                        #[cfg(windows)]
-                        {
-                            let name = crate::platform::custody::agent_custody_name(
-                                &process.custody_namespace,
-                                &format!("task-{}-{}", process.task_id, process.attempt_id),
-                                process.generation,
-                            );
-                            crate::platform::windows::terminate_named_generation_job(&name)?;
-                            crate::platform::windows::terminate_recorded_process(
-                                process.pid,
-                                process.start_time,
-                            )?;
-                        }
-                        #[cfg(target_os = "linux")]
-                        crate::platform::unix::runtime::terminate_recorded_process(
-                            process.pid,
-                            process.start_time,
-                        )?;
-                    }
-                }
-                Ok(())
-            },
-        )
+        eliot_store::Store::open_with_phase_observer(&open_path, |phase| {
+            let code = match phase {
+                eliot_store::StoreOpenPhase::ConnectionOpened => "daemon.store_connection_opened",
+                eliot_store::StoreOpenPhase::PragmasApplied => "daemon.store_pragmas_applied",
+                eliot_store::StoreOpenPhase::Migrated => "daemon.store_migrated",
+            };
+            logging::record(&open_policy, code, &[], None);
+        })
         .map_err(|error| match error.code {
             ErrorCode::Unsupported | ErrorCode::InvalidStore => {
                 error.with_where("daemon.startup.store_schema")

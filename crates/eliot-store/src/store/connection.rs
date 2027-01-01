@@ -236,7 +236,7 @@ pub enum StoreOpenPhase {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_observer(path, |_| {}, |_, _| Ok(()))
+        Self::open_with_phase_observer(path, |_| {})
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -276,11 +276,7 @@ impl Store {
         })
     }
 
-    pub fn open_with_observer<F>(
-        path: &Path,
-        mut on_phase: F,
-        before_migration: impl FnOnce(&Store, i64) -> Result<()>,
-    ) -> Result<Self>
+    pub fn open_with_phase_observer<F>(path: &Path, mut on_phase: F) -> Result<Self>
     where
         F: FnMut(StoreOpenPhase),
     {
@@ -373,7 +369,6 @@ impl Store {
             remote_manager_policy: None,
             delegated_task_fence: None,
         };
-        before_migration(&store, current)?;
         store.migrate(current)?;
         store.bind_custody_namespace(path)?;
         db!(store.connection.execute(

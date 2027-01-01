@@ -139,7 +139,6 @@ mod project_transfer;
 mod remote_managers;
 mod retention;
 mod schema;
-pub use schema::LegacyTaskProcess;
 mod source_batches;
 mod source_state;
 pub use source_batches::{CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch, ReadyToolBatch};
