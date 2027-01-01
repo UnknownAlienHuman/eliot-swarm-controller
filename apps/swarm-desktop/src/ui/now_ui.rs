@@ -310,7 +310,7 @@ impl DesktopApp {
         self.nav
             .agents
             .iter()
-            .filter(|agent| !agent.native_child && agent.parent.is_none())
+            .filter(|agent| !agent.native_child && agent.parent.is_none() && agent.task.is_none())
     }
 
     /// What is in work: first what somebody works on, then what waits for
@@ -332,7 +332,7 @@ impl DesktopApp {
             .nav
             .agents
             .iter()
-            .filter(|agent| agent.running() && !agent.native_child)
+            .filter(|agent| agent.running() && !agent.native_child && agent.task.is_none())
             .map(|agent| self.chat_row(agent, now));
         let mut rows: Vec<WorkRow> = tasks.chain(chats).collect();
         rows.sort_by_key(|row| (!row.active, row.at));
@@ -398,7 +398,7 @@ impl DesktopApp {
         }
         let working = self.working(&needs, now);
         let active = working.iter().filter(|row| row.active).count();
-        items.push(group("Working now", active));
+        items.push(group("In work", active));
         items.push(KeyedView::new(
             "working",
             work_list(working, "Nobody works at the moment.", context),

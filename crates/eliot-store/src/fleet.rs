@@ -429,6 +429,7 @@ impl Store {
             name: record.name.filter(|name| !name.trim().is_empty()),
             profile: Some(record.profile).filter(|profile| !profile.trim().is_empty()),
             preview: facts.preview.filter(|preview| !preview.trim().is_empty()),
+            task_id: facts.task_id,
             state,
             parent: record.parent.map(format_agent_id),
             // A NULL root only arises from raw test rows without hierarchy
@@ -470,7 +471,7 @@ impl Store {
         }
         let sql = format!(
             concat!(
-                "SELECT a.id AS agent_id, a.generation AS agent_generation,
+                "SELECT a.id AS agent_id, a.generation AS agent_generation, a.task_id,
                     terminal.turn_id AS terminal_id, terminal.outcome AS terminal_outcome,
                     terminal.status AS terminal_status, terminal.usage AS terminal_usage,
                     usage.snapshot, w.repo_common_dir,
@@ -546,6 +547,7 @@ struct FleetPageFacts {
     session_usage: Option<String>,
     repo_common_dir: Option<String>,
     preview: Option<String>,
+    task_id: Option<String>,
     heavy_count: i64,
     heavy_episodes: String,
     turn_counts: Option<(i64, i64)>,
@@ -588,6 +590,7 @@ impl FleetPageFacts {
             session_usage: row.get("snapshot")?,
             repo_common_dir: row.get("repo_common_dir")?,
             preview: row.get("preview")?,
+            task_id: row.get("task_id")?,
             heavy_count: row.get("heavy_count")?,
             heavy_episodes: row.get("heavy_episodes")?,
             turn_counts,

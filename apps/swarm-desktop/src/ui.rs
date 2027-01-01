@@ -41,6 +41,7 @@ use windows_reactor::*;
 use crate::views::{Column, MaybeContent};
 
 mod assignment_ui;
+mod automation_form;
 mod bulk_ui;
 mod chat_ui;
 mod configure_ui;
