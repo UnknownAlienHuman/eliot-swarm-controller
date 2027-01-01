@@ -181,6 +181,7 @@ pub(in crate::task_attempts) fn admit_independent_attempt_tx(
     let mut retry = None;
     let mut repeats = Vec::new();
     let mut waiting: Option<core::api::OwnerWait> = None;
+    let profiles = crate::settings::task_profiles_on(tx, "review", None)?;
     let unread_documents = review.is_none()
         && db!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1
@@ -189,7 +190,10 @@ pub(in crate::task_attempts) fn admit_independent_attempt_tx(
             |row| row.get::<_, bool>(0)
         ));
     for choice in choices {
-        if (unread_documents && choice.independence == RouteIndependence::SameModel)
+        if profiles
+            .as_ref()
+            .is_some_and(|list| !list.contains(&choice.binding.process_profile_id))
+            || (unread_documents && choice.independence == RouteIndependence::SameModel)
             || !eligible_independence(choice.independence, review.is_some(), &workflow)
         {
             continue;

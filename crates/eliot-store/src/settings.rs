@@ -117,7 +117,7 @@ impl TaskRouting {
                     return Ok(Some(String::new()));
                 };
                 Ok(Some(
-                    serde_json::to_string(routing.candidates_after(&role, after.as_deref()))
+                    serde_json::to_string(&routing.candidates_after(&role, after.as_deref()))
                         .expect("profile names are strings"),
                 ))
             },
@@ -149,7 +149,7 @@ pub(crate) fn task_profiles_on(
     conn: &Connection,
     role: &str,
     after: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
     let profiles: Option<String> = conn
         .query_row(
             "SELECT swarm_task_profiles(?1,?2,?3)",
@@ -487,7 +487,10 @@ mod tests {
         let routing = std::sync::Arc::new(TaskRouting::default());
         routing.bind(&conn).unwrap();
         routing.publish(0, 0, Ok(core::RoutingConfig::default()));
-        assert!(task_profiles_on(&conn, "default", None).unwrap().is_empty());
+        assert_eq!(
+            task_profiles_on(&conn, "default", None).unwrap(),
+            Some(vec![])
+        );
 
         conn.execute_batch("INSERT INTO settings_history VALUES (1,'pending');")
             .unwrap();
@@ -505,7 +508,10 @@ mod tests {
         );
 
         routing.publish(1, 1, Ok(core::RoutingConfig::default()));
-        assert!(task_profiles_on(&conn, "default", None).unwrap().is_empty());
+        assert_eq!(
+            task_profiles_on(&conn, "default", None).unwrap(),
+            Some(vec![])
+        );
 
         routing.publish(2, 1, Err(Error::new(ErrorCode::ProfileError, "fixture")));
         let invalid = task_profiles_on(&conn, "default", None).unwrap_err();

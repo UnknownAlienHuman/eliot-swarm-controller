@@ -157,7 +157,7 @@ impl RoutePreflight {
 }
 
 impl Router {
-    /// Prefer another provider family, then preserve configured priority.
+    /// Prefer another model family, preserving review order within each group.
     pub(super) async fn independent_task_routes(
         &self,
         project_id: &str,
@@ -167,26 +167,12 @@ impl Router {
         if project_id.is_empty() {
             return Ok(Vec::new());
         }
-        let (project_profiles, routes_rev, routes) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let Some(project) = store.get_project_registration("owner", project_id)? else {
-                return Ok(Vec::new());
-            };
-            let accepted = store.routes_definition()?;
-            let Some(routes) = accepted.definition else {
-                return Ok(Vec::new());
-            };
-            (project.profiles, accepted.routes_rev, routes)
-        };
-
+        let project = project_id.to_owned();
+        let routes = self
+            .read_routed_task(move |store| store.select_task_review_routes(&project))
+            .await?;
         let mut candidates = Vec::new();
-        for route in routes.route.into_iter().filter(|route| {
-            route.has_task_model()
-                && (project_profiles.is_empty()
-                    || project_profiles
-                        .iter()
-                        .any(|profile| profile == route.process_profile_id()))
-        }) {
+        for (routes_rev, route) in routes {
             let independence = eliot_core::RouteIndependence::compare(
                 &executor.model,
                 executor_family,
@@ -206,23 +192,14 @@ impl Router {
                 .await
                 .and_then(|error| error.launch_wait()?.retry_at);
             let binding = route.binding(routes_rev, revision);
-            candidates.push((
-                std::cmp::Reverse(route.priority),
-                eliot_store::TaskAnalysisRoute {
-                    binding,
-                    independence,
-                    reserve_until,
-                },
-            ));
+            candidates.push(eliot_store::TaskAnalysisRoute {
+                binding,
+                independence,
+                reserve_until,
+            });
         }
-        candidates.sort_by_key(|(priority, choice)| {
-            (
-                choice.independence as u8,
-                *priority,
-                choice.binding.route_id.clone(),
-            )
-        });
-        Ok(candidates.into_iter().map(|(_, choice)| choice).collect())
+        candidates.sort_by_key(|choice| choice.independence);
+        Ok(candidates)
     }
 
     /// `routing.preview`: run the admission selection for `role` without a
@@ -423,6 +400,7 @@ impl Router {
                 }
                 routing
                     .candidates_after(role, Some(&source.profile))
+                    .unwrap_or_default()
                     .to_vec()
             } else {
                 automatic_fallback(routing)?

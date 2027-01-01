@@ -15,8 +15,9 @@ use eliot_core::api::{SettingsHistoryEntry, SettingsHistoryStatus, SettingsSaveR
 use eliot_core::{RouteSkipReason, RoutingDecision};
 use serde_json::{Map, Value, json};
 
-/// The routing roles every launch path knows, shown even when unset.
-pub const ROLES: [&str; 4] = ["default", "manager", "worker", "audit"];
+pub const ROLES: [&str; 7] = [
+    "default", "simple", "heavy", "manager", "review", "worker", "audit",
+];
 
 /// `[routing]` keys that are settings rather than candidate roles.
 const ROUTING_SETTINGS: [&str; 3] = ["on_provider_failure", "auto_handoff", "handoff_fallback"];
@@ -60,7 +61,7 @@ pub fn valid_name(name: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
 }
 
-/// The roles to show: the four standard roles, then any others the draft has.
+/// Show the standard roles first, even when unset.
 pub fn routing_roles(draft: &Value) -> Vec<String> {
     let mut roles: Vec<String> = ROLES.iter().map(|role| (*role).to_owned()).collect();
     if let Some(map) = draft.as_object() {
@@ -82,8 +83,7 @@ pub fn candidates(draft: &Value, role: &str) -> Vec<String> {
 
 fn set_candidates(draft: &mut Value, role: &str, list: Vec<String>) {
     let map = object(draft);
-    if list.is_empty() && role != "default" {
-        // An unset role is a routing miss, like an empty one; leave it out.
+    if list.is_empty() && !ROLES.contains(&role) {
         map.remove(role);
     } else {
         map.insert(role.to_owned(), json!(list));
@@ -137,11 +137,14 @@ pub fn routing_add_role(draft: &mut Value, role: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Roles with no candidates are left out of a save (except `default`).
+/// An empty manager or review list allows nobody. Omitting it restores project choices.
 pub fn routing_for_save(draft: &Value) -> Value {
     let mut clean = draft.clone();
     let map = object(&mut clean);
-    map.retain(|role, list| role == "default" || list.as_array().is_none_or(|l| !l.is_empty()));
+    map.retain(|role, list| {
+        matches!(role.as_str(), "default" | "manager" | "review")
+            || list.as_array().is_none_or(|l| !l.is_empty())
+    });
     map.entry("default").or_insert_with(|| json!([]));
     clean
 }

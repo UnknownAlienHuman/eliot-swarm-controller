@@ -336,6 +336,7 @@ pub(super) enum SettingsMsg {
     /// Role, candidate index, up (true) or down.
     RoutingMoved(String, usize, bool),
     RoutingRemoved(String, usize),
+    RoutingReset(String),
     /// Role and the index picked in its "Add a profile" list.
     RoutingAdded(String, Option<usize>),
     NewRoleChanged(String),
@@ -1306,6 +1307,12 @@ impl DesktopApp {
             }
             SettingsMsg::RoutingRemoved(role, index) => {
                 model::routing_remove(&mut s.routing, &role, index);
+                self.autosave(Page::Routing, context);
+            }
+            SettingsMsg::RoutingReset(role) => {
+                if let Some(routing) = s.routing.as_object_mut() {
+                    routing.remove(&role);
+                }
                 self.autosave(Page::Routing, context);
             }
             SettingsMsg::RoutingAdded(role, index) => {

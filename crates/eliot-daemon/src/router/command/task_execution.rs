@@ -805,9 +805,7 @@ impl Router {
             });
             return Ok(input);
         }
-        if role == AttemptRole::Executor {
-            self.prepare_task_routing().await?;
-        }
+        self.prepare_task_routing().await?;
         let routes = {
             let store = self.inner.store.readers().snapshot()?;
             if role == AttemptRole::Manager {

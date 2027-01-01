@@ -12,7 +12,7 @@ impl DesktopApp {
                 Some(pick) => format!("Right now Auto picks {pick}."),
                 // On this page: point at the roles below, not at the page.
                 None if decision.profile.is_none() && decision.skipped.is_empty() => {
-                    "Right now no model is set: add a profile to a role below.".to_owned()
+                    "Add a profile to Default to use Auto.".to_owned()
                 }
                 None => {
                     let mut chars = headline.chars();
@@ -34,17 +34,38 @@ impl DesktopApp {
             let list = model::candidates(&self.settings.routing, &role);
             let headline = match role.as_str() {
                 "default" => "Default",
+                "simple" => "Simple",
+                "heavy" => "Heavy",
                 "manager" => "Manager",
+                "review" => "Review",
                 "worker" => "Worker",
                 "audit" => "Audit",
                 other => other,
             };
+            let configured = self.settings.routing.get(&role).is_some();
             let supporting = match (role.as_str(), list.is_empty()) {
                 ("default", true) => "No profiles: Auto cannot start tasks.",
-                ("default", false) => "New tasks on Auto.",
-                (_, true) => "Not set: its launches are refused",
+                ("default", false) => "Auto launches and tasks without a class.",
+                ("simple", _) => "Runs tasks marked simple.",
+                ("heavy", _) => "Runs tasks marked heavy.",
+                ("manager" | "review", true) if configured => "Tasks wait until you add a profile.",
+                ("manager", true) => "Uses project routes to plan work and assign subtasks.",
+                ("manager", false) => "Plans work and assigns subtasks.",
+                ("review", true) => "Uses project routes for reviews, analysis and acceptance.",
+                ("review", false) => {
+                    "Reviews, analyzes and accepts work. Tries another model family first."
+                }
+                (_, true) => "Add a profile to use this role.",
                 (_, false) => "Launches that ask for this role.",
             };
+            let reset = (configured && matches!(role.as_str(), "manager" | "review")).then(|| {
+                controls::outlined()
+                    .on_click(
+                        context.message(Message::Settings(SettingsMsg::RoutingReset(role.clone()))),
+                    )
+                    .content(controls::label("Use project routes"))
+                    .into()
+            });
             let mut rows: Vec<KeyedView> = Vec::new();
             let count = list.len();
             for (index, name) in list.iter().enumerate() {
@@ -107,7 +128,7 @@ impl DesktopApp {
             groups.push(KeyedView::new(
                 format!("role:{role}"),
                 StackPanel::new().spacing(tokens::spacing::SM).children((
-                    controls::section_heading(headline, supporting, None),
+                    controls::section_heading(headline, supporting, reset),
                     controls::settings_card(rows),
                 )),
             ));
@@ -120,7 +141,7 @@ impl DesktopApp {
                     "Another role",
                     controls::field()
                         .text(self.settings.new_role.clone())
-                        .placeholder_text("Role name, for example review")
+                        .placeholder_text("Role name, for example research")
                         .automation_name("New role name")
                         .on_text_changed(crate::views::text_edits(
                             context.callback(|text| {

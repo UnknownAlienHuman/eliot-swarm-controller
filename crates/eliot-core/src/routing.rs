@@ -45,12 +45,12 @@ impl RoutingConfig {
         self.on_provider_failure == OnProviderFailure::Next
     }
 
-    pub fn candidates_after(&self, role: &str, after: Option<&str>) -> &[String] {
-        let candidates = self.candidates(role).unwrap_or_default();
+    pub fn candidates_after(&self, role: &str, after: Option<&str>) -> Option<&[String]> {
+        let candidates = self.candidates(role)?;
         let next = after
             .and_then(|prior| candidates.iter().position(|profile| profile == prior))
             .map_or(0, |index| index + 1);
-        &candidates[next..]
+        Some(&candidates[next..])
     }
 
     pub fn auto_handoff(&self) -> bool {

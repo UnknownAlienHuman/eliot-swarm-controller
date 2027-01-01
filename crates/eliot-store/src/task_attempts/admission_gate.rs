@@ -318,7 +318,17 @@ impl Store {
         selected_routes_for_task_on(&self.connection, task, project)
     }
 
-    /// Select manager fallback routes after a provider Hold on the current manager route.
+    pub fn select_task_review_routes(&self, project: &str) -> Result<Vec<(i64, RouteDefinition)>> {
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        if let Some(profiles) = crate::settings::task_profiles_on(conn, "review", None)? {
+            return profile_routes_on(conn, project, &profiles);
+        }
+        let (rev, mut routes) = project_task_routes_on(conn, project)?;
+        routes.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        Ok(routes.into_iter().map(|route| (rev, route)).collect())
+    }
+
     pub fn select_task_manager_routes(
         &self,
         task: &str,
@@ -333,6 +343,9 @@ impl Store {
         task: &str,
         project: &str,
     ) -> Result<Vec<(i64, RouteDefinition)>> {
+        if let Some(profiles) = crate::settings::task_profiles_on(conn, "manager", None)? {
+            return profile_routes_on(conn, project, &profiles);
+        }
         let prior: Option<(String, String)> = conn
             .query_row(
                 "SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a
@@ -555,25 +568,38 @@ fn class_routes_on(
     class: core::api::TaskClass,
     after: Option<&str>,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
+    let profiles =
+        crate::settings::task_profiles_on(conn, class.role(), after)?.unwrap_or_default();
+    profile_routes_on(conn, project, &profiles)
+}
+
+fn project_task_routes_on(conn: &Connection, project: &str) -> Result<(i64, Vec<RouteDefinition>)> {
     let Some(project) = crate::projects::project_registration_tx(conn, project)? else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
     let accepted = definitions::routes(conn)?;
-    let Some(routes) = accepted.definition else {
-        return Ok(Vec::new());
-    };
-    let profiles = crate::settings::task_profiles_on(conn, class.role(), after)?;
+    let routes = accepted
+        .definition
+        .into_iter()
+        .flat_map(|routes| routes.route)
+        .filter(|route| eligible_executor_route(route, &project.profiles))
+        .collect();
+    Ok((accepted.routes_rev, routes))
+}
+
+fn profile_routes_on(
+    conn: &Connection,
+    project: &str,
+    profiles: &[String],
+) -> Result<Vec<(i64, RouteDefinition)>> {
+    let (rev, routes) = project_task_routes_on(conn, project)?;
     Ok(profiles
         .iter()
         .filter_map(|profile| {
             routes
-                .route
                 .iter()
-                .find(|route| {
-                    route.process_profile_id() == profile
-                        && eligible_executor_route(route, &project.profiles)
-                })
-                .map(|route| (accepted.routes_rev, route.clone()))
+                .find(|route| route.process_profile_id() == profile)
+                .map(|route| (rev, route.clone()))
         })
         .collect())
 }
@@ -670,25 +696,14 @@ fn initial_manager_routes_on(
     conn: &Connection,
     project: &str,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
-    let Some(project) = crate::projects::project_registration_tx(conn, project)? else {
-        return Ok(Vec::new());
-    };
-    let accepted = definitions::routes(conn)?;
-    let Some(routes) = accepted.definition else {
-        return Ok(Vec::new());
-    };
-    let mut eligible = routes
-        .route
-        .into_iter()
-        .filter(|route| eligible_executor_route(route, &project.profiles))
-        .collect::<Vec<_>>();
+    let (rev, mut eligible) = project_task_routes_on(conn, project)?;
     eligible.sort_by_key(|route| std::cmp::Reverse(route.priority));
     let Some(primary) = eligible.first() else {
         return Ok(Vec::new());
     };
     Ok(std::iter::once(primary)
         .chain(primary.fallback_routes(&eligible))
-        .map(|route| (accepted.routes_rev, route.clone()))
+        .map(|route| (rev, route.clone()))
         .collect())
 }
 
