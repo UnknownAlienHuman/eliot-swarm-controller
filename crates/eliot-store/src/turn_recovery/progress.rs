@@ -12,7 +12,6 @@ pub struct NativeTurnProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnStallEvidence {
     pub process: ProcessIdentity,
-    pub quiet_ms: u64,
     pub cpu_time_ns: u64,
     pub read_bytes: u64,
     pub written_bytes: u64,
@@ -113,9 +112,9 @@ pub(super) fn record_stall_wait(
 ) -> Result<()> {
     let wait = OwnerWait {
         reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.into(),
+        // No running counter here: the same text is not written again at every sample.
         next_step: format!(
-            "{execution} had no native events or CPU or I/O growth for {} seconds in the family rooted at PID {} (event {event_seq}). Swarm will accept a terminal for the same turn or reconcile its exit.",
-            evidence.quiet_ms / 1000,
+            "{execution} has no native events or CPU or I/O growth in the family rooted at PID {} (event {event_seq}). Swarm will accept a terminal for the same turn or reconcile its exit.",
             evidence.process.pid,
         ),
         next_at_ms: None,

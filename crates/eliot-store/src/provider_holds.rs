@@ -360,7 +360,23 @@ impl Store {
                 return Ok(Change::without_events(value));
             }
             validate_id_age(&request.id, now)?;
-            let events = clear_route_tx(tx, &request.scope, now)?;
+            // The Inbox shows one sign-in per harness, so clearing it clears them all.
+            let scopes: Vec<String> = {
+                let mut stmt = db!(tx.prepare(
+                    "SELECT other.scope FROM provider_holds h JOIN provider_holds other
+                     ON other.scope=h.scope OR (h.kind='auth' AND other.kind='auth'
+                        AND json_extract(other.source,'$.harness')=json_extract(h.source,'$.harness'))
+                     WHERE h.scope=?1"
+                ));
+                db!(
+                    db!(stmt.query_map([&request.scope], |row| row.get(0)))
+                        .collect::<rusqlite::Result<_>>()
+                )
+            };
+            let mut events = Vec::new();
+            for scope in &scopes {
+                events.extend(clear_route_tx(tx, scope, now)?);
+            }
             let value = ProviderClearHoldResponse {
                 id: request.id.clone(),
                 scope: request.scope.clone(),
