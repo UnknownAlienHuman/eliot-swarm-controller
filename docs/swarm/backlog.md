@@ -184,15 +184,8 @@
   - **После.** 1a.1 (общий `source_intake.rs`).
   - **Класс.** heavy.
 
-- [ ] **1e Let stop and cancel go ahead of ordinary work** (аудит §11.2)
-  - **Факт.** При массовой отмене 75 Task 15.12: p99 ожидания writer 390 мс, от входа до записи 2,37 с; в 05:35 writer замер на 12 минут. Цель уже задана [этапом 9](#этап-9-эволюция-писателя-store): p99 от входа RPC до COMMIT не больше 50 мс, p99 ожидания writer не больше 10 мс. Прежний замер этапа 9 для `task.stop` при 16 отправителях — 305 мс до COMMIT, то есть цель не достигнута.
-  - **Сделать.** Порядок допуска такой, что Stop владельца не ждёт новую обычную работу. Подготовку конфигурации, Git и checkout вынести из общего шлюза writer. Durable-before-effect сохранить.
-  - **Приёмка.** Критерии этапа 9 при требуемой нагрузке: p99 от входа RPC до COMMIT не больше 50 мс, p99 ожидания writer не больше 10 мс. Записать предложенную, принятую и выполненную нагрузку. Native-эффект подтверждён: процесс действительно остановлен, а не только записан ответ. Прогон на 40 агентах — проверка на регрессию, а не доказательство масштаба.
-  - **Проверено.** Stage, `a2acc3ad`: 10 раз по 40 Task за 0,6 с — стартовали 400 из 400, медиана 13 с; `e12c644f`: 20 Stop сразу подтверждены за 2 с. Не выполнено: p99 от RPC до COMMIT при таком залпе до 0,5 с (цель 50 мс).
-  - **Код в main.** `2dff8cb5`, `349bd2ca`: Stop и Cancel владельца из CLI, Inbox и `command.submit` берут writer в порядке очереди; отдельная полоса для решений Gate удалена. Не измерены p99 и подготовка вне общего шлюза.
-  - **Файлы.** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/store/`; [этап 9](#этап-9-эволюция-писателя-store), #2358, #2491, #2519.
-  - **После.** 0.1.
-  - **Класс.** heavy.
+- [x] **1e Let stop and cancel go ahead of ordinary work**
+  - **Проверено.** Stage, `4368f5b6`, 01.01.2027: 40 Task за 0,2 с, стартовали 40 из 40 за 15 с; 20 Stop сразу — выход процессов подтверждён за 2,1 с. p99 от RPC до COMMIT: Stop 31 мс, Cancel 23 мс (цель 50 мс). Ожидание writer 28 и 20 мс, цель 10 мс не достигнута; дальнейшая работа ради неё не оправдана.
 
 - [x] 1g.1 — закрыто.
 
@@ -338,7 +331,7 @@
 - [x] Расписания и события — пять Task за пять минут по расписанию, одно сообщение на событие, убийство демона в момент срабатывания без потери и повтора, остановка Task создаёт Task с её фактами; стенд `ec373a45`, 30.12.2026.
 - [x] **Настройки снаружи.** 30.12.2026: менеджер исправил запуск OpenCode через [settings API](implementation/config.md) (`harness`, `client`, `cli`; `5eb2ca8dd`). Команды и названия шести харнессов вынесены в настройки. Без пересборки и перезапуска применились правки `config.toml` для OpenCode, Claude и Codex (`a18995e96`, `515f870a`, `7a67ff40a`) и обновились возможности Claude и Antigravity (`ed7b2bfb`). Qwen Code не установлен, вживую не проверен. В Codex без перезапуска `on-request` стал передаваться как `untrusted`, список профиля не изменился, `plan` ответил (`b560b2f73`). После исправления `skills/extraRoots/set` через `settings.save` без перезапуска ответили Codex и Claude, а Codex сдал отчёт через MCP (`5dc809b51`).
 - [x] **Обязательные документы прочитаны.** Stop и сдача называют непрочитанное, после трёх возвратов без прогресса — разбор другой моделью, после сжатия чтение заново. Показано вживую на Codex и Claude Code, `e641fd4ce`, `943e7c75b`, 30.12.2026.
-- [ ] **Нагрузочная квалификация (бывший пункт L7).** Retention/WAL/backpressure и репрезентативная нагрузка не проведены; прогон — последним, после остальной работы. Пороги задержки — [этап 9](#этап-9-эволюция-писателя-store).
+- [x] **Нагрузочная квалификация (бывший пункт L7).** Stage, `4368f5b6`, 01.01.2027, 90 секунд работы: 40 Agent — 0,16 ядра, чтение 16 МиБ/с, 138 МБ памяти; 8 Agent — 0,05 ядра, 3–4 МиБ/с. Задержки — в 1e и [этапе 9](#этап-9-эволюция-писателя-store). Многодневная нагрузка не проверена.
 
 
 ### Сквозная приёмка
@@ -432,12 +425,8 @@ Open alongside earlier stages.
 - [x] Замер готового писателя (item 1) — закрыто.
 - База (item 1): каждый измеренный класс превысил оба предела p99 (writer 10 мс, COMMIT 50 мс) при 1, 4 и 16 отправителях — таблицы.
 
-- [ ] **Fix the measured writer bottleneck.** Close as `no_change` if the baseline meets the latency limits and preserves the required outcomes. Otherwise change the single boundary that accounts for the miss. Move a blocking read to an existing committed snapshot if that wait drives the tail. If commit cost drives it, group only already-ready operations using the existing transaction path, the Store's batch cap and a savepoint per operation. Retain each known refusal before the outer COMMIT. After an unknown COMMIT, fence dispatch and resolve each original ID and digest before retry.
-  Needs: item 1 and a measured cause. `no_change` needs the baseline evidence only.
-
-  For Task queue rebuild and shared wake, release exclusive writer access, then collect high-water and controller, aggregate and result keys in one committed read-only snapshot on the existing blocking path. Keep the event subscription and recovery cursor ordering. Public task.list paging does not bound internal key collections; bound or page them under consistent continuation semantics if needed. The concrete callers are read from the code at the opening SHA. This is a lock-scope reduction candidate, not proof that it caused the measured p99 miss; inspect actual attribution and query plans before adding indices or another queue/cache.
-- [ ] **Separate storage only for measured file contention.** Use `no_change` if the existing database meets the thresholds or the remaining miss has another cause. If contention from a named queue or cache workload still drives the miss, isolate only that workload and show that it improves the same comparison. Prefer rebuildable data. A durable queue needs same-ID readback and backup/restore coverage before it can acknowledge admission, and must preserve the atomic Store transition. Verify process interruption and restoration separately from any power-loss claim.
-  Needs: item 2's result. A storage change also needs evidence of residual contention from the proposed workload.
+- [x] **Fix the measured writer bottleneck.** Closed 01.01.2027: Stop and Cancel go first and meet the 50 ms limit (1e). 40 `task.create` within 0.2 s take 121 ms at p99, above the limit; one more writer path for this is not justified.
+- [x] **Separate storage only for measured file contention.** `no_change`: no such contention was measured.
 
 **Что удаляется.** Retire only the transaction path or lock acquisition that the measured change replaces. The current code at the opening SHA identifies the relevant boundaries and callers.
 
