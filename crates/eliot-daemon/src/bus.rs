@@ -13,6 +13,7 @@ pub struct Bus {
     inner: Arc<Publisher>,
     // Private post-commit hints for drains without a capacity event.
     pub(crate) reader_drained: broadcast::Sender<(String, i64)>,
+    pub(crate) task_exports: Arc<tokio::sync::Notify>,
 }
 
 struct Publisher {
@@ -27,6 +28,7 @@ impl Bus {
         let (sender, _) = broadcast::channel(capacity);
         Self {
             reader_drained: broadcast::channel(capacity).0,
+            task_exports: Arc::default(),
             inner: Arc::new(Publisher {
                 events: sender,
                 previews: TurnPreviews::new(),
@@ -44,6 +46,24 @@ impl Bus {
     /// Publish committed events in supplied seq order. Ignores zero-subscriber sends.
     pub fn publish(&self, events: &[eliot_core::Event]) {
         for event in events {
+            if matches!(
+                event.kind.as_str(),
+                "task.created"
+                    | "task.adopted"
+                    | "task.adoption_pending"
+                    | "task.edited"
+                    | "task.plan_settled"
+                    | "task.gate_approved"
+                    | "task.integration_edit_applied"
+                    | "task.integration_follow_up_created"
+                    | "task.done"
+                    | "task.step_merged"
+                    | "task.step_empty_squash"
+                    | "task.cancelled"
+                    | "task.integration_cancel_applied"
+            ) {
+                self.task_exports.notify_one();
+            }
             self.inner.previews.committed(event);
             let _ = self.inner.events.send(event.clone());
         }

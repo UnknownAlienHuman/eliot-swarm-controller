@@ -1180,6 +1180,8 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         after: Option<String>,
     },
+    /// Show Git changes to the Task, authors, dates and final result.
+    History { task_id: String },
     /// Read one Task section, or `detail` for retained Attempt, turn and Stop WIP receipts.
     Get {
         #[arg(long)]

@@ -1,135 +1,42 @@
 //! Managed Task export worker and brief Git facts for Agent transitions.
 use super::routing::HandoffRoute;
 use super::*;
-use crate::work_truth;
-use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
 use eliot_store::{AutomaticHandoff, BriefFacts};
-use std::time::Duration;
-use tokio::sync::broadcast;
 
 pub(crate) async fn run_task_exports(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut events = router.inner.bus.subscribe();
-    let mut retry = tokio::time::interval(Duration::from_secs(2));
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     router.note_worker_task_running("task_exports");
-    // At startup recheck a blocked ref once, in case the Owner restored its parent.
-    let mut retry_blocked = true;
     loop {
-        tokio::select! {
-            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            _ = retry.tick() => {},
-            event = events.recv() => match event {
-                Ok(event) if matches!(event.kind.as_str(), "task.created" | "task.edited") => {},
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(_)) => {},
-                Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
-                    ErrorCode::Unavailable, "Task export event bus is closed",
-                )),
-            }
-        }
-        tokio::select! {
-            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            result = router.drain_task_exports(retry_blocked) => result?,
-        };
-        retry_blocked = false;
-    }
-}
-
-impl Router {
-    async fn drain_task_exports(&self, retry_blocked: bool) -> Result<()> {
         let mut after = String::new();
-        loop {
-            let store = &self.inner.store;
-            if !store.last_write_faulted()
-                && store
-                    .read(|snapshot| snapshot.task_exports_exhausted(&after, retry_blocked))
-                    .is_ok_and(|exhausted| exhausted)
-            {
-                break;
-            }
-            let Some(pending) =
-                store.checked_read(|s| s.next_task_export(&after, retry_blocked))?
-            else {
-                break;
-            };
-            let result = match work_truth::render_task_definition(
-                &pending.task_id,
-                pending.rev,
-                &pending.definition,
-                pending.history.as_ref(),
-                &self.secret_policy_snapshot(),
-            ) {
-                Ok(text) => {
-                    work_truth::export_task_revision(
-                        &self.inner.data_root,
-                        &pending.task_id,
-                        pending.rev,
-                        pending.parent_rev,
-                        pending.parent_oid.as_deref(),
-                        &text,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(work_truth::TaskExportOutcome::Published(oid)) => {
-                    self.inner
-                        .store
-                        .write(|s, _| s.record_task_export(&pending.task_id, pending.rev, &oid))?;
-                }
-                Ok(work_truth::TaskExportOutcome::Conflict(reason)) => {
-                    let id = ulid::Ulid::generate().to_string();
-                    self.inner.store.write(|s, _| {
-                        s.block_task_export(&pending.task_id, pending.rev, reason, &id)
-                    })?;
-                }
-                Err(error) => {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "daemon.task_export_failed",
-                        &[
-                            ("task_id", &pending.task_id),
-                            ("rev", &pending.rev.to_string()),
-                        ],
-                        Some(&error),
-                    );
-                }
-            }
-            after = pending.task_id;
-        }
-        self.deliver_task_export_notices().await
-    }
-
-    async fn deliver_task_export_notices(&self) -> Result<()> {
-        let mut after = String::new();
-        loop {
-            let notice = self
+        while !*shutdown.borrow()
+            && let Some(item) = router
                 .inner
                 .store
-                .read(|snapshot| snapshot.next_task_export_notice(&after))?;
-            let Some(notice) = notice else { return Ok(()) };
-            let message = format!(
-                "Git export paused for Task {} revision {}. {} The committed definition is still available from the Store. Restore the expected Task ref and restart the daemon to recheck it.",
-                notice.task_id, notice.rev, notice.reason,
-            );
-            match self.report_daemon_attention(message).await {
-                Ok(()) => self
+                .checked_read(|s| s.next_task_export(&after))?
+        {
+            let policy = router.secret_policy_snapshot();
+            match crate::work_truth_repo::export(&router.inner.data_root, &item, &policy).await {
+                Ok(oid) => router
                     .inner
                     .store
-                    .write(|s, _| s.acknowledge_task_export_notice(&notice))?,
-                Err(error) => crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.task_export_notice_failed",
-                    &[("task_id", &notice.task_id)],
-                    Some(&error),
-                ),
+                    .write(|s, _| s.record_task_export(&item, &oid))?,
+                Err(error) => {
+                    crate::logging::record(
+                        &policy,
+                        "daemon.task_export_failed",
+                        &[("task_id", &item.task_id), ("rev", &item.rev.to_string())],
+                        Some(&error),
+                    );
+                    after = item.task_id;
+                }
             }
-            after = notice.task_id;
+        }
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            _ = router.inner.bus.task_exports.notified() => {}
         }
     }
 }

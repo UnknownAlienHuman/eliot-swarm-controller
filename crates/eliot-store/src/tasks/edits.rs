@@ -29,9 +29,25 @@ pub(crate) fn task_request_history_on(
             |row| row.get(0),
         )
         .optional());
-    // Match the applied revision, not a later pending or rejected edit.
     let editor: Option<String> = db!(db.query_row(
-        "SELECT CASE
+        &format!("SELECT {REVISION_AUTHOR} FROM task_admissions a
+         WHERE a.task_id=?1 AND a.method IN ('task.plan','task.edit') AND (
+           (a.method='task.edit'
+            AND COALESCE(json_extract(a.receipt,'$.response.rev'),json_extract(a.receipt,'$.rev'))=?2
+            AND COALESCE(json_extract(a.receipt,'$.response.edit_disposition'),
+                         json_extract(a.receipt,'$.edit_disposition'),'applied_revision')='applied_revision')
+           OR (a.method='task.plan' AND json_extract(a.receipt,'$.receipt.rev')=?2
+               AND json_extract(a.receipt,'$.receipt.status')='applied_revision'))"),
+        params![task, rev],
+        |row| row.get(0),
+    ).optional());
+    Ok(Some(TaskRequestHistory {
+        original,
+        editor: editor.unwrap_or_else(|| "Unknown".to_owned()),
+    }))
+}
+
+pub(super) const REVISION_AUTHOR: &str = "CASE
            WHEN a.principal GLOB 'manager:*' THEN 'Manager ' || substr(a.principal,9)
            WHEN a.method='task.plan' AND a.principal GLOB 'attempt:*' THEN 'Manager ' || a.principal
            WHEN a.principal GLOB 'attempt:*' OR a.principal GLOB 'analysis:*' THEN 'Analyst ' || a.principal
@@ -41,23 +57,7 @@ pub(crate) fn task_request_history_on(
               FROM events e WHERE e.kind='remote.mutation'
                 AND e.ts=a.created_at AND json_extract(e.data,'$.request_id')=a.id
                 AND json_extract(e.data,'$.method')=a.method),
-             CASE WHEN a.principal='owner' THEN 'Owner' ELSE 'Unknown' END) END
-         FROM task_admissions a
-         WHERE a.task_id=?1 AND (
-           (a.method='task.edit'
-            AND COALESCE(json_extract(a.receipt,'$.response.rev'),json_extract(a.receipt,'$.rev'))=?2
-            AND COALESCE(json_extract(a.receipt,'$.response.edit_disposition'),
-                         json_extract(a.receipt,'$.edit_disposition'),'applied_revision')='applied_revision')
-           OR (a.method='task.plan' AND json_extract(a.receipt,'$.receipt.rev')=?2
-               AND json_extract(a.receipt,'$.receipt.status')='applied_revision'))",
-        params![task, rev],
-        |row| row.get(0),
-    ).optional());
-    Ok(Some(TaskRequestHistory {
-        original,
-        editor: editor.unwrap_or_else(|| "Unknown".to_owned()),
-    }))
-}
+             CASE WHEN a.principal='owner' THEN 'Owner' ELSE a.principal END) END";
 
 /// A retained Task admission row with its bound method and task. Only
 /// task.edit rows carry a decoded mutation response: deferred receipts wrap

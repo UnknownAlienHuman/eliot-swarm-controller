@@ -5,9 +5,9 @@ const TASK_SUMMARY_COLUMNS: &str = "
     t.creation_workflow_rev,t.plan_ready,
     (SELECT p.rev FROM export_pending p WHERE p.task_id=t.id AND p.exported_oid IS NOT NULL
        ORDER BY p.rev DESC LIMIT 1),
-    (SELECT p.blocked_reason FROM export_pending p WHERE p.task_id=t.id AND p.blocked_reason IS NOT NULL
-       ORDER BY p.rev LIMIT 1),
-    t.project_id";
+    (SELECT p.exported_oid FROM export_pending p
+       WHERE p.task_id=t.id AND p.exported_oid IS NOT NULL ORDER BY p.rev DESC LIMIT 1),
+    t.project_id,t.journal_oid";
 
 const MAX_TASK_STEPS: i64 = 50;
 const MAX_TASK_STEP_BYTES: usize = 8 * 1024;
@@ -98,7 +98,7 @@ impl Store {
                 return Ok(TaskListResponse { tasks, next_after });
             }
             let mut task = db!(read_summary(row));
-            if let Some(goal) = db!(row.get::<_, Option<String>>(13)) {
+            if let Some(goal) = db!(row.get::<_, Option<String>>(14)) {
                 task.set_title(&goal, secrets);
             }
             if request.since_ms.is_some() {
@@ -324,7 +324,7 @@ pub(crate) fn task_definition_on(
     );
     let (summary, definition): (_, String) = db
         .query_row(&sql, [task_id], |row| {
-            Ok((read_summary(row)?, row.get(13)?))
+            Ok((read_summary(row)?, row.get(14)?))
         })
         .optional()
         .map_err(sql_error!())?
@@ -375,8 +375,9 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         creation_workflow_rev: row.get(8)?,
         plan_ready: row.get(9)?,
         exported_rev: row.get(10)?,
-        export_blocked_reason: row.get(11)?,
+        exported_oid: row.get(11)?,
         project_id: row.get(12)?,
+        journal_oid: row.get(13)?,
         title: None,
         work: None,
     })

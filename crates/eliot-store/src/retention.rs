@@ -43,7 +43,9 @@ AND NOT (native_id IS NOT NULL AND EXISTS (
       AND events.seq>=COALESCE(json_extract(s.last_batch_ack,'$.first_seq'),0)
 ))
 AND NOT ((task_id IS NOT NULL OR kind GLOB 'task.*') AND EXISTS (
-    SELECT 1 FROM tasks t WHERE t.status NOT IN ('done','cancelled')
+    SELECT 1 FROM tasks t WHERE (t.status NOT IN ('done','cancelled')
+      OR (t.status='done' AND t.journal_oid IS NULL AND t.done_seq=events.seq
+          AND events.kind='task.done_submitted' AND json_extract(t.result,'$.kind')='change'))
       AND t.id=COALESCE(events.task_id, json_extract(events.data,'$.scope.task'),
                         json_extract(events.data,'$.task_id'), json_extract(events.data,'$.start.task'))
 ))";

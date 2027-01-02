@@ -1771,7 +1771,9 @@ pub struct TaskSummary {
     pub creation_workflow_rev: i64,
     pub plan_ready: bool,
     pub exported_rev: Option<i64>,
-    pub export_blocked_reason: Option<String>,
+    pub exported_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Included only for a `since_ms` list.
@@ -2319,6 +2321,7 @@ impl TaskGetRequest {
                 | "constraints"
                 | "checks"
                 | "result"
+                | "history"
                 | "sources"
         ) || self.section == "report" && self.rev.is_some() && self.content_digest.is_some()
             || task_plan_section(&self.section).is_some()

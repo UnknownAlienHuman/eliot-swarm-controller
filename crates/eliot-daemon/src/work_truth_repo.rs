@@ -1,237 +1,144 @@
-//! Private Git storage for daemon-owned work-truth records.
+//! One writer, one private Git ref per Task. Legacy Agent refs are read-only.
 
-use crate::git_monitor::{GitProbe, canonical_root};
-use eliot_core::ErrorCode;
-use eliot_core::{Error, Result};
+use crate::git_monitor::GitProbe;
+use eliot_core::api::{TaskStatus, TaskSummary};
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
+use eliot_store::{TaskExport, TaskExportFile};
 use std::{
-    fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::time::Instant;
 
-const REPOSITORY_NAME: &str = "work-truth.git";
-static INITIALIZATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static WRITE_LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const REPO: &str = "work-truth.git";
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs)
+}
+
+fn unavailable(message: &str) -> Error {
+    Error::new(ErrorCode::Unavailable, message)
+}
+
+pub(crate) fn existing(data_root: &Path) -> Result<PathBuf> {
+    let path = data_root.join(REPO);
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) || !path.join("HEAD").is_file() {
+        return Err(unavailable("Missing work-truth.git repository"));
+    }
+    Ok(path)
+}
 
 pub(crate) async fn collect_garbage(data_root: &Path) -> Result<()> {
-    let Ok(_lane) = WRITE_LANE.try_lock() else {
-        return Ok(());
-    };
-    if let Some(root) = find(data_root).await? {
+    if data_root.join(REPO).exists() {
         GitProbe::new()?
-            .gc_private_repository(&root, Instant::now() + std::time::Duration::from_secs(15))
+            .gc_private_repository(&existing(data_root)?, deadline())
             .await?;
     }
     Ok(())
 }
 
-/// Serialize every write to the daemon-owned bare repository, including GC.
-pub(crate) async fn write_lane() -> tokio::sync::MutexGuard<'static, ()> {
-    WRITE_LANE.lock().await
-}
-
-pub(crate) async fn read_lane(deadline: Instant) -> Result<tokio::sync::MutexGuard<'static, ()>> {
-    tokio::time::timeout_at(deadline, write_lane())
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::RepositoryBusy,
-                "work-truth repository write lane is busy",
-            )
-        })
-}
-
-fn repository_path(data_root: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(data_root)
-        .map(|root| root.join(REPOSITORY_NAME))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "private daemon data directory is unavailable",
-            )
-        })
-}
-
-fn require_plain_path(path: &Path) -> Result<()> {
-    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        || !std::fs::canonicalize(path).is_ok_and(|actual| actual == path)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private work-truth repository path changed",
-        ));
-    }
-    Ok(())
-}
-
-async fn is_bare(git: &GitProbe, repository: &Path) -> Result<bool> {
-    let result = git
-        .workspace_command(
-            repository,
-            &["rev-parse", "--is-bare-repository"],
-            Instant::now() + std::time::Duration::from_secs(30),
-        )
-        .await?;
-    Ok(result.code == 0
-        && std::str::from_utf8(&result.stdout).is_ok_and(|value| value.trim() == "true"))
-}
-
-/// Resolve a previously created repository even when its source worktree
-/// disappeared. Recovery must never initialize a missing repository.
-pub(crate) async fn existing(data_root: &Path) -> Result<PathBuf> {
-    find(data_root).await?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "private work-truth repository path changed",
-        )
-    })
-}
-
-/// Read-only lookup that distinguishes a fresh Store from a damaged repository.
-pub(crate) async fn find(data_root: &Path) -> Result<Option<PathBuf>> {
-    let repository = repository_path(data_root)?;
-    if fs::symlink_metadata(&repository)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(None);
-    }
-    require_plain_path(&repository)?;
-    if !is_bare(&GitProbe::new()?, &repository).await? {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private work-truth repository is not bare",
-        ));
-    }
-    Ok(Some(repository))
-}
-
-/// Open the private repository when no project workspace is available. Git
-/// discovery is still used to reject a data root inside a checkout or its
-/// common directory; a missing repository is initialized only after that
-/// containment check succeeds.
-pub(crate) async fn open_without_workspace(
+pub(crate) async fn export(
     data_root: &Path,
-    initialize: bool,
-) -> Result<Option<PathBuf>> {
-    let git = GitProbe::new()?;
-    let root = fs::canonicalize(data_root).map_err(|_| {
-        Error::new(
-            ErrorCode::Unavailable,
-            "private daemon data directory is unavailable",
-        )
-    })?;
-    let mut protected = Vec::new();
-    for args in [
-        &["rev-parse", "--show-toplevel"][..],
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"][..],
-    ] {
-        let result = git
-            .workspace_command(
-                &root,
-                args,
-                Instant::now() + std::time::Duration::from_secs(30),
+    item: &TaskExport,
+    policy: &SecretPolicy,
+) -> Result<String> {
+    let id = &item.task_id;
+    let rev = item.rev;
+    let (file, subject, author, body) = match &item.file {
+        TaskExportFile::Card(definition, history, requester) => {
+            let card = crate::work_truth::render_task_definition(
+                id,
+                rev,
+                definition,
+                history.as_ref(),
+                policy,
+            )?;
+            let editor = history.as_ref().map_or(requester, |h| &h.editor);
+            (
+                "task.md",
+                format!("rev {rev}"),
+                editor.as_str(),
+                format!("{card}\nRequested by: {requester}\n"),
             )
-            .await?;
-        if result.code == 0
-            && let Some(path) = std::str::from_utf8(&result.stdout)
-                .ok()
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-        {
-            protected.push(canonical_root(path)?);
         }
+        TaskExportFile::Journal(status, journal) => (
+            "journal.md",
+            status.clone(),
+            "Eliot Swarm",
+            format!("# {status}\n{}", policy.payload_text(journal)),
+        ),
+    };
+    let message = format!("Task {id}: {subject}\n");
+    // Stable input (including time and parent) gives the same commit if the
+    // process died after Git advanced the ref but before Store recorded it.
+    let mut input = format!(
+        "commit refs/eliot/task-definitions/{id}\nmark :1\ncommitter {author} <swarm@eliot.invalid> {} +0000\ndata {}\n{message}\n",
+        item.recorded_at / 1000,
+        message.len()
+    );
+    if let Some(parent) = &item.parent_oid {
+        input.push_str(&format!("from {parent}\n"));
     }
-    if initialize {
-        return open_checked(data_root, &protected, &git).await.map(Some);
-    }
-    let repository = find(data_root).await?;
-    if repository
-        .as_ref()
-        .is_some_and(|path| protected.iter().any(|root| path.starts_with(root)))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "private work-truth repository must be outside the project Git repository",
-        ));
-    }
-    Ok(repository)
-}
+    input.push_str(&format!(
+        "M 100644 inline tasks/{id}/{file}\ndata {}\n{body}\n\nget-mark :1\ndone\n",
+        body.len()
+    ));
 
-async fn open_checked(data_root: &Path, protected: &[PathBuf], git: &GitProbe) -> Result<PathBuf> {
-    let repository = repository_path(data_root)?;
-    if protected.iter().any(|root| repository.starts_with(root)) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "private work-truth repository must be outside the project Git repository",
-        ));
-    }
-    let _initialization = INITIALIZATION.lock().await;
-
-    match fs::symlink_metadata(&repository) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "private work-truth repository path is not a directory",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if fs::create_dir(&repository).is_err()
-                && !fs::symlink_metadata(&repository)
-                    .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-            {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "private work-truth repository could not be created",
-                ));
-            }
-        }
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "private work-truth repository could not be inspected",
-            ));
-        }
-    }
-
-    require_plain_path(&repository)?;
-
-    if is_bare(git, &repository).await? {
-        return Ok(repository);
-    }
-    if fs::read_dir(&repository)
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "private work-truth repository is unreadable",
-            )
-        })?
-        .next()
-        .is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "private work-truth repository directory is not an empty bare repository",
-        ));
-    }
-    let initialized = git
-        .workspace_command(
-            &repository,
-            &["init", "--bare", "--quiet", "--template="],
-            Instant::now() + std::time::Duration::from_secs(30),
+    if !data_root.join(REPO).exists() && item.parent_oid.is_none() {
+        git(
+            data_root,
+            &["init", "--bare", "--template=", "--quiet", REPO],
+            "",
         )
         .await?;
-    if initialized.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "private work-truth repository initialization failed",
-        ));
     }
-    if !is_bare(git, &repository).await? {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "private work-truth repository verification failed",
-        ));
+    // Keep the pack: unpacking small imports would spawn git unpack-objects.
+    let args = [
+        "--git-dir=.",
+        "-c",
+        "fastimport.unpackLimit=0",
+        "fast-import",
+        "--quiet",
+        "--done",
+    ];
+    let oid = git(&existing(data_root)?, &args, &input).await?;
+    Ok(oid.trim().to_owned())
+}
+
+pub(crate) async fn history(data_root: &Path, task: &TaskSummary) -> Result<String> {
+    let Some(oid) = task.journal_oid.as_ref().or(task.exported_oid.as_ref()) else {
+        return Ok("Git export pending".into());
+    };
+    let path = format!("tasks/{}", task.task_id);
+    let args = [
+        "--git-dir=.",
+        "log",
+        "--reverse",
+        "--format=%h %aI %an: %s",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-p",
+        oid,
+        "--",
+        &path,
+    ];
+    let mut log = git(&existing(data_root)?, &args, "").await?;
+    if task.exported_rev != Some(task.rev) {
+        log.push_str(&format!("\nGit export pending through rev {}\n", task.rev));
+    } else if task.journal_oid.is_none()
+        && matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
+    {
+        log.push_str("\nJournal export pending\n");
     }
-    Ok(repository)
+    Ok(log)
+}
+
+async fn git(root: &Path, args: &[&str], input: &str) -> Result<String> {
+    let output = GitProbe::new()?
+        .workspace_input_with(root, args, &[], None, input.as_bytes(), deadline())
+        .await?;
+    if output.code != 0 {
+        return Err(unavailable("Check work-truth.git and its Task ref"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

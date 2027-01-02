@@ -503,14 +503,13 @@ fn task_check_references(
 
 fn task_merge_evidence(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
     let mut statement = db!(conn.prepare(
-        "SELECT rev,exported_oid,blocked_reason FROM export_pending
+        "SELECT rev,exported_oid FROM export_pending
          WHERE task_id=?1 AND exported_oid IS NOT NULL ORDER BY rev"
     ));
     let rows = db!(statement.query_map([task_id], |row| {
         Ok(json!({
             "rev": row.get::<_, i64>(0)?,
             "exported_oid": row.get::<_, String>(1)?,
-            "blocked_reason": row.get::<_, Option<String>>(2)?,
         }))
     }));
     rows.collect::<rusqlite::Result<Vec<_>>>()

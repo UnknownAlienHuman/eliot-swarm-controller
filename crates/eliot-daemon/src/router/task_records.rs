@@ -1066,6 +1066,29 @@ impl Router {
         let is_detail = request.section == "detail";
         let (router, principal, params) =
             (self.clone(), principal.clone(), params.as_value().clone());
+        if request.section == "history" {
+            let id = request.task_id.clone();
+            let task = self
+                .read_snapshot(move |store| {
+                    router.reauthorize_task_read_on(store, &principal, "task.get", &params, &id)?;
+                    Ok(store.task_definition(&id)?.0)
+                })
+                .await?;
+            if request.rev.is_some_and(|rev| rev != task.rev) {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    "The current Task revision changed",
+                ));
+            }
+            let text = crate::work_truth_repo::history(&self.inner.data_root, &task).await?;
+            return task_reply(crate::work_truth::task_record_reads::task_section_page(
+                task,
+                None,
+                None,
+                policy.payload_text(&text),
+                &request,
+            )?);
+        }
         let project = move |store: &Store| {
             if let Principal::Attempt(scope, digest) = &principal {
                 if store.task_credential_scope(digest)? != *scope {

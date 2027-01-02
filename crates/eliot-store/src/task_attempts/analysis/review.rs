@@ -154,7 +154,7 @@ impl Store {
                 })
             })
             .ok_or_else(denied)?;
-        let mut child = task_summary(&self.connection, &request.task_id)?;
+        let child = task_summary(&self.connection, &request.task_id)?;
         let Some(TaskResult::Report {
             scope,
             artifact,
@@ -174,7 +174,6 @@ impl Store {
             return Err(denied());
         }
         verify_review_artifact(&artifact, digest)?;
-        child.export_blocked_reason = None;
         Ok((child, artifact))
     }
 

@@ -16,8 +16,6 @@ const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 /// Cadence of the power poll that re-asserts the request while work is in
 /// flight and releases it once the Store reads idle.
 const POWER_HOLD_INTERVAL: Duration = Duration::from_secs(5);
-/// Probe Git's auto-GC thresholds independently of the Store retention tick.
-const WORK_TRUTH_GC_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(super) async fn run(
     store: crate::store_lock::StoreHandle,
@@ -309,11 +307,6 @@ async fn run_retention(
     let mut interval_seconds = config.retention.maintenance_interval_seconds();
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut git_gc = tokio::time::interval_at(
-        tokio::time::Instant::now() + WORK_TRUTH_GC_INTERVAL,
-        WORK_TRUTH_GC_INTERVAL,
-    );
-    git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
     let mut boot = true;
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
@@ -327,15 +320,6 @@ async fn run_retention(
                     .and_then(|result| result)
                 {
                     logging::record(&policy, "daemon.custody_recovery_failed", &[], Some(&error));
-                }
-                continue;
-            }
-            _ = git_gc.tick() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if let Err(error) = crate::work_truth_repo::collect_garbage(&data_root).await {
-                    logging::record(&policy, "daemon.work_truth_gc_failed", &[], Some(&error));
                 }
                 continue;
             }

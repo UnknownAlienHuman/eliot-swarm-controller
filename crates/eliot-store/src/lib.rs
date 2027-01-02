@@ -161,7 +161,7 @@ pub use task_integration::{
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
-    TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice, TaskLaunchBinding,
+    TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportFile, TaskLaunchBinding,
     TaskLaunchCheckBinding, TaskRequestHistory,
 };
 mod background_wakes;

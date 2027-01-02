@@ -903,7 +903,7 @@ impl GitProbe {
         )))
     }
 
-    /// Collect the daemon-owned bare repository under its exclusive write lane.
+    /// Collect the daemon-owned bare repository on explicit maintenance.
     pub(crate) async fn gc_private_repository(&self, root: &Path, deadline: Instant) -> Result<()> {
         let overrides = self.safe_overrides(root, deadline).await?;
         let command = self.build_command(
@@ -932,18 +932,6 @@ impl GitProbe {
             "private Git garbage collection failed",
         )?;
         Ok(())
-    }
-
-    /// Run one local plumbing command that reads `input` on stdin.
-    pub(crate) async fn workspace_input_command(
-        &self,
-        root: &Path,
-        args: &[&str],
-        input: &[u8],
-        deadline: Instant,
-    ) -> Result<Captured> {
-        let overrides = self.safe_overrides(root, deadline).await?;
-        self.run(root, args, &overrides, input, deadline).await
     }
 
     /// The sanitized configuration for a batch of plumbing commands.
