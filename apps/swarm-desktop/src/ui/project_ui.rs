@@ -473,7 +473,11 @@ impl DesktopApp {
         let mut worktrees: Vec<WorktreeLine> = checkouts
             .iter()
             .map(|checkout| {
-                let tasks = task_count(&nav::path_key(&checkout.path));
+                let mut tasks = task_count(&nav::path_key(&checkout.path));
+                if tasks.is_empty() {
+                    let branch = checkout.branch.as_deref().unwrap_or_default();
+                    tasks.extend(self.branch_task(branch).map(str::to_owned));
+                }
                 WorktreeLine {
                     branch: checkout
                         .branch
@@ -482,7 +486,7 @@ impl DesktopApp {
                     folder: nav::display_path(&checkout.path),
                     path: checkout.path.clone(),
                     state: if checkout.main {
-                        "Main checkout".to_owned()
+                        "Project folder".to_owned()
                     } else if checkout.branch.is_none() {
                         "Detached".to_owned()
                     } else {
@@ -585,6 +589,20 @@ impl DesktopApp {
                 truncated: reply.truncated,
             })
         });
+        let now = crate::handoff::now_ms();
+        let task_lines = state
+            .tasks
+            .loaded
+            .iter()
+            .flat_map(|page| &page.tasks)
+            .filter_map(|task| {
+                let task = eliot_core::api::TaskSummary {
+                    work: Some(self.task_work(&task.task_id)?),
+                    ..task.clone()
+                };
+                Some((task.task_id.clone(), self.task_line(&task, now).1))
+            })
+            .collect();
         let target = self.row_target(&format!("project:{}", state.key));
         View::component::<ProjectView>(ProjectInput {
             name: self.place_title(&state.checkout),
@@ -596,6 +614,7 @@ impl DesktopApp {
             can_launch: self.can_launch_here(&state.checkout),
             target,
             committed_tasks: state.tasks.clone(),
+            task_lines,
             groups,
             queued,
             finished_open: state.finished_open,
@@ -675,7 +694,7 @@ fn who_line(worker: &eliot_core::api::WhoWorker, title: String) -> WhoLine {
         });
     }
     if !worker.git_available {
-        lines.push("Git facts unavailable for its folder".to_owned());
+        lines.push("Its changes could not be read".to_owned());
     } else if !worker.attribution_complete || worker.edits_truncated {
         lines.push("Partial: more edits than listed".to_owned());
     }
@@ -685,9 +704,9 @@ fn who_line(worker: &eliot_core::api::WhoWorker, title: String) -> WhoLine {
     WhoLine {
         title,
         place: if worker.singly_owned {
-            "worktree".to_owned()
+            "own copy".to_owned()
         } else {
-            "shared checkout".to_owned()
+            "project folder".to_owned()
         },
         lines,
     }
@@ -767,6 +786,8 @@ pub(super) struct ProjectInput {
     /// The project's row menu (the sidebar's), when the sidebar lists it.
     target: Option<MenuTarget>,
     committed_tasks: TaskPage,
+    /// What happens on each of them, as Now says it.
+    task_lines: HashMap<String, String>,
     groups: Vec<GroupView>,
     queued: Vec<String>,
     finished_open: bool,
@@ -872,7 +893,7 @@ impl Component for ProjectView {
         let left = vec![
             KeyedView::new(
                 "tasks",
-                committed_tasks_panel(&input.committed_tasks, context),
+                committed_tasks_panel(&input.committed_tasks, &input.task_lines, context),
             ),
             KeyedView::new("conversations", tasks_panel(input, context)),
             KeyedView::new("check", check_panel(input, context)),
@@ -894,7 +915,11 @@ impl Component for ProjectView {
     }
 }
 
-fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>) -> View {
+fn committed_tasks_panel(
+    page: &TaskPage,
+    lines: &HashMap<String, String>,
+    context: &mut ViewContext<ProjectView>,
+) -> View {
     let mut rows = vec![KeyedView::new("head", page_ui::panel_head("Tasks", None))];
     let read = |after| context.message(Message::Project(ProjectMsg::TaskPage(after)));
     if let Some(error) = &page.error {
@@ -910,19 +935,18 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
     }
     if let Some(result) = &page.loaded {
         if result.tasks.is_empty() {
-            rows.push(KeyedView::new(
-                "empty",
-                page_ui::quiet("No Tasks on this page."),
-            ));
+            rows.push(KeyedView::new("empty", page_ui::quiet("No tasks yet.")));
         }
         for task in &result.tasks {
             let id = &task.task_id;
-            let title = task.title.clone().unwrap_or_else(|| format!("Task {id}"));
-            let status = super::task_ui::status_label(task.status);
+            let title = task.title.clone().unwrap_or_else(|| "Task".to_owned());
+            let status = lines
+                .get(id)
+                .map_or_else(|| super::task_ui::status_label(task.status), String::as_str);
             rows.push(KeyedView::new(
                 id.as_str(),
                 controls::row(false)
-                    .automation_name(format!("Open Task {title}, {status}"))
+                    .automation_name(format!("Open {title}, {status}"))
                     .on_click(context.message(Message::Project(ProjectMsg::OpenTask(id.clone()))))
                     .content(page_ui::two_lines(&title, status)),
             ));
@@ -952,7 +976,7 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
             ));
         }
     } else if page.refresh.busy() {
-        rows.push(KeyedView::new("loading", page_ui::quiet("Reading Tasks…")));
+        rows.push(KeyedView::new("loading", page_ui::quiet("Reading tasks…")));
     }
     page_ui::panel(tokens::spacing::SM, rows)
 }
@@ -1242,27 +1266,24 @@ fn who_entry(parts: Vec<KeyedView>) -> View {
 fn worktrees_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
     let mut rows = vec![KeyedView::new(
         "head",
-        page_ui::panel_head("Branches & worktrees", None),
+        page_ui::panel_head("Copies of the project", None),
     )];
     if input.refreshing {
         rows.push(KeyedView::new("refreshing", page_ui::quiet(GIT_REFRESHING)));
     } else if input.worktrees.is_empty() {
-        rows.push(KeyedView::new(
-            "none",
-            page_ui::quiet("No checkouts read yet."),
-        ));
+        rows.push(KeyedView::new("none", page_ui::quiet("Not read yet.")));
     }
     for line in &input.worktrees {
-        let caption = if line.tasks.is_empty() {
-            line.folder.clone()
+        // A copy is known by its work; its branch and folder are in the tooltip.
+        let (title, state) = if line.tasks.is_empty() {
+            (line.branch.as_str(), line.state.as_str())
         } else {
-            format!("{} · {}", line.tasks, line.folder)
+            (line.tasks.as_str(), "")
         };
-        let name = format!("Open folder of {}: {}", line.branch, line.folder);
+        let name = format!("Open the folder of {title}");
         rows.push(KeyedView::new(
             format!("{}:{}", line.path, line.paused),
             controls::row(false)
-                .min_height(tokens::height::TWO_LINE_ROW)
                 .is_enabled(!line.paused)
                 .automation_name(if line.paused {
                     format!("{name}, {GIT_PAUSED}")
@@ -1270,29 +1291,14 @@ fn worktrees_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>)
                     name
                 })
                 .on_click(context.message(Message::Reveal(line.branch.clone(), line.path.clone())))
-                .content(
-                    StackPanel::new()
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children((
-                            Grid::new()
-                                .columns([
-                                    GridLength::STAR,
-                                    GridLength::Pixel(tokens::page::BRANCH_STATE),
-                                ])
-                                .column_spacing(tokens::spacing::SM)
-                                .children((
-                                    controls::body(line.branch.clone())
-                                        .text_trimming(TextTrimming::CharacterEllipsis),
-                                    controls::secondary(line.state.clone())
-                                        .grid_column(1)
-                                        .horizontal_alignment(HorizontalAlignment::Right)
-                                        .text_trimming(TextTrimming::CharacterEllipsis),
-                                )),
-                            controls::secondary(caption)
-                                .text_trimming(TextTrimming::CharacterEllipsis),
-                        )),
-                )
-                .tooltip("Open in Explorer"),
+                .content(super::now_ui::ends_line(
+                    controls::body(title),
+                    controls::secondary(state),
+                ))
+                .tooltip(format!(
+                    "Open in Explorer: {}\n{}",
+                    line.folder, line.branch
+                )),
         ));
     }
     page_ui::panel(tokens::spacing::ROW_GAP, rows)
@@ -1300,7 +1306,7 @@ fn worktrees_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>)
 
 fn triggers_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
     let manage: View = controls::text_button()
-        .automation_name("Manage triggers")
+        .automation_name("Manage automations")
         .on_click(context.message(Message::Shell(ShellMsg::PlaceOpened(
             super::page_ui::Place::Automations,
         ))))
@@ -1309,7 +1315,7 @@ fn triggers_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) 
     let running = input
         .triggers
         .iter()
-        .filter(|(label, _)| label == "Running")
+        .filter(|(label, _)| label == "Enabled")
         .count();
     let attention = input
         .triggers
@@ -1322,7 +1328,7 @@ fn triggers_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) 
         })
         .count();
     let summary = match input.triggers.len() {
-        0 => "No accepted Task triggers for this project".to_owned(),
+        0 => "None for this project".to_owned(),
         total => {
             let mut parts = vec![format!("{running} enabled")];
             if attention > 0 {
@@ -1338,7 +1344,7 @@ fn triggers_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) 
     page_ui::panel(
         tokens::spacing::SM,
         vec![
-            KeyedView::new("head", page_ui::panel_head("Triggers", Some(manage))),
+            KeyedView::new("head", page_ui::panel_head("Automations", Some(manage))),
             KeyedView::new(format!("summary:{summary}"), controls::body(summary)),
         ],
     )

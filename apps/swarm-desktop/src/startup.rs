@@ -52,6 +52,16 @@ fn file_id(path: &Path) -> Result<SecurityFileIdentity, String> {
         .map_err(|error| error.user_message())
 }
 
+/// What an update of Swarm means for this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Current,
+    /// Swarm is another build and this window's program is still the old one.
+    Older,
+    /// The new program lies where this window was started from.
+    Restart,
+}
+
 impl Image {
     pub fn running() -> Result<Self, String> {
         let path = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -61,18 +71,19 @@ impl Image {
         })
     }
 
-    pub fn replacement(&self, root: &Path) -> Result<bool, String> {
-        // The daemon publishes its build version with the endpoint the
-        // sidebar just used. No extra status RPC or version process.
-        let daemon = eliot_client::daemon_info(root).map_err(|error| error.user_message())?;
-        let changed =
-            daemon.is_some_and(|info| info.diagnostic_version != env!("ELIOT_BUILD_VERSION"));
-        Ok(changed && file_id(&self.path)? != self.id)
+    pub fn update(&self, root: &Path) -> Result<Update, String> {
+        Ok(if !crate::client::other_build(root) {
+            Update::Current
+        } else if file_id(&self.path)? == self.id {
+            Update::Older
+        } else {
+            Update::Restart
+        })
     }
 
     pub async fn restart(&self, root: &Path) -> Result<(), String> {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        if !self.replacement(root)? {
+        if self.update(root)? != Update::Restart {
             return Err("The update is no longer available.".into());
         }
         #[expect(

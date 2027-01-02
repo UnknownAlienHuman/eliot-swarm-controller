@@ -1,11 +1,9 @@
 use super::*;
 
 impl DesktopApp {
-    /// Hand typing to the composer once the conversation is drawn; after a
-    /// send (`scroll`), first scroll the transcript to its end
-    /// (`ElementRef::request_scroll_to`) in case it was read further up. An
-    /// opened conversation needs no scroll: the transcript is anchored at
-    /// its end.
+    /// Once the conversation is drawn, scroll the transcript to its end
+    /// (`scroll`, `ElementRef::request_scroll_to`) in case it was read
+    /// further up. The keyboard stays where the person is by then.
     pub(super) fn follow_latest(&self, scroll: bool, context: &ComponentContext<Self>) {
         let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |cancel| {

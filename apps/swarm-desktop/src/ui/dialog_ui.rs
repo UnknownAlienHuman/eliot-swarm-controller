@@ -115,10 +115,9 @@ impl DesktopApp {
             self.dialog.epoch += 1;
             if kind == 0 {
                 crate::shortcuts::set_popover(Popover::None);
+                // On a page WinUI gives it back to what opened the dialog.
                 if self.main == Main::Conversation {
                     self.take_focus(FocusTarget::Composer);
-                } else {
-                    self.take_focus(FocusTarget::Search);
                 }
             } else {
                 self.close_menu();

@@ -8,14 +8,12 @@ impl DesktopApp {
     /// result: removed and kept with why.
     fn cleanup_review(&self, context: &mut ViewContext<Self>) -> View {
         let state = &self.settings;
-        // A task title when Swarm knows one (else the item keeps its id).
+        // What the item's Agent worked on, when Swarm knows it.
         let title = |agent: &str| {
-            let title = self.agent_title(agent);
             self.prefs
                 .display_name(&format!("agent:{agent}"))
+                .or_else(|| Some(state.cleanup_titles.get(agent)?.0.as_str()))
                 .map(str::to_owned)
-                .or_else(|| state.cleanup_titles.get(agent).cloned())
-                .or_else(|| (title != agent).then_some(title))
         };
         let mut parts: Vec<KeyedView> = Vec::new();
         if state.cleanup_busy {
@@ -42,9 +40,7 @@ impl DesktopApp {
                 .cleanup_disk_usage
                 .as_ref()
                 .map(crate::worktrees::disk_usage_line)
-                .unwrap_or_else(|| {
-                    "Disk totals unavailable; review cleanup again to refresh.".to_owned()
-                });
+                .unwrap_or_else(|| "The space on disk was not measured yet.".to_owned());
             parts.push(KeyedView::new(
                 "disk-usage",
                 controls::secondary(usage)
@@ -84,8 +80,7 @@ impl DesktopApp {
             if groups.is_empty() {
                 parts.push(KeyedView::new(
                     "empty",
-                    controls::secondary("No cleanup items on this page.")
-                        .text_wrapping(TextWrapping::Wrap),
+                    controls::secondary("Nothing to clean up.").text_wrapping(TextWrapping::Wrap),
                 ));
             }
             for view in &groups {
@@ -176,6 +171,7 @@ impl DesktopApp {
                         StackPanel::new().keyed_children(crate::views::slots([
                             Some(super::super::reveal::path_item(
                                 &name,
+                                path,
                                 lines.into(),
                                 self.reveal_item_message(context, &reveal_item, path),
                             )),
@@ -347,7 +343,10 @@ impl DesktopApp {
             .map(|dir| dir.join("worktrees").to_string_lossy().into_owned())
             .unwrap_or_default();
         let settings = controls::settings_card(vec![
-            KeyedView::new("root", self.path_row(context, "Worktree root", "", &root)),
+            KeyedView::new(
+                "root",
+                self.path_row(context, "Folder of the worktrees", "", &root),
+            ),
             KeyedView::new(
                 "cleanup",
                 controls::setting_row(
@@ -370,61 +369,41 @@ impl DesktopApp {
         let cleanup = self.cleanup_review(context);
         let mut groups: Vec<KeyedView> = Vec::new();
         let empty: &[eliot_core::api::ManagedWorkspaceView] = &[];
-        let (rows, total, complete) = match &self.settings.worktrees {
-            Some(Ok((rows, total, complete))) => (&rows[..], *total, *complete),
+        let no_names = HashMap::new();
+        let (rows, total, complete, names) = match &self.settings.worktrees {
+            Some(Ok((rows, total, complete, names))) => (&rows[..], *total, *complete, names),
             Some(Err(error)) => {
                 groups.push(KeyedView::new(
                     format!("error:{error}"),
-                    controls::body(format!(
-                        "Managed worktrees could not be read: {}",
-                        crate::state::plain_error(error)
-                    ))
-                    .foreground(ThemeBrush::SystemCritical)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .is_text_selection_enabled(true),
+                    controls::body(format!("Not read: {error}"))
+                        .foreground(ThemeBrush::SystemCritical)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true),
                 ));
-                (empty, 0, true)
+                (empty, 0, true, &no_names)
             }
-            None => (empty, 0, true),
+            None => (empty, 0, true, &no_names),
         };
-        let managed = crate::worktrees::grouped(rows, &self.checkouts());
+        let managed = crate::worktrees::grouped(rows, &self.checkouts(), names);
         let heading = match &self.settings.worktrees {
             None => "Reading…".to_owned(),
             Some(Err(_)) => String::new(),
-            Some(Ok(_)) if !complete => format!(
-                "{} of {total} shown (the read stopped at its page bound)",
-                rows.len()
-            ),
-            Some(Ok(_)) => {
-                eliot_core::count_words(total as u64, "managed worktree", "managed worktrees")
-            }
+            Some(Ok(_)) if !complete => format!("{} of {total} shown", rows.len()),
+            Some(Ok(_)) => "Each task that changes files works in its own copy".to_owned(),
         };
         if matches!(self.settings.worktrees, Some(Ok(_))) && managed.is_empty() {
             groups.push(KeyedView::new(
                 "none",
-                controls::secondary(
-                    "No managed worktrees yet. A task started with swarm launch --worktree BRANCH gets one here.",
-                )
-                .text_wrapping(TextWrapping::Wrap),
+                controls::secondary("No copies at the moment.").text_wrapping(TextWrapping::Wrap),
             ));
         }
         for (project, worktrees) in managed {
             let rows: Vec<KeyedView> = worktrees
                 .iter()
                 .map(|worktree| {
-                    let name = std::path::Path::new(&worktree.path)
-                        .file_name()
-                        .map_or_else(
-                            || worktree.path.clone(),
-                            |name| name.to_string_lossy().into_owned(),
-                        );
-                    let detail = format!(
-                        "{} · {} · {} · {}",
-                        worktree.branch, worktree.agent, worktree.phase, worktree.path
-                    );
                     KeyedView::new(
-                        format!("{}:{detail}", worktree.path),
-                        self.path_row(context, &name, &detail, &worktree.path),
+                        format!("{}:{}", worktree.path, worktree.line),
+                        self.path_row(context, &worktree.title, &worktree.line, &worktree.path),
                     )
                 })
                 .collect();
@@ -449,12 +428,12 @@ impl DesktopApp {
                     cleanup,
                 )),
                 controls::section_heading(
-                    "Managed worktrees",
+                    "Worktrees",
                     &heading,
                     Some(
                         controls::text_button()
                             .is_enabled(!self.settings.worktrees_loading)
-                            .automation_name("Read managed worktrees again")
+                            .automation_name("Read the worktrees again")
                             .on_click(
                                 context.message(Message::Settings(SettingsMsg::WorktreesRefresh)),
                             )

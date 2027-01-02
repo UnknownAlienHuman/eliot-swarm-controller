@@ -12,7 +12,7 @@ use eliot_core::{AttemptRole, AttemptStatus};
 #[derive(Clone, Debug)]
 pub(super) enum TaskMsg {
     Open(String),
-    Loaded(u64, Box<Fallible<TaskGetResponse>>),
+    Loaded(u64, Box<Fallible<(TaskGetResponse, Option<String>)>>),
     /// The message to the agent, typed and sent.
     Text(String, String),
     Send,
@@ -25,6 +25,8 @@ pub(super) struct TaskState {
     seq: u64,
     refresh: feed::Refresh,
     snapshot: Option<TaskGetResponse>,
+    /// The whole text of the report.
+    report: Option<String>,
     error: Option<String>,
     text: String,
     sending: bool,
@@ -164,8 +166,9 @@ impl DesktopApp {
             TaskMsg::Loaded(seq, result) if seq == self.task.seq => {
                 let again = self.task.refresh.finish();
                 match *result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, report)) => {
                         self.task.snapshot = Some(snapshot);
+                        self.task.report = report;
                         self.task.error = None;
                     }
                     Err(error) => self.task.error = Some(error),
@@ -211,6 +214,17 @@ impl DesktopApp {
             return page_ui::page("Task", tokens::layout::READING_WIDTH, items);
         };
         items.push(KeyedView::new("state", self.task_state_line(snapshot)));
+        items.extend(stopped_words(snapshot).map(|words| {
+            KeyedView::new(
+                "asks",
+                InfoBar::new()
+                    .is_open(true)
+                    .is_closable(false)
+                    .severity(InfoBarSeverity::Warning)
+                    .title("The agent needs something from you")
+                    .message(words),
+            )
+        }));
         items.extend(self.task_actions(snapshot, context));
         items.extend(self.task_message(snapshot, context));
         let (goal, criteria) = brief(&snapshot.text);
@@ -234,6 +248,13 @@ impl DesktopApp {
             .detail
             .as_ref()
             .map_or(&[][..], |detail| &detail.steps);
+        let submitted = steps
+            .iter()
+            .rposition(|step| step.kind == TaskStepKind::Submitted);
+        let result = state
+            .report
+            .as_deref()
+            .or_else(|| steps[submitted?].text.as_deref());
         if !steps.is_empty() {
             items.push(section("What happened"));
             let now = crate::handoff::now_ms();
@@ -244,7 +265,9 @@ impl DesktopApp {
                     let first = !steps[..index]
                         .iter()
                         .any(|step| step.kind == TaskStepKind::Submitted);
-                    KeyedView::new(index, step_view(step, snapshot.task.kind, first, now))
+                    let text = result.filter(|_| Some(index) == submitted);
+                    let text = text.or(step.text.as_deref());
+                    KeyedView::new(index, step_view(step, text, snapshot.task.kind, first, now))
                 })
                 .collect();
             items.push(KeyedView::new(
@@ -254,13 +277,9 @@ impl DesktopApp {
                     .keyed_children(rows),
             ));
         }
-        let result = steps
-            .iter()
-            .rfind(|step| step.kind == TaskStepKind::Submitted)
-            .and_then(|step| step.text.as_deref());
         if let Some(result) = result {
             items.push(section("Result"));
-            items.push(KeyedView::new("result", readable(&plain(result))));
+            items.push(KeyedView::new("result", readable(result)));
         }
         items.push(KeyedView::new("details", details(snapshot)));
         page_ui::page("Task", tokens::layout::READING_WIDTH, items)
@@ -352,7 +371,7 @@ impl DesktopApp {
         if !menu.is_empty() {
             buttons.push(KeyedView::new(
                 "more",
-                inbox_ui::more_button("task", menu, true, context),
+                inbox_ui::more_button("other choices", menu, true, context),
             ));
         }
         if buttons.is_empty() {
@@ -492,9 +511,31 @@ fn brief(text: &str) -> (String, Vec<String>) {
     )
 }
 
-/// The agent's words without the commit they often open with.
+/// What the agent of a Task that stopped for an answer asks for.
+fn stopped_words(snapshot: &TaskGetResponse) -> Option<String> {
+    let asks = snapshot.task.status == TaskStatus::Held
+        && snapshot.task.held_reason.as_deref() == Some("blocked:input");
+    let steps = &snapshot.detail.as_ref().filter(|_| asks)?.steps;
+    let step = steps
+        .iter()
+        .rfind(|step| step.kind == TaskStepKind::Blocked)?;
+    step.text.as_deref().map(plain)
+}
+
+/// A preview of the agent's words: without the commit they often open with,
+/// a commit named further on by its first letters.
 fn plain(text: &str) -> String {
-    let text = text.trim();
+    let words = |word: &str| {
+        let hash = word.trim_end_matches(['.', ',', ';', ')', '`']);
+        if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("{}{}", &hash[..7], &word[hash.len()..])
+        } else {
+            word.to_owned()
+        }
+    };
+    let text: Vec<String> = text.trim().split(' ').map(words).collect();
+    let text = text.join(" ");
+    let text = text.strip_prefix("Blocked: ").unwrap_or(&text);
     let Some((first, rest)) = text.split_once([' ', ':']) else {
         return text.to_owned();
     };
@@ -507,8 +548,8 @@ fn plain(text: &str) -> String {
     })
 }
 
-/// One step: who did what and when; the agent's own words inside.
-fn step_view(step: &TaskStep, kind: TaskKind, first: bool, now: i64) -> View {
+/// One step: who did what and when; the agent's own words inside, whole.
+fn step_view(step: &TaskStep, text: Option<&str>, kind: TaskKind, first: bool, now: i64) -> View {
     use TaskStepKind as Kind;
     use controls::glyph;
     let who = now_ui::who(step.harness.as_deref(), step.model.as_deref());
@@ -533,16 +574,12 @@ fn step_view(step: &TaskStep, kind: TaskKind, first: bool, now: i64) -> View {
         Kind::Merged => (glyph::MERGE, "Merged into main".to_owned()),
         Kind::Discarded => (glyph::CLOSE, "Discarded".to_owned()),
     };
-    let text = step
-        .text
-        .as_deref()
-        .map(plain)
-        .filter(|text| !text.is_empty());
+    let text = text.filter(|text| !text.trim().is_empty());
     let mut lines = vec![KeyedView::new("words", controls::body(words.clone()))];
-    if let Some(text) = &text {
+    if let Some(text) = text {
         lines.push(KeyedView::new(
             "excerpt",
-            controls::secondary(text.lines().next().unwrap_or_default())
+            controls::secondary(plain(text).lines().next().unwrap_or_default())
                 .text_trimming(TextTrimming::CharacterEllipsis),
         ));
     }
@@ -557,7 +594,7 @@ fn step_view(step: &TaskStep, kind: TaskKind, first: bool, now: i64) -> View {
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .automation_name(words)
             .header(header)
-            .content(readable(&text))
+            .content(readable(text))
             .into(),
         None => controls::card_frame()
             .padding(Thickness::new(

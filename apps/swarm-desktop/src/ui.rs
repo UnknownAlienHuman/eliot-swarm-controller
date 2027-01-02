@@ -259,8 +259,12 @@ type MutationResult<T> = Result<T, eliot_core::Error>;
 /// A control the desktop moves keyboard focus to on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTarget {
+    /// The message box, or the question that stands in its place.
     Composer,
-    Search,
+    /// The page: its first control is the next Tab stop.
+    Page,
+    /// The pane that covers the conversation.
+    Pane,
 }
 
 /// Messages are plain owned data so background workers can return them.
@@ -319,7 +323,7 @@ impl PartialEq for DesktopInput {
 struct DesktopApp {
     report_open: bool,
     image: Fallible<crate::startup::Image>,
-    update: Fallible<bool>,
+    update: Fallible<crate::startup::Update>,
     restart_error: Option<String>,
     /// The checkout named by `--workspace`; it is registered through
     /// `project.discover` at start. Without the flag nothing is registered
@@ -345,6 +349,20 @@ struct DesktopApp {
     /// Keyboard focus held back until the window is the foreground window
     /// (see `take_focus`).
     focus_held: Option<FocusTarget>,
+    /// Keyboard focus to move once this update is done.
+    focus_wanted: Option<FocusTarget>,
+    /// The place, the pane, whether it covered the conversation and whether
+    /// a question stood in the message box's place, as the last update left
+    /// them.
+    focus_seen: (Option<shell_ui::Location>, bool, bool, bool),
+    /// The main area is collapsed under the pane that covers it.
+    main_collapsed: bool,
+    /// The navigation led to this place, or the person is in the search:
+    /// the keyboard stays there.
+    keeps_keyboard: bool,
+    page_ref: ElementRef<Border>,
+    decision_ref: ElementRef<Border>,
+    pane_ref: ElementRef<Button>,
     /// The saved window size the first frame declares (constant: a later
     /// declaration would resize the window after it is shown).
     preferred_window: Option<(u32, u32)>,
@@ -807,29 +825,67 @@ fn settle_command(
 const SETTLE_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl DesktopApp {
-    /// Programmatic keyboard focus (a no-op while the control is unbound).
-    /// Focusing a control activates a window that is not active, so a
-    /// desktop started without activation holds the request until its
+    /// Programmatic keyboard focus, once this update is done. Focusing a
+    /// control activates a window that is not active, so a desktop started
+    /// without activation holds the request until its
     /// window is the foreground window (`window_place::may_take_focus`,
     /// `ShellMsg::FocusHeld`); the latest request wins.
     fn take_focus(&mut self, target: FocusTarget) {
         // An open dialog owns the keyboard (a conversation's history that
         // lands behind it must not pull focus out of its field); closing it
         // gives focus back ([`DesktopApp::sync_dialog`]).
-        if self.dialog_kind() != 0 {
-            return;
+        if self.dialog_kind() == 0 {
+            self.focus_wanted = Some(target);
         }
+    }
+
+    /// A new place takes the keyboard, unless the navigation led there; so
+    /// does a pane that covers the conversation; a pane closed or docked and
+    /// a settled question that still had it give it back to the message box.
+    /// Another conversation opens in sight: a pane that would cover it closes.
+    fn sync_focus(&mut self, context: &ComponentContext<Self>) {
+        let place = self.location();
+        if place != self.focus_seen.0 && self.pane_covers() {
+            self.pane.full = false;
+            self.close_panel();
+        }
+        let covers = self.pane_covers();
+        if covers != self.main_collapsed && crate::elements::set_shown(split_ui::MAIN_ID, !covers) {
+            self.main_collapsed = covers;
+        }
+        let asks = !self.decisions().is_empty();
+        let seen = (place, self.panel_shown(), covers, asks);
+        let was = std::mem::replace(&mut self.focus_seen, seen);
+        let now = &self.focus_seen;
+        let chosen = std::mem::take(&mut self.keeps_keyboard);
+        let talk = self.main == Main::Conversation;
+        if now.0 != was.0 {
+            if !chosen {
+                self.take_focus(if talk {
+                    FocusTarget::Composer
+                } else {
+                    FocusTarget::Page
+                });
+            }
+        } else if now.2 && !was.2 {
+            self.take_focus(FocusTarget::Pane);
+        } else if talk
+            && !now.2
+            && (was.2
+                || !now.1 && was.1
+                || !now.3 && was.3 && crate::elements::has_focus(chat_ui::QUESTION_ID))
+        {
+            self.take_focus(FocusTarget::Composer);
+        }
+        let Some(target) = self.focus_wanted.take() else {
+            return;
+        };
         let hold = !crate::window_place::may_take_focus();
         crate::window_place::hold_focus(hold);
-        if hold {
-            self.focus_held = Some(target);
-            return;
+        self.focus_held = hold.then_some(target);
+        if !hold {
+            self.focus_now(target, shell_ui::FOCUS_TRIES, context);
         }
-        self.focus_held = None;
-        let _ = match target {
-            FocusTarget::Composer => self.chat.composer_ref.request_focus(),
-            FocusTarget::Search => self.nav.search_ref.request_focus(),
-        };
     }
 }
 
@@ -846,7 +902,7 @@ impl Component for DesktopApp {
         let mut app = Self {
             report_open: input.report_open,
             image: crate::startup::Image::running(),
-            update: Ok(false),
+            update: Ok(crate::startup::Update::Current),
             restart_error: None,
             opened_workspace: input.workspace.clone(),
             data_dir,
@@ -865,6 +921,13 @@ impl Component for DesktopApp {
             prefs_rev: 0,
             startup_done: false,
             focus_held: None,
+            focus_wanted: None,
+            focus_seen: (None, false, false, false),
+            main_collapsed: false,
+            keeps_keyboard: false,
+            page_ref: ElementRef::new(),
+            decision_ref: ElementRef::new(),
+            pane_ref: ElementRef::new(),
             preferred_window: input.window.map(|window| (window.width, window.height)),
             initial_bounds: input.bounds,
             // The first frame's guess from the saved size and panel widths,
@@ -872,9 +935,10 @@ impl Component for DesktopApp {
             layout: {
                 let widths = split_ui::PanelWidths::of(input.panels);
                 split_ui::Layout::of(
-                    input.window.map_or(tokens::layout::WINDOW_WIDTH, |window| {
-                        f64::from(window.width)
-                    }),
+                    input.window.map_or(
+                        (tokens::layout::WINDOW_WIDTH, tokens::layout::WINDOW_HEIGHT),
+                        |window| (f64::from(window.width), f64::from(window.height)),
+                    ),
                     widths.sidebar,
                     widths.pane,
                 )
@@ -959,7 +1023,6 @@ impl Component for DesktopApp {
                 pending_local: None,
                 waiting_label: None,
                 launches: HashMap::new(),
-                opened_from_search: false,
                 drafts: Rc::default(),
                 pending_retry: HashMap::new(),
                 steers_sent: crate::chat::SentSteers::default(),
@@ -1076,6 +1139,7 @@ impl Component for DesktopApp {
         self.sync_pane(context);
         self.reconcile_assignment_choices();
         self.sync_dialog(context);
+        self.sync_focus(context);
         self.sync_preview(context);
     }
 
@@ -1090,7 +1154,7 @@ impl DesktopApp {
         if self.close_busy
             || self.closing.is_some()
             || self.daemon_down()
-            || self.update != Ok(true)
+            || self.update != Ok(crate::startup::Update::Restart)
         {
             return;
         }

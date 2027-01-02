@@ -305,7 +305,7 @@ pub(super) fn path_row(title: &str, note: &str, path: &str, open: Callback<()>) 
     let shown = nav::display_path(path);
     let note = if note.is_empty() { &shown } else { note };
     controls::two_line_row(false)
-        .automation_name(format!("Open {title} in Explorer: {shown}"))
+        .automation_name(format!("Open in Explorer: {title}, {note}"))
         .on_click(open)
         .content(
             Grid::new()
@@ -326,12 +326,12 @@ pub(super) fn path_row(title: &str, note: &str, path: &str, open: Callback<()>) 
                         .content(controls::icon(controls::glyph::OPEN_FOLDER)),
                 )),
         )
-        .tooltip(format!("{TOOLTIP}: {note}"))
+        .tooltip(format!("{TOOLTIP}: {shown}"))
 }
 
 /// A list item about a path whose lines wrap (a cleanup item): the whole
 /// item opens the path, as [`path_row`] does, at the height of its lines.
-pub(super) fn path_item(name: &str, content: View, open: Callback<()>) -> View {
+pub(super) fn path_item(name: &str, path: &str, content: View, open: Callback<()>) -> View {
     controls::row(false)
         .automation_name(format!("Open {name} in Explorer"))
         .on_click(open)
@@ -347,7 +347,7 @@ pub(super) fn path_item(name: &str, content: View, open: Callback<()>) -> View {
                         .content(controls::icon(controls::glyph::OPEN_FOLDER)),
                 )),
         )
-        .tooltip(TOOLTIP)
+        .tooltip(format!("{TOOLTIP}: {}", nav::display_path(path)))
 }
 
 /// A path inside a sentence's block (Automations, Details): the path in

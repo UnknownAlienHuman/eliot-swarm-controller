@@ -13,10 +13,11 @@ const NOW: &str = "now";
 const NEEDS: &str = "needs";
 const FINISHED: &str = "finished";
 const AUTOMATIONS: &str = "automations";
-const PROJECTS: &str = "projects";
 const SETTINGS: &str = "settings";
 const PROJECT: &str = "project:";
 const PAGE: &str = "page:";
+/// The automation id of the search in the title bar.
+pub(super) const SEARCH_ID: &str = "eliot-search";
 
 /// One pane item: its name, and its count in an `InfoBadge`. Reactor 0.101
 /// has no `NavigationViewItem.InfoBadge`, so the badge is in the content.
@@ -71,6 +72,7 @@ impl DesktopApp {
         if tag == self.nav_tag() {
             return;
         }
+        self.keeps_keyboard = !matches!(tag, NEW_TASK | SETTINGS);
         match tag {
             NEW_TASK => self.new_task(context),
             NOW => self.open_place(Place::Now, context),
@@ -137,27 +139,14 @@ impl DesktopApp {
             place(FINISHED, controls::glyph::CHECK, "Finished", 0),
             place(AUTOMATIONS, controls::glyph::AUTOMATION, "Automations", 0),
         ];
-        let projects: Vec<KeyedView> = self
-            .nav_projects()
-            .into_iter()
-            .map(|(key, name)| {
-                let tag = format!("{PROJECT}{key}");
-                let selected = chosen == tag;
-                KeyedView::new(
-                    tag.clone(),
-                    item(&tag, controls::glyph::FOLDER, &name, 0, selected),
-                )
-            })
-            .collect();
-        if !projects.is_empty() {
-            items.push(KeyedView::new(
-                PROJECTS,
-                item(PROJECTS, controls::glyph::LIST, "Projects", 0, false)
-                    .selects_on_invoked(false)
-                    .is_expanded(true)
-                    .keyed_menu_items(projects),
-            ));
-        }
+        items.extend(self.nav_projects().into_iter().map(|(key, name)| {
+            let tag = format!("{PROJECT}{key}");
+            let selected = chosen == tag;
+            KeyedView::new(
+                tag.clone(),
+                item(&tag, controls::glyph::FOLDER, &name, 0, selected),
+            )
+        }));
         items
     }
 
@@ -232,6 +221,14 @@ impl DesktopApp {
                 context.callback(|label| Message::Shell(ShellMsg::SearchChosen(label))),
             ))
             .automation_name(hint);
+        // The window leaves the search on Esc; the box would write its last
+        // query back.
+        let search = Border::new()
+            .automation_id(SEARCH_ID)
+            .on_preview_key_down(RoutedCallback::new(|info: KeyEventInfo| {
+                info.key == VirtualKey::ESCAPE
+            }))
+            .content(search);
         let bar = TitleBar::new()
             .preferred_height(WindowTitleBarHeight::Tall)
             .title("Eliot Swarm")
@@ -244,7 +241,9 @@ impl DesktopApp {
                 ShellMsg::Back
             })))
             .on_pane_toggle_requested(context.message(Message::Shell(ShellMsg::SidebarToggled)))
-            .content(search);
+            // A box of its own for each place: its inner field keeps the
+            // name it was made with.
+            .content(Grid::new().keyed_children([KeyedView::new(hint, search)]));
         let mut view = NavigationView::new()
             .grid_row(1)
             .pane_display_mode(if self.layout.class == split_ui::SizeClass::Compact {

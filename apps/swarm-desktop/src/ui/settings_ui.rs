@@ -165,8 +165,8 @@ const INDEX: &[(Page, &str, &str)] = &[
     ),
     (
         Page::Daemon,
-        "Daemon",
-        "restart continue hold log level debug chats folder",
+        "Restart & log",
+        "daemon restart continue hold log level debug chats folder",
     ),
     (
         Page::Retention,
@@ -204,7 +204,7 @@ impl Page {
             Self::Attention => "Attention",
             Self::Accounts => "Accounts & proxies",
             Self::CloudMcp => "Cloud MCP",
-            Self::Daemon => "Daemon",
+            Self::Daemon => "Restart & log",
             Self::Retention => "Retention",
             Self::Advanced => "Settings file & history",
             Self::ExternalSessions => "External sessions",
@@ -293,7 +293,7 @@ pub(super) enum SettingsMsg {
     CleanupPlanned(
         Fallible<(
             eliot_core::api::CleanupPlan,
-            HashMap<String, String>,
+            crate::worktrees::Names,
             Option<eliot_core::api::DiskUsageView>,
         )>,
     ),
@@ -436,7 +436,12 @@ impl PolicyDraft {
 }
 
 /// `workspace.list` read to the end (or to the page bound).
-pub(super) type ManagedWorktrees = (Vec<eliot_core::api::ManagedWorkspaceView>, usize, bool);
+pub(super) type ManagedWorktrees = (
+    Vec<eliot_core::api::ManagedWorkspaceView>,
+    usize,
+    bool,
+    crate::worktrees::Names,
+);
 
 /// How long typing must rest before a typed change saves.
 const TYPING_PAUSE_MS: u64 = 800;
@@ -522,7 +527,7 @@ pub(super) struct SettingsState {
     /// Current disk totals shown alongside the cleanup plan.
     cleanup_disk_usage: Option<eliot_core::api::DiskUsageView>,
     cleanup_busy: bool,
-    cleanup_titles: HashMap<String, String>,
+    cleanup_titles: crate::worktrees::Names,
     /// Why the last plan or apply read failed.
     cleanup_error: Option<String>,
     /// Unchecked groups (a fresh review starts with
@@ -984,7 +989,7 @@ impl DesktopApp {
                 s.cleanup_confirm = false;
                 let Ok(data) = self.data_dir.clone() else {
                     s.cleanup_busy = false;
-                    s.cleanup_error = Some("Daemon data directory unavailable".to_owned());
+                    s.cleanup_error = Some("The data folder could not be opened".to_owned());
                     return;
                 };
                 let _task = context.spawn_background(move |_| {
@@ -1002,38 +1007,7 @@ impl DesktopApp {
                             .iter()
                             .map(|item| item.artifact.agent.clone())
                             .collect();
-                        let mut titles = HashMap::new();
-                        let mut after = None;
-                        // A bounded retained-summary read includes archived tasks,
-                        // unlike the sidebar's current page. No native-history I/O.
-                        for _ in 0..8 {
-                            let read = client::call(
-                                &data,
-                                &AgentListRequest {
-                                    archived: eliot_core::api::ArchivedFilter::Include,
-                                    after,
-                                    limit: 500,
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
-                            let Ok(page) = read else {
-                                break;
-                            };
-                            for row in &page.agents {
-                                let agent = &row.summary;
-                                if wanted.contains(&agent.id) {
-                                    titles.insert(agent.id.clone(), nav::summary_title(agent));
-                                }
-                            }
-                            if titles.len() == wanted.len() {
-                                break;
-                            }
-                            after = page.next;
-                            if after.is_none() {
-                                break;
-                            }
-                        }
+                        let titles = config_client::work_names(&data, &wanted).await;
                         let disk_usage = client::daemon_status(&data)
                             .await
                             .ok()
@@ -1108,7 +1082,7 @@ impl DesktopApp {
                     return;
                 }
                 let Ok(data) = self.data_dir.clone() else {
-                    s.cleanup_error = Some("Daemon data directory unavailable".to_owned());
+                    s.cleanup_error = Some("The data folder could not be opened".to_owned());
                     return;
                 };
                 let id = client::new_mutation_id();
@@ -1576,8 +1550,13 @@ impl DesktopApp {
         }
         self.settings.worktrees_loading = true;
         let _task = context.spawn_background(move |_| {
-            let reply = client::block_on(config_client::managed_workspaces(&data_dir))
-                .map_err(|error| error.to_string());
+            let reply = client::block_on(async {
+                let (rows, total, complete) = config_client::managed_workspaces(&data_dir).await?;
+                let wanted = rows.iter().map(|row| row.agent.clone()).collect();
+                let names = config_client::work_names(&data_dir, &wanted).await;
+                Ok((rows, total, complete, names))
+            })
+            .map_err(|error: eliot_core::Error| error.user_message());
             Message::Settings(SettingsMsg::WorktreesLoaded(Box::new(reply)))
         });
     }

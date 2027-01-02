@@ -180,6 +180,25 @@ fn item_task(item: &OwnerInboxItem) -> Option<String> {
         .or_else(|| item.subject.split(':').find(ulid).map(str::to_owned))
 }
 
+/// When a model's limit ends, for a Task that waits for it.
+fn limit_ends(item: &OwnerInboxItem, now: i64) -> Option<String> {
+    let at = item.wait.as_ref()?.next_at_ms.filter(|at| *at > now)?;
+    (item.kind == Kind::TaskWait && item.reason == "provider").then(|| {
+        format!(
+            "The models for this task have used up their limits. It goes on by itself when one is free again, at the latest {}.",
+            usage_ui::clock(at, now)
+        )
+    })
+}
+
+/// What the agent of a Task asks for, in its own words: the daemon puts them
+/// after its own first line.
+fn asked(item: &OwnerInboxItem) -> Option<String> {
+    let (_, words) = item.wait.as_ref()?.next_step.split_once("\n\n")?;
+    (item.reason == "blocked:input")
+        .then(|| words.strip_prefix("Blocked: ").unwrap_or(words).to_owned())
+}
+
 /// What happened, in one sentence, by the choice that solves it.
 fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
     match (item.kind, choice) {
@@ -187,6 +206,9 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
             "You are signed out. Sign in so that its agents can work again."
         }
         (_, "resume_task") => "This task was stopped. Continue starts it from where it was.",
+        (Kind::TaskWait, "clear_hold") => {
+            "The models for this task have used up their limits. It goes on by itself when one is free again."
+        }
         (_, "edit_task_goal") => "The task cannot go on as it is written. Change what you ask for.",
         (_, "keep" | "keep_workspace") => {
             "The work is over and its files are still there. Decide whether to keep them."
@@ -202,7 +224,6 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
         (_, choice) if choice.starts_with("approve") => {
             "The task waits for your approval. After it, the work goes on by itself."
         }
-        (_, "cancel" | "cancel_task") => "This cannot go on by itself. Discard ends it.",
         (Kind::Hold, _) if item.reason == "auth" => {
             "You were signed out. Sign in there again, then let its agents go on."
         }
@@ -251,7 +272,8 @@ impl DesktopApp {
 
     fn need(&self, items: &[&OwnerInboxItem]) -> Option<Need> {
         let does = |action: &&OwnerAction| {
-            !["inspect", "review", "reject", "pause"]
+            // Discard throws work away: it is offered under "…" only.
+            !["inspect", "review", "reject", "pause", "cancel"]
                 .iter()
                 .any(|word| action.choice.starts_with(word))
         };
@@ -287,6 +309,21 @@ impl DesktopApp {
                 "Agents left changes that are not saved in Git. Save what you need; the rest can be removed.",
                 Message::Shell(ShellMsg::SettingsPage(settings_ui::Page::Worktrees)),
             )),
+            Kind::TriggerWait if item.subject == "trigger:task.repair" => Some((
+                "Not now",
+                "Stopped tasks are not repaired by themselves at the moment. Look at the ones listed here.",
+                InboxMsg::Choose(vec![reference(item)], snooze()).into(),
+            )),
+            Kind::TaskWait if item.reason == "gate:accept_review" => Some((
+                "Read it",
+                "The result is ready. Read it, then approve it or ask for changes.",
+                open.clone(),
+            )),
+            Kind::TaskWait if item.reason == "review_independent_route" => Some((
+                "Choose a model",
+                "The work is done, but no model is left to review it. Add one under Review.",
+                Message::Shell(ShellMsg::SettingsPage(settings_ui::Page::Routing)),
+            )),
             Kind::TriggerWait => Some((
                 "Open automations",
                 "An automation is switched off after an error.",
@@ -314,7 +351,14 @@ impl DesktopApp {
                 let wait = item.owner_wait();
                 let words = wait
                     .map(|wait| wait.owner_action.as_ref().unwrap_or(&wait.next_step))
-                    .or(item.detail.as_ref())?;
+                    .or(item.detail.as_ref())
+                    .map(String::as_str);
+                let words = words.or_else(|| {
+                    let mut choices = item.choices.iter();
+                    choices
+                        .any(|other| other.choice.starts_with("cancel"))
+                        .then_some("This cannot go on by itself.")
+                })?;
                 let (button, message) = match (&task, agent) {
                     (Some(_), _) => ("Open the task".to_owned(), open.clone()),
                     (None, Some(_)) => ("Open the chat".to_owned(), open.clone()),
@@ -323,7 +367,7 @@ impl DesktopApp {
                         InboxMsg::Choose(same.clone(), snooze()).into(),
                     ),
                 };
-                (button, words.as_str(), message)
+                (button, words, message)
             }
         };
         let mut menu: Vec<(String, Message)> = Vec::new();
@@ -362,6 +406,9 @@ impl DesktopApp {
                 InboxMsg::Choose(same.clone(), snooze()).into(),
             ));
         }
+        let words = limit_ends(item, crate::handoff::now_ms())
+            .or_else(|| asked(item))
+            .unwrap_or_else(|| words.to_owned());
         let title = match (&task, agent, item.kind) {
             (Some(task), ..) => self.task_title(task).unwrap_or("A task").to_owned(),
             (None, _, Kind::Stuck) if item.subject.starts_with("worktree-removal:") => {
@@ -393,13 +440,16 @@ impl DesktopApp {
                     .map_or("A model", crate::picker::harness_label)
                     .to_owned()
             }
+            (None, None, Kind::TriggerWait) if item.subject == "trigger:task.repair" => {
+                "Automatic repair".to_owned()
+            }
             (None, None, Kind::TriggerWait) => "Automation".to_owned(),
             _ => "Swarm".to_owned(),
         };
         Some(Need {
             key: item.cursor(),
             title,
-            sentence: words.to_owned(),
+            sentence: words,
             age_ms: items.iter().map(|item| item.age_ms).max().unwrap_or(0),
             button,
             message,
@@ -500,7 +550,7 @@ impl DesktopApp {
                 self.refresh_owner_views(true, context);
             }
             InboxMsg::OpenAgent(agent) => {
-                self.monitor_update(MonitorMsg::RowOpened(agent), context);
+                self.open_agent(&agent, context);
             }
         }
     }
@@ -532,6 +582,10 @@ impl DesktopApp {
                 continue;
             }
             self.inbox.failed.remove(&shown);
+            if self.main == Main::Task {
+                // The button goes with the decision.
+                self.take_focus(FocusTarget::Page);
+            }
             let key = format!("{shown}#{}", action.choice);
             let request = OwnerDecideRequest {
                 id: self.inbox.ledger.id_for(&key),
@@ -563,12 +617,8 @@ impl DesktopApp {
                 limit: Some(OwnerInboxRequest::MAX_ROWS),
             };
             ShellMsg::Inbox(InboxMsg::Loaded(
-                client::block_on(eliot_client::client_call_typed(
-                    &data_dir,
-                    "owner.inbox",
-                    &request,
-                ))
-                .map_err(|error: eliot_core::Error| error.user_message()),
+                client::block_on(client::read(&data_dir, "owner.inbox", &request))
+                    .map_err(|error| error.user_message()),
             ))
         });
     }
@@ -723,10 +773,7 @@ fn need_card(need: Need, context: &mut ViewContext<DesktopApp>) -> View {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .tooltip(need.title.clone()),
         ),
-        KeyedView::new(
-            "sentence",
-            controls::body(need.sentence).text_wrapping(TextWrapping::Wrap),
-        ),
+        KeyedView::new("sentence", now_ui::need_sentence(&need.sentence)),
         KeyedView::new(
             "age",
             controls::secondary(format!("Waits {}", monitor::elapsed_label(need.age_ms))),

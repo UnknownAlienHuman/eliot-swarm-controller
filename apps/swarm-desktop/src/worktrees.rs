@@ -10,24 +10,37 @@ use eliot_core::api::{
     DiskUsageView, ManagedWorkspaceView,
 };
 
+use eliot_core::WorkspacePhase;
+use std::collections::HashMap;
+
 use crate::nav;
 
 /// One managed worktree as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub path: String,
-    pub branch: String,
-    pub agent: String,
-    pub phase: String,
+    /// What it was made for.
+    pub title: String,
+    /// Who works or worked in it, and when.
+    pub line: String,
+}
+
+/// By Agent: what it worked on, and its line.
+pub type Names = HashMap<String, (String, String)>;
+
+/// The Task a branch of Swarm belongs to (`swarm/<Task>-g2`).
+pub fn task_of(branch: &str) -> Option<&str> {
+    Some(branch.strip_prefix("swarm/")?.rsplit_once("-g")?.0)
 }
 
 /// Managed worktrees grouped by project name, `(project, worktrees)`
-/// sorted by project then path: the logical name of each worktree's
+/// sorted by project then title: the logical name of each worktree's
 /// project label ([`nav::project_of`] over `checkouts`), never a
-/// registration ID.
+/// registration ID. `names` holds the title and the line of each Agent.
 pub fn grouped(
     rows: &[ManagedWorkspaceView],
     checkouts: &[nav::Checkout],
+    names: &Names,
 ) -> Vec<(String, Vec<Worktree>)> {
     let mut groups: Vec<(String, Vec<Worktree>)> = Vec::new();
     for row in rows {
@@ -37,14 +50,20 @@ pub fn grouped(
             &row.project
         };
         let project = nav::project_of(label, checkouts);
+        let (title, line) = names.get(&row.agent).cloned().unwrap_or_else(|| {
+            let title = "Copy of the project".to_owned();
+            (title, "Details unavailable".to_owned())
+        });
+        let state = match row.phase {
+            WorkspacePhase::Creating => Some("Being made"),
+            WorkspacePhase::Failed => Some("Could not be made"),
+            WorkspacePhase::Removing => Some("Being removed"),
+            WorkspacePhase::Ready | WorkspacePhase::Removed => None,
+        };
         let worktree = Worktree {
             path: nav::display_path(&row.worktree_path).to_owned(),
-            branch: row.branch.clone(),
-            agent: row.agent.clone(),
-            phase: serde_json::to_value(row.phase)
-                .ok()
-                .and_then(|value| value.as_str().map(|phase| phase.replace('_', " ")))
-                .unwrap_or_default(),
+            title,
+            line: state.map_or(line, str::to_owned),
         };
         match groups.iter_mut().find(|(name, _)| *name == project) {
             Some((_, worktrees)) => worktrees.push(worktree),
@@ -52,7 +71,8 @@ pub fn grouped(
         }
     }
     for (_, worktrees) in &mut groups {
-        worktrees.sort_by(|left, right| left.path.cmp(&right.path));
+        worktrees
+            .sort_by(|left, right| (&left.title, &left.path).cmp(&(&right.title, &right.path)));
     }
     groups.sort_by(|left, right| left.0.cmp(&right.0));
     groups
@@ -205,57 +225,31 @@ pub fn size_words(bytes: u64) -> String {
     }
 }
 
-/// Disk totals and the worktree decisions shown with the cleanup review.
+/// Disk totals and the worktrees that wait for a decision.
 pub fn disk_usage_line(usage: &DiskUsageView) -> String {
-    fn size(label: &str, directory: &DiskUsageDirectory) -> String {
-        match (directory.bytes, &directory.error_code) {
-            (Some(bytes), None) => format!("{label} {} ({bytes} bytes)", size_words(bytes)),
-            (None, Some(code)) => format!("{label} unavailable ({code})"),
-            _ => format!("{label} unavailable"),
-        }
-    }
-    let decisions = match (
-        usage.owner_decision_worktrees,
-        &usage.owner_decision_error_code,
-    ) {
-        (Some(count), None) => format!("{count} worktrees awaiting Owner decision"),
-        (None, Some(code)) => format!("Owner-decision worktrees unavailable ({code})"),
-        _ => "Owner-decision worktrees unavailable".to_owned(),
+    let size = |label: &str, directory: &DiskUsageDirectory| match directory.bytes {
+        Some(bytes) => format!("{label} {}", size_words(bytes)),
+        None => format!("{label} not measured"),
     };
-    let freshness = match (usage.snapshot_age_ms, usage.snapshot_end_age_ms) {
-        (Some(start), Some(end)) => format!(
-            "scan window {} ago to {} ago",
-            age_words(start),
-            age_words(end)
-        ),
-        (Some(age_ms), None) => format!("snapshot age {}", age_words(age_ms)),
-        _ => "snapshot age unavailable".to_owned(),
-    };
-    let refreshing = if usage.refreshing {
-        " · refreshing"
-    } else {
-        ""
-    };
-    format!(
-        "Disk use: {} · {} · {} · {decisions} · {freshness}{refreshing}",
-        size("artifacts", &usage.artifacts),
+    let mut line = format!(
+        "On disk: {}, {}, {}.",
+        size("files of agents", &usage.artifacts),
         size("worktrees", &usage.worktrees),
-        size("plugins", &usage.plugins),
-    )
-}
-
-fn age_words(age_ms: u64) -> String {
-    if age_ms < 1_000 {
-        return format!("{age_ms}ms");
+        size("agent apps", &usage.plugins),
+    );
+    if let Some(count @ 1..) = usage.owner_decision_worktrees {
+        line.push_str(&format!(
+            " {} for your decision.",
+            eliot_core::count_words(count as u64, "worktree waits", "worktrees wait")
+        ));
     }
-    let seconds = age_ms / 1_000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3_600 {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60)
+    if let Some(age) = usage.snapshot_age_ms {
+        line.push_str(&format!(
+            " Measured {} ago.",
+            crate::monitor::elapsed_label(age as i64)
+        ));
     }
+    line
 }
 
 /// A plan or apply reason code in words.
@@ -298,9 +292,8 @@ pub fn reason_words(reason: &str) -> String {
     }
 }
 
-/// One item's line: its name, then its size, its keep or remove reason and
-/// where it is. A native session or chat folder is named by its task's
-/// `title` when known, its Agent id then leading the second line.
+/// One item's line: its name, then its size and its keep or remove reason.
+/// An item of an Agent is named by its `title` when known.
 pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, String) {
     let path = &item.artifact.path;
     let tail = path
@@ -315,26 +308,20 @@ pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, Strin
         )
     };
     let harness = crate::picker::harness_label(&item.artifact.purpose);
-    let agent = &item.artifact.agent;
     let chat = CleanupGroup::of(item) == CleanupGroup::Chats;
     let name = match (item.artifact.kind, title) {
-        (ArtifactKind::Branch, _) => tail.to_owned(),
+        (ArtifactKind::Branch, title) => title
+            .filter(|_| task_of(tail).is_some())
+            .unwrap_or(tail)
+            .to_owned(),
         (ArtifactKind::ProjectRegistration, _) => item.artifact.project.clone(),
-        // A native session is named by its task, not its store reference.
-        (ArtifactKind::NativeSession, Some(title)) => title.to_owned(),
-        // No title read: the app's session, its Agent on the second line.
         (ArtifactKind::NativeSession, None) => format!("{harness} session"),
+        (ArtifactKind::NativeSession | ArtifactKind::Worktree, Some(title)) => title.to_owned(),
         (_, Some(title)) if chat => title.to_owned(),
-        (ArtifactKind::Worktree, _) => match &item.artifact.git {
-            Some(git) => format!("{} · branch {}", folder(), git.branch),
-            None => folder(),
-        },
         _ => folder(),
     };
     let owner = match (item.artifact.kind, title) {
-        (ArtifactKind::NativeSession, Some(_)) => format!("{harness} session · {agent} · "),
-        (ArtifactKind::NativeSession, None) => format!("Agent {agent} · "),
-        (_, Some(_)) if chat => format!("{agent} · "),
+        (ArtifactKind::NativeSession, Some(_)) => format!("{harness} session · "),
         _ => String::new(),
     };
     let size = match (item.artifact.kind, item.bytes) {
@@ -347,10 +334,6 @@ pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, Strin
         "unmeasured" => "Unmeasured",
         _ => "Keep",
     };
-    let place = match item.artifact.kind {
-        ArtifactKind::NativeSession => String::new(),
-        _ => format!(" · {}", crate::nav::display_path(path)),
-    };
     // The app is known here: name it rather than "its app".
     let reason = match item.reason.as_str() {
         "native_archive_pending" if item.artifact.purpose == "opencode" => {
@@ -362,7 +345,7 @@ pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, Strin
         "no_native_archive" => format!("{harness} keeps its chat history"),
         other => reason_words(other),
     };
-    (name, format!("{owner}{size}{verdict}: {reason}{place}"))
+    (name, format!("{owner}{size}{verdict}: {reason}"))
 }
 
 /// Whether a group's size means anything (branches and archived native

@@ -70,6 +70,8 @@ pub enum Shortcut {
     Back,
     /// Alt+→ or the keyboard's Forward key.
     Forward,
+    /// Esc outside a popover, passed on to the focused control.
+    Escape,
     /// A key while a popover is open (taken from the focused control).
     Popover(PopoverKey),
     /// Enter outside a popover, passed on to the focused control; carries
@@ -230,6 +232,10 @@ pub fn key_event(
             PLAIN_ENTER_MS.store(crate::handoff::now_ms() as u64, Ordering::SeqCst);
         }
         match key {
+            VK_ESCAPE if first => {
+                note_input(Input::Key);
+                return (Some(Shortcut::Escape), false);
+            }
             VK_UP | VK_DOWN => note_input(Input::Arrow),
             VK_RETURN => {
                 note_input(Input::Enter);

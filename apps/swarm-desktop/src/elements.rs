@@ -84,7 +84,10 @@ struct UIElementVtbl {
     _6_19: [usize; 14],
     /// 20 `put_RenderTransformOrigin`.
     put_render_transform_origin: unsafe extern "system" fn(Raw, Point) -> HRESULT,
-    _21_108: [usize; 88],
+    _21_23: [usize; 3],
+    /// 24 `put_Visibility(Visibility)`.
+    put_visibility: unsafe extern "system" fn(Raw, i32) -> HRESULT,
+    _25_108: [usize; 84],
     /// 109 `get_XamlRoot`.
     xaml_root: Getter,
     _110_214: [usize; 105],
@@ -99,6 +102,7 @@ struct UIElementVtbl {
 }
 const _: () = {
     assert!(offset_of!(UIElementVtbl, put_render_transform_origin) == 20 * SLOT);
+    assert!(offset_of!(UIElementVtbl, put_visibility) == 24 * SLOT);
     assert!(offset_of!(UIElementVtbl, xaml_root) == 109 * SLOT);
     assert!(offset_of!(UIElementVtbl, add_handler) == 215 * SLOT);
     assert!(offset_of!(UIElementVtbl, transform_to_visual) == 217 * SLOT);
@@ -339,33 +343,43 @@ fn on_got_focus(_sender: Raw, args: Raw) {
     }
 }
 
-/// The sidebar row holding the last focused element, worked out from the
-/// window's update (outside WinUI's focus dispatch): its key, or `None`.
-/// The walk stops at the window's content root.
-pub fn resolve_focused_row() -> Option<String> {
+/// The focused element or the nearest one around it whose automation id
+/// `fits`, with that id, worked out from the window's update (outside
+/// WinUI's focus dispatch). The walk stops at the window's content root.
+fn around_focus(fits: impl Fn(&str) -> bool) -> Option<(String, IInspectable)> {
     let (focused, root) = STATE.with(|state| {
         let state = state.borrow();
         (state.focused.clone(), state.root.clone())
     });
-    let found = (|| -> Option<(String, IUIElement)> {
-        let tree = tree()?;
-        let statics =
-            windows_core::factory::<AutomationProperties, IAutomationPropertiesStatics>().ok()?;
-        let top: IUnknown = root?.cast().ok()?;
-        let mut node: IInspectable = focused?.cast().ok()?;
-        for _ in 0..MAX_ANCESTORS {
-            if node.cast::<IUnknown>().ok()? == top {
-                return None;
-            }
-            if let Some(id) = automation_id(&statics, &node)
-                && let Some(key) = id.to_string_lossy().strip_prefix(ROW_ID_PREFIX)
-            {
-                return Some((key.to_owned(), node.cast().ok()?));
-            }
-            node = parent(&tree, &node)?;
+    let tree = tree()?;
+    let statics =
+        windows_core::factory::<AutomationProperties, IAutomationPropertiesStatics>().ok()?;
+    let top: IUnknown = root?.cast().ok()?;
+    let mut node: IInspectable = focused?.cast().ok()?;
+    for _ in 0..MAX_ANCESTORS {
+        if node.cast::<IUnknown>().ok()? == top {
+            return None;
         }
-        None
-    })();
+        let id = automation_id(&statics, &node).map(|id| id.to_string_lossy());
+        if let Some(id) = id.filter(|id| fits(id)) {
+            return Some((id, node));
+        }
+        node = parent(&tree, &node)?;
+    }
+    None
+}
+
+/// Whether the keyboard is in the element with automation id `id`.
+pub fn has_focus(id: &str) -> bool {
+    around_focus(|found| found == id).is_some()
+}
+
+/// The key of the sidebar row holding the last focused element.
+pub fn resolve_focused_row() -> Option<String> {
+    let found = around_focus(|id| id.starts_with(ROW_ID_PREFIX)).and_then(|(id, row)| {
+        let key = id.strip_prefix(ROW_ID_PREFIX)?.to_owned();
+        Some((key, row.cast().ok()?))
+    });
     crate::shortcuts::set_row_focused(found.is_some());
     let key = found.as_ref().map(|(key, _)| key.clone());
     STATE.with(|state| state.borrow_mut().focused_row = found);
@@ -427,6 +441,18 @@ pub fn find(id: &str) -> Option<IInspectable> {
         }
     }
     None
+}
+
+/// Show or collapse the element with automation id `id`; false when it was
+/// not found. A collapsed element stays mounted with its state, but takes no
+/// keyboard focus and leaves the UI Automation tree.
+pub fn set_shown(id: &str, shown: bool) -> bool {
+    let Some(element) = find(id).and_then(|found| found.cast::<IUIElement>().ok()) else {
+        return false;
+    };
+    // `Visibility`: 0 is Visible, 1 is Collapsed.
+    // SAFETY: slot 24 of IUIElement is put_Visibility.
+    unsafe { (element.vtable().put_visibility)(element.as_raw(), i32::from(!shown)) }.is_ok()
 }
 
 /// The point under the start of the element with automation id `id`, in

@@ -200,7 +200,7 @@ fn show_switch(name: &str, on: bool, toggled: Callback<bool>) -> ToggleSwitch {
         .on_toggled(toggled)
 }
 
-/// A model: its name over its id, the way to it and its switch.
+/// A model: its name (its id in the tooltip), the way to it and its switch.
 fn model_row(row: ModelRow, context: &mut ViewContext<DesktopApp>) -> View {
     let ways = Rc::new(row.ways);
     let shown: Vec<usize> = (0..ways.len()).filter(|at| ways[*at].visible).collect();
@@ -213,13 +213,10 @@ fn model_row(row: ModelRow, context: &mut ViewContext<DesktopApp>) -> View {
     let mut cells = vec![
         KeyedView::new(
             "name",
-            StackPanel::new()
+            controls::body(row.title.clone())
                 .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    controls::body(row.title.clone())
-                        .text_trimming(TextTrimming::CharacterEllipsis),
-                    controls::secondary(id).text_trimming(TextTrimming::CharacterEllipsis),
-                )),
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .tooltip(id),
         ),
         KeyedView::new("switch", {
             let ways = ways.clone();
@@ -258,7 +255,7 @@ fn model_row(row: ModelRow, context: &mut ViewContext<DesktopApp>) -> View {
         ));
     }
     Grid::new()
-        .min_height(tokens::height::TWO_LINE_ROW)
+        .min_height(tokens::height::FORM_ROW)
         .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
         .column_spacing(tokens::spacing::MD)
         .keyed_children(cells)

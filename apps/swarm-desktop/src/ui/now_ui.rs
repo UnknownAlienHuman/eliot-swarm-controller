@@ -29,7 +29,7 @@ pub(super) enum NowMsg {
     All,
     /// Show the next page of it.
     More,
-    /// The selection a list reports when it is built or cleared.
+    /// A control reported its own state, not a choice.
     Nothing,
 }
 
@@ -55,7 +55,7 @@ struct WorkRow {
     at: i64,
     /// Somebody works on it now (not: it waits for its turn).
     active: bool,
-    open: Message,
+    open: Option<Message>,
     stop: Option<Message>,
     /// A chat's row menu.
     menu: Option<Target>,
@@ -119,8 +119,10 @@ fn task_step(task: &TaskSummary) -> (&'static str, String, i64, bool) {
         (TaskStatus::Held, Some(why)) if why.starts_with("integration") => {
             (glyph::HOLD, "Waits to be merged", false)
         }
+        (_, Some("review_independent_route")) => (glyph::REVIEW, "No model can review it", false),
+        (_, Some("blocked:input")) => (glyph::HOLD, "Needs something from you", false),
         (TaskStatus::Held, _) => (glyph::HOLD, "Cannot go on", false),
-        _ => (glyph::SCHEDULE, "Waits for a free agent", false),
+        _ => (glyph::SCHEDULE, "Waits for its turn", false),
     };
     (icon, words.to_owned(), changed, active)
 }
@@ -219,6 +221,11 @@ impl DesktopApp {
             .as_deref()
     }
 
+    /// The title of the Task whose branch this is.
+    pub(super) fn branch_task(&self, branch: &str) -> Option<&str> {
+        self.task_title(crate::worktrees::task_of(branch)?)
+    }
+
     pub(super) fn task_work(&self, id: &str) -> Option<eliot_core::api::TaskWork> {
         let tasks = &mut self.now.tasks.iter().flatten();
         tasks.find(|task| task.task_id == id)?.work.clone()
@@ -258,7 +265,9 @@ impl DesktopApp {
             message: task.work.as_ref().and_then(|work| work.message.clone()),
             at,
             active,
-            open: Message::Shell(ShellMsg::Task(task_ui::TaskMsg::Open(task.task_id.clone()))),
+            open: Some(Message::Shell(ShellMsg::Task(task_ui::TaskMsg::Open(
+                task.task_id.clone(),
+            )))),
             stop: (active && !stopping).then(|| {
                 Message::Shell(ShellMsg::Now(NowMsg::Stop(task.task_id.clone(), task.rev)))
             }),
@@ -277,6 +286,7 @@ impl DesktopApp {
             AgentClass::Failed | AgentClass::Lost | AgentClass::Unknown => {
                 (glyph::CHAT, format!("{who} stopped with an error"))
             }
+            _ if agent.unanswered => (glyph::WARNING, format!("{who} could not answer")),
             _ => (glyph::CHAT, format!("Chat with {who}")),
         };
         let when = if active || class == AgentClass::Waiting {
@@ -289,10 +299,13 @@ impl DesktopApp {
             glyph,
             title: self.agent_label(agent),
             line: format!("{words} · {when}"),
-            message: agent.status_line.clone().filter(|_| active),
+            message: agent
+                .status_line
+                .clone()
+                .filter(|_| active || agent.unanswered),
             at: agent.updated_at,
             active,
-            open: Message::Shell(ShellMsg::AgentOpened(agent.clone())),
+            open: Some(Message::Shell(ShellMsg::AgentOpened(agent.clone()))),
             stop: (active
                 && self.stop_button(&agent.id, agent.generation)
                     == Some(monitor_view::StopButton::Ready))
@@ -336,25 +349,22 @@ impl DesktopApp {
             .map(|agent| self.chat_row(agent, now));
         let mut rows: Vec<WorkRow> = tasks.chain(chats).collect();
         rows.sort_by_key(|row| (!row.active, row.at));
-        // A start that waits for its turn: "what: why".
+        // Starts that wait for their turn, each of them.
         rows.extend(
             self.sections_now(&self.checkouts())
                 .iter()
                 .flat_map(|section| section.waits.iter())
-                .map(|wait| {
-                    let (what, why) = wait.split_once(": ").unwrap_or((wait, "Waits to start"));
-                    WorkRow {
-                        key: format!("wait:{wait}"),
-                        glyph: controls::glyph::SCHEDULE,
-                        title: what.to_owned(),
-                        line: why.to_owned(),
-                        message: None,
-                        at: now,
-                        active: false,
-                        open: Message::Shell(ShellMsg::Now(NowMsg::Nothing)),
-                        stop: None,
-                        menu: None,
-                    }
+                .map(|(id, why)| WorkRow {
+                    key: format!("wait:{id}"),
+                    glyph: controls::glyph::SCHEDULE,
+                    title: "Queued launch".to_owned(),
+                    line: why.clone(),
+                    message: None,
+                    at: now,
+                    active: false,
+                    open: None,
+                    stop: None,
+                    menu: None,
                 }),
         );
         rows
@@ -401,7 +411,15 @@ impl DesktopApp {
         items.push(group("In work", active));
         items.push(KeyedView::new(
             "working",
-            work_list(working, "Nobody works at the moment.", context),
+            work_list(
+                working,
+                match (&self.now.tasks, &self.now.error) {
+                    (Some(_), _) => "Nobody works at the moment.",
+                    (None, Some(_)) => "Not known: the tasks could not be read.",
+                    (None, None) => "Reading…",
+                },
+                context,
+            ),
         ));
         if !needs.is_empty() {
             items.push(group("Needs you", needs.len()));
@@ -542,6 +560,15 @@ pub(super) fn row(glyph: &str, text: Vec<KeyedView>, buttons: Vec<KeyedView>) ->
         ))
 }
 
+/// Why an item waits: an agent's own words can be long, the page of the
+/// work shows them whole.
+pub(super) fn need_sentence(words: &str) -> TextBlock {
+    controls::body(words)
+        .text_wrapping(TextWrapping::Wrap)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .max_lines(3)
+}
+
 /// One trimmed line, whole in its tooltip.
 fn one_line(key: &'static str, block: TextBlock, words: &str) -> KeyedView {
     KeyedView::new(
@@ -552,113 +579,117 @@ fn one_line(key: &'static str, block: TextBlock, words: &str) -> KeyedView {
     )
 }
 
-fn list(
-    rows: Vec<(String, String, View)>,
-    opens: Vec<Message>,
-    context: &mut ViewContext<DesktopApp>,
-) -> View {
-    ListView::new()
-        .selection_mode(ListViewSelectionMode::Single)
-        .selected_index(None)
-        .on_selection_changed(context.callback(move |index: Option<usize>| {
-            index
-                .and_then(|index| opens.get(index).cloned())
-                .unwrap_or(Message::Shell(ShellMsg::Now(NowMsg::Nothing)))
-        }))
-        .items(
-            rows.into_iter()
-                .map(|(key, name, view)| DataItem::new(key, name).content(view)),
-        )
-        .into()
+/// A list of rows: a press or Enter on one opens it, its own buttons stay
+/// beside it.
+fn list(rows: Vec<KeyedView>) -> View {
+    StackPanel::new().keyed_children(rows).into()
+}
+
+fn list_row(name: String, open: Option<Callback<()>>, content: Grid, button: Option<View>) -> Grid {
+    let row = controls::row(false)
+        .is_enabled(open.is_some())
+        .automation_name(name)
+        .content(content);
+    let row = match open {
+        Some(open) => row.on_click(open),
+        None => row,
+    };
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(tokens::spacing::SM)
+        .keyed_children(crate::views::slots([
+            Some(row.into()),
+            button.map(|button| {
+                Border::new()
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(button)
+                    .into()
+            }),
+        ]))
 }
 
 fn work_list(rows: Vec<WorkRow>, empty: &str, context: &mut ViewContext<DesktopApp>) -> View {
     if rows.is_empty() {
         return page_ui::quiet(empty);
     }
-    let opens = rows.iter().map(|row| row.open.clone()).collect();
-    let rows = rows
-        .into_iter()
-        .map(|work| {
-            let mut text = vec![
-                one_line(
-                    "title",
-                    controls::text(work.title.clone(), tokens::text::EMPHASIZED),
-                    &work.title,
-                ),
-                one_line("line", controls::body(work.line.clone()), &work.line),
-            ];
-            if let Some(message) = &work.message {
-                text.push(one_line(
-                    "message",
-                    controls::secondary(message.clone()),
-                    message,
-                ));
-            }
-            let stop = work.stop.map(|stop| {
-                KeyedView::new(
-                    "stop",
-                    Button::new()
-                        .automation_name(format!("Stop {}", work.title))
-                        .on_click(context.message(stop))
-                        .content("Stop"),
-                )
-            });
-            let view = row(work.glyph, text, stop.into_iter().collect());
-            let view: View = match work.menu {
-                Some(target) => Border::new()
-                    .content(view)
-                    .on_pointer_pressed(context.callback(move |info: PointerEventInfo| {
-                        Message::Menu(if info.is_right_button_pressed {
-                            MenuMsg::Requested(target.clone(), info.window_x, info.window_y, false)
-                        } else {
-                            MenuMsg::Ignored
-                        })
-                    }))
-                    .into(),
-                None => view.into(),
-            };
-            (work.key, format!("{}, {}", work.title, work.line), view)
-        })
-        .collect();
-    list(rows, opens, context)
+    let row_view = |work: WorkRow| {
+        let mut text = vec![
+            one_line(
+                "title",
+                controls::text(work.title.clone(), tokens::text::EMPHASIZED),
+                &work.title,
+            ),
+            one_line("line", controls::body(work.line.clone()), &work.line),
+        ];
+        if let Some(message) = &work.message {
+            text.push(one_line(
+                "message",
+                controls::secondary(message.clone()),
+                message,
+            ));
+        }
+        let stop = work.stop.map(|stop| {
+            Button::new()
+                .automation_name(format!("Stop {}", work.title))
+                .on_click(context.message(stop))
+                .content("Stop")
+                .into()
+        });
+        let view = list_row(
+            format!("{}, {}", work.title, work.line),
+            work.open.map(|open| context.message(open)),
+            row(work.glyph, text, Vec::new()),
+            stop,
+        );
+        let view: View = match work.menu {
+            Some(target) => Border::new()
+                .automation_id(format!("{}{}", crate::elements::ROW_ID_PREFIX, work.key))
+                .content(view)
+                .on_pointer_pressed(context.callback(move |info: PointerEventInfo| {
+                    Message::Menu(if info.is_right_button_pressed {
+                        MenuMsg::Requested(target.clone(), info.window_x, info.window_y, false)
+                    } else {
+                        MenuMsg::Ignored
+                    })
+                }))
+                .into(),
+            None => view.into(),
+        };
+        KeyedView::new(work.key, view)
+    };
+    list(rows.into_iter().map(row_view).collect())
 }
 
 fn needs_list(needs: Vec<Need>, context: &mut ViewContext<DesktopApp>) -> View {
-    let opens = needs.iter().map(|need| need.open.clone()).collect();
-    let rows = needs
-        .into_iter()
-        .map(|need| {
-            let line = format!("Waits {}", monitor::elapsed_label(need.age_ms));
-            let text = vec![
-                one_line(
-                    "title",
-                    controls::text(need.title.clone(), tokens::text::EMPHASIZED),
-                    &need.title,
-                ),
-                KeyedView::new(
-                    "sentence",
-                    controls::body(need.sentence.clone()).text_wrapping(TextWrapping::Wrap),
-                ),
-                KeyedView::new("age", controls::secondary(line)),
-            ];
-            let button = KeyedView::new(
-                "do",
-                Button::new()
-                    .style(ButtonStyle::Accent)
-                    .is_enabled(!need.busy)
-                    .automation_name(format!("{}: {}", need.button, need.title))
-                    .on_click(context.message(need.message))
-                    .content(need.button.clone()),
-            );
-            (
-                need.key,
+    let row_view = |need: Need| {
+        let line = format!("Waits {}", monitor::elapsed_label(need.age_ms));
+        let text = vec![
+            one_line(
+                "title",
+                controls::text(need.title.clone(), tokens::text::EMPHASIZED),
+                &need.title,
+            ),
+            KeyedView::new("sentence", need_sentence(&need.sentence)),
+            KeyedView::new("age", controls::secondary(line)),
+        ];
+        let button = Button::new()
+            .style(ButtonStyle::Accent)
+            .is_enabled(!need.busy)
+            .automation_name(format!("{}: {}", need.button, need.title))
+            .on_click(context.message(need.message))
+            .content(need.button);
+        KeyedView::new(
+            need.key,
+            list_row(
                 format!("{}. {}", need.title, need.sentence),
-                row(controls::glyph::ATTENTION, text, vec![button]).into(),
-            )
-        })
-        .collect();
-    list(rows, opens, context)
+                Some(context.message(need.open)),
+                row(controls::glyph::ATTENTION, text, Vec::new()),
+                Some(button.into()),
+            ),
+        )
+    };
+    list(needs.into_iter().map(row_view).collect())
 }
 
 /// Words at both ends of one line.

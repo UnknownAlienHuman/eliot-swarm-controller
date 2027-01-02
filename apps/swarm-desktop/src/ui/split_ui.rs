@@ -16,6 +16,12 @@ use tokens::layout::{
     RAIL_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, SPLIT_STEP, SPLITTER,
 };
 
+/// A question's height follows the window's in steps of this many DIPs.
+const QUESTION_STEP: f64 = 20.0;
+
+/// The automation id of the main area.
+pub(super) const MAIN_ID: &str = "eliot-main";
+
 /// The §6.2 size class of the client width in DIPs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SizeClass {
@@ -70,13 +76,17 @@ pub(super) struct Layout {
     /// below it (§9.4).
     pub(super) full_reading: bool,
     pub(super) full_reading_docked: bool,
+    /// The most a question of the agent takes of the height: half of the
+    /// window, in steps, so that a resize renders the window seldom.
+    pub(super) question_height: u32,
 }
 
 impl Layout {
-    /// The layout of a client `width`: `sidebar` is the sidebar's width
-    /// (the rail's in a compact window or when hidden by choice), `pane`
-    /// the requested pane width, open or not (see [`Layout::docks`]).
-    pub(super) fn of(width: f64, sidebar: f64, pane: f64) -> Self {
+    /// The layout of a client `width` and `height`: `sidebar` is the
+    /// sidebar's width (the rail's in a compact window or when hidden by
+    /// choice), `pane` the requested pane width, open or not (see
+    /// [`Layout::docks`]).
+    pub(super) fn of((width, height): (f64, f64), sidebar: f64, pane: f64) -> Self {
         let class = SizeClass::of(width);
         let sidebar = beside(width, sidebar);
         // The main card: the window less the sidebar, the card's right
@@ -90,6 +100,7 @@ impl Layout {
             full_home: main >= tokens::layout::HOME_WIDTH + 2.0 * tokens::spacing::XL,
             full_reading: main >= reading,
             full_reading_docked: main - pane - DOCK_GAP >= reading,
+            question_height: (height / 2.0 / QUESTION_STEP) as u32 * QUESTION_STEP as u32,
         }
     }
 }
@@ -241,8 +252,8 @@ struct Drag {
 }
 
 pub(super) struct SplitShell {
-    /// The observed client width; none until the first size observation.
-    window: Option<f64>,
+    /// The observed client size; none until the first size observation.
+    window: Option<(f64, f64)>,
     widths: PanelWidths,
     /// The saved widths last adopted (a reset in Settings changes them).
     adopted: PanelWidths,
@@ -276,7 +287,7 @@ impl SplitShell {
     /// but can still narrow. Nothing moves before the first size
     /// observation.
     fn resize(&mut self, edge: Edge, width: f64) {
-        let Some(window) = self.window else {
+        let Some((window, _)) = self.window else {
             return;
         };
         let pane = if self.docked { self.widths.pane } else { 0.0 };
@@ -411,7 +422,11 @@ impl Component for SplitShell {
                 // The size the window restores to is read from its
                 // placement as it closes (`window_place`); a minimized
                 // window lays out by the width it restores to.
-                self.window = Some(crate::window_place::restored_width().unwrap_or(size.width));
+                // A minimized window keeps the height it had.
+                self.window = Some(match crate::window_place::restored_width() {
+                    Some(width) => (width, self.window.map_or(size.height, |last| last.1)),
+                    None => (size.width, size.height),
+                });
                 self.post_layout();
             }
             SplitMsg::Pressed(edge, info) => {
@@ -460,10 +475,9 @@ impl Component for SplitShell {
         // without rebuilding it: docked, its own width behind a hairline
         // with its handle; over the main area, both columns on the opaque
         // base, the conversation beneath keeping its scroll, selection and
-        // draft for Back to conversation. That conversation stays in UIA
-        // and the Tab order: Reactor 0.101 exposes no `Visibility`,
-        // `AccessibilityView` or `TabFocusNavigation` to take it out
-        // without disposing it (brand book §22.2).
+        // draft for Back to conversation. The window collapses [`MAIN_ID`]
+        // meanwhile, so neither Tab nor a screen reader gets there
+        // (`DesktopApp::sync_focus`).
         let pane: Option<View> = input.pane.as_ref().map(|pane| {
             let surface = Border::new().content(subtree(pane));
             let border = if input.over {
@@ -495,7 +509,15 @@ impl Component for SplitShell {
         context.on_window_size(context.callback(SplitMsg::Size));
         let columns = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .keyed_children(crate::views::slots([Some(subtree(&input.main)), pane]));
+            .keyed_children(crate::views::slots([
+                Some(
+                    Border::new()
+                        .automation_id(MAIN_ID)
+                        .content(subtree(&input.main))
+                        .into(),
+                ),
+                pane,
+            ]));
         // The page's surface, the same under every page.
         Border::new()
             .background(ThemeBrush::SolidBackground)

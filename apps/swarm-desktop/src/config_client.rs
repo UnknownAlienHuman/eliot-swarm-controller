@@ -12,6 +12,7 @@
 //! Each runs the same request/response validators the CLI runs.
 
 use eliot_core::ErrorCode;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[cfg(windows)]
@@ -37,7 +38,7 @@ use eliot_core::api::{
     ModelsCatalogResponse, ProfileListRequest, ProfileListResponse, ProjectRegistrationView,
     RetentionView, RoutingPreviewRequest, RoutingPreviewResponse, SettingsReadResponse,
     SettingsSaveRequest, SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TaskListRequest,
-    TaskListResponse, WorkspaceListRequest, WorkspaceListResponse,
+    TaskListResponse, TaskResult, WorkspaceListRequest, WorkspaceListResponse,
     discovery::ProjectListViewRequest,
 };
 use eliot_core::{Error, Result, RoutingDecision};
@@ -304,6 +305,60 @@ pub async fn managed_workspaces(
     Ok((rows, total, false))
 }
 
+/// What each of these Agents worked on and its line ("Codex · Stopped ·
+/// 2 h ago"), archived ones included; a Task's Agent is named by its Task.
+pub async fn work_names(data_dir: &Path, wanted: &HashSet<String>) -> crate::worktrees::Names {
+    let mut agents = Vec::new();
+    let mut after = None;
+    while agents.len() < wanted.len() {
+        let request = AgentListRequest {
+            archived: eliot_core::api::ArchivedFilter::Include,
+            after,
+            limit: 500,
+            ..Default::default()
+        };
+        let Ok(page) = crate::client::call(data_dir, &request).await else {
+            break;
+        };
+        // The list ends with an empty page.
+        if page.agents.is_empty() {
+            break;
+        }
+        let rows = page.agents.into_iter().map(|row| row.summary);
+        agents.extend(rows.filter(|agent| wanted.contains(&agent.id)));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    let tasks: HashMap<String, String> = if agents.iter().any(|agent| agent.task_id.is_some()) {
+        let tasks = current_tasks(data_dir, 0).await.unwrap_or_default();
+        let titles = tasks.into_iter();
+        titles
+            .filter_map(|task| Some((task.task_id, task.title?)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let now = crate::handoff::now_ms();
+    agents
+        .into_iter()
+        .map(|agent| {
+            let task = agent.task_id.as_ref().and_then(|task| tasks.get(task));
+            let title = task
+                .cloned()
+                .unwrap_or_else(|| crate::nav::summary_title(&agent));
+            let line = format!(
+                "{} · {} · {} ago",
+                crate::picker::harness_label(&agent.harness),
+                eliot_core::agent_verdict(agent.state, None).label,
+                crate::monitor::elapsed_label(now - agent.updated_at),
+            );
+            (agent.id, (title, line))
+        })
+        .collect()
+}
+
 /// Complete fleet totals for Settings › Usage: Agents working now or
 /// starting, all Agents (archived included), and the retention view.
 #[derive(Clone, Debug, PartialEq)]
@@ -465,18 +520,40 @@ pub async fn list_profiles(data_dir: &Path) -> Result<ProfileListResponse> {
     Ok(reply)
 }
 
-pub async fn task_detail(data_dir: &Path, task_id: String) -> Result<TaskGetResponse> {
-    crate::client::call(
-        data_dir,
-        &TaskGetRequest {
-            task_id,
-            section: "detail".to_owned(),
-            rev: None,
-            content_digest: None,
-            offset: None,
-        },
-    )
-    .await
+/// A Task and the whole text of its report. The steps of the detail hold
+/// only the beginning of a long one.
+pub async fn task_detail(
+    data_dir: &Path,
+    task_id: String,
+) -> Result<(TaskGetResponse, Option<String>)> {
+    let mut request = TaskGetRequest {
+        task_id,
+        section: "detail".to_owned(),
+        rev: None,
+        content_digest: None,
+        offset: None,
+    };
+    let detail = crate::client::call(data_dir, &request).await?;
+    request.section = "result".to_owned();
+    request.rev = Some(detail.task.rev);
+    let mut text = String::new();
+    loop {
+        let page = crate::client::call(data_dir, &request).await?;
+        text.push_str(&page.text);
+        request.offset = page.next_offset;
+        request.content_digest = Some(page.content_digest);
+        if request.offset.is_none() {
+            break;
+        }
+    }
+    let result: Option<TaskResult> = serde_json::from_str(&text)
+        .map_err(|error| crate::client::invalid_reply("task.get", &error.to_string()))?;
+    let report = result.and_then(|result| match result {
+        TaskResult::Report { artifact, .. } => Some(artifact),
+        TaskResult::NoChange { explanation, .. } => Some(explanation),
+        TaskResult::Change { .. } => None,
+    });
+    Ok((detail, report))
 }
 
 pub async fn project_tasks(

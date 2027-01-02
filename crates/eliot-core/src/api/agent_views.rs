@@ -146,12 +146,12 @@ pub fn agent_status_line(
         .or_else(|| native_notice.and_then(|notice| notice.provider_kind));
     if let Some(provider_kind) = provider_kind {
         let kind = match provider_kind {
-            ProviderRestrictionKind::RateLimit => "rate limited",
-            ProviderRestrictionKind::Quota => "quota exhausted",
-            ProviderRestrictionKind::Auth => "authentication required",
-            ProviderRestrictionKind::ModelRemoved => "model unavailable",
-            ProviderRestrictionKind::ModelMismatch => "model mismatch",
-            ProviderRestrictionKind::Outage => "provider outage",
+            ProviderRestrictionKind::RateLimit => "the provider asks to slow down",
+            ProviderRestrictionKind::Quota => "the model's limit is used up",
+            ProviderRestrictionKind::Auth => "you are signed out",
+            ProviderRestrictionKind::ModelRemoved => "the model is not offered any more",
+            ProviderRestrictionKind::ModelMismatch => "another model answered",
+            ProviderRestrictionKind::Outage => "the provider does not answer",
         };
         let waiting_for_provider = active_turn.is_some()
             && (matches!(
@@ -160,44 +160,38 @@ pub fn agent_status_line(
             ) || (native_notice.is_none()
                 && provider_hold.is_some_and(|hold| hold.waiting_for_active_turn)));
         let mut line = if waiting_for_provider {
-            format!("Waiting for the provider: {kind}")
+            format!("Waiting: {kind}")
         } else if provider_hold.is_some() {
-            format!("Provider hold: {kind}")
+            format!("On hold: {kind}")
         } else {
-            format!("Provider error: {kind}")
+            format!("Error: {kind}")
         };
-        if let Some(hold) = provider_hold {
-            line.push_str(&format!(
-                ", held {}",
-                elapsed_time(now_ms.saturating_sub(hold.updated_at))
-            ));
-        }
         match native_notice.map(|notice| notice.kind) {
-            Some(NativeNoticeKind::Retrying) => line.push_str(", retrying"),
-            Some(NativeNoticeKind::Reconnecting) => line.push_str(", reconnecting"),
+            Some(NativeNoticeKind::Retrying | NativeNoticeKind::Reconnecting) => {
+                line.push_str(", tries again now");
+            }
             Some(NativeNoticeKind::Error) => {}
-            None if waiting_for_provider => line.push_str(", retrying"),
+            None if waiting_for_provider => line.push_str(", tries again now"),
             None => {
                 if let Some(retry_at) = provider_hold
                     .and_then(|hold| hold.retry_at)
                     .filter(|at| *at > now_ms)
                 {
-                    line.push_str(&format!(", retry in {}", remaining_time(retry_at - now_ms)));
+                    line.push_str(&format!(
+                        ", tries again in {}",
+                        remaining_time(retry_at - now_ms)
+                    ));
                 }
             }
-        }
-        if let Some(message) = native_notice.and_then(|notice| notice.message.as_deref()) {
-            line.push_str(": ");
-            line.push_str(message);
         }
         return Some(line);
     }
 
     let notice = native_notice?;
     let lead = match notice.kind {
-        NativeNoticeKind::Retrying => "Harness retrying",
-        NativeNoticeKind::Reconnecting => "Harness reconnecting",
-        NativeNoticeKind::Error => "Harness error",
+        NativeNoticeKind::Retrying => "Tries again",
+        NativeNoticeKind::Reconnecting => "Connects again",
+        NativeNoticeKind::Error => "Error",
     };
     Some(match notice.message.as_deref() {
         Some(message) => format!("{lead}: {message}"),
@@ -218,24 +212,6 @@ fn remaining_time(milliseconds: i64) -> String {
             format!("{hours}h")
         } else {
             format!("{}d", hours.saturating_add(23).div_euclid(24))
-        }
-    }
-}
-
-fn elapsed_time(milliseconds: i64) -> String {
-    let seconds = milliseconds.max(0).div_euclid(1_000);
-    if seconds < 60 {
-        return "just now".to_owned();
-    }
-    let minutes = seconds.div_euclid(60);
-    if minutes < 60 {
-        format!("{minutes}m")
-    } else {
-        let hours = minutes.div_euclid(60);
-        if hours < 24 {
-            format!("{hours}h")
-        } else {
-            format!("{}d", hours.div_euclid(24))
         }
     }
 }

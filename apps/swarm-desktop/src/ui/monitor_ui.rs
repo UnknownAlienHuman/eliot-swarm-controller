@@ -10,8 +10,6 @@ use crate::ui::chat_ui::DraftAction;
 #[derive(Clone, Debug)]
 pub(super) enum MonitorMsg {
     MonitorLoaded(u64, Option<Box<MonitorSnapshot>>),
-    /// A monitor row: open its conversation and its details.
-    RowOpened(String),
     /// A lost or failed row's Resume, bound to the generation shown: open
     /// its conversation and resume it there.
     ResumeRequested(String, i64),
@@ -80,32 +78,11 @@ impl DesktopApp {
                     self.read_monitor(delay, context);
                 }
             }
-            MonitorMsg::RowOpened(id) => {
-                let agent = self
-                    .nav
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == id)
-                    .cloned()
-                    .or_else(|| {
-                        // A live row, or a Recently stopped one.
-                        let data = &self.monitor.data;
-                        data.tree
-                            .rows
-                            .iter()
-                            .find(|row| row.id == id)
-                            .map(row_agent)
-                    });
-                if let Some(agent) = agent {
-                    self.shell_update(ShellMsg::AgentOpened(agent.clone()), context);
-                    self.show_details(&agent.id, context);
-                }
-            }
             MonitorMsg::ResumeRequested(id, generation) => {
                 if self.submitting() {
                     return;
                 }
-                self.monitor_update(MonitorMsg::RowOpened(id.clone()), context);
+                self.open_agent(&id, context);
                 self.chat_update(
                     ChatMsg::DraftRequested(DraftAction::Resume {
                         agent: id,
@@ -118,6 +95,21 @@ impl DesktopApp {
                 self.stop_agent(&id, generation, context);
             }
             MonitorMsg::PanelChosen(panel) => self.choose_panel(panel, context),
+        }
+    }
+
+    /// Open an Agent's conversation by its id.
+    pub(super) fn open_agent(&mut self, id: &str, context: &ComponentContext<Self>) {
+        let rows = &self.monitor.data.tree.rows;
+        let agent = self
+            .nav
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned()
+            .or_else(|| rows.iter().find(|row| row.id == id).map(row_agent));
+        if let Some(agent) = agent {
+            self.shell_update(ShellMsg::AgentOpened(agent), context);
         }
     }
 
@@ -1339,6 +1331,7 @@ pub(super) fn row_agent(row: &MonitorRow) -> UiAgent {
         harness: row.harness.clone(),
         state: row.state,
         status_line: row.status_line.clone(),
+        unanswered: false,
         project_id: row.project.clone(),
         project_scope: row.project_scope.clone(),
         repo_common_dir: None,

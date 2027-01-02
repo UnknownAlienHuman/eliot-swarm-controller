@@ -481,7 +481,7 @@ Context — небольшой текст `Context 54%` при известно�
 
 ### 10.1. Decision panel в беседе
 
-Один и тот же запрос должен иметь одинаковый заголовок, варианты и смысл в беседе и Inbox. Панель содержит: что требуется, краткий контекст, варианты, необязательный комментарий и подтверждаемое действие. Технический request ID скрыт в Details.
+Один и тот же запрос должен иметь одинаковый заголовок, варианты и смысл в беседе и Inbox. Панель содержит: что требуется, краткий контекст, варианты, необязательный комментарий и подтверждаемое действие. Технический request ID скрыт в Details. Панель занимает не больше половины высоты окна: слова и поля прокручиваются, кнопки всегда видны.
 
 | Тип | Представление |
 |---|---|
@@ -575,7 +575,7 @@ Task detail читает историю Attempt, квитанции источн
 |---|---|
 | Tasks | Группы Active / Needs attention / Completed / Archived по реальным состояниям, search/filter и pagination. Название, состояние, model, workspace, last activity. |
 | Manager | Назначенный Agent, состояние, Open task; Claim/Assign/Launch/Release/Transfer только при допустимости. |
-| Worktrees | Путь, branch/base, owner, состояние работы/cleanup; Open folder, Open task, maintenance flow. |
+| Copies of the project | Название работы, для которой сделана копия; папка и ветка в подсказке, нажатие открывает папку. |
 | Who works where | Git paths и claims с источником/свежестью. Common workspace и unattributed changes обозначаются явно. |
 | Automations | Применимые rules/timers/assignments; переход в общий редактор с project filter. |
 | Policy | Краткая сводка проверок Task, доступа и публикации. Edit project settings открывает единственный редактор. |
@@ -665,7 +665,7 @@ Settings заменяет обычную навигацию на список к
 | Capacity в Usage | Занятость и резерв Account по данным маршрутизации | Не складывать слоты исполнения с квотой токенов провайдера. |
 | Accounts & proxies | Provider auth/status, Sign in; разрешённые endpoints/proxy configuration | Credentials обслуживает vendor/native flow. Secrets не выводятся в diagnostic copy. |
 | Cloud MCP | Remote owner connection/configuration и состояние | Не притворяется локальным Agent/PID. |
-| Daemon | Версия/связь, data directory, restart policy continue/hold, log level, chats folder, Stop Swarm | Stop/drain/force имеют разные последствия и результат. |
+| Restart & log | Версия/связь, data directory, restart policy continue/hold, log level, chats folder, Stop Swarm | Stop/drain/force имеют разные последствия и результат. |
 | Retention & storage | Поддерживаемые retention settings, размер/состав по запросу, cleanup | В проверенном backlog нагрузочная qualification retention ещё не подтверждена; дизайн не закрывает этот пункт. |
 | Advanced | Config revision/history, TOML view/edit/validation, diagnostics | Один `<data_dir>/config.toml`; typed forms и TOML не расходятся. |
 
@@ -715,7 +715,7 @@ Archive — организация истории. Страница содерж
 
 ### 17.2. Managed worktrees и cleanup
 
-Один экран показывает inventory workspaces и отдельно предлагает cleanup. Строка worktree содержит project, path, branch/owner и состояние. Факт «агент завершён» сам по себе не разрешает удалить директорию с результатом.
+Один экран показывает inventory workspaces и отдельно предлагает cleanup. Строка worktree называет работу, агента, его состояние и возраст; папка в подсказке. Факт «агент завершён» сам по себе не разрешает удалить директорию с результатом.
 
 Последовательность cleanup:
 
@@ -751,7 +751,7 @@ Native ContentDialog используется для короткого реше
 
 При выключенном автозапуске последнее окно приложения с активной работой показывает **Close Swarm?** со списком работы, включая ожидающий подтверждения ход и сообщения в очереди. **Keep working in the background** оставляет работу и очередь в фоне до 30 секунд непрерывного простоя, **Stop work and close** запрашивает остановку, **Cancel** (начальный фокус, Esc) сохраняет окно и работу. Команда закрытия доступна и поверх другого диалога. Если демон не отвечает или запись автозапуска недоступна, **Close window anyway** закрывает только окно без нового запроса. Без работы, с автозапуском или при подключении к внешнему демону подтверждение не нужно. Остановленная владельцем Task показывает причину и команду продолжения.
 
-Если версия подключённого демона отличается от версии окна и файл приложения по пути запуска заменён, одна информационная полоса **Swarm was updated** предлагает **Restart window**. Черновики бесед остаются в памяти до закрытия окна; полоса предупреждает об их потере. Только по нажатию открывается замена с сохранёнными размером и положением. Прежнее окно закрывается после подключения нового к тому же демону. При ошибке чтения или запуска оно остаётся открытым и показывает причину.
+Если версия подключённого демона отличается от версии окна, одна информационная полоса **Swarm was updated** говорит, что окно старее и часть страниц может не открыться. Непрочитанная страница называет ту же причину. Если файл приложения по пути запуска заменён, полоса предлагает **Restart window**. Черновики бесед остаются в памяти до закрытия окна; полоса предупреждает об их потере. Только по нажатию открывается замена с сохранёнными размером и положением. Прежнее окно закрывается после подключения нового к тому же демону. При ошибке чтения или запуска оно остаётся открытым и показывает причину.
 
 Для сложного выбора, approval и destructive action нет универсальной Enter-кнопки по умолчанию. Cancel/Close доступны клавиатурой; закрытие не теряет несохранённые изменения без пояснения. В диалоге достаточно места для multiline error, увеличенного текста и длинного пути. Рабочая область окна ограничивает максимальный размер, содержимое прокручивается. [W9], [G1]
 
@@ -801,7 +801,7 @@ Native ContentDialog используется для короткого реше
 | Ctrl+Shift+D | Details | Переключает контекстную панель. |
 | Alt+Left / Alt+Right | Back / Forward | Состояние чтения и ввода сохраняется. |
 | Enter / Shift+Enter | Send или Steer / newline | Только в composer, если нет IME composition, открытого меню или другого контролируемого ввода. |
-| Escape | Закрыть верхний popup/отменить selection | Не Stop Agent и не удаление draft. |
+| Escape | Закрыть верхний popup, выйти из поиска, закрыть боковую панель | Не Stop Agent и не удаление draft. |
 | Shift+F10 / Menu key | Context menu | На выбранной строке. |
 | Ctrl+F | Toggle favorite для выбранной модели | Только внутри model picker; не объявлять эту комбинацию глобальным поиском по всей истории без реализованного поиска. |
 
@@ -809,9 +809,9 @@ Native ContentDialog используется для короткого реше
 
 ### 19.2. Focus и assistive technology
 
-Порядок Tab следует видимой структуре. Списки используют native selection/arrow navigation, а не сотни несвязанных tab stops. Фокус виден в обеих темах и Contrast themes; его outline не обрезан parent panel.
+Порядок Tab следует видимой структуре. Строка списка — кнопка: Tab доходит до неё, Enter открывает; стрелка ничего не открывает. Фокус виден в обеих темах и Contrast themes; его outline не обрезан parent panel.
 
-После закрытия меню фокус возвращается к инициатору. После закрытия pane — к кнопке открытия/прежнему Main. После удаления строки — к следующей подходящей строке или заголовку списка. Фоновый event не перехватывает фокус. Selected task и focused row — разные состояния.
+После закрытия меню фокус возвращается к инициатору. Новое место получает фокус само: страница (следующий Tab — её первый элемент), беседа — поле сообщения или вопрос агента вместо него. Панель поверх беседы забирает фокус, а при переходе в другую беседу закрывается; закрытая или вставшая рядом панель, остановленный ход и отвеченный вопрос, если фокус ещё в нём, возвращают его в поле сообщения. После удаления строки — к следующей подходящей строке или заголовку списка. Фоновый event не перехватывает фокус. Selected task и focused row — разные состояния.
 
 Icon-only control имеет Automation name и tooltip. Form label связан с полем; validation error доступен screen reader. Статус отправки/ошибки объявляется один раз; токены streaming и постоянно обновляющийся CPU не создают бесконечные объявления. Tooltip не является единственным местом критического предупреждения.
 
@@ -833,7 +833,7 @@ Sentence case, конкретные глаголы, короткие причи�
 |---|---|
 | Неясный исход | `The result is not confirmed. Check the original command before sending again.` |
 | Revision conflict | `Settings changed elsewhere. Your edits are still here.` |
-| Provider hold | `This provider is temporarily unavailable. You can keep reading or choose an available model.` с реальной причиной ниже. |
+| Provider hold | `On hold: the model's limit is used up, tries again in 2d` |
 | Interrupt fallback | `The turn did not confirm interruption. Swarm stopped the agent.` |
 | Частичный diff | `Some changes are omitted by the preview limit.` |
 | Недостаточно данных | `Not reported by this harness.` либо `Last read …`, по фактической причине. |
@@ -959,7 +959,7 @@ Desktop использует upstream windows-rs через git source; `Cargo.l
 | Editable code font | В crates.io 0.100 отсутствовал | У `TextBox` builder по-прежнему нет этого свойства | Небольшие editable поля оставлять со штатным шрифтом; code preview/Open in editor — отдельная граница. |
 | Scroll metrics / programmatic scroll | В crates.io 0.100 отсутствовал | Используются `observe_view`, `ScrollViewMetrics`, `request_scroll_to` | Сохранять follow/jump и позицию чтения; проверить на Windows. |
 | Key/focus callbacks | Ограниченная поверхность | Hooks остаются для конкретных случаев | Проверять keyboard/IME/focus на Windows; наличие callback не доказывает все сценарии. |
-| Перекрытое содержимое вне focus/UIA | Отсутствовало | Reactor 0.101 (и upstream `056c965c02`) не даёт `UIElement.Visibility`, `AutomationProperties.AccessibilityView` и `UIElement.TabFocusNavigation`; `IsTabStop` есть только у `Border` и касается его самого, `IsHitTestVisible` — только указателя | Беседа под pane, лежащей поверх Main, остаётся в UIA и порядке Tab. Это API gap Reactor (§19.2): не удалять поддерево беседы ради него, иначе теряются scroll и selection. |
+| Перекрытое содержимое вне focus/UIA | Отсутствовало | Reactor 0.101 не даёт `UIElement.Visibility`; его ставит `elements.rs` | Пока pane лежит поверх Main, окно сворачивает Main (`Collapsed`): Tab и UIA туда не попадают, поддерево остаётся, draft, selection и scroll сохраняются. |
 | Native menu callbacks | Старая реализация сопоставляла labels | Текущий WinUI flyout bridge сохраняет item/action mapping | Не dispatch-ить по локализованному отображаемому тексту; проверить lifecycle/focus. |
 | Flyout imperative lifecycle | Не вся поверхность доступна через Reactor | Swarm сохраняет необходимый WinUI bridge | Это native interop, не повод заменять меню самодельными controls. |
 | Theme brush inventory | Небольшой enum | По-прежнему ограниченный набор | Использовать native control states; не вводить palette engine. |

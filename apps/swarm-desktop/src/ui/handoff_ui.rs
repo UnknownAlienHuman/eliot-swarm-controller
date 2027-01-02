@@ -145,7 +145,7 @@ impl DesktopApp {
                     epoch,
                     from: agent.clone(),
                     from_generation: generation,
-                    status: format!("Reading the SENDs of {agent} run {generation}…"),
+                    status: "Reading the messages…".to_owned(),
                     ..DialogState::default()
                 };
                 let Ok(data_dir) = self.data_dir.clone() else {
@@ -179,7 +179,7 @@ impl DesktopApp {
                     Ok(_) => handoff::omitted_note(omitted, client::MAX_LISTED_SENDS)
                         .trim()
                         .to_owned(),
-                    Err(error) => format!("SENDs not read: {error}"),
+                    Err(error) => format!("Messages not read: {error}"),
                 };
                 if let Ok(rows) = &sends {
                     self.handoff.task = rows.first().map(|row| row.id.clone());
@@ -966,8 +966,8 @@ impl DesktopApp {
                             .and_then(|task| rows.iter().position(|row| &row.id == task)),
                     )
                     .is_enabled(can_act)
-                    .placeholder_text("The SEND whose text opens the brief")
-                    .automation_name("Original task SEND")
+                    .placeholder_text("The message that opens the brief")
+                    .automation_name("Message that opens the brief")
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .on_selection_changed(
                         context.callback(|index| Message::Handoff(HandoffMsg::TaskPicked(index))),
@@ -1235,8 +1235,8 @@ impl DesktopApp {
         }
         let sends = match state.chosen.len() {
             0 => String::new(),
-            1 => ", plus 1 waiting SEND".to_owned(),
-            count => format!(", plus {count} waiting SENDs"),
+            1 => ", plus 1 waiting message".to_owned(),
+            count => format!(", plus {count} waiting messages"),
         };
         let carried = format!(
             "a brief from the original task, {from}'s context, claims, Goal and children{sends}"

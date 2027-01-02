@@ -1263,6 +1263,7 @@ impl DesktopApp {
                 })
         });
         let close: View = controls::bar_button(false)
+            .element_ref(&self.pane_ref)
             .grid_column(3)
             .vertical_alignment(VerticalAlignment::Center)
             .automation_name(format!("Close {title}"))
@@ -1471,29 +1472,17 @@ impl DesktopApp {
         let digest = read.digest.as_ref().ok();
         // The shown read is of another source until the chosen one lands.
         let diff = (read.source == changes.source).then_some(&read.diff);
-        if git.is_none()
-            && digest.is_none()
+        // The folder of a chat without a project is no Git checkout.
+        let chat = open.as_ref().and_then(|id| self.find_agent(id));
+        if chat.is_some_and(|agent| agent.chat && agent.project_id.is_empty())
             && let Some(Err(error)) = diff
+            && error.code == eliot_core::ErrorCode::Unavailable
         {
-            let why = [
-                git_error.clone(),
-                read.digest.as_ref().err().cloned(),
-                Some(diff_error_words(changes.source, error)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            items.push(KeyedView::new(
-                "failed",
-                super::page_ui::read_failed(
-                    format!("Couldn't read changes: {why}"),
-                    "Retry",
-                    !changes.reading,
-                    context.message(Message::Pane(PaneMsg::Refresh)),
-                ),
-            ));
-            return self.pane_body("Changes", items);
+            let words = "This chat has no project, so there are no changes to show.";
+            return self.pane_body(
+                "Changes",
+                vec![KeyedView::new("none", super::page_ui::quiet(words))],
+            );
         }
 
         let unnamed = changes.source == Source::LastTurn && self.last_turn_unnamed();
@@ -1571,7 +1560,12 @@ impl DesktopApp {
             )),
             Some(Err(error)) => items.push(KeyedView::new(
                 "files-error",
-                super::page_ui::error_line(diff_error_words(changes.source, error)),
+                super::page_ui::read_failed(
+                    diff_error_words(changes.source, error),
+                    "Retry",
+                    !changes.reading,
+                    context.message(Message::Pane(PaneMsg::Refresh)),
+                ),
             )),
             Some(Ok(diff)) if diff.reply.files.is_empty() => items.push(KeyedView::new(
                 "empty",
@@ -3097,7 +3091,6 @@ fn tree_row(
     };
     let button = controls::row(entry.selected)
         .grid_column(1)
-        .height(height)
         .min_height(height)
         .automation_name(format!("Open {words}"))
         .on_click(context.message(Message::Pane(PaneMsg::TreeOpen(row.id.clone()))))

@@ -325,7 +325,7 @@ async fn load_harness_ui(
         false,
     )
     .await
-    .map_err(|error| with_connect_hint(path, error));
+    .map_err(|error| call_error(path, error));
     let response = decode_client_result(method, result)?;
     request.validate_response(&response)?;
     Ok(Arc::new(response))
@@ -378,7 +378,7 @@ async fn client_call_with_identity_measured(
         path, &info, method, params, auth, &policy, timings, read_only,
     )
     .await
-    .map_err(|error| with_connect_hint(path, error))
+    .map_err(|error| call_error(path, error))
 }
 
 fn validate_client_call(method: &str, params: &Value) -> Result<()> {
@@ -410,7 +410,7 @@ pub async fn client_call_with_owner_credential(
     let policy = SecretPolicy::new([owner_credential]);
     raw_client_call_measured(path, &info, method, params, auth, &policy, None, false)
         .await
-        .map_err(|error| with_connect_hint(path, error))
+        .map_err(|error| call_error(path, error))
 }
 
 /// HTTP bridge only: signed identity has already been checked at the origin.
@@ -437,7 +437,7 @@ pub async fn client_call_with_remote_context(
     let result =
         raw_client_call_measured(path, &info, method, params, auth, &policy, None, read_only)
             .await
-            .map_err(|error| with_connect_hint(path, error))?;
+            .map_err(|error| call_error(path, error))?;
     let echoed: eliot_core::RemoteCallContext = result
         .get("remote_call")
         .cloned()
@@ -625,6 +625,17 @@ async fn raw_client_call_measured(
     response
         .into_result()
         .map_err(|error| core_error(error, policy))
+}
+
+/// Only a call that failed on this side gets the connection hint: a refusal
+/// by the daemon says itself what is wrong.
+fn call_error(path: &Path, error: Error) -> Error {
+    let here = error.failure_where.as_deref();
+    if here.is_some_and(|place| place.starts_with("client.")) {
+        with_connect_hint(path, error)
+    } else {
+        error
+    }
 }
 
 fn ipc_closed(read_only_or_unsent: bool, message: &str) -> Error {

@@ -177,7 +177,7 @@ pub fn omitted_note(omitted: usize, limit: usize) -> String {
     if omitted == 0 {
         String::new()
     } else {
-        format!(" Only the newest {limit} SENDs were read; {omitted} older one(s) are not listed.")
+        format!(" Only the newest {limit} messages were read; {omitted} older are not listed.")
     }
 }
 
@@ -232,11 +232,11 @@ pub fn outcome_summary(outcome: &Outcome) -> String {
         let brief = state_name(reply.brief_state);
         match reply.transfers.len() {
             0 => format!(
-                "Handed off to {}: the brief is {brief}; no waiting SENDs moved.",
+                "Handed off to {}: the brief is {brief}; no waiting messages moved.",
                 reply.to
             ),
             count => format!(
-                "Handed off to {}: the brief is {brief} and {count} waiting SEND(s) moved; {}.",
+                "Handed off to {}: the brief is {brief} and {count} waiting messages moved; {}.",
                 reply.to,
                 gate_meaning(&reply.successor_gate)
             ),
@@ -296,7 +296,7 @@ pub fn handoff_lines(reply: &HandoffResponse) -> Vec<String> {
         gate_meaning(&reply.successor_gate)
     ));
     if reply.transfers.is_empty() {
-        lines.push("No SENDs selected: context, claims, Goal and children only.".to_owned());
+        lines.push("No messages selected: context, claims, goal and subagents only.".to_owned());
     }
     for transfer in &reply.transfers {
         lines.push(format!(
@@ -375,11 +375,11 @@ pub fn switch_lines(reply: &SwitchResponse) -> Vec<String> {
 /// a task SEND, and the chosen order preserved.
 pub fn check_selection(task: Option<&str>, chosen: &[String]) -> Result<(), String> {
     if task.is_none() {
-        return Err("Pick the SEND that carries the original task.".to_owned());
+        return Err("Pick the message that carries the original task.".to_owned());
     }
     if chosen.len() > MAX_HANDOFF_SENDS {
         return Err(format!(
-            "At most {MAX_HANDOFF_SENDS} SENDs move in one handoff."
+            "At most {MAX_HANDOFF_SENDS} messages move in one handoff."
         ));
     }
     Ok(())
