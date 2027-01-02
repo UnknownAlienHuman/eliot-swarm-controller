@@ -596,6 +596,43 @@ pub async fn current_tasks(
     }
 }
 
+/// Why Tasks stopped at a failed step, by Task: when it stopped, and the
+/// words on its page. What is `known` of the same stop is not read again.
+pub type StopReasons = HashMap<String, (i64, String)>;
+
+pub async fn stop_reasons(
+    data_dir: &Path,
+    tasks: &[eliot_core::api::TaskSummary],
+    mut known: StopReasons,
+) -> StopReasons {
+    let mut reasons = HashMap::new();
+    for task in tasks {
+        if task.held_reason.as_deref() != Some("infra")
+            || task.status != eliot_core::api::TaskStatus::Held
+        {
+            continue;
+        }
+        let at = task.work.as_ref().map_or(0, |work| work.changed_at_ms);
+        if let Some(reason) = known.remove(&task.task_id).filter(|(was, _)| *was == at) {
+            reasons.insert(task.task_id.clone(), reason);
+            continue;
+        }
+        let request = TaskGetRequest {
+            task_id: task.task_id.clone(),
+            section: "detail".to_owned(),
+            rev: None,
+            content_digest: None,
+            offset: None,
+        };
+        if let Ok(reply) = crate::client::call(data_dir, &request).await
+            && let Some(wait) = reply.detail.and_then(|detail| detail.wait)
+        {
+            reasons.insert(task.task_id.clone(), (at, wait.next_step));
+        }
+    }
+    reasons
+}
+
 /// Who works where in one project (`who`): each live Agent's files by
 /// Git, its commits against the base and its claims; shared checkouts.
 pub async fn who(data_dir: &Path, project: String) -> Result<eliot_core::api::WhoResponse> {

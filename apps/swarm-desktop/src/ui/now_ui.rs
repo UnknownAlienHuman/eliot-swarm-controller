@@ -21,7 +21,7 @@ const FINISHED_PAGE: usize = 50;
 
 #[derive(Clone, Debug)]
 pub(super) enum NowMsg {
-    Loaded(Fallible<Vec<TaskSummary>>),
+    Loaded(Fallible<(Vec<TaskSummary>, config_client::StopReasons)>),
     /// Stop a Task at the revision shown.
     Stop(String, i64),
     Stopped(String, Box<MutationResult<TaskControlResponse>>),
@@ -36,6 +36,7 @@ pub(super) enum NowMsg {
 #[derive(Default)]
 pub(super) struct NowState {
     tasks: Option<Vec<TaskSummary>>,
+    reasons: config_client::StopReasons,
     error: Option<String>,
     read: feed::Refresh,
     /// Tasks whose Stop was sent.
@@ -82,9 +83,26 @@ pub(super) fn who(harness: Option<&str>, model: Option<&str>) -> String {
     }
 }
 
+/// A failed step in a few words, from what the page of the Task says.
+fn failed_step(why: &str) -> &'static str {
+    let why = why.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| why.contains(word));
+    if has(&["folder", "workspace", "worktree"])
+        && has(&["missing", "absent", "not found", "not exist", "no longer"])
+    {
+        "Its folder is gone"
+    } else if has(&["remaining checks"]) {
+        "The checks could not run"
+    } else if has(&["launch"]) {
+        "Its agent could not start"
+    } else {
+        "Swarm could not finish a step"
+    }
+}
+
 /// What happens on an unfinished Task: its icon, the words, since when and
-/// whether somebody works on it now.
-fn task_step(task: &TaskSummary) -> (&'static str, String, i64, bool) {
+/// whether somebody works on it now. `why` is the reason of a failed step.
+fn task_step(task: &TaskSummary, why: &str) -> (&'static str, String, i64, bool) {
     use controls::glyph;
     let work = task.work.as_ref();
     let who = who(
@@ -110,7 +128,9 @@ fn task_step(task: &TaskSummary) -> (&'static str, String, i64, bool) {
         }
         (TaskStatus::Review, _) => (glyph::REVIEW, "Waits for a reviewer", false),
         (_, Some("children")) => (glyph::HOLD, "Waits for its parts", false),
-        (_, Some("blocked:dependency")) => (glyph::HOLD, "Waits for another task", false),
+        (_, Some("blocked:dependency" | "dependency" | "gate:dependency")) => {
+            (glyph::HOLD, "Waits for another task", false)
+        }
         (_, Some("blocked:owner_stop")) => (glyph::HOLD, "Stopped by you", false),
         (_, Some("provider")) => (glyph::HOLD, "Waits for the model's limit", false),
         (TaskStatus::Held, Some(why)) if why.starts_with("gate:") => {
@@ -120,7 +140,24 @@ fn task_step(task: &TaskSummary) -> (&'static str, String, i64, bool) {
             (glyph::HOLD, "Waits to be merged", false)
         }
         (_, Some("review_independent_route")) => (glyph::REVIEW, "No model can review it", false),
-        (_, Some("blocked:input")) => (glyph::HOLD, "Needs something from you", false),
+        (_, Some("blocked:input")) => (glyph::HOLD, "Waits for your answer", false),
+        (_, Some("blocked:unclear")) => (glyph::HOLD, "The task is not clear enough", false),
+        (_, Some("blocked:access" | "blocked:permission")) => {
+            (glyph::HOLD, "A permission is missing", false)
+        }
+        (_, Some("blocked:cant")) => (glyph::HOLD, "Its agent could not do it", false),
+        (_, Some("blocked:route_missing" | "blocked:route_qualification")) => {
+            (glyph::HOLD, "No model is set for it", false)
+        }
+        (_, Some("analysis")) => (
+            glyph::SEARCH,
+            "Waits for a model to find what is wrong",
+            false,
+        ),
+        (_, Some("cyber_policy" | "cyber_policy_route")) => {
+            (glyph::HOLD, "The model refused the work", false)
+        }
+        (TaskStatus::Held, Some("infra")) => (glyph::HOLD, failed_step(why), false),
         (TaskStatus::Held, _) => (glyph::HOLD, "Cannot go on", false),
         _ => (glyph::SCHEDULE, "Waits for its turn", false),
     };
@@ -137,11 +174,14 @@ impl DesktopApp {
             return;
         }
         let since = crate::handoff::now_ms() - FINISHED_MS;
+        let known = self.now.reasons.clone();
         self.spawn_read(context, move || {
-            ShellMsg::Now(NowMsg::Loaded(
-                client::block_on(config_client::current_tasks(&data_dir, since))
-                    .map_err(|error| error.user_message()),
-            ))
+            let read = client::block_on(async {
+                let tasks = config_client::current_tasks(&data_dir, since).await?;
+                let reasons = config_client::stop_reasons(&data_dir, &tasks, known).await;
+                Ok::<_, eliot_core::Error>((tasks, reasons))
+            });
+            ShellMsg::Now(NowMsg::Loaded(read.map_err(|error| error.user_message())))
         });
     }
 
@@ -150,7 +190,8 @@ impl DesktopApp {
             NowMsg::Loaded(read) => {
                 let again = self.now.read.finish();
                 match read {
-                    Ok(tasks) => {
+                    Ok((tasks, reasons)) => {
+                        self.now.reasons = reasons;
                         self.now.stopping.retain(|id| {
                             tasks.iter().any(|task| {
                                 task.task_id == *id && task.work.as_ref().is_some_and(|w| w.running)
@@ -248,7 +289,8 @@ impl DesktopApp {
                 (controls::glyph::CLOSE, "Discarded".to_owned(), at, false)
             }
         } else {
-            task_step(task)
+            let why = self.now.reasons.get(&task.task_id);
+            task_step(task, why.map_or("", |(_, why)| why))
         };
         let line = if finished {
             format!("{words} · {}", usage_ui::clock(at, now))

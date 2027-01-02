@@ -32,20 +32,22 @@ fn daemon_switch(
         .into()
 }
 
-/// A row's number box over a `[daemon]` key; empty removes the key.
+/// A row's number box over a `[daemon]` key, in units of `unit` of what the
+/// key holds; empty removes the key.
 fn daemon_number(
     context: &mut ViewContext<DesktopApp>,
     daemon: &Value,
     pointer: &'static str,
-    minimum: f64,
+    unit: f64,
     name: &str,
 ) -> View {
     NumberBox::new()
         .width(tokens::layout::NUMBER_WIDTH)
-        .minimum(minimum)
-        .value(model::daemon_number(daemon, pointer))
+        .minimum(1.0 / unit)
+        .value(model::daemon_number(daemon, pointer).map(|value| value / unit))
         .automation_name(name)
-        .on_value_changed(context.callback(move |value| {
+        .on_value_changed(context.callback(move |value: Option<f64>| {
+            let value = value.map(|value| value * unit);
             Message::Settings(SettingsMsg::DaemonEdit(DaemonEdit::Number(pointer, value)))
         }))
         .into()
@@ -112,52 +114,52 @@ struct Kind {
 /// The kinds of `docs/spec/configuration.md` (automatic attention).
 const ATTENTION: [Kind; 6] = [
     Kind {
-        title: "No progress",
-        sentence: "Ask once after a quiet interval without events, running tools or worktree changes. Notify you after another.",
+        title: "An agent does nothing",
+        sentence: "Ask it once when it is silent, runs no tools and changes no files. Tell you if that goes on.",
         enabled: "/attention/no_progress/enabled",
         enabled_default: true,
         threshold: Some(("/attention/no_progress/threshold_secs", 1800)),
         step: Some((
             "/attention/no_progress/interrupt",
             "Interrupt it",
-            "After another quiet wait, stop the turn.",
+            "If it stays silent after the question, stop what it does.",
         )),
     },
     Kind {
-        title: "No code progress",
-        sentence: "Ask once if the agent works without changing files. Notify you if that continues.",
+        title: "An agent works but changes no files",
+        sentence: "Ask it once. Tell you if that goes on.",
         enabled: "/attention/no_code_progress/enabled",
         enabled_default: false,
         threshold: Some(("/attention/no_code_progress/threshold_secs", 900)),
         step: None,
     },
     Kind {
-        title: "Workers unattended",
-        sentence: "Tell the parent when a subagent goes silent or loses contact.",
+        title: "A helper of an agent is silent",
+        sentence: "Tell the agent that started it.",
         enabled: "/attention/children_unattended/enabled",
         enabled_default: true,
         threshold: Some(("/attention/children_unattended/threshold_secs", 900)),
         step: None,
     },
     Kind {
-        title: "Agent lost",
-        sentence: "Report an Agent whose process ended unexpectedly.",
+        title: "An agent ended unexpectedly",
+        sentence: "Tell you when its program closes in the middle of the work.",
         enabled: "/attention/agent_lost/enabled",
         enabled_default: true,
         threshold: None,
         step: None,
     },
     Kind {
-        title: "Source unhealthy",
-        sentence: "Report an agent app that stops answering Swarm.",
+        title: "An agent app does not answer",
+        sentence: "Tell you when Swarm loses contact with it.",
         enabled: "/attention/source_unhealthy/enabled",
         enabled_default: true,
         threshold: None,
         step: None,
     },
     Kind {
-        title: "Provider refusal",
-        sentence: "Report a provider that refuses a turn (limits, sign-in).",
+        title: "A model refuses to work",
+        sentence: "Tell you when its limit is used up or you are signed out.",
         enabled: "/attention/provider_refusal/enabled",
         enabled_default: true,
         threshold: None,
@@ -170,6 +172,8 @@ const ATTENTION: [Kind; 6] = [
 enum Unit {
     /// A switch, on by default or not.
     Switch(bool),
+    /// Seconds, read as minutes.
+    Minutes,
     Seconds,
     /// A retention window: unset keeps everything.
     Days,
@@ -204,7 +208,7 @@ fn daemon_fields() -> Vec<(&'static str, String, Unit, Effect)> {
             fields.push((
                 threshold,
                 format!("{}: wait", kind.title),
-                Unit::Seconds,
+                Unit::Minutes,
                 Effect::AtOnce,
             ));
         }
@@ -287,9 +291,12 @@ fn value_words(value: Option<&Value>, unit: Unit) -> String {
             }
         }
         (Unit::Days, Some(value)) => format!("{value} days"),
+        (Unit::Minutes, Some(value)) => {
+            format!("{} min", value.as_f64().unwrap_or_default() / 60.0)
+        }
         (Unit::WindowSeconds | Unit::Seconds, Some(value)) => format!("{value} s"),
         (Unit::Days | Unit::WindowSeconds, None) => "forever".to_owned(),
-        (Unit::Seconds, None) => "the default".to_owned(),
+        (Unit::Minutes | Unit::Seconds, None) => "the default".to_owned(),
         (Unit::Choice(choices), None) => format!("Default ({})", choices[0].1),
         (Unit::Choice(choices), Some(value)) => {
             let value = value.as_str().unwrap_or_default();
@@ -473,13 +480,13 @@ impl DesktopApp {
                     threshold,
                     controls::setting_row(
                         &format!("{}: wait", kind.title),
-                        &format!("Wait in seconds. Leave empty to use {default}."),
+                        &format!("Minutes. Leave empty for {}.", default / 60),
                         daemon_number(
                             context,
                             daemon,
                             threshold,
-                            1.0,
-                            &format!("{} wait in seconds", kind.title),
+                            60.0,
+                            &format!("{}: wait in minutes", kind.title),
                         ),
                     ),
                 ));
