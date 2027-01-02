@@ -54,12 +54,7 @@ pub(super) fn revision(connection: &Connection) -> Result<(i64, u64)> {
 }
 
 impl Store {
-    pub fn autonomy_from_snapshot(
-        &self,
-        since: i64,
-        until: i64,
-        confirmed: &super::StuckStates,
-    ) -> Result<AutonomyResponse> {
+    pub fn autonomy_from_snapshot(&self, since: i64, until: i64) -> Result<AutonomyResponse> {
         let connection = &self.connection;
         let observed = revision(connection)?;
         let cached = self.autonomy_cache.borrow();
@@ -68,12 +63,12 @@ impl Store {
             && !window_changes(connection, &cache.response, since, until)?
         {
             // Notes can resolve at a later timestamp. Owner waiting also
-            // depends on age, snoozes, and the live confirmed-stuck set.
+            // depends on the age of current decisions.
             let mut response = cache.response.clone();
             response.since_ms = since;
             response.until_ms = until;
             response.notes = activity::read_notes(connection, since, until)?;
-            response.owner_waiting = fleet::read_owner_waiting(connection, until, confirmed)?;
+            response.owner_waiting = fleet::read_owner_waiting(connection, until)?;
             (revision(connection)? == observed).then_some(response)
         } else {
             None
@@ -83,7 +78,7 @@ impl Store {
             Some(response) => response,
             None => {
                 let mut activity = activity::read(connection, since, until)?;
-                let fleet = fleet::read(connection, since, until, confirmed)?;
+                let fleet = fleet::read(connection, since, until)?;
                 if let Some(work) = &mut activity.work_in_git.counts {
                     work.accepted_change_cost = Some(outcomes::accepted_change_cost(
                         connection,

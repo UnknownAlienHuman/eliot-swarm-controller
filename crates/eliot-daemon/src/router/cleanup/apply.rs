@@ -22,7 +22,7 @@ impl Router {
                 Err(_) => {
                     let error =
                         Error::new(ErrorCode::SourceIntegrity, "Git resource row cannot decode");
-                    self.inner.store.write(|s, committed_at| {
+                    self.inner.store.write(|s, _| {
                         s.defer_git_resource(
                             &id,
                             &OwnerWait {
@@ -36,7 +36,6 @@ impl Router {
                                 next_at_ms: Some(now.saturating_add(60_000)),
                                 owner_action: None,
                             },
-                            committed_at,
                         )
                     })?;
                     crate::logging::record(

@@ -57,7 +57,7 @@ In the supported Linux image, the in-container supervisor starts the foreground 
 
 Restart or a writer stall exits 75. The watchdog records the incident and never starts a process. The installed supervisor restarts immediately on 75. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. On Windows the daemon exits 80 if it is inside a Job. The notice includes the OS launch error or exit code when available, never raw child output. A run lasting the startup window resets the delay.
 
-Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery shows it in the Owner inbox. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
+Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
 
 ### Локальный канал Windows
 
@@ -98,7 +98,7 @@ GitHub для claim не нужен: определения и состояни�
 
 Если остановку нельзя подтвердить, новый Task executor получает отдельное дерево от согласованной базы, а прежнее дерево не удаляется. Новое поколение любого scope не разрешает повторить неизвестный внешний эффект старого. Для remote вместо PID сверяется external_ref; отсутствие API отмены даёт orphan, а не фиктивную остановку.
 
-The Owner Inbox shows retained restart capacity on the exact stopped or lost Agent generation and links to its inspection. Recovery subscribes before inventory and repeats the same pass on process exit, a matching Store change or missed events. Windows waits on a recorded process or Job member and Linux on a process or group member. Unreadable custody keeps the reservation and one scoped wait. The shared maintenance pass wakes pending generations even if no process is observable or an exit watch failed. A failed inventory leaves the prior subscriptions and pending generations intact. A fresh pass checks custody and arms new exit waits. Release still requires the existing closure and source-drain evidence for that generation. The Inbox item disappears when the reservation is released or transferred.
+Retained capacity belongs to the stopped or lost Agent generation. Recovery subscribes before inventory and repeats the same pass on process exit, a matching Store change or missed events. Windows waits on a recorded process or Job member and Linux on a process or group member. Unreadable custody keeps the reservation and one scoped wait. The shared maintenance pass wakes pending generations even if no process is observable or an exit watch failed. A failed inventory leaves the prior subscriptions and pending generations intact. A fresh pass checks custody and arms new exit waits. Release still requires the existing closure and source-drain evidence for that generation.
 
 ## Сверка вместо доверия
 

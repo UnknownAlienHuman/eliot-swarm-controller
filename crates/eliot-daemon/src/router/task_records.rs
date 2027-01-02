@@ -1124,7 +1124,7 @@ impl Router {
                     usage: store.task_attempt_usage(&request.task_id)?,
                     history: store.task_attempt_history(&request.task_id)?,
                     gate,
-                    wait: store.task_current_wait(&request.task_id, now_ms())?,
+                    wait: store.task_current_wait(&request.task_id)?,
                     decisions: store.task_decisions(&request.task_id, now_ms())?,
                     edit_goal: (definition.goal.len() <= 12 * 1024
                         && !policy.contains_native_secret(&definition.goal))

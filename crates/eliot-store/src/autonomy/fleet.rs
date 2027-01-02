@@ -18,12 +18,7 @@ pub(super) struct Fleet {
     pub(super) usage: AutonomyRow<AutonomyUsage>,
 }
 
-pub(super) fn read(
-    tx: &Connection,
-    since: i64,
-    until: i64,
-    confirmed: &crate::StuckStates,
-) -> eliot_core::Result<Fleet> {
+pub(super) fn read(tx: &Connection, since: i64, until: i64) -> eliot_core::Result<Fleet> {
     if since > until {
         return Err(crate::Error::new(
             ErrorCode::Invalid,
@@ -33,7 +28,7 @@ pub(super) fn read(
 
     Ok(Fleet {
         project_policy: read_project_policy(tx, since, until)?,
-        owner_waiting: read_owner_waiting(tx, until, confirmed)?,
+        owner_waiting: read_owner_waiting(tx, until)?,
         usage: read_usage(tx, since, until)?,
     })
 }
@@ -172,14 +167,11 @@ fn read_project_policy(
 pub(super) fn read_owner_waiting(
     tx: &Connection,
     until: i64,
-    confirmed: &crate::StuckStates,
 ) -> eliot_core::Result<AutonomyRow<AutonomyOwnerWaiting>> {
-    let (items, _) = crate::owner_inbox::project(tx, until)?;
+    let items = crate::owner_inbox::project(tx, until)?;
     let waiting = items
         .into_iter()
-        .filter(|item| {
-            item.waiting_over_24h() && crate::owner_decisions::is_reportable(item, until, confirmed)
-        })
+        .filter(|item| item.waiting_over_24h())
         .collect::<Vec<_>>();
     let mut by_kind = std::collections::BTreeMap::new();
     for item in &waiting {

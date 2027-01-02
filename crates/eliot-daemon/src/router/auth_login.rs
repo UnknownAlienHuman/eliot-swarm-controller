@@ -116,14 +116,6 @@ fn note_desktop_refusal(method: &str, pid: u32) {
     );
 }
 
-pub(super) fn supports_login(harness: &str) -> bool {
-    cfg!(windows)
-        && HarnessCapabilities::of(harness)
-            .native_auth
-            .and_then(|capability| capability.login)
-            .is_some()
-}
-
 impl Router {
     async fn recover_auth_attempts(&self) -> Result<()> {
         #[cfg(windows)]
@@ -165,7 +157,7 @@ impl Router {
     }
 
     pub(super) fn harness_auth_applies(&self, harness: &str, snapshot: &Value) -> bool {
-        supports_login(harness) && Self::uses_native_login(harness, snapshot)
+        HarnessCapabilities::supports_login(harness) && Self::uses_native_login(harness, snapshot)
     }
 
     // Native credentials can work even when Swarm no longer opens a login window.
@@ -249,7 +241,7 @@ impl Router {
         {
             return Ok(());
         }
-        let supported = supports_login(&agent.harness);
+        let supported = HarnessCapabilities::supports_login(&agent.harness);
         store
             .write(|s, now| s.request_harness_login(&agent.harness, None, false, supported, now))?;
         self.signal_progress();
@@ -275,7 +267,7 @@ impl Router {
         if !SUPPORTED_HARNESSES.contains(&request.harness.as_str()) {
             return Err(Error::new(ErrorCode::Invalid, "unknown vendor harness"));
         }
-        if !supports_login(&request.harness) {
+        if !HarnessCapabilities::supports_login(&request.harness) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 "no verified interactive sign-in for this harness and platform",
@@ -316,7 +308,7 @@ impl Router {
 
     pub(super) async fn note_harness_auth_required(&self, harness: &str, code: Option<&str>) {
         if code != Some("auth_required")
-            || !supports_login(harness)
+            || !HarnessCapabilities::supports_login(harness)
             || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
             return;
@@ -361,7 +353,7 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::auth_login::AuthDesktopClaimRequest>,
     ) -> Result<RpcReply<eliot_core::api::auth_login::AuthDesktopClaimResponse>> {
         let request: AuthDesktopClaimRequest = params.decode()?;
-        let response = if supports_login(&request.harness)
+        let response = if HarnessCapabilities::supports_login(&request.harness)
             && self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
         {
             self.recover_auth_attempts().await?;

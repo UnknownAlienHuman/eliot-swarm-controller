@@ -104,10 +104,11 @@ impl Store {
         let Some(row) = problem_on(db, seq)? else {
             return Ok(None);
         };
-        let item = crate::owner_inbox::project_task_owner_wait(db, row.changed_at_ms, &row)?;
-        let Some(wait) = item.wait.filter(|w| w.owner_action.is_some()) else {
+        let item = crate::owner_inbox::task_wait(db, &row)?;
+        let wait = item.wait;
+        if wait.owner_action.is_none() {
             return Ok(None);
-        };
+        }
         let id = &row.task_id;
         let (_, source) = task_definition_on(db, id)?;
         let attempts: String = db!(db.query_row(

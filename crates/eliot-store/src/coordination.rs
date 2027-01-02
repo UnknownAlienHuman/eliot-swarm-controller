@@ -79,12 +79,6 @@ pub(super) fn delete_legacy_advisory_messages(
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 
-pub(super) fn is_daemon_incident_subject(subject: &str) -> bool {
-    subject.starts_with("daemon-restart:")
-        || subject.starts_with("daemon-panic:")
-        || subject.starts_with("store-writer:")
-}
-
 /// Only blockers without their own durable record need separate current state.
 pub(super) fn owner_wait_on(
     db: &Connection,
@@ -117,22 +111,6 @@ pub(super) fn sync_owner_wait_tx(
         db!(tx.execute("DELETE FROM supervisor_waits WHERE subject=?1", [subject]));
     }
     Ok(())
-}
-
-/// Only waits with an owner action belong in the retained-resource inbox.
-pub(crate) fn retained_owner_wait(
-    wait: Option<eliot_core::api::OwnerWait>,
-) -> Option<eliot_core::api::OwnerWait> {
-    wait.filter(|wait| wait.owner_action.is_some())
-}
-
-/// Retained sweep cursors without an owner action stay off the inbox.
-pub(crate) fn suppress_actionless_retained_wait(
-    subject: &str,
-    wait: &eliot_core::api::OwnerWait,
-) -> bool {
-    (subject.starts_with("task-cleanup:") || subject.starts_with("runtime-journal:"))
-        && wait.owner_action.is_none()
 }
 
 pub type MailSendResult = Change<MailSendResponse>;

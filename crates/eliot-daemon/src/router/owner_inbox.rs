@@ -36,33 +36,13 @@ impl Router {
         page: Option<OwnerInboxPage>,
     ) -> Result<OwnerProjection> {
         let readers = Arc::clone(&self.inner.projection_readers);
-        let confirmed = self.confirmed_stuck();
-        let mut projection = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             readers.read_with_task_routing(|store| {
-                store.owner_projection_from_snapshot(super::now_ms(), &confirmed, page)
+                store.owner_projection_from_snapshot(super::now_ms(), None, page)
             })
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))??;
-        for item in &mut projection.items {
-            let mut removed_login = false;
-            item.choices.retain(|choice| {
-                if choice.method != "auth.login" {
-                    return true;
-                }
-                let supported = choice
-                    .args
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .is_some_and(super::auth_login::supports_login);
-                removed_login = removed_login || !supported;
-                supported
-            });
-            if removed_login && item.kind == OwnerInboxKind::HarnessAuth {
-                item.detail = Some("Use the harness's own sign-in to restore access.".to_owned());
-            }
-        }
-        Ok(projection)
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))?
     }
 
     pub(super) async fn read_sidebar_counts(
@@ -70,14 +50,14 @@ impl Router {
     ) -> Result<(std::collections::BTreeMap<OwnerInboxKind, usize>, usize)> {
         // The desktop polls this constantly: reuse the warm pooled reader
         // (prepared statements and page cache) instead of opening a fresh
-        // read-only connection per call. Same snapshot projection,
-        // confirmation and snooze rules as before.
+        // read-only connection per call.
         let readers = Arc::clone(&self.inner.projection_readers);
-        let confirmed = self.confirmed_stuck();
         tokio::task::spawn_blocking(move || {
             readers.read_with_task_routing(|store| {
                 Ok((
-                    store.owner_inbox_counts_from_snapshot(super::now_ms(), &confirmed)?,
+                    store
+                        .owner_projection_from_snapshot(super::now_ms(), None, None)?
+                        .owner_inbox,
                     store.count_queued_commands()?,
                 ))
             })
@@ -134,13 +114,12 @@ impl Router {
         let request: OwnerDecideRequest = params.decode()?;
         request.validate()?;
         let action_id = ulid::Ulid::generate().to_string();
-        let confirmed = self.confirmed_stuck();
         let admission = self
             .inner
             .store
             .control_record()
             .await
-            .write(|s, now| s.admit_owner_decision(&request, action_id, now, &confirmed))?;
+            .write(|s, now| s.admit_owner_decision(&request, action_id, now))?;
         let (id, mut action) = match admission {
             OwnerDecisionAdmission::Action { id, action } => (id, action),
             OwnerDecisionAdmission::Snoozed => return decision_reply(true, None),
@@ -200,6 +179,7 @@ impl Router {
                     method,
                     "command.cancel"
                         | "task.gate.decide"
+                        | "task.manager.start"
                         | "task.cancel"
                         | "task.stop"
                         | "task.resume"
@@ -315,12 +295,12 @@ impl Router {
             .filter(|(subject, state)| {
                 previous.get(*subject) == Some(*state) || old.get(*subject) == Some(*state)
             })
-            .map(|(subject, state)| (subject.clone(), state.clone()))
+            .map(|(subject, state)| (subject.clone(), *state))
             .collect();
         let policy = self.secret_policy_snapshot();
         for (subject, state) in &confirmed {
             if old.get(subject) != Some(state) {
-                crate::logging::record_liveness_stuck(&policy, subject, &state.reason);
+                crate::logging::record_liveness_stuck(&policy, subject, state);
             }
         }
         let confirmed = Arc::new(confirmed);
@@ -334,7 +314,7 @@ impl Router {
             let Some(id) = subject.strip_prefix("command:") else {
                 continue;
             };
-            if let Err(error) = self.notify_stuck_command(subject, id, &state.reason).await {
+            if let Err(error) = self.notify_stuck_command(id, state).await {
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "daemon.liveness_note_failed",
@@ -345,7 +325,7 @@ impl Router {
         }
     }
 
-    async fn notify_stuck_command(&self, subject: &str, id: &str, reason: &str) -> Result<()> {
+    async fn notify_stuck_command(&self, id: &str, reason: &str) -> Result<()> {
         let (request, change) = {
             let mut store = self.inner.store.admission().await;
             let Some(command) = store.read()?.get_command(id)? else {
@@ -361,14 +341,12 @@ impl Router {
             let key = eliot_core::hex_digest(&Sha256::digest(format!("{reason}:{id}")));
             let thread = format!("{LIVENESS_MAIL_THREAD_PREFIX}{key}");
             if store.read()?.swarm_mail_thread_exists(&thread, issuer)?
-                || !store
-                    .read()?
-                    .command_still_stuck(subject, reason, super::now_ms())?
+                || !store.read()?.command_still_stuck(id, reason)?
             {
                 return Ok(());
             }
             let body = self.secret_policy_snapshot().redact_text(&format!(
-                "Command {id} ({}) is stuck: {reason}. Inspect with command.get (swarm cmd show {id}). The Owner inbox has the current actions.",
+                "Command {id} ({}) is stuck: {reason}. Inspect with command.get (swarm cmd show {id}).",
                 command.verb,
             ));
             let request = MailSendRequest {

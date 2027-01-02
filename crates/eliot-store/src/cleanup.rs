@@ -1,6 +1,5 @@
 //! Finished Runtime and workspace queries and Git publication references.
 use super::*;
-use crate::coordination::retained_owner_wait;
 use eliot_core::{ErrorCode, api::*};
 impl Store {
     pub fn runtime_generation_unused(&self, id: &str, generation: i64) -> Result<bool> {
@@ -160,22 +159,6 @@ impl GitParkReason {
             Self::NotAllowed => "not_allowed",
         }
     }
-}
-
-/// First live wait of one creating operation, if any. Every retained sync
-/// for the operation keys off this single read.
-fn retained_pending_tx(tx: &Transaction<'_>, op: &str) -> Result<Option<OwnerWait>> {
-    let pending: Option<String> = db!(tx
-        .query_row(
-            "SELECT json_extract(body,'$.wait') FROM git_resources
-             WHERE json_valid(body) AND json_extract(body,'$.op_id')=?1
-               AND json_type(body,'$.wait')='object'
-               AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
-            [op],
-            |r| r.get(0)
-        )
-        .optional());
-    pending.as_deref().map(decode_typed_json).transpose()
 }
 
 #[derive(serde::Deserialize)]
@@ -393,38 +376,14 @@ impl Store {
             .optional()))
     }
 
-    /// Fence one row the worker could not decode. The row keeps its state;
-    /// only its due instant and wait move, and the creating operation's
-    /// Owner wait stays in sync exactly like a settled retention.
-    pub fn defer_git_resource(&mut self, id: &str, wait: &OwnerWait, now: i64) -> Result<()> {
+    pub fn defer_git_resource(&mut self, id: &str, wait: &OwnerWait) -> Result<()> {
         self.task_write(|tx| {
-            let changed = db!(tx.execute(
+            db!(tx.execute(
                 "UPDATE git_resources SET body=json_set(body,'$.due_at',?2,'$.wait',json(?3))
                  WHERE json_valid(body) AND id=?1
                    AND cleanup_state IN ('planned','live','removing','retained')",
                 params![id, wait.next_at_ms, encode_json(wait)?]
             ));
-            if changed == 0 {
-                return Ok(());
-            }
-            let op: Option<String> = db!(tx
-                .query_row(
-                    "SELECT json_extract(body,'$.op_id') FROM git_resources WHERE id=?1",
-                    [id],
-                    |r| r.get(0)
-                )
-                .optional());
-            let Some(op) = op else { return Ok(()) };
-            let pending = retained_pending_tx(tx, &op)?;
-            crate::coordination::sync_owner_wait_tx(
-                tx,
-                &format!(
-                    "git:retention:{}",
-                    core::task_revision_digest(op.as_bytes())
-                ),
-                retained_owner_wait(pending).as_ref(),
-                now,
-            )?;
             Ok(())
         })
     }
@@ -508,11 +467,6 @@ impl Store {
                 ))
             };
             if changed==0 {return Ok(None);}
-            // One wait per creating operation, even for a whole reflog.
-            let pending = retained_pending_tx(tx, &row.op_id)?;
-            crate::coordination::sync_owner_wait_tx(tx,
-                &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
-                retained_owner_wait(pending).as_ref(),now)?;
             terminal.map(|state| {
                 let mut data=json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task,"state":state});
                 // A lost pin is the visible signal of a vanished ref.

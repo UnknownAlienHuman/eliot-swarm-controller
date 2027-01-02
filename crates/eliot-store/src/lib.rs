@@ -414,7 +414,7 @@ mod store_regression_tests {
                 .read_with_task_routing(|snapshot| {
                     snapshot.owner_projection_from_snapshot(
                         at,
-                        &Default::default(),
+                        None,
                         Some(OwnerInboxPage {
                             after: None,
                             aged_only: false,
@@ -451,21 +451,10 @@ mod store_regression_tests {
             select(before, &affected).detail.as_deref(),
             Some("Executor route could not be verified.")
         );
-        let item = select(during, &affected);
-        assert_eq!(
-            item.detail.as_deref(),
-            Some("Executor route could not be verified.")
-        );
         assert!(
-            item.choices
+            !during
                 .iter()
-                .any(|choice| choice.method == "task.get")
-        );
-        assert!(
-            !item
-                .choices
-                .iter()
-                .any(|choice| choice.method == "task.gate.decide")
+                .any(|item| item.subject == format!("task:{affected}"))
         );
         let error = store
             .decide_task_gate(

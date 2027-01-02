@@ -92,7 +92,7 @@ Context-note cursor подтверждает обработку факта по�
 - `swarm store retention-preview` estimates retention effects from a read-only snapshot; `swarm store compact` rebuilds the Store offline with the daemon stopped (owner only).
 - Диск: доля свободного места ниже 5 % даёт предупреждение, а не универсальный запрет запуска на большом томе. Новые claim закрываются при свободном месте ниже настроенного `disk_reserve_mb` (стартово 256 МиБ) или невозможности принять обязательную запись/подготовить worktree. Настройка задаётся владельцем; ошибки фактической записи всегда обрабатываются по Store-контракту. Workspace сохраняет WIP после подтверждённой остановки поколения ([daemon.md](daemon.md), раздел 3). Отката хода в целевой модели нет ([task-controller.md](task-controller.md), «Ход работы»).
 - Если запись Store не проходит из-за полного диска/IO error, dispatch закрывается; принятая Task не продолжает запуск новых side effects. Известные local Runtime можно best-effort физически остановить; если `task.stop` не получил durable Store commit, клиент получает `degraded/unavailable`, а не подтверждение принятого stop. После освобождения места Swarm сверяет SQLite, Runtime journal и Git, прежде чем открывать dispatch. Секреты, команды или состояние задач не удаляются автоматически ради продолжения работы.
-- After a panic, recovery imports a short reason and action from the private marker into the Owner inbox. The backtrace does not enter mail.
+- After a panic, recovery reads the private crash marker. The backtrace does not enter mail.
 
 ### Освобождение места
 

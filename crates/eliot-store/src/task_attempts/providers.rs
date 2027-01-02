@@ -12,7 +12,11 @@ impl Store {
                     CYBER_POLICY_ROUTE_WAIT
                 };
                 super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
-                return Ok(Vec::new());
+            } else if db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks t JOIN provider_holds h ON h.scope=t.provider_wait_scope
+                 WHERE t.id=?1 AND t.status='held' AND t.held_reason='provider' AND h.kind='quota')",
+                [task], |row|row.get::<_,bool>(0))) {
+                super::tasks::sync_task_wait_tx(tx, task, Some("provider"), now)?;
             }
             Ok(Vec::new())
         })

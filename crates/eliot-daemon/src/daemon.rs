@@ -662,23 +662,7 @@ async fn initialize_runtime(
                 Some(&error),
             );
         }
-        let crash = crate::crash::take_daemon_crash(data_dir.path(), &policy);
-        if let Some(marker) = &crash {
-            let wait = eliot_core::api::OwnerWait {
-                reason: marker.summary(),
-                next_step: "Swarm restarted and will reconcile retained work.".to_owned(),
-                next_at_ms: None,
-                owner_action: Some(eliot_core::api::CrashMarker::DAEMON_RECOVERY_ACTION.to_owned()),
-            };
-            if let Err(error) = writer.set_supervisor_wait(
-                &format!("daemon-panic:{}", ulid::Ulid::generate()),
-                Some(&wait),
-                marker.timestamp,
-            ) {
-                logging::record(&policy, "daemon.crash_report_failed", &[], Some(&error));
-            }
-        }
-        crash
+        crate::crash::take_daemon_crash(data_dir.path(), &policy)
     };
     let readers = readers.with_hierarchy_limits(daemon_config.limits);
     let store = Arc::new(crate::store_lock::StoreLock::new(store, readers));

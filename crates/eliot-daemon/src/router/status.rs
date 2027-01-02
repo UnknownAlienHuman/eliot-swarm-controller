@@ -71,12 +71,9 @@ impl Router {
                 )
             })?;
         let readers = self.inner.projection_readers.clone();
-        let confirmed = self.confirmed_stuck();
         let report = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            readers.read_with_task_routing(|store| {
-                store.autonomy_from_snapshot(since, until, &confirmed)
-            })
+            readers.read_with_task_routing(|store| store.autonomy_from_snapshot(since, until))
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "autonomy reader failed"))??;
@@ -93,8 +90,11 @@ impl Router {
         let confirmed = self.confirmed_stuck();
         let snapshot = tokio::task::spawn_blocking(move || {
             readers.read_with_task_routing(|store| {
-                let projection =
-                    store.owner_projection_from_snapshot(super::now_ms(), &confirmed, None)?;
+                let projection = store.owner_projection_from_snapshot(
+                    super::now_ms(),
+                    Some(&confirmed),
+                    None,
+                )?;
                 let facts = Self::read_control_facts_from(store, true)?;
                 Ok((
                     projection,

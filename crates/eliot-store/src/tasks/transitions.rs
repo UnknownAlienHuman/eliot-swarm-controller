@@ -104,14 +104,7 @@ pub(crate) fn sync_task_notice_tx(
         "task-manager" => "$.manager_wait".to_owned(),
         _ => format!("$.waits.\"{thread}\""),
     };
-    let mut wait = wait.cloned();
-    if let Some(wait) = &mut wait
-        && wait.next_at_ms.is_some()
-        && kind != "task-manager"
-    {
-        wait.owner_action = None;
-    }
-    let body = wait.as_ref().map(encode_json).transpose()?;
+    let body = wait.map(encode_json).transpose()?;
     let since: Option<i64> = db!(tx.query_row(
         "UPDATE tasks SET counters=CASE WHEN ?3 IS NULL THEN json_remove(counters,?2)
              ELSE json_set(counters,?2,json_object('value',json(?3),'since',

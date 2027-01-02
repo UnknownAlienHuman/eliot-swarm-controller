@@ -3,6 +3,14 @@ use super::*;
 use eliot_core::api::{ATTENTION_EVENT_KIND, OwnerWait};
 
 impl Store {
+    pub fn agent_stall(&self, agent: &Agent) -> Result<Option<OwnerWait>> {
+        let Some(turn) = &agent.active_turn else {
+            return Ok(None);
+        };
+        let subject = agent_stall_subject(parse_agent_id(&agent.id)?, agent.generation, turn);
+        coordination::owner_wait_on(&self.connection, &subject)
+    }
+
     pub fn turn_activity(&self, agent: &Agent, cutoff: i64) -> Result<Option<Event>> {
         let Some(turn) = agent.active_turn.as_ref().filter(|_| {
             agent.state == AgentState::Busy && agent.pending.is_empty() && !agent.observe_only

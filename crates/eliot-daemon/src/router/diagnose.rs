@@ -261,10 +261,13 @@ impl Router {
             .and_then(|effective| effective["model_mismatch"].as_str());
         let native_activity = row.activity.as_ref();
         let native_blocker = store.native_child_archive_blocker(&row)?;
+        let stall = store.agent_stall(&row)?;
         let mut steps = vec![DiagnoseStep {
             kind: "agent".to_owned(),
             code: Some(if model_mismatch.is_some() {
                 "model_mismatch".to_owned()
+            } else if let Some(wait) = &stall {
+                wait.reason.clone()
             } else {
                 native_activity
                     .map_or_else(
@@ -274,6 +277,7 @@ impl Router {
                     .to_owned()
             }),
             message: model_mismatch
+                .or_else(|| stall.as_ref().map(|wait| wait.next_step.as_str()))
                 .map(|message| bound_chars(message, 1024))
                 .or(native_blocker)
                 .or_else(|| {

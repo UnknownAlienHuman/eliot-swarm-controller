@@ -1,4 +1,3 @@
-use super::owner_inbox::OwnerInboxItemSink;
 use super::{
     Error, Result, Store, TransactionBehavior, canonical, command_binding, commit_transaction,
     decode_json, encode_json, insert_write_tx, validate_external_call_id, validate_id_age,
@@ -73,20 +72,148 @@ pub enum OwnerDecisionAdmission {
     Action { id: String, action: OwnerAction },
 }
 
-pub type StuckStates = HashMap<String, StuckState>;
+/// Health samples are independent of the Owner's decisions.
+pub type StuckStates = HashMap<String, &'static str>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StuckState {
-    pub reason: String,
-    due_at: Option<i64>,
+#[derive(Default)]
+struct Health {
+    liveness: SwarmLiveness,
+    stuck: StuckStates,
+    undispatched: CommandWithoutDispatcherStatus,
 }
 
-impl StuckState {
-    fn due_at(item: &OwnerInboxItem, now: i64) -> Option<i64> {
-        // An overdue timer or assignment can advance to a different
-        // occurrence between samples without changing the reason.
-        (item.subject.starts_with("timer:") || item.subject.starts_with("assignment:"))
-            .then(|| now.saturating_sub(item.age_ms))
+impl Health {
+    fn moving(&mut self, age: i64, hours: i64, reason: &str) {
+        if age > hours * 3_600_000 {
+            self.liveness.long += 1;
+            *self.liveness.reasons.entry(reason.into()).or_default() += 1;
+        } else {
+            self.liveness.moving += 1;
+        }
+    }
+
+    fn sample(db: &Connection, now: i64, confirmed: Option<&StuckStates>) -> Result<Self> {
+        let mut health = Self::default();
+        let mut commands = db!(db.prepare_cached(&format!(
+            "SELECT c.id,c.state,c.updated_at,
+                EXISTS(SELECT 1 FROM processes p WHERE p.owner='agent:a'||c.target||'#'||c.generation AND p.state IN ('running','unknown'))
+                OR EXISTS(SELECT 1 FROM source_state s WHERE s.agent=c.target AND s.generation=c.generation
+                  AND s.source NOT IN ('daemon','os','git','workspace_process') AND s.state='open')
+             FROM commands c WHERE c.state IN ('accepted','queued','dispatched')
+               AND NOT {} AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.id=c.target
+                 AND json_type(a.profile_snapshot, '$._harness_check') IS NOT NULL)
+             ORDER BY c.updated_at,c.id",crate::context::UNDISPATCHED_SWARM_NOTE_SQL)));
+        let mut rows = db!(commands.query([]));
+        while let Some(row) = db!(rows.next()) {
+            let id: String = db!(row.get(0));
+            let state: String = db!(row.get(1));
+            let age = now.saturating_sub(db!(row.get(2)));
+            let active: bool = db!(row.get(3));
+            let reason = match state.as_str() {
+                "accepted" if !active => "command_without_dispatcher",
+                "dispatched" if !active => "dispatched_without_effect_or_receipt",
+                "dispatched" => {
+                    health.moving(age, 24, "command_effect_or_receipt");
+                    continue;
+                }
+                _ => {
+                    health.moving(age, 24, "command_dispatch_queue");
+                    continue;
+                }
+            };
+            let subject = format!("command:{id}");
+            if state == "accepted" && confirmed.is_some_and(|c| c.get(&subject) == Some(&reason)) {
+                let status = &mut health.undispatched;
+                status.count += 1;
+                if status.oldest_id.is_none() {
+                    status.oldest_id = Some(id);
+                    status.oldest_age_ms = Some(age.max(0));
+                }
+            }
+            health.stuck.insert(subject, reason);
+        }
+        let mut agents=db!(db.prepare_cached(
+            "SELECT a.id,a.generation,a.state,a.updated_at,
+                EXISTS(SELECT 1 FROM pending_requests r WHERE r.agent=a.id AND r.generation=a.generation AND r.state='pending'),
+                CASE WHEN a.state IN ('created','starting') THEN EXISTS(SELECT 1 FROM commands c
+                  WHERE c.target=a.id AND (c.generation=a.generation OR c.expected_generation=a.generation)
+                  AND c.verb IN ('launch','resume') AND c.state IN ('accepted','queued','dispatched')) END,
+                EXISTS(SELECT 1 FROM processes p WHERE p.owner IN (
+                  'agent:a'||a.id||'#'||a.generation,'workspace:a'||a.id||'#'||a.generation) AND p.state='running'),
+                EXISTS(SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
+                  AND t.turn_id=a.active_turn AND t.state='running'),
+                EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id AND s.generation=a.generation
+                  AND s.state='open' AND s.health IN ('ok','slow')
+                  AND s.source NOT IN ('daemon','os','git','workspace_process'))
+             FROM agents a WHERE a.observe_only=0 AND a.archived=0
+               AND a.state IN ('created','starting','idle','busy','waiting','unknown')
+               AND json_type(a.profile_snapshot, '$._harness_check') IS NULL"));
+        let mut rows = db!(agents.query([]));
+        while let Some(row) = db!(rows.next()) {
+            let state: String = db!(row.get(2));
+            let age = now.saturating_sub(db!(row.get(3)));
+            let asked: bool = db!(row.get(4));
+            let running: bool = db!(row.get(6));
+            let active = db!(row.get::<_, bool>(7)) && (running || db!(row.get::<_, bool>(8)));
+            let reason = match state.as_str() {
+                "created" if !db!(row.get::<_, bool>(5)) => "created_without_dispatch",
+                "starting" if !running && !db!(row.get::<_, bool>(5)) && !asked => {
+                    "starting_without_dispatch"
+                }
+                "busy" if !active && !asked => "busy_without_active_turn",
+                "waiting" if !active && !asked => "waiting_without_turn_or_question",
+                "unknown" => "unknown_agent_state",
+                state => {
+                    match state {
+                        "created" => health.moving(age, 1, "queued_launch"),
+                        "starting" if running || db!(row.get::<_, bool>(5)) => {
+                            health.moving(age, 1, "launch_dispatch")
+                        }
+                        "busy" if active => health.moving(age, 168, "active_turn"),
+                        _ if asked => continue,
+                        "idle" => {
+                            health.moving(age, 168, "idle_agent_awaiting_assignment_or_automation")
+                        }
+                        _ => health.moving(age, 24, "active_waiting_turn"),
+                    }
+                    continue;
+                }
+            };
+            health.stuck.insert(
+                format!(
+                    "a{}:g{}",
+                    db!(row.get::<_, i64>(0)),
+                    db!(row.get::<_, i64>(1))
+                ),
+                reason,
+            );
+        }
+        if let Some(confirmed) = confirmed {
+            for (subject, reason) in &health.stuck {
+                if confirmed.get(subject) == Some(reason) {
+                    health.liveness.stuck += 1;
+                    *health.liveness.reasons.entry((*reason).into()).or_default() += 1;
+                }
+            }
+            let mut queues = db!(db.prepare_cached(
+                "SELECT created_at FROM writes WHERE method IN ('launch.enqueue','command.submit.launch')
+                 AND json_extract(result,'$.state')='queued'"));
+            let mut rows = db!(queues.query([]));
+            while let Some(row) = db!(rows.next()) {
+                health.moving(
+                    now.saturating_sub(db!(row.get(0))),
+                    24,
+                    "queued_launch_wake",
+                );
+            }
+            let mut holds =
+                db!(db.prepare_cached("SELECT updated_at FROM provider_holds WHERE kind<>'auth'"));
+            let mut rows = db!(holds.query([]));
+            while let Some(row) = db!(rows.next()) {
+                health.moving(now.saturating_sub(db!(row.get(0))), 168, "provider_retry");
+            }
+        }
+        Ok(health)
     }
 }
 
@@ -111,149 +238,7 @@ pub struct OwnerInboxPage {
     pub limit: usize,
 }
 
-struct OwnerProjectionSink<'s, 'c> {
-    now: i64,
-    confirmed: &'c StuckStates,
-    snoozed: HashSet<(OwnerInboxKind, &'s str, &'s str)>,
-    page: Option<OwnerInboxPage>,
-    items: Vec<OwnerInboxItem>,
-    page_groups: HashMap<String, OwnerInboxItem>,
-    counted_groups: HashSet<String>,
-    owner_inbox: BTreeMap<OwnerInboxKind, usize>,
-    waiting_over_24h: usize,
-    unreportable_stuck: usize,
-    unreportable_reasons: HashMap<String, usize>,
-    command_without_dispatcher_count: usize,
-    oldest_command_without_dispatcher: Option<(i64, String)>,
-    stalled_tasks: HashSet<String>,
-    unreadable_task_waits: Vec<UnreadableTaskWait>,
-}
-
-impl OwnerProjectionSink<'_, '_> {
-    fn push_page_item(&mut self, item: OwnerInboxItem) {
-        let Some(page) = &self.page else {
-            return;
-        };
-        if let Some(after) = &page.after
-            && item.page_cursor() <= *after
-        {
-            return;
-        }
-        let index = self
-            .items
-            .partition_point(|existing| existing.page_key() < item.page_key());
-        if index > page.limit {
-            return;
-        }
-        if self.items.len() > page.limit {
-            self.items.pop();
-        }
-        self.items.insert(index, item);
-    }
-
-    fn collect_page_item(&mut self, mut item: OwnerInboxItem) {
-        let Some(page) = &self.page else { return };
-        if page.aged_only && !item.waiting_over_24h() {
-            return;
-        }
-        let Some(group) = &item.group else {
-            self.push_page_item(item);
-            return;
-        };
-        match self.page_groups.entry(group.id.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(item);
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let current = entry.get_mut();
-                let affected = current.group.as_ref().map_or(1, |group| group.affected) + 1;
-                if item.age_ms > current.age_ms
-                    || (item.age_ms == current.age_ms && item.subject < current.subject)
-                {
-                    std::mem::swap(current, &mut item);
-                }
-                if let Some(group) = &mut current.group {
-                    group.affected = affected;
-                }
-            }
-        }
-    }
-}
-
-fn count_inbox_item(
-    counts: &mut BTreeMap<OwnerInboxKind, usize>,
-    groups: &mut HashSet<String>,
-    item: &OwnerInboxItem,
-) {
-    if item
-        .group
-        .as_ref()
-        .is_none_or(|group| groups.insert(group.id.clone()))
-    {
-        *counts.entry(item.kind).or_default() += 1;
-    }
-}
-
-fn is_snoozed(item: &OwnerInboxItem, snoozed: &HashSet<(OwnerInboxKind, &str, &str)>) -> bool {
-    !item.outcome_unknown
-        && snoozed.contains(&(item.kind, item.subject.as_str(), item.revision.as_str()))
-}
-
-impl OwnerInboxItemSink for OwnerProjectionSink<'_, '_> {
-    fn push(&mut self, item: OwnerInboxItem) {
-        self.record(item, None);
-    }
-
-    fn push_task_stall(&mut self, item: OwnerInboxItem, task_id: String) {
-        self.record(item, Some(task_id));
-    }
-}
-
-impl OwnerProjectionSink<'_, '_> {
-    fn record(&mut self, item: OwnerInboxItem, stalled_task: Option<String>) {
-        if !is_reportable(&item, self.now, self.confirmed) {
-            self.unreportable_stuck += 1;
-            *self.unreportable_reasons.entry(item.reason).or_default() += 1;
-            return;
-        }
-
-        self.waiting_over_24h += usize::from(item.waiting_over_24h());
-        if item.kind == OwnerInboxKind::Stuck && item.reason == "command_without_dispatcher" {
-            self.command_without_dispatcher_count += 1;
-            // project() sorts by kind and subject before selecting the oldest;
-            // retain that first subject when ages tie.
-            if self
-                .oldest_command_without_dispatcher
-                .as_ref()
-                .is_none_or(|(age, subject)| {
-                    item.age_ms > *age || (item.age_ms == *age && item.subject < *subject)
-                })
-            {
-                self.oldest_command_without_dispatcher = Some((item.age_ms, item.subject.clone()));
-            }
-        }
-
-        if is_snoozed(&item, &self.snoozed) {
-            return;
-        }
-        count_inbox_item(&mut self.owner_inbox, &mut self.counted_groups, &item);
-        if let Some(task_id) = stalled_task {
-            self.stalled_tasks.insert(task_id);
-        }
-        self.collect_unreadable_task_wait(&item);
-        self.collect_page_item(item);
-    }
-
-    /// Name a broken Task route in `swarm status` without another read: a
-    /// wait that could not be projected, a wait whose executor route is
-    /// still unverified, a readable typed route failure
-    /// (`blocked:route_missing`, `blocked:route_qualification`) for a
-    /// retained executor whose route is gone, or a ready Task stopped by a
-    /// Definition claim blocker. The blocker detail names the cause, so
-    /// project binding, adoption and workflow-policy blockers show with
-    /// their own detail too. Keyed on the failure reason, not just a gate
-    /// reason. Independent of page selection, so page=None status reads see
-    /// the same entries as the paged inbox.
+impl OwnerProjection {
     fn collect_unreadable_task_wait(&mut self, item: &OwnerInboxItem) {
         if item.kind != OwnerInboxKind::TaskWait {
             return;
@@ -261,12 +246,11 @@ impl OwnerProjectionSink<'_, '_> {
         let Some(wait) = item.owner_wait() else {
             return;
         };
-        let route_unverified = wait.owner_action.is_none()
-            && item.detail.as_deref().is_some_and(|detail| {
-                detail
-                    .strip_prefix(super::owner_inbox::EXECUTOR_ROUTE_UNVERIFIED_DETAIL)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
-            });
+        let route_unverified = item.detail.as_deref().is_some_and(|detail| {
+            detail
+                .strip_prefix(super::owner_inbox::EXECUTOR_ROUTE_UNVERIFIED_DETAIL)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+        });
         let definition_blocked = wait.reason == "task_claim_blocked_definition";
         let route_blocked =
             eliot_core::TaskRouteWait::from_reason(&wait.reason).is_some() || definition_blocked;
@@ -302,40 +286,6 @@ impl OwnerProjectionSink<'_, '_> {
             next_step,
         });
     }
-}
-
-struct OwnerInboxCountSink<'s, 'c> {
-    counts: BTreeMap<OwnerInboxKind, usize>,
-    groups: HashSet<String>,
-    snoozed: HashSet<(OwnerInboxKind, &'s str, &'s str)>,
-    confirmed: &'c StuckStates,
-    now: i64,
-}
-
-impl OwnerInboxItemSink for OwnerInboxCountSink<'_, '_> {
-    fn push(&mut self, item: OwnerInboxItem) {
-        if !is_reportable(&item, self.now, self.confirmed) || is_snoozed(&item, &self.snoozed) {
-            return;
-        }
-        count_inbox_item(&mut self.counts, &mut self.groups, &item);
-    }
-}
-
-pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckStates) -> bool {
-    item.kind != OwnerInboxKind::Stuck
-        || item.reason == eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON
-        || item.reason == super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
-        // Capacity has already been checked by the journal that fenced the source.
-        || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
-        // A committed incident or custody wait needs no second liveness sample.
-        || ((super::coordination::is_daemon_incident_subject(&item.subject)
-            || item.subject.starts_with("handoff:agent:")
-            || item.subject.starts_with("git-integration:")
-            || item.subject.starts_with("disk-reserve:"))
-            && item.wait.is_some())
-        || confirmed.get(&item.subject).is_some_and(|state| {
-            state.reason == item.reason && state.due_at == StuckState::due_at(item, now)
-        })
 }
 
 fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
@@ -397,158 +347,104 @@ impl Store {
         super::queued_send_gate_blockers(&self.connection, command_id)
     }
 
-    /// Check that a sampled reason still names the current command before mailing its issuer.
-    pub fn command_still_stuck(&self, subject: &str, reason: &str, now: i64) -> Result<bool> {
-        Ok(
-            super::owner_inbox::project_item(
-                &self.connection,
-                OwnerInboxKind::Stuck,
-                subject,
-                now,
-            )?
-            .is_some_and(|item| item.reason == reason),
-        )
-    }
-
-    /// Liveness, backlog age and command-without-dispatcher counts include snoozed items.
-    /// The Goal count reflects the visible inbox items.
-    pub fn read_owner_projection(
-        path: &Path,
-        now: i64,
-        confirmed: &StuckStates,
-        page: Option<OwnerInboxPage>,
-    ) -> Result<OwnerProjection> {
-        read_inbox_snapshot(path, |connection| {
-            Self::owner_projection(connection, now, confirmed, page)
-        })
+    pub fn command_still_stuck(&self, id: &str, reason: &str) -> Result<bool> {
+        Ok(db!(self.connection.query_row(&format!(
+            "SELECT EXISTS(SELECT 1 FROM commands c WHERE id=?1 AND state=?2
+             AND NOT EXISTS(SELECT 1 FROM processes p WHERE p.owner='agent:a'||c.target||'#'||c.generation AND p.state IN ('running','unknown'))
+             AND NOT EXISTS(SELECT 1 FROM source_state s WHERE s.agent=c.target AND s.generation=c.generation
+                  AND s.source NOT IN ('daemon','os','git','workspace_process') AND s.state='open')
+             AND NOT {})",crate::context::UNDISPATCHED_SWARM_NOTE_SQL),
+            params![id,if reason=="command_without_dispatcher" {"accepted"}else{"dispatched"}],|r|r.get(0))))
     }
 
     /// Read the Owner view inside the caller's read-only snapshot.
     pub fn owner_projection_from_snapshot(
         &self,
         now: i64,
-        confirmed: &StuckStates,
+        health_sample: Option<&StuckStates>,
         page: Option<OwnerInboxPage>,
     ) -> Result<OwnerProjection> {
-        Self::owner_projection(&self.connection, now, confirmed, page)
-    }
-
-    fn owner_projection(
-        connection: &Connection,
-        now: i64,
-        confirmed: &StuckStates,
-        page: Option<OwnerInboxPage>,
-    ) -> Result<OwnerProjection> {
-        let snoozes = inbox_snoozes(connection)?;
-        let snoozed = snoozes
-            .iter()
-            .map(|r| (r.kind, r.subject.as_str(), r.revision.as_str()))
-            .collect();
-        let mut sink = OwnerProjectionSink {
-            now,
-            confirmed,
-            snoozed,
-            page,
+        let db = &self.connection;
+        let items = super::owner_inbox::project(db, now)?;
+        let waiting_over_24h = items.iter().filter(|i| i.waiting_over_24h()).count();
+        let mut health = if health_sample.is_some() {
+            Health::sample(db, now, health_sample)?
+        } else {
+            Health::default()
+        };
+        health.liveness.asked = items.len();
+        let mut projection = OwnerProjection {
             items: Vec::new(),
-            page_groups: HashMap::new(),
-            counted_groups: HashSet::new(),
-            owner_inbox: OwnerInboxKind::ALL
-                .into_iter()
-                .map(|kind| (kind, 0))
-                .collect(),
-            waiting_over_24h: 0,
-            unreportable_stuck: 0,
-            unreportable_reasons: HashMap::new(),
-            command_without_dispatcher_count: 0,
-            oldest_command_without_dispatcher: None,
-            stalled_tasks: HashSet::new(),
+            owner_inbox: OwnerInboxKind::ALL.into_iter().map(|k| (k, 0)).collect(),
+            waiting_over_24h,
+            liveness: health.liveness,
+            command_without_dispatcher: health.undispatched,
+            tasks_without_progress: if health_sample.is_none() {
+                0
+            } else {
+                db!(db.query_row(
+                    &format!(
+                        "SELECT count(DISTINCT task_id) FROM ({})",
+                        super::owner_inbox::TASK_STALLS
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )) as usize
+            },
             unreadable_task_waits: Vec::new(),
         };
-        let mut liveness = super::owner_inbox::project_into(connection, now, &mut sink)?;
-        for item in std::mem::take(&mut sink.page_groups).into_values() {
-            sink.push_page_item(item);
-        }
-        liveness.stuck = liveness.stuck.saturating_sub(sink.unreportable_stuck);
-        for (reason, count) in &sink.unreportable_reasons {
-            if let Some(current) = liveness.reasons.get_mut(reason) {
-                *current = current.saturating_sub(*count);
+        let snoozes = inbox_snoozes(db)?;
+        let snoozed: HashSet<_> = snoozes
+            .iter()
+            .map(|i| (i.kind, i.subject.as_str(), i.revision.as_str()))
+            .collect();
+        let mut items = items;
+        items.retain(|i| {
+            i.outcome_unknown
+                || !snoozed.contains(&(i.kind, i.subject.as_str(), i.revision.as_str()))
+        });
+        items.sort_by(|a, b| {
+            a.page_key()
+                .cmp(&b.page_key())
+                .then(b.age_ms.cmp(&a.age_ms))
+                .then(a.subject.cmp(&b.subject))
+        });
+        items.dedup_by(|next, first| match (&next.group, &mut first.group) {
+            (Some(a), Some(b)) if a.id == b.id => {
+                b.affected += a.affected;
+                true
             }
+            _ => false,
+        });
+        for item in &items {
+            *projection.owner_inbox.entry(item.kind).or_default() += 1;
+            projection.collect_unreadable_task_wait(item);
         }
-        liveness.reasons.retain(|_, count| *count > 0);
-        let command_without_dispatcher = match sink.oldest_command_without_dispatcher {
-            Some((age_ms, subject)) => {
-                let id = subject
-                    .strip_prefix("command:")
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::Corrupt, "invalid command liveness subject")
-                    })?;
-                CommandWithoutDispatcherStatus {
-                    count: sink.command_without_dispatcher_count,
-                    oldest_id: Some(id.to_owned()),
-                    oldest_age_ms: Some(age_ms),
+        if let Some(page) = page {
+            projection.items = items;
+            projection.items.retain(|item| {
+                (!page.aged_only || item.waiting_over_24h())
+                    && page
+                        .after
+                        .as_ref()
+                        .is_none_or(|after| item.page_cursor() > *after)
+            });
+            projection.items.truncate(page.limit + 1);
+            for item in &mut projection.items {
+                if item.wait.is_some() {
+                    let seen = db!(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM owner_inbox_snoozes WHERE kind=?1 AND subject=?2 AND revision=?3 AND acknowledged)",
+                        params![item.kind.as_str(), item.subject, item.revision], |r| r.get(0)));
+                    item.envelope = Some(eliot_core::api::WaitAcknowledgement { seen });
                 }
             }
-            None => CommandWithoutDispatcherStatus::default(),
-        };
-        for item in &mut sink.items {
-            if item.wait.is_some() {
-                let seen = db!(connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM owner_inbox_snoozes WHERE kind=?1 AND subject=?2 AND revision=?3 AND acknowledged)",
-                    params![item.kind.as_str(), item.subject, item.revision], |r| r.get(0)));
-                item.envelope = Some(eliot_core::api::WaitAcknowledgement { seen });
-            }
         }
-        Ok(OwnerProjection {
-            items: sink.items,
-            owner_inbox: sink.owner_inbox,
-            waiting_over_24h: sink.waiting_over_24h,
-            liveness,
-            command_without_dispatcher,
-            tasks_without_progress: sink.stalled_tasks.len(),
-            unreadable_task_waits: sink.unreadable_task_waits,
-        })
-    }
-
-    /// Count the same visible, unsnoozed inbox projection inside the caller's
-    /// read-only snapshot. Pooled sidebar polls reuse the warm reader
-    /// connection instead of opening a fresh one per call; the projection,
-    /// confirmation and snooze rules are unchanged.
-    pub fn owner_inbox_counts_from_snapshot(
-        &self,
-        now: i64,
-        confirmed: &StuckStates,
-    ) -> Result<BTreeMap<OwnerInboxKind, usize>> {
-        Self::owner_inbox_counts(&self.connection, now, confirmed)
-    }
-
-    fn owner_inbox_counts(
-        connection: &Connection,
-        now: i64,
-        confirmed: &StuckStates,
-    ) -> Result<BTreeMap<OwnerInboxKind, usize>> {
-        let snoozes = inbox_snoozes(connection)?;
-        let snoozed = snoozes
-            .iter()
-            .map(|row| (row.kind, row.subject.as_str(), row.revision.as_str()))
-            .collect();
-        let mut sink = OwnerInboxCountSink {
-            counts: OwnerInboxKind::ALL
-                .into_iter()
-                .map(|kind| (kind, 0))
-                .collect(),
-            groups: HashSet::new(),
-            snoozed,
-            confirmed,
-            now,
-        };
-        super::owner_inbox::project_into(connection, now, &mut sink)?;
-        Ok(sink.counts)
+        Ok(projection)
     }
 
     pub fn read_owner_inbox_sweep(path: &Path, now: i64) -> Result<OwnerInboxSweep> {
         read_inbox_snapshot(path, |connection| {
-            let (items, _) = super::owner_inbox::project(connection, now)?;
+            let items = super::owner_inbox::project(connection, now)?;
             let subjects = items
                 .iter()
                 .map(|item| (item.kind, item.subject.as_str()))
@@ -562,24 +458,7 @@ impl Store {
                     }
                 }
             }
-            let candidates = items
-                .iter()
-                .filter(|item| {
-                    item.kind == OwnerInboxKind::Stuck
-                        && item.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON
-                        && item.reason != super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
-                        && item.reason != super::coordination::RUNTIME_JOURNAL_WAIT_REASON
-                })
-                .map(|item| {
-                    (
-                        item.subject.clone(),
-                        StuckState {
-                            reason: item.reason.clone(),
-                            due_at: StuckState::due_at(item, now),
-                        },
-                    )
-                })
-                .collect();
+            let candidates = Health::sample(connection, now, None)?.stuck;
             Ok(OwnerInboxSweep {
                 candidates,
                 retired_snoozes,
@@ -617,10 +496,9 @@ impl Store {
         request: &OwnerDecideRequest,
         action_id: String,
         now: i64,
-        confirmed: &StuckStates,
     ) -> Result<OwnerDecisionAdmission> {
         self.ensure_writer_healthy()?;
-        let result = self.admit_owner_decision_inner(request, action_id, now, confirmed);
+        let result = self.admit_owner_decision_inner(request, action_id, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -630,7 +508,6 @@ impl Store {
         request: &OwnerDecideRequest,
         action_id: String,
         now: i64,
-        confirmed: &StuckStates,
     ) -> Result<OwnerDecisionAdmission> {
         let tx = self
             .connection
@@ -645,9 +522,6 @@ impl Store {
         }
         validate_id_age(&request.id, now)?;
         let item = current_item(&tx, &request.item, now)?;
-        if !is_reportable(&item, now, confirmed) {
-            return Err(stale_item());
-        }
         let keep = request.choice == "keep"
             && item
                 .choices

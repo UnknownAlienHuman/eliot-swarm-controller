@@ -649,6 +649,14 @@ pub fn register_harness_capabilities<D: Into<HarnessDeclaration>>(
 }
 
 impl HarnessCapabilities {
+    pub fn supports_login(harness: &str) -> bool {
+        cfg!(windows)
+            && Self::of(harness)
+                .native_auth
+                .and_then(|a| a.login)
+                .is_some()
+    }
+
     /// Record where `config.toml` lives for this process.
     pub fn set_config_file(path: impl Into<PathBuf>) {
         let path = path.into();

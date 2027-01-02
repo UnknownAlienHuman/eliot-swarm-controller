@@ -155,7 +155,7 @@ impl Router {
             };
             let claimed = {
                 let mut store = self.inner.store.admission().await;
-                if super::auth_login::supports_login(&harness)
+                if eliot_core::api::HarnessCapabilities::supports_login(&harness)
                     && store.read()?.harness_auth_held(&harness)?
                 {
                     continue;
@@ -349,7 +349,7 @@ impl Router {
                     quota: eliot_core::is_quota_refusal(error.code.as_str()),
                     preflight: true,
                     auth_pending: error.code == ErrorCode::AuthRequired
-                        && super::auth_login::supports_login(harness),
+                        && eliot_core::api::HarnessCapabilities::supports_login(harness),
                 },
                 now,
             )
@@ -453,7 +453,7 @@ impl Router {
                     quota,
                     preflight: false,
                     auth_pending: error.code == ErrorCode::AuthRequired
-                        && super::auth_login::supports_login(&work.harness),
+                        && eliot_core::api::HarnessCapabilities::supports_login(&work.harness),
                 },
                 now,
             )
