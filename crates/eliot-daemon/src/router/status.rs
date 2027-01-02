@@ -478,7 +478,7 @@ fn retention_view_of(
         commands_days: retention.commands_days,
         mail_days: retention.mail_days,
         events_seconds,
-        processes_seconds: retention.processes_seconds,
+        processes_seconds: None,
         maintenance_interval_seconds,
         compact_on_start,
         auto_vacuum_mode: space.auto_vacuum_mode,

@@ -263,7 +263,6 @@ const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
 [daemon.retention]
 events_days = 30
-processes_seconds = 86400
 commands_days = 90
 mail_days = 90
 

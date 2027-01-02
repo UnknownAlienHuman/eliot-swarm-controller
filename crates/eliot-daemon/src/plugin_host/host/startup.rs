@@ -349,7 +349,7 @@ impl PluginHost {
             }
         };
         let spawned_at = Instant::now();
-        if starting.is_detached() {
+        {
             let now = now_ms();
             let events = self.state.store.write(|s, _| {
                 s.observe_processes(
@@ -390,7 +390,6 @@ impl PluginHost {
                 .state
                 .monitoring
                 .attach(&agent, observer)
-                .await
                 .map_err(|error| (error, "swarm.start.monitor_attach")),
             Err(error) => Err((error, "swarm.start.process_observer")),
         };

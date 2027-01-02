@@ -16,7 +16,6 @@ pub mod native_stdio;
 pub mod native_transport;
 pub mod owner_scan;
 pub mod peer;
-pub mod process_activity;
 pub mod protocol;
 pub mod quota;
 pub mod retry;

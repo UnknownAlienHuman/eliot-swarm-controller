@@ -1,9 +1,9 @@
 pub(crate) mod retained;
 
+use crate::daemon_process::capture_bounded;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
-use crate::daemon_process::{ProgressReader, capture_bounded, watch_progress};
-use crate::platform::{CustodyGuarantee, CustodyObserver, OwnedChild, custody::AgentSpawnError};
+use crate::platform::{CustodyGuarantee, OwnedChild, custody::AgentSpawnError};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::spawn_stderr;
@@ -27,11 +27,12 @@ use tokio::process::Command;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout},
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, timeout_at},
 };
 
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
+const CHECK_SILENCE: Duration = Duration::from_secs(30 * 60);
 pub(crate) const TASK_BASE_ENV: &str = "ELIOT_TASK_BASE";
 
 #[cfg(windows)]
@@ -304,12 +305,11 @@ pub(crate) fn spawn_process(mut command: Command) -> Result<OwnedChild, AgentSpa
     OwnedChild::spawn_report(command)
 }
 
-pub(crate) type GitStdout = ProgressReader<ChildStdout>;
+pub(crate) type GitStdout = ChildStdout;
 
 pub(crate) struct GitProcess<'a> {
     child: OwnedChild,
     input: Option<&'a [u8]>,
-    pub(crate) observer: Option<CustodyObserver>,
 }
 
 pub(crate) struct GitCapture<T> {
@@ -406,7 +406,6 @@ impl GitProcess<'static> {
             }
             Err(AgentSpawnError::Uncertain(error)) => return Err(error),
         };
-        let observer = child.observer().ok();
         let identity = match child.root_process_identity() {
             Ok(identity) => identity,
             Err(error) => {
@@ -419,18 +418,20 @@ impl GitProcess<'static> {
             terminate_and_wait(&mut child).await;
             return Err(error);
         }
-        Ok((
-            Self {
-                child,
-                input: None,
-                observer,
-            },
-            identity,
-        ))
+        Ok((Self { child, input: None }, identity))
     }
 }
 
 impl<'a> GitProcess<'a> {
+    pub(crate) fn observation(
+        &self,
+    ) -> eliot_core::Result<(
+        crate::platform::CustodyObserver,
+        eliot_core::ProcessIdentity,
+    )> {
+        Ok((self.child.observer()?, self.child.root_process_identity()?))
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "Git probes require a fenced leaf unless helpers were admitted."
@@ -460,12 +461,7 @@ impl<'a> GitProcess<'a> {
                 }
             })?
         };
-        let observer = child.observer().ok();
-        Ok(Self {
-            child,
-            observer,
-            input,
-        })
+        Ok(Self { child, input })
     }
 
     pub(crate) async fn workspace(
@@ -530,28 +526,14 @@ impl<'a> GitProcess<'a> {
         grace: Duration,
         exchange: impl FnOnce(Option<ChildStdin>, GitStdout) -> F,
     ) -> GitCapture<T> {
-        let counter = deadline.is_none().then(|| Arc::new(AtomicU64::new(0)));
-        let progress = watch_progress(
-            self.observer.clone(),
-            self.child.pid(),
-            counter.clone(),
-            None,
-        );
         let stdin = self.child.take_stdin();
         let stdout = self.child.take_stdout();
         let stderr = self.child.take_stderr();
         let pipes = async move {
             let missing = || Error::new(ErrorCode::ProcessPipes, "Git pipes are unavailable");
             tokio::try_join!(
-                exchange(
-                    stdin,
-                    ProgressReader(stdout.ok_or_else(missing)?, counter.clone())
-                ),
-                git_output(
-                    ProgressReader(stderr.ok_or_else(missing)?, counter),
-                    stderr_limit,
-                    "git.stderr"
-                )
+                exchange(stdin, stdout.ok_or_else(missing)?),
+                git_output(stderr.ok_or_else(missing)?, stderr_limit, "git.stderr")
             )
         };
         match supervise(
@@ -559,7 +541,7 @@ impl<'a> GitProcess<'a> {
             pipes,
             deadline,
             cancellation,
-            progress,
+            std::future::pending(),
             Some(grace),
             false,
         )
@@ -769,17 +751,29 @@ async fn run_owned_process_inner(
     #[cfg(not(windows))]
     let check_executable = None;
     let custody = child.guarantee();
-    let counter = deadline.is_none().then(|| Arc::new(AtomicU64::new(0)));
-    let progress = watch_progress(child.observer().ok(), child.pid(), counter.clone(), check);
+    let output = Notify::new();
     let monitor = async {
         let Some((store, run)) = check else {
-            return progress.await;
+            return std::future::pending().await;
+        };
+        let silence = async {
+            while tokio::time::timeout(CHECK_SILENCE, output.notified())
+                .await
+                .is_ok()
+            {}
+            let message = format!(
+                "Check {} printed nothing for {} minutes. The process keeps running.",
+                run.check_id,
+                CHECK_SILENCE.as_secs() / 60
+            );
+            let _ = store.write(|s, now| s.record_task_check_stall(&run.id, message, now));
         };
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tokio::pin!(progress);
+        tokio::pin!(silence);
+        let mut notified = false;
         loop {
             tokio::select! {
-                _ = &mut progress => return,
+                _ = &mut silence, if !notified => notified = true,
                 _ = tick.tick() => {
                     if !matches!(store.read(|s| s.task_check_is_current(run)), Ok(true)) {
                         return;
@@ -789,8 +783,8 @@ async fn run_owned_process_inner(
         }
     };
     let mut stdin = child.take_stdin().expect("piped stdin");
-    let stdout = ProgressReader(child.take_stdout().expect("piped stdout"), counter.clone());
-    let stderr = ProgressReader(child.take_stderr().expect("piped stderr"), counter);
+    let stdout = child.take_stdout().expect("piped stdout");
+    let stderr = child.take_stderr().expect("piped stderr");
     let mut diagnostics = None;
     let mut out = Vec::new();
     let mut err = None;
@@ -805,8 +799,8 @@ async fn run_owned_process_inner(
             if let Some(limit) = limit {
                 let remaining = AtomicU64::new(limit);
                 let (stdout, stderr) = tokio::try_join!(
-                    capture_check_pipe(stdout, &remaining),
-                    capture_check_pipe(stderr, &remaining)
+                    capture_check_pipe(stdout, &remaining, &output),
+                    capture_check_pipe(stderr, &remaining, &output)
                 )
                 .map_err(|e| {
                     if e.kind() == io::ErrorKind::FileTooLarge {
@@ -893,6 +887,7 @@ async fn run_owned_process_inner(
 async fn capture_check_pipe(
     mut input: impl AsyncRead + Unpin,
     remaining: &AtomicU64,
+    output: &Notify,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
@@ -901,6 +896,7 @@ async fn capture_check_pipe(
         if len == 0 {
             return Ok(bytes);
         }
+        output.notify_one();
         remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(len as u64)
@@ -957,7 +953,7 @@ async fn supervise<T>(
             Err(Error::new(ErrorCode::Cancelled, "Process cancelled")),
         _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() =>
             Err(Error::new(ErrorCode::Timeout, "Process timed out")),
-        _ = progress, if deadline.is_none() => Err(Error::new(ErrorCode::Cancelled, "Check stopped")),
+        _ = progress => Err(Error::new(ErrorCode::Cancelled, "Check stopped")),
         result = run => result,
     };
     if result.is_err() && !terminate_and_wait(child).await {

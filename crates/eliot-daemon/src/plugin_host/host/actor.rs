@@ -9,13 +9,13 @@ use super::{
     mark_lost_state_with_exit, redact_native_error, resolve_commit_roots, resolve_resume_config,
     resolve_send_config, retire_failed_start, rpc_grace, settle_drained_source_exit,
     settle_owned_source_exit, shutdown_and_wait_child, validate_applied, validate_start_result,
-    wait_child, wait_for_stop_exit_proof, wait_stop_child,
+    wait_for_stop_exit_proof, wait_stop_child, wait_terminated_child,
 };
 use crate::common::OrJsonError;
 use crate::platform::OwnedChild;
-#[cfg(windows)]
-use eliot_core::ErrorCode;
-use eliot_core::{AgentStartParams, AgentState, CommandState, Error, FailureOrigin, Result};
+use eliot_core::{
+    AgentStartParams, AgentState, CommandState, Error, ErrorCode, FailureOrigin, Result,
+};
 use eliot_plugin::StderrCapture;
 use eliot_plugin::protocol::{AgentStartBlocker, ArchivedResumeBinding};
 use eliot_plugin::start_classification::{StartFailureFact, is_proven_no_effect};
@@ -35,64 +35,6 @@ async fn spontaneous_root_wait(child: &mut OwnedChild) {
     let _ = child.wait_exit_unreaped().await;
     #[cfg(not(target_os = "linux"))]
     let _ = child.wait().await;
-}
-
-/// The monitor may prove Job exit after the actor's bounded wait. The event
-/// only wakes the Store readback for the exact generation.
-#[cfg(windows)]
-async fn wait_for_late_family_exit(
-    state: &Weak<super::HostState>,
-    key: &super::AgentKey,
-) -> Option<eliot_store::OwnedExitProof> {
-    let host = state.upgrade()?;
-    let mut events = host.bus.subscribe();
-    drop(host);
-    loop {
-        {
-            let host = state.upgrade()?;
-            let store = host.store.readers().snapshot().ok()?;
-            if !matches!(store.get_agent(&key.id), Ok(Some(agent))
-                if agent.generation == key.generation && !agent.is_terminal())
-            {
-                return None;
-            }
-            match store.owned_exit_proof(&key.id, key.generation) {
-                Ok(proof) if proof.process_custody_exited => return Some(proof),
-                Ok(_) => {}
-                Err(_) => return None,
-            }
-        }
-        loop {
-            match events.recv().await {
-                Ok(event) if event.agent.as_deref() == Some(key.id.as_str()) => break,
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    }
-}
-
-async fn settle_unplanned_source_exit(
-    state: &Weak<super::HostState>,
-    key: &super::AgentKey,
-    drained: bool,
-    exited: bool,
-    reason: &'static str,
-) -> Result<()> {
-    let initial = settle_drained_source_exit(state, key, drained, exited, reason).await;
-    #[cfg(windows)]
-    if drained
-        && !exited
-        && let Some(proof) = wait_for_late_family_exit(state, key).await
-    {
-        if proof.native_source_drained {
-            return Ok(());
-        }
-        // Producer-owned frames can need exit proof before they can be replayed.
-        return settle_drained_source_exit(state, key, true, true, reason).await;
-    }
-    initial
 }
 
 async fn abort_reader(reader: &mut tokio::task::JoinHandle<()>) -> bool {
@@ -130,7 +72,7 @@ async fn settle_observed_root_exit(
         }
         if !child.try_observe_root_exit() {
             let _ = child.terminate();
-            let exited = wait_child(child, STOP_GRACE, monitoring, agent).await;
+            let (exited, _) = wait_terminated_child(child, monitoring, agent, None).await;
             let (reason, drained) = match completed_reader {
                 Some(Ok(())) => ("stream_eof_without_session_terminal", true),
                 Some(Err(_)) => ("stream_task_failed", true),
@@ -139,7 +81,7 @@ async fn settle_observed_root_exit(
                     abort_reader(event_task).await,
                 ),
             };
-            if settle_unplanned_source_exit(state, key, drained, exited, reason)
+            if settle_drained_source_exit(state, key, drained, exited, reason)
                 .await
                 .is_ok()
             {
@@ -156,7 +98,6 @@ async fn settle_observed_root_exit(
     #[cfg(target_os = "linux")]
     let (status, _group_drained) = {
         let observed = child.try_wait_exit_unreaped();
-        let _ = monitoring.sample_generation(agent).await;
         // A failed observation proves nothing about the group: still
         // terminate and drain before reaping so surviving descendants get a
         // signal, then report unknown via drained=false below.
@@ -167,9 +108,6 @@ async fn settle_observed_root_exit(
             let _ = super::linux_drain_owned_group(child, STOP_GRACE).await;
             false
         };
-        if group_drained {
-            let _ = monitoring.sample_generation(agent).await;
-        }
         // Reap only after the bounded cleanup: the numeric PGID cannot be
         // reused between the final observation and this reap because the
         // exited leader is still unreaped. The reap itself is bounded: a
@@ -192,9 +130,6 @@ async fn settle_observed_root_exit(
             .and_then(|status| child.reported_exit_code(*status)),
     );
     let stderr_tail = stderr.snapshot().text;
-    if status.is_ok() {
-        let _ = monitoring.sample_generation(agent).await;
-    }
     // The root arm has not polled the reader. A closed route or EOF has
     // already consumed that wait, including its single grace period.
     if root_observed {
@@ -210,11 +145,11 @@ async fn settle_observed_root_exit(
     #[cfg(windows)]
     let control_gone = match child.wait_family_empty(Duration::ZERO).await {
         Ok(true) => true,
-        Ok(false) => {
+        _ => {
             let _ = child.terminate();
             matches!(child.wait_family_empty(STOP_GRACE).await, Ok(true))
+                || child.wait_job_empty().await.is_ok()
         }
-        Err(_) => false,
     };
     // Unix custody remains degraded: leader exit proves native control loss,
     // not that every descendant has been contained.
@@ -223,12 +158,14 @@ async fn settle_observed_root_exit(
     #[cfg(target_os = "linux")]
     let control_gone = status.is_ok() && _group_drained;
     if control_gone {
-        let _ = monitoring.sample_generation(agent).await;
+        let code = status
+            .ok()
+            .and_then(|status| child.reported_exit_code(status));
+        let _ = monitoring.finish_generation(agent, code).await;
     }
-    let source_settled =
-        settle_unplanned_source_exit(state, key, drained, control_gone, gap_reason)
-            .await
-            .is_ok();
+    let source_settled = settle_drained_source_exit(state, key, drained, control_gone, gap_reason)
+        .await
+        .is_ok();
     if source_settled {
         // A crash report bound to this spawn attributes the exit to Swarm.
         let crash = super::plugin_crash_marker(&stderr_tail, stderr.crash_line_prefix());
@@ -908,8 +845,7 @@ pub(super) async fn run_runtime(
                         }
                     };
                     work.take();
-                    // Custody is now settled or being relinquished. Later Stops
-                    // must read back proof, not queue behind the source drain.
+                    // Later Stops must read back proof, not queue behind the drain.
                     drop(messages.control);
                     if !exited {
                         drop(child_slot.take());
@@ -930,9 +866,7 @@ pub(super) async fn run_runtime(
                         fence_runtime_generation(&state, key);
                     }
                     let source_error = source_exit.err();
-                    // A failed teardown step is provisional. The observer may
-                    // already have committed exit, and source settlement can
-                    // fail after its proof commits (for example, on child cleanup).
+                    // Source settlement can fail after its proof commits.
                     let proof =
                         wait_for_stop_exit_proof(state, agent, deadlines.source_until).await;
                     let (native_result, native_stop_error_code) = match native {
@@ -966,9 +900,8 @@ pub(super) async fn run_runtime(
                             Err(error)
                         }
                     };
-                    if result.is_err() {
-                        // The actor is exiting and control is fenced even if cleanup
-                        // could not prove exit. Loss does not attest custody closure.
+                    if result.is_err() || reply.is_closed() {
+                        // After the reply deadline no caller remains to apply Stop.
                         let reason = if exited {
                             "stop_exit_without_session_terminal"
                         } else {
@@ -985,7 +918,7 @@ pub(super) async fn run_runtime(
                     let guarantee = child.guarantee();
                     // Detached roots are signalled only from the Store sweep.
                     let terminated = child.is_detached_runtime() || child.terminate().is_ok();
-                    let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
+                    let (exited, _) = wait_terminated_child(child, monitoring, agent, None).await;
                     if !terminated || !exited {
                         drop(child_slot.take());
                         let _ = settle_owned_source_exit(

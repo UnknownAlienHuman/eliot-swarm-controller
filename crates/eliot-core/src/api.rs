@@ -199,10 +199,8 @@ pub use notify::{
     UserEventCommand,
 };
 pub use observe::{
-    DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,
-    HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView,
-    HeavySummaryView, MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, WorkSummaryView,
+    DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus, HarnessDoctorRequest,
+    HarnessDoctorResponse, MAX_DOCTOR_HARNESSES, ProfileCommandIssue, WorkSummaryView,
 };
 pub use organization::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,

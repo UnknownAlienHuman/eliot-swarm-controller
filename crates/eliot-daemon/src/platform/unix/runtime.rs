@@ -269,16 +269,7 @@ impl DetachedProcess {
     }
 
     pub(crate) async fn wait(&mut self) -> Result<()> {
-        loop {
-            if self.try_wait()? {
-                return Ok(());
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Poll one retained pidfd until Runtime exit is proven."
-            )]
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+        super::wait_process_exit(&self.identity).await
     }
 
     pub(crate) fn terminate(&self) -> Result<()> {

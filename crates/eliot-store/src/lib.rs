@@ -58,17 +58,17 @@ pub use retention::{
 pub use turn_recovery::{ActiveTurnRecovery, RecoveredTurn};
 
 use eliot_core::api::{
-    HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
-    agent_state_name, is_git_oid,
+    InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView, agent_state_name,
+    is_git_oid,
 };
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
     self as core, Agent, AgentControl, AgentEdit, AgentState, BatchAck, Command, CommandState,
     Effect, Event, EventSubject, FrozenSetupFile, GitSnapshot, InjectPoint, NativeEvent,
-    NativeStoreBinding, PendingRequest, ProcessIdentity, ProcessRecord, ProcessSnapshot,
-    ProcessState, SessionUsage, SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn,
-    TurnOutcome, TurnState, TurnUsage, WorkspacePhase, WorkspacePreparation,
-    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupArg, parse_agent_id,
+    NativeStoreBinding, PendingRequest, ProcessIdentity, ProcessRecord, ProcessState, SessionUsage,
+    SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn, TurnOutcome, TurnState, TurnUsage,
+    WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput, WorkspaceRemovalOutcome,
+    WorkspaceSetupArg, parse_agent_id,
 };
 pub use eliot_core::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};

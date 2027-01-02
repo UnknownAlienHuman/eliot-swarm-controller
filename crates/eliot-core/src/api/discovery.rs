@@ -888,9 +888,6 @@ macro_rules! swarm_methods {
             AgentStats: "agent.stats", $crate::api::AgentStatsRequest => $crate::api::AgentStatsResponse,
                 false, [Owner, Agent], false, 30, direct agent_stats(request, principal),
                 checked, "Read sampled Agent statistics with freshness metadata.", {"id":"a1"};
-            ObserveHeavy: "observe.heavy", $crate::api::ObserveHeavyRequest => $crate::api::ObserveHeavyResponse,
-                false, [Owner, Agent], false, 30, direct observe_heavy(request, principal),
-                checked, "Read the windowed heavy-work episode rollup per Agent generation.", {};
             HarnessDoctor: "harness.doctor", $crate::api::HarnessDoctorRequest => $crate::api::HarnessDoctorResponse,
                 false, [Owner], false, 30, direct harness_doctor(request, principal),
                 "Read harness versions, sign-in, quota, real Agent outcomes and current repairs.", {};

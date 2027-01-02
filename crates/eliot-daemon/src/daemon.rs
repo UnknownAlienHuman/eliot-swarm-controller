@@ -620,7 +620,6 @@ async fn initialize_runtime(
                 commands: 0,
                 writes: 0,
                 mail: 0,
-                processes: 0,
                 sweep_incomplete: 0,
                 pages_reclaimed: report.pages_reclaimed,
                 freelist_pages: report.freelist_pages,
@@ -710,9 +709,6 @@ async fn initialize_runtime(
     router.set_git_base_notice_config(automation_config.git_base_notices);
     let cloud_mcp_config =
         crate::config::load_cloud_mcp_config(data_dir.path()).map_err(startup_config_failure)?;
-    router
-        .monitoring()
-        .set_heavy_thresholds(daemon_config.heavy_thresholds()?);
     // Install `[daemon.limits]` once, before IPC binds: every launch and
     // selector admission in this run checks these bounds.
     {
@@ -775,25 +771,6 @@ async fn spawn_workers(
     let mut monitor_tasks = JoinSet::new();
     let monitoring = router.monitoring();
     let worker_reporter = WorkerReporter::new(router.clone(), Arc::clone(&policy));
-    let monitor_instance = monitoring.clone();
-    let monitor_failure_state = monitoring.clone();
-    let monitor_reporter = worker_reporter.clone();
-    let monitor_factory = move |shutdown: watch::Receiver<bool>| {
-        let monitoring = monitor_instance.clone();
-        let reporter = monitor_reporter.clone();
-        async move {
-            monitoring
-                .run(shutdown, || reporter.running("monitor"))
-                .await
-        }
-    };
-    monitor_tasks.spawn(crate::daemon::workers::supervise_with(
-        "monitor",
-        worker_reporter.clone(),
-        monitor_shutdown.clone(),
-        monitor_factory,
-        move |error| monitor_failure_state.mark_unavailable(error.code.as_str()),
-    ));
     let git_monitoring = monitoring.clone();
     let git_failure_state = monitoring.clone();
     let git_reporter = worker_reporter.clone();

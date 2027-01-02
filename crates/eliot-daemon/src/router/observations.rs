@@ -1,8 +1,7 @@
 use super::*;
 use eliot_core::api::{
     DoctorHarnessEntry, HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse,
-    HeavyAgentTotals, HeavyEpisodeView, MaintenanceRunRequest, MaintenanceRunResponse,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProviderClearHoldRequest, ProviderHoldsRequest,
+    MaintenanceRunRequest, MaintenanceRunResponse, ProviderClearHoldRequest, ProviderHoldsRequest,
     UsageSummaryRequest,
 };
 
@@ -47,108 +46,6 @@ impl Router {
         self.signal_progress();
         self.signal_launch_wake();
         RpcReply::encode_internal(change.value, "provider correction could not be encoded")
-    }
-
-    /// Fleet heavy-work readback over a window: closed `activity.heavy`
-    /// episodes per Agent with totals, newest episodes first. The Owner reads
-    /// every Agent; an Agent principal reads itself or one scope-authorized
-    /// Agent, exactly like the other Agent reads.
-    pub(super) async fn observe_heavy(
-        &self,
-        params: RpcParams<'_, eliot_core::api::ObserveHeavyRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::ObserveHeavyResponse>> {
-        let request: ObserveHeavyRequest = params.decode()?;
-        request.validate()?;
-        let (filter, generation) = match principal {
-            Principal::Owner => (
-                request.agent.clone().map(|agent| vec![agent]),
-                request.generation,
-            ),
-            Principal::Agent { id, generation } => {
-                let target = request.agent.as_deref().unwrap_or(id);
-                let generation_filter = if target == id {
-                    Some(request.generation.unwrap_or(*generation))
-                } else {
-                    request.generation
-                };
-                (Some(vec![target.to_owned()]), generation_filter)
-            }
-            Principal::RemoteAccess(..) | Principal::Attempt(..) | Principal::Swarm(_) => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "heavy work needs the owner or an Agent principal",
-                ));
-            }
-        };
-        let window_secs = request.effective_window_secs();
-        let since =
-            now_ms().saturating_sub(i64::try_from(window_secs).unwrap_or(0).saturating_mul(1000));
-        let principal = principal.clone();
-        let target = request.agent.clone();
-        let (rows, truncated) = self
-            .read_snapshot(move |store| {
-                if let Principal::Agent { id, .. } = &principal {
-                    let target = target.as_deref().unwrap_or(id);
-                    hierarchy::authorize_agent_read(store, &principal, target, request.generation)?;
-                }
-                store.heavy_episodes(
-                    filter.as_deref(),
-                    generation,
-                    since,
-                    eliot_core::api::MAX_HEAVY_EPISODES,
-                )
-            })
-            .await?;
-        let mut by_agent: HashMap<String, Vec<HeavyEpisodeView>> = HashMap::new();
-        for row in rows {
-            match HeavyEpisodeView::from_record(&row.agent, row.generation, &row.data) {
-                Ok(view) => by_agent.entry(row.agent).or_default().push(view),
-                Err(_) => {
-                    return Err(Error::new(
-                        ErrorCode::Internal,
-                        "heavy episode journal is malformed",
-                    ));
-                }
-            }
-        }
-        let mut agents = Vec::new();
-        for (agent, mut episodes) in by_agent {
-            episodes.sort_by(|left, right| {
-                right
-                    .ended_at
-                    .cmp(&left.ended_at)
-                    .then(right.started_at.cmp(&left.started_at))
-            });
-            let mut total_duration_ms: u64 = 0;
-            let mut total_cpu_ms: u64 = 0;
-            let mut peak_rss_bytes: u64 = 0;
-            for episode in &episodes {
-                total_duration_ms = total_duration_ms
-                    .saturating_add(u64::try_from(episode.duration_ms).unwrap_or(0));
-                total_cpu_ms =
-                    total_cpu_ms.saturating_add(u64::try_from(episode.cpu_ms).unwrap_or(0));
-                peak_rss_bytes = peak_rss_bytes.max(episode.peak_rss_bytes);
-            }
-            agents.push(HeavyAgentTotals {
-                agent,
-                episodes,
-                total_duration_ms,
-                total_cpu_ms,
-                peak_rss_bytes,
-            });
-        }
-        agents.sort_by(|left, right| left.agent.cmp(&right.agent));
-        let response = ObserveHeavyResponse {
-            window_secs,
-            since,
-            agents,
-            truncated,
-        };
-        request
-            .validate_response(&response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "heavy work is invalid"))?;
-        RpcReply::encode_internal(response, "heavy work could not be encoded")
     }
 
     pub(super) async fn harness_doctor(
@@ -367,7 +264,6 @@ impl Router {
             commands_deleted: report.commands_deleted,
             writes_deleted: report.writes_deleted,
             mail_deleted: report.mail_deleted,
-            processes_deleted: report.processes_deleted,
         };
         request.validate_response(&response)?;
         RpcReply::encode_internal(response, "maintenance.run result could not be encoded")

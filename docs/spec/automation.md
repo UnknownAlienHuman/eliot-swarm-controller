@@ -839,7 +839,8 @@ profile's durable model and provider holds. The committed start records the
 reason for any required cancellation. The adapter sends the exact native
 cancel before processing further wake output.
 
-When that exact process identity exits, Swarm delivers one note in the
+Swarm waits on that process handle (Windows) or pidfd (Linux), restoring the
+wait by identity after restart. On exit it delivers one note in the
 [shared insertion frame](#inject-context-at-the-safe-point) at the soonest point.
 That is an `inject` into an active turn whose context points allow it, otherwise
 an ordinary `send` with the reserved delivery command id. The command journal

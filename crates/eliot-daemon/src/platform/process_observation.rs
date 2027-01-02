@@ -1,8 +1,5 @@
-#[cfg(target_os = "linux")]
-use eliot_client::platform::linux_process::LinuxProcessStat;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, ProcessState, Result};
-use eliot_plugin::process_activity::ProcessActivitySnapshot;
 #[cfg(any(unix, windows))]
 use eliot_plugin::sync::LockExt;
 use std::sync::{Arc, Mutex};
@@ -35,39 +32,7 @@ pub(crate) fn read_bounded_cmdline<R: std::io::Read>(reader: R) -> Option<Vec<u8
     Some(body)
 }
 
-/// One host process captured by a shared sampling-sweep enumeration: its pid
-/// next to its parsed stat record. The sweep producer owns the single bounded
-/// scan; per-owner grouping below is pure so its capping behavior is
-/// unit-testable on every platform.
-#[cfg(target_os = "linux")]
-pub(crate) type SweepEntry = (u32, LinuxProcessStat);
-
-/// Select one owner's members from a single shared enumeration, in
-/// enumeration order: skip other groups and the group root, then stop at the
-/// per-owner member capacity. Returns the selected members and whether every
-/// matching member fit. A truncated selection is incomplete coverage, never
-/// proof that omitted processes exited.
-#[cfg(target_os = "linux")]
-pub(crate) fn select_sweep_members(
-    entries: &[SweepEntry],
-    group: i32,
-    root_pid: u32,
-    capacity: usize,
-) -> (Vec<SweepEntry>, bool) {
-    let mut members = Vec::new();
-    for entry in entries {
-        if entry.0 == root_pid || entry.1.pgid != group {
-            continue;
-        }
-        if members.len() >= capacity {
-            return (members, false);
-        }
-        members.push(*entry);
-    }
-    (members, true)
-}
-
-/// Read-only observation of one owned family. Clones share identity/role history,
+/// Read-only observation of one owned family. Clones share the root exit status,
 /// but never acquire permission to signal a process or prolong owned execution.
 #[derive(Clone)]
 pub struct CustodyObserver {
@@ -79,8 +44,6 @@ pub struct CustodyObserver {
 struct ObservationState {
     platform: PlatformObserver,
     owner: Option<String>,
-    known: Vec<ProcessSample>,
-    activity: ProcessActivitySnapshot,
 }
 
 impl CustodyObserver {
@@ -113,43 +76,8 @@ impl CustodyObserver {
             inner: Arc::new(Mutex::new(ObservationState {
                 platform,
                 owner: None,
-                known: Vec::new(),
-                activity: ProcessActivitySnapshot::UNKNOWN,
             })),
         }
-    }
-
-    /// Read-only leader check bracketing a shared sweep enumeration. The
-    /// caller checks every captured leader before enumerating once, then each
-    /// group revalidates after via its own snapshot build.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn group_is_current(&self) -> bool {
-        self.inner.lock_recover().platform.group_is_current()
-    }
-
-    /// Build one owner's snapshot from a shared sweep enumeration instead of
-    /// scanning the host again. Known-identity refresh and publication keep
-    /// the same behavior as [`CustodyObserver::snapshot`].
-    #[cfg(target_os = "linux")]
-    pub(crate) fn snapshot_with_sweep(
-        &self,
-        owner: &str,
-        now: i64,
-        sweep: &super::unix::LinuxProcessSweep,
-        leader_before: bool,
-    ) -> Result<ProcessSnapshot> {
-        let mut state = self.inner.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::ProcessObservation,
-                "process observer lock was poisoned",
-            )
-        })?;
-        state.bind_owner(owner)?;
-        let snapshot = state
-            .platform
-            .snapshot_from_sweep(owner, now, sweep, leader_before);
-        state.activity = state.platform.activity_snapshot();
-        Ok(state.finish_snapshot(snapshot, now))
     }
 
     pub fn snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
@@ -162,9 +90,12 @@ impl CustodyObserver {
                 )
             })?;
             state.bind_owner(owner)?;
-            let snapshot = state.platform.snapshot(owner, now)?;
-            state.activity = state.platform.activity_snapshot();
-            Ok(state.finish_snapshot(snapshot, now))
+            let mut snapshot = state.platform.snapshot(owner, now)?;
+            snapshot.complete &= !snapshot
+                .samples
+                .iter()
+                .any(|s| s.record.state == ProcessState::Unknown);
+            Ok(snapshot)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -173,19 +104,6 @@ impl CustodyObserver {
                 ErrorCode::Unsupported,
                 "process observation is unsupported",
             ))
-        }
-    }
-
-    /// Most recent ephemeral process-family counters from the same bounded
-    /// custody sweep used for process-state observation.
-    pub fn activity_snapshot(&self) -> ProcessActivitySnapshot {
-        #[cfg(any(unix, windows))]
-        {
-            self.inner.lock_recover().activity
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            ProcessActivitySnapshot::UNKNOWN
         }
     }
 
@@ -212,23 +130,7 @@ impl CustodyObserver {
                 )
             })?;
             state.bind_owner(owner)?;
-            let sample = state.platform.register_pid(pid, role, owner, now)?;
-            if let Some(old) = state
-                .known
-                .iter_mut()
-                .find(|old| old.record.identity == sample.record.identity)
-            {
-                *old = sample.clone();
-            } else {
-                if state.known.len() >= MAX_PROCESS_SAMPLES {
-                    return Err(Error::new(
-                        ErrorCode::Busy,
-                        "process observation identity bound reached",
-                    ));
-                }
-                state.known.push(sample.clone());
-            }
-            Ok(sample)
+            state.platform.register_pid(pid, role, owner, now)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -243,65 +145,6 @@ impl CustodyObserver {
 
 #[cfg(any(unix, windows))]
 impl ObservationState {
-    /// Refresh known identities missing from a platform snapshot, restore
-    /// their roles, and enforce the per-owner member bound keeping known
-    /// identities first. Shared by single scans and sweep builds.
-    fn finish_snapshot(&mut self, mut snapshot: ProcessSnapshot, now: i64) -> ProcessSnapshot {
-        let enumerated_identities = snapshot
-            .samples
-            .iter()
-            .map(|sample| sample.record.identity.clone())
-            .collect::<Vec<_>>();
-        for old in &self.known {
-            if !snapshot
-                .samples
-                .iter()
-                .any(|sample| sample.record.identity == old.record.identity)
-            {
-                let sample = self.platform.refresh(old, now);
-                snapshot.samples.push(sample);
-            }
-        }
-        for sample in &mut snapshot.samples {
-            if let Some(old) = self
-                .known
-                .iter()
-                .find(|old| old.record.identity == sample.record.identity)
-            {
-                sample.record.role.clone_from(&old.record.role);
-            }
-        }
-        if snapshot.samples.len() > MAX_PROCESS_SAMPLES {
-            // Keep previously published identities so their exit/uncertainty
-            // is not lost when a newly enumerated family exceeds the bound.
-            snapshot.samples.sort_by_key(|sample| {
-                !self
-                    .known
-                    .iter()
-                    .any(|old| old.record.identity == sample.record.identity)
-            });
-            snapshot.samples.truncate(MAX_PROCESS_SAMPLES);
-            snapshot.complete = false;
-        }
-        if snapshot
-            .samples
-            .iter()
-            .any(|sample| sample.record.state == ProcessState::Unknown)
-        {
-            snapshot.complete = false;
-        }
-        self.known = snapshot
-            .samples
-            .iter()
-            .filter(|sample| {
-                sample.record.state != ProcessState::Exited
-                    || enumerated_identities.contains(&sample.record.identity)
-            })
-            .cloned()
-            .collect();
-        snapshot
-    }
-
     fn bind_owner(&mut self, owner: &str) -> Result<()> {
         if owner.is_empty() || owner.chars().any(char::is_control) {
             return Err(Error::new(
@@ -321,15 +164,6 @@ impl ObservationState {
             }
         }
     }
-}
-
-/// Bounded program identity for one owned process: the episode category plus
-/// how it was observed. The daemon classifies at read time; full command
-/// lines never persist.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CommandClass {
-    pub category: String,
-    pub source: &'static str,
 }
 
 pub(crate) fn unknown_sample(old: &ProcessSample, now: i64) -> ProcessSample {

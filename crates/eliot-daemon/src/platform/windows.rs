@@ -8,9 +8,7 @@ pub(crate) mod runtime;
 pub(crate) mod wmi_launch;
 
 use super::io_error;
-use super::process_observation::{
-    CommandClass, MAX_PROCESS_SAMPLES, exited_sample, unknown_sample,
-};
+use super::process_observation::{MAX_PROCESS_SAMPLES, exited_sample, unknown_sample};
 pub(crate) use data_acl::repair_managed_dir_acl;
 use eliot_client::data_dir::DATA_DIR_ACL_UNREPAIRABLE_LOCATION;
 use eliot_client::platform::windows::{
@@ -25,7 +23,6 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Error, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
 };
-use eliot_plugin::process_activity::{ProcessActivitySnapshot, ProcessFamilyState};
 use eliot_plugin::sync::LockExt;
 use std::ffi::{OsStr, c_void};
 use std::fs;
@@ -64,8 +61,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, IsProcessInJob, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicAndIoAccountingInformation,
+    AssignProcessToJobObject, IsProcessInJob, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JobObjectBasicProcessIdList, OpenJobObjectW, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -623,8 +619,8 @@ impl JobQuery {
 
 impl JobMembership {
     /// Pin one current member at a time. Re-read membership after each exit
-    /// to include children born during the wait. Never retain a named Job
-    /// handle across await: the Runtime owns its kill-on-close lifetime.
+    /// to include children born during the wait. A Runtime lookup drops its
+    /// Job handle before awaiting the process so kill-on-close can run.
     pub(super) async fn wait_empty(&self) -> Result<()> {
         loop {
             let member = self.0.query(|job| {
@@ -766,7 +762,6 @@ impl Job {
             family_empty_confirmed: Arc::clone(&self.family_empty_confirmed),
             root: sample.record.identity,
             root_exit: None,
-            activity: ProcessActivitySnapshot::UNKNOWN,
         })
     }
 
@@ -897,13 +892,23 @@ impl Drop for Job {
 /// still own it while draining or stuck, keeping tool descendants alive
 /// after a stop that reports `not_found`. Opening by name never adopts
 /// custody: a missing name means the generation already closed and there is
-/// nothing to terminate. Returns false only when the name is absent; a live
-/// Job must be observed empty within the bounded wait or the outcome is unknown.
-pub(crate) fn terminate_named_generation_job(name: &str) -> Result<bool> {
-    terminate_named_job(name)
+/// nothing to terminate. Returns true if we waited on the Job itself.
+pub(crate) async fn terminate_named_generation_job(name: &str) -> Result<bool> {
+    if let Some(job) = terminate_named_job(name)? {
+        tokio::time::timeout(std::time::Duration::from_secs(2), job.wait_empty())
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "terminated custody Job did not confirm empty before its deadline",
+                )
+            })??;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
-fn terminate_named_job(name: &str) -> Result<bool> {
+fn terminate_named_job(name: &str) -> Result<Option<JobMembership>> {
     let label = "recorded custody Job Object";
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     // JOB_OBJECT_TERMINATE (0x0008) plus the query-only rights from
@@ -914,41 +919,23 @@ fn terminate_named_job(name: &str) -> Result<bool> {
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-            Ok(false)
+            Ok(None)
         } else {
             Err(io_error(&format!("open {label}"), error))
         };
     }
-    // SAFETY: handle was opened above and is not shared.
-    let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
-    let terminated_error = std::io::Error::last_os_error();
-    // Members die asynchronously after termination; confirm emptiness on a
-    // bounded wait before reporting, the same way the owned stop path does.
-    let mut empty = false;
-    if terminated {
-        for _ in 0..20 {
-            match job_members(handle) {
-                Ok((pids, complete)) if complete && pids.is_empty() => {
-                    empty = true;
-                    break;
-                }
-                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(_) => break,
-            }
-        }
-    }
-    // SAFETY: handle was opened above and is not shared.
-    unsafe { CloseHandle(handle) };
-    if !terminated {
-        return Err(io_error(&format!("terminate {label}"), terminated_error));
-    }
-    if !empty {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "terminated custody Job did not confirm empty before its deadline",
+    let job = QueryHandle(handle);
+    // SAFETY: the handle was opened above with terminate and query rights.
+    if unsafe { TerminateJobObject(job.0, 1) } == 0 {
+        return Err(io_error(
+            &format!("terminate {label}"),
+            std::io::Error::last_os_error(),
         ));
     }
-    Ok(true)
+    // Termination is explicit now. Keep this exact Job until its members exit.
+    Ok(Some(JobMembership(JobQuery::Owned(Arc::new(Mutex::new(
+        Some(job),
+    ))))))
 }
 
 /// Whether a named kill-on-close custody Job has been closed. The name leaves
@@ -1278,7 +1265,7 @@ pub(crate) fn terminate_recorded_process(pid: u32, start_time: u64) -> Result<()
 
 /// Read-only query/synchronize handle pinning one exact verified process identity
 /// on Windows so its exit code remains readable if the parent harness closes its
-/// own child handle between sampling ticks.
+/// own child handle before delivery.
 pub(crate) struct PinnedProcess {
     handle: ProcessHandle,
 }
@@ -1295,6 +1282,16 @@ pub(crate) fn pin_process(identity: &ProcessIdentity) -> Option<PinnedProcess> {
     }
     let handle = verified_process(identity.pid, identity.start_time, 0).ok()?;
     Some(PinnedProcess { handle })
+}
+
+pub(crate) async fn wait_process_exit(identity: &ProcessIdentity) -> Result<()> {
+    match verified_process(identity.pid, identity.start_time, 0) {
+        Ok(handle) => runtime::wait_process(Arc::new(Mutex::new(handle))).await,
+        Err(_) if !recorded_process_alive_with_snapshot(identity.pid, identity.start_time)? => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl PinnedProcess {
@@ -1327,8 +1324,8 @@ pub(crate) fn inspect_process_node(pid: u32, start_time: u64) -> Option<super::P
         .as_deref()
         .map(eliot_core::split_windows_command_line)
         .unwrap_or_default();
-    if argv.len() > MAX_HEAVY_ARGV_TOKENS {
-        argv.truncate(MAX_HEAVY_ARGV_TOKENS);
+    if argv.len() > MAX_ARGV_TOKENS {
+        argv.truncate(MAX_ARGV_TOKENS);
     }
     Some(super::ProcessNodeInfo {
         parent_pid,
@@ -1342,12 +1339,9 @@ pub(crate) fn inspect_process_node(pid: u32, start_time: u64) -> Option<super::P
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 /// ProcessBasicInformation class for NtQueryInformationProcess (parent pid).
 const PROCESS_BASIC_INFORMATION: u32 = 0;
-/// Ancestor depth bound for heavy attribution: the harness wrapper, driver
-/// and compiler sit within a few levels; anything deeper is not one command.
-const HEAVY_ANCESTOR_DEPTH: usize = 8;
 /// Cap on one argv read: only the program plus its first tokens ever matter
 /// downstream, and the full line never persists.
-const MAX_HEAVY_ARGV_TOKENS: usize = 64;
+const MAX_ARGV_TOKENS: usize = 64;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -1384,7 +1378,7 @@ struct ProcessBasicInformation {
 /// with ProcessCommandLineInformation for the command line (documented entry
 /// point). Access-denied, exited-race and unparseable results fail closed to
 /// the image-only category or to None.
-/// Parent pid for heavy attribution (Microsoft Learn:
+/// Parent pid for background tool attribution (Microsoft Learn:
 /// NtQueryInformationProcess with ProcessBasicInformation). Exited races and
 /// denied queries fail closed to None; pid 0 is never a parent.
 fn process_parent_pid(process: HANDLE) -> Option<u32> {
@@ -1415,102 +1409,6 @@ fn process_parent_pid(process: HANDLE) -> Option<u32> {
         return None;
     }
     Some(parent)
-}
-
-/// Bounded argv plus parent pid for one process in a single query handle.
-/// Empty, overlong or unreadable results fail closed to None; the full line
-/// never persists.
-fn query_argv_and_parent(process: HANDLE) -> Option<(Vec<String>, Option<u32>)> {
-    let cmdline = process_command_line(process)?;
-    let mut argv = eliot_core::split_windows_command_line(&cmdline);
-    if argv.is_empty() || argv.len() > MAX_HEAVY_ARGV_TOKENS {
-        return None;
-    }
-    if argv.iter().any(|token| token.len() > 32_768) {
-        return None;
-    }
-    argv.truncate(MAX_HEAVY_ARGV_TOKENS);
-    Some((argv, process_parent_pid(process)))
-}
-
-/// Heavy category for one owned child process: its own argv plus ancestors'
-/// argv (nearest first) resolve through harness plumbing (console hosts,
-/// the shell wrapper) to the program that actually consumed the resources,
-/// via `eliot_core::resolve_heavy_category`. Anything unobservable fails
-/// closed to the image-only category; console-host plumbing with no
-/// meaningful relative yields None so no episode opens on it.
-pub(crate) fn resolve_heavy_category(pid: u32) -> Option<CommandClass> {
-    if pid == 0 {
-        return None;
-    }
-    // SAFETY: read-only query rights; the wrapper closes the handle.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return None;
-    }
-    let process = QueryHandle(process);
-    let image = process_image_path(process.0).unwrap_or_default();
-    let image_category = eliot_core::classify_heavy_command(&image, &[]);
-    if image_category == "unknown" {
-        return None;
-    }
-    let Some(cmdline) = process_command_line(process.0) else {
-        return Some(CommandClass {
-            category: image_category,
-            source: eliot_core::CATEGORY_SOURCE_IMAGE,
-        });
-    };
-    let mut own = eliot_core::split_windows_command_line(&cmdline);
-    if own.is_empty() || own.len() > MAX_HEAVY_ARGV_TOKENS {
-        return Some(CommandClass {
-            category: image_category,
-            source: eliot_core::CATEGORY_SOURCE_IMAGE,
-        });
-    }
-    own.truncate(MAX_HEAVY_ARGV_TOKENS);
-    let mut ancestors: Vec<Vec<String>> = Vec::new();
-    let mut seen: Vec<u32> = vec![pid];
-    let mut cursor = process_parent_pid(process.0);
-    while let Some(ppid) = cursor {
-        if ancestors.len() >= HEAVY_ANCESTOR_DEPTH || seen.contains(&ppid) || ppid == 0 {
-            break;
-        }
-        seen.push(ppid);
-        // SAFETY: read-only query rights; the wrapper closes the handle.
-        let parent = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid) };
-        if parent.is_null() {
-            break;
-        }
-        let parent = QueryHandle(parent);
-        match query_argv_and_parent(parent.0) {
-            Some((argv, grandparent)) => {
-                ancestors.push(argv);
-                cursor = grandparent;
-            }
-            None => break,
-        }
-    }
-    match eliot_core::resolve_heavy_category(&own, &ancestors) {
-        Some(category) => Some(CommandClass {
-            category,
-            source: eliot_core::CATEGORY_SOURCE_CMDLINE,
-        }),
-        None => {
-            let stem = image
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&image)
-                .trim()
-                .to_ascii_lowercase();
-            if eliot_core::CONSOLE_HOST_PROGRAMS.contains(&stem.as_str()) {
-                return None;
-            }
-            Some(CommandClass {
-                category: image_category,
-                source: eliot_core::CATEGORY_SOURCE_IMAGE,
-            })
-        }
-    }
 }
 
 pub(crate) fn process_image_path(process: HANDLE) -> Option<String> {
@@ -1592,7 +1490,6 @@ pub(crate) struct ProcessObserver {
     family_empty_confirmed: Arc<AtomicBool>,
     root: ProcessIdentity,
     root_exit: Option<Option<i32>>,
-    activity: ProcessActivitySnapshot,
 }
 
 impl ProcessObserver {
@@ -1602,7 +1499,6 @@ impl ProcessObserver {
             family_empty_confirmed: Arc::new(AtomicBool::new(false)),
             root,
             root_exit: None,
-            activity: ProcessActivitySnapshot::UNKNOWN,
         }
     }
 
@@ -1611,7 +1507,7 @@ impl ProcessObserver {
     }
 
     pub(crate) fn snapshot(&mut self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
-        let (snapshot, activity) = self.query.query(|job| {
+        self.query.query(|job| {
             let root = ProcessSample {
                 record: ProcessRecord {
                     identity: self.root.clone(),
@@ -1638,7 +1534,6 @@ impl ProcessObserver {
                     },
                 ),
             };
-            let family_has_members = !pids.is_empty();
             let mut samples = vec![root];
             for pid in pids {
                 if pid == self.root.pid {
@@ -1653,37 +1548,8 @@ impl ProcessObserver {
                     _ => complete = false,
                 }
             }
-            let activity = match job {
-                Some(job) => query_job_activity(job).unwrap_or(ProcessActivitySnapshot {
-                    family: if complete {
-                        if family_has_members {
-                            ProcessFamilyState::Live
-                        } else {
-                            ProcessFamilyState::Exited
-                        }
-                    } else {
-                        ProcessFamilyState::Unknown
-                    },
-                    ..ProcessActivitySnapshot::UNKNOWN
-                }),
-                None if matches!(self.query, JobQuery::Runtime(_))
-                    || self.family_empty_confirmed.load(Ordering::Acquire) =>
-                {
-                    ProcessActivitySnapshot {
-                        family: ProcessFamilyState::Exited,
-                        ..ProcessActivitySnapshot::UNKNOWN
-                    }
-                }
-                None => ProcessActivitySnapshot::UNKNOWN,
-            };
-            Ok((ProcessSnapshot { samples, complete }, activity))
-        })?;
-        self.activity = activity;
-        Ok(snapshot)
-    }
-
-    pub(crate) fn activity_snapshot(&self) -> ProcessActivitySnapshot {
-        self.activity
+            Ok(ProcessSnapshot { samples, complete })
+        })
     }
 
     pub(crate) fn register_pid(
@@ -1711,12 +1577,6 @@ impl ProcessObserver {
             }
             Ok(sample)
         })
-    }
-
-    pub(crate) fn refresh(&self, old: &ProcessSample, now: i64) -> ProcessSample {
-        self.query
-            .query(|job| Ok(self.refresh_with_job(job, old, now)))
-            .unwrap_or_else(|_| unknown_sample(old, now))
     }
 
     fn refresh_with_job(
@@ -1748,50 +1608,6 @@ impl ProcessObserver {
             _ => unknown_sample(old, now),
         }
     }
-}
-
-fn query_job_activity(job: HANDLE) -> Result<ProcessActivitySnapshot> {
-    let mut accounting = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
-    // SAFETY: `job` is an owned query handle and accounting matches the API class.
-    let result = unsafe {
-        QueryInformationJobObject(
-            job,
-            JobObjectBasicAndIoAccountingInformation,
-            (&mut accounting as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
-            size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
-            null_mut(),
-        )
-    };
-    if result == 0 {
-        return Err(io_error(
-            "query process-family activity",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    let cpu_100ns = accounting
-        .BasicInfo
-        .TotalUserTime
-        .checked_add(accounting.BasicInfo.TotalKernelTime)
-        .and_then(|time| u64::try_from(time).ok());
-    let cpu_time_ns = cpu_100ns.and_then(|time| time.checked_mul(100));
-    let family = if accounting.BasicInfo.ActiveProcesses == 0 {
-        ProcessFamilyState::Exited
-    } else {
-        ProcessFamilyState::Live
-    };
-    let Some(cpu_time_ns) = cpu_time_ns else {
-        return Ok(ProcessActivitySnapshot {
-            family,
-            ..ProcessActivitySnapshot::UNKNOWN
-        });
-    };
-    Ok(ProcessActivitySnapshot {
-        family,
-        complete: true,
-        cpu_time_ns: Some(cpu_time_ns),
-        read_bytes: Some(accounting.IoInfo.ReadTransferCount),
-        written_bytes: Some(accounting.IoInfo.WriteTransferCount),
-    })
 }
 
 fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {

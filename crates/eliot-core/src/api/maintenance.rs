@@ -32,7 +32,6 @@ pub struct MaintenanceRunResponse {
     pub commands_deleted: i64,
     pub writes_deleted: i64,
     pub mail_deleted: i64,
-    pub processes_deleted: i64,
 }
 
 impl MaintenanceRunResponse {
@@ -43,7 +42,6 @@ impl MaintenanceRunResponse {
             ("commands_deleted", self.commands_deleted),
             ("writes_deleted", self.writes_deleted),
             ("mail_deleted", self.mail_deleted),
-            ("processes_deleted", self.processes_deleted),
         ] {
             if value < 0 {
                 return Err(Error::new(

@@ -25,7 +25,6 @@ pub(crate) use data_dir::repair_managed_dir_acl;
 pub(crate) use eliot_client::ForeignDataDirAce;
 pub(crate) use eliot_client::platform::is_reparse_point;
 pub use ipc::{IpcListener, IpcStream};
-pub(crate) use process_observation::CommandClass;
 pub use process_observation::CustodyObserver;
 
 #[cfg(windows)]
@@ -141,16 +140,7 @@ pub(crate) fn session_open(command: &str, session: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        unix::enumerate_process_sweep().is_ok_and(|sweep| {
-            sweep.entries.iter().any(|(pid, stat)| {
-                std::fs::read_link(format!("/proc/{pid}/exe"))
-                    .ok()
-                    .and_then(|path| path.file_name().map(|name| name == image))
-                    == Some(true)
-                    && inspect_process_node(*pid, stat.start_ticks)
-                        .is_some_and(|p| names_session(&p.argv, session))
-            })
-        })
+        unix::session_open(image, session)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -230,6 +220,26 @@ pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Res
         Err(Error::new(
             ErrorCode::Unsupported,
             "process liveness is unavailable",
+        ))
+    }
+}
+
+/// Wait until the exact process identity ends, using the OS exit event.
+pub(crate) async fn wait_process_exit(identity: &eliot_core::ProcessIdentity) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::wait_process_exit(identity).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unix::wait_process_exit(identity).await
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = identity;
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "process exit wait is unavailable",
         ))
     }
 }

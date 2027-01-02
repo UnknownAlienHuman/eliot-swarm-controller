@@ -859,7 +859,6 @@ Store retention uses the `[daemon.retention]` table.
 ```toml
 [daemon.retention]
 events_days = 30
-processes_seconds = 86400
 commands_days = 90
 mail_days = 90
 interval_seconds = 300
@@ -871,7 +870,7 @@ are absent. Fresh private stands use the same template. The Event window
 defaults to 30 days. The daemon reads existing configuration in place.
 `interval_seconds` defaults to 300. `events_seconds` can specify the event
 window in seconds instead of `events_days`. Set at most one of the two. The event
-and exited-child process windows are positive integers. `interval_seconds` allows
+window is a positive integer. `interval_seconds` allows
 1 through 86,400 seconds. Optional positive `commands_days` enables
 pruning of closed command trees. Saved `mail_days` remains visible in settings
 but does not change the seven-day window for acknowledged mail.
@@ -938,21 +937,9 @@ Capacity is set on the Account through `routes.edit`, not in the
 configuration file. Native context usage remains available for diagnostics
 and explicit chat actions.
 
-### Observation thresholds
+### Background wake
 
-The observation thresholds are optional.
-
-```toml
-[daemon]
-heavy_wall_secs = 30
-heavy_cpu_secs = 60
-heavy_rss_bytes = 1073741824
-background_wake_max_wait_secs = 1800
-```
-
-A child-process tree whose wall time, consumed CPU or peak RSS crosses any one
-heavy threshold closes as one `activity.heavy` event (defaults: 30 s wall, 60 s CPU,
-1 GiB RSS). `background_wake_max_wait_secs` (1 to 86,400) bounds an
+`daemon.background_wake_max_wait_secs` (default 1800, range 1 to 86,400) bounds an
 [automatic background-process wake](automation.md#automatic-background-process-wake).
 
 ### Local models

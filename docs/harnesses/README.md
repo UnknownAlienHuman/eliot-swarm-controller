@@ -31,7 +31,7 @@ shared pools enter only with their actual callers.
 
 ## Checked versions and `swarm doctor`
 
-`swarm doctor` reports installation, login, quota and [ordinary Agent outcomes](../spec/monitoring.md#heavy-work-and-harness-checks). It never launches a test Agent.
+`swarm doctor` reports installation, login, quota and [ordinary Agent outcomes](../spec/monitoring.md#harness-checks). It never launches a test Agent.
 
 Every profile with an explicitly pinned
 executable path that has disappeared is reported with the configured path, an

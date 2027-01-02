@@ -20,8 +20,6 @@ pub(crate) struct RetentionConfig {
     #[serde(default)]
     pub(crate) events_seconds: Option<i64>,
     #[serde(default)]
-    pub(crate) processes_seconds: Option<i64>,
-    #[serde(default)]
     pub(crate) interval_seconds: Option<i64>,
     #[serde(default)]
     pub(crate) compact_on_start: bool,
@@ -66,12 +64,6 @@ impl RetentionConfig {
             return Err(core::Error::new(
                 ErrorCode::ProfileError,
                 "config.toml: daemon.retention.events_seconds must be a positive integer",
-            ));
-        }
-        if self.processes_seconds.is_some_and(|seconds| seconds <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.processes_seconds must be a positive integer",
             ));
         }
         if self
@@ -198,16 +190,12 @@ pub(crate) async fn run_sweep(
             if history && (first_visit || !manual_limit_reached(&total)) {
                 let pass =
                     run_history_pass(store, readers, retention, &mut cursor, policy, now).await?;
-                history =
-                    pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
+                history = pass.rows_deleted() > 0 || pass.command_scan_more;
                 total.pruned_through = total.pruned_through.max(pass.pruned_through);
                 total.command_scan_more = pass.command_scan_more;
-                total.process_scan_more = pass.process_scan_more;
                 total.events_deleted += pass.events_deleted;
                 total.commands_deleted += pass.commands_deleted;
                 total.mail_deleted += pass.mail_deleted;
-                total.processes_deleted += pass.processes_deleted;
-                total.processes_examined += pass.processes_examined;
             }
             first_visit = false;
             let closing = manual_limit_reached(&total);
@@ -328,7 +316,6 @@ fn record_sweep(policy: &SecretPolicy, report: &RetentionReport, incomplete: boo
                 commands: report.commands_deleted.max(0) as u64,
                 writes: report.writes_deleted.max(0) as u64,
                 mail: report.mail_deleted.max(0) as u64,
-                processes: report.processes_deleted.max(0) as u64,
                 sweep_incomplete: u64::from(incomplete),
                 pages_reclaimed: report.pages_reclaimed.max(0) as u64,
                 freelist_pages: report.freelist_pages.max(0) as u64,
@@ -433,9 +420,8 @@ async fn run_history_pass(
         );
     }
     let events = retention.events_retention_seconds();
-    let processes = retention.processes_seconds;
     let (pruned_through, batches) = crate::common::read_snapshot(readers, move |reader| {
-        reader.retention_batches(events, processes, now, RETENTION_BATCH)
+        reader.retention_batches(events, now, RETENTION_BATCH)
     })
     .await?;
     let mut pass = RetentionReport {
@@ -459,11 +445,9 @@ async fn run_history_pass(
 fn accumulate_retention_pass(total: &mut RetentionReport, batch: RetentionReport) {
     let pruned_through = total.pruned_through.max(batch.pruned_through);
     let command_scan_more = total.command_scan_more || batch.command_scan_more;
-    let process_scan_more = total.process_scan_more || batch.process_scan_more;
     total.accumulate(batch);
     total.pruned_through = pruned_through;
     total.command_scan_more = command_scan_more;
-    total.process_scan_more = process_scan_more;
 }
 
 #[cfg(test)]
@@ -535,12 +519,12 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     let idle_holds = holds();
     assert_eq!(idle.pruned_through, logical.pruned_through);
     assert!(idle.pruned_through > 0);
-    // An empty sweep only resets the process cursor and checks free space.
+    // An empty sweep only checks free space.
     let idle_acquisitions: u64 = idle_holds
         .iter()
         .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))
         .sum();
-    assert_eq!(idle_acquisitions, 2, "{idle_holds:?}");
+    assert_eq!(idle_acquisitions, 1, "{idle_holds:?}");
 
     drop(store);
     dir.close().unwrap();

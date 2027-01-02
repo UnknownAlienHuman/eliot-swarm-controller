@@ -445,29 +445,6 @@ impl Store {
         owned_exit_proof_tx(&self.connection, agent_num, generation)
     }
 
-    /// Bind recorded process exit to this Store's exact local Windows Job.
-    /// The caller still has to verify the named Job and close the OS source.
-    #[cfg(windows)]
-    pub fn exited_agent_job_namespace(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        let Some(namespace) = self.process_custody_namespace(agent, generation)? else {
-            return Ok(None);
-        };
-        if namespace != self.custody_namespace()?
-            || !recorded_process_family_exited(
-                &self.connection,
-                parse_agent_id(agent)?,
-                generation,
-            )?
-        {
-            return Ok(None);
-        }
-        Ok(Some(namespace))
-    }
-
     /// One page, ordered by Agent, of lost or stopped generations that still
     /// hold their reservation (a forced stop records no `session.ended`). Call it
     /// at startup before any new generation can start.
@@ -1103,6 +1080,10 @@ pub(super) fn release_proven_generation_tx(
     agent: i64,
     generation: i64,
 ) -> Result<bool> {
+    db!(tx.execute(
+        "DELETE FROM processes WHERE owner=?1 AND state='exited'",
+        [format!("agent:{}#{generation}", format_agent_id(agent))]
+    ));
     if reservation_generation_tx(tx, agent)? != Some(generation) {
         return Ok(false);
     }
@@ -1241,32 +1222,15 @@ pub(super) fn has_process_custody_exit_tx(
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM source_state
-                 WHERE agent = ?1 AND generation = ?2 AND source = 'os' AND state = 'closed'
+                 WHERE agent = ?1 AND generation = ?2 AND source = 'os' AND state = 'closed' AND health <> 'error'
              )",
             params![agent, generation],
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
-    Ok(os_closed && recorded_process_family_exited(connection, agent, generation)?)
-}
-
-fn recorded_process_family_exited(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-) -> Result<bool> {
-    let owner = format!("agent:{}#{}", format_agent_id(agent), generation);
-    let (processes, exited_processes, exited_plugins): (i64, i64, i64) = connection
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(state = 'exited'), 0),
-                    COALESCE(SUM(role IN ('plugin', 'harness') AND state = 'exited'), 0)
-             FROM processes WHERE owner = ?1",
-            [&owner],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(sql_error!())?;
-
-    Ok(processes > 0 && processes == exited_processes && exited_plugins > 0)
+    // Closing the OS source requires verified family exit; the reader may
+    // finish later. The exited identities are no longer needed after release.
+    Ok(os_closed)
 }
 
 fn has_native_source_drain_tx(db: &Connection, agent: i64, generation: i64) -> Result<bool> {

@@ -1,8 +1,7 @@
 //! Read-only agent views and their table rendering.
 use super::args::{
-    EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HeavyArgs, HistoryArgs, ListFilterArgs,
-    LsArgs, OptionalAgent, PageArgs, ProcessesArgs, ResultArgs, ShowArgs, StatsArgs, UsageArgs,
-    WatchArgs, WhyArgs,
+    EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HistoryArgs, ListFilterArgs, LsArgs,
+    PageArgs, ProcessesArgs, ResultArgs, ShowArgs, StatsArgs, UsageArgs, WatchArgs, WhyArgs,
 };
 use super::support::read_and_print;
 use super::support::{
@@ -17,9 +16,9 @@ use eliot_core::api::{
     AgentResultRequest, AgentResultResponse, AgentStatsRequest, AgentStatsResponse,
     DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest, EventsBoundsResponse, EventsFilter,
     EventsReadRequest, EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse,
-    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObserveHeavyRequest,
-    ObserveHeavyResponse, ProfileCommandIssue, SwarmWaitRequest, TaskGetRequest, UsageCost,
-    UsageSummaryRequest, UsageSummaryResponse, UsageTurn, WaitTurnRef,
+    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ProfileCommandIssue,
+    SwarmWaitRequest, TaskGetRequest, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
+    UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, Checked, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -392,7 +391,41 @@ pub(crate) async fn run_processes(
         after,
         limit,
     };
-    read_and_print!(&data_dir, json_output, params)
+    if json_output {
+        return read_and_print!(&data_dir, true, params);
+    }
+    let page = super::support::read_checked(&data_dir, &params).await?;
+    let stats = super::support::read_checked(
+        &data_dir,
+        &AgentStatsRequest {
+            id: page.agent.clone(),
+            generation: None,
+        },
+    )
+    .await
+    .ok();
+    let samples = stats.as_ref().and_then(|stats| {
+        let eliot_core::api::ObservationView::Data(data) = &stats.observation else {
+            return None;
+        };
+        if page.scope.as_deref() == Some("workspace") {
+            let Some(eliot_core::api::WorkspaceView::Data(ws)) = &data.workspace else {
+                return None;
+            };
+            ws.stats.samples.as_ref()
+        } else {
+            data.stats.samples.as_ref()
+        }
+    });
+    for record in &page.processes {
+        let sample =
+            samples.and_then(|list| list.iter().find(|s| s.record.identity == record.identity));
+        print_process(record, sample);
+    }
+    if let Some(next) = page.next {
+        outln!("next {next}");
+    }
+    Ok(0)
 }
 
 pub(crate) async fn run_stats(
@@ -415,42 +448,31 @@ pub(crate) async fn run_stats(
     )
 }
 
-/// Heavy-work rollup for `swarm stats`.
-pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
+fn print_process(record: &eliot_core::ProcessRecord, sample: Option<&eliot_core::ProcessSample>) {
+    let value = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
     outln!(
-        "stats {}#{} heavy {}",
-        response.agent,
-        response.generation,
-        heavy_cell(response.heavy.as_ref()),
+        "{} {} {} CPU ms {} RSS bytes {}",
+        record.identity.pid,
+        record.role,
+        eliot_core::api::process_state_name(record.state),
+        value(sample.and_then(|s| s.cpu_time_ns).map(|n| n / 1_000_000)),
+        value(sample.and_then(|s| s.rss_bytes))
     );
-    if let Some(heavy) = &response.heavy {
-        outln!(
-            "  heavy episodes {} latest {} cpu_ms {}",
-            heavy.episodes,
-            heavy.latest_category.as_deref().unwrap_or("-"),
-            heavy.total_cpu_ms,
-        );
+}
+
+pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
+    outln!("stats {}#{}", response.agent, response.generation);
+    if let eliot_core::api::ObservationView::Data(data) = &response.observation
+        && let Some(samples) = &data.stats.samples
+    {
+        for sample in samples {
+            print_process(&sample.record, Some(sample));
+        }
+    } else {
+        outln!("process stats unavailable");
     }
 }
 
-/// Compact heavy cell for agent tables: - when no heavy episode was ever
-/// recorded, otherwise `<episodes>:<category>` (for example `3:cargo-build`).
-pub(crate) fn heavy_cell(heavy: Option<&eliot_core::api::HeavySummaryView>) -> String {
-    match heavy {
-        None => "-".to_owned(),
-        Some(heavy) => format!(
-            "{}{}",
-            heavy.episodes,
-            heavy
-                .latest_category
-                .as_deref()
-                .map(|category| format!(":{category}"))
-                .unwrap_or_default(),
-        ),
-    }
-}
-
-/// Compact Git-aware work cell for agent tables.
 pub(crate) fn work_cell(summary: &eliot_core::api::AgentSummary) -> String {
     let Some(work) = &summary.work else {
         return "-".to_owned();
@@ -760,69 +782,6 @@ pub(crate) fn print_profile_command_issue(issue: &ProfileCommandIssue) {
         issue.configured_cmd,
         issue.profile
     );
-}
-
-pub(crate) async fn run_heavy(
-    HeavyArgs {
-        agent:
-            OptionalAgent {
-                agent: agent_positional,
-                legacy_agent,
-            },
-        generation: GenerationArgs { generation },
-        window_secs,
-    }: HeavyArgs,
-    data_dir: PathBuf,
-    json_output: bool,
-) -> Result<u8, Failure> {
-    let params = ObserveHeavyRequest {
-        agent: resolve_agent_target(agent_positional, legacy_agent)?,
-        generation,
-        window_secs,
-    };
-    read_and_print_or_human!(
-        &data_dir,
-        json_output,
-        params,
-        |response| print_heavy_table(&response)
-    )
-}
-
-pub(crate) fn print_heavy_table(response: &ObserveHeavyResponse) {
-    outln!(
-        "Heavy work over the last {} s (since {}):",
-        response.window_secs,
-        response.since
-    );
-    outln!(
-        "{:<8} {:<8} {:<10} {:<10} {:<12} LATEST",
-        "AGENT",
-        "EPISODES",
-        "WALL_S",
-        "CPU_S",
-        "PEAK_RSS_B"
-    );
-    for totals in &response.agents {
-        outln!(
-            "{:<8} {:<8} {:<10} {:<10} {:<12} {}",
-            totals.agent,
-            totals.episodes.len(),
-            totals.total_duration_ms / 1000,
-            totals.total_cpu_ms / 1000,
-            totals.peak_rss_bytes,
-            totals
-                .episodes
-                .first()
-                .map(|episode| episode.category.as_str())
-                .unwrap_or("-"),
-        );
-    }
-    if response.truncated {
-        outln!("truncated: the window holds more episodes than shown");
-    }
-    if response.agents.is_empty() {
-        outln!("no heavy episodes in this window");
-    }
 }
 
 pub(crate) async fn run_git_status(
@@ -1536,11 +1495,6 @@ fn top_row_diagnostic(index: usize, agent_id: Option<&str>, error: CoreError) ->
 /// `DATA` reports observation data availability only, never freshness or
 /// liveness. `--json` keeps printing the raw response; this table never
 /// replaces it.
-/// Heavy-process observation for `swarm top`.
-pub(crate) fn observe_cell(summary: &AgentSummary) -> String {
-    heavy_cell(summary.heavy.as_ref())
-}
-
 pub(crate) fn print_agent_table(
     response: &AgentListResponse,
     with_observations: bool,
@@ -1549,7 +1503,7 @@ pub(crate) fn print_agent_table(
 ) {
     if with_observations {
         outln!(
-            "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
+            "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12}",
             "ID",
             "GEN",
             "STATE",
@@ -1558,8 +1512,7 @@ pub(crate) fn print_agent_table(
             "AGE",
             "LAST_OUT",
             "USAGE",
-            "DATA",
-            "OBS"
+            "DATA"
         );
     } else {
         outln!(
@@ -1606,7 +1559,7 @@ pub(crate) fn print_agent_table(
                 })
                 .unwrap_or_else(|| "-".to_owned());
             outln!(
-                "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
+                "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12}",
                 truncate_cell(&summary.id, 6),
                 summary.generation,
                 truncate_cell(&summary.display_state(), 22),
@@ -1616,7 +1569,6 @@ pub(crate) fn print_agent_table(
                 outcome,
                 fleet_usage_cell(summary),
                 observation,
-                truncate_cell(&observe_cell(summary), 14),
             );
         } else {
             let seen = age_cell(

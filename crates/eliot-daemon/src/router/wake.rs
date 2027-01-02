@@ -29,11 +29,11 @@ async fn collect_wakes(
     mut recheck: HashSet<String>,
 ) -> Result<WakeBatch> {
     let readers = router.inner.projection_readers.clone();
-    let processes = router.inner.monitoring.take_wake_hints(&mut recheck);
+    router.inner.monitoring.take_wake_hints(&mut recheck);
     tokio::task::spawn_blocking(move || {
         readers.read(|store| {
             let mut agents = HashMap::<String, Vec<BackgroundWakeRecord>>::new();
-            for wake in store.due_background_wakes(now, cursor, &processes, &recheck)? {
+            for wake in store.due_background_wakes(now, cursor, &recheck)? {
                 agents.entry(wake.agent.clone()).or_default().push(wake);
             }
             Ok(WakeBatch {
@@ -155,7 +155,6 @@ pub(crate) async fn run_background_wakes(
                 }
                 _ = timer => break,
                 _ = progress.changed() => break,
-                _ = router.inner.monitoring.wake_hint() => break,
                 event = events.recv() => {
                     if event.is_err() || event.is_ok_and(|e| {
                         e.kind.starts_with("agent.") || e.kind.starts_with("turn.")

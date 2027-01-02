@@ -35,31 +35,56 @@ pub(super) fn delete_tree_processes(tx: &Transaction<'_>) -> rusqlite::Result<us
     tx.execute("DELETE FROM processes WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE processes.owner GLOB 'agent:a'||d.id||'#*' OR processes.owner GLOB 'workspace:a'||d.id||'#*')",[])
 }
 
-pub(super) fn delete_expired_process_rows(tx: &Transaction<'_>, rowids: &[i64]) -> Result<usize> {
-    tx.execute(
-        "DELETE FROM processes WHERE rowid IN (SELECT value FROM json_each(?1))",
-        [encode_json(&rowids)?],
-    )
-    .map_err(sql_error!())
-}
-
 impl Store {
-    pub fn child_process_counts(&self, owner: &str) -> Result<eliot_core::api::ChildProcessCounts> {
-        self.connection
-            .query_row(
-                "SELECT COUNT(*) + COALESCE((SELECT observed FROM child_process_counts WHERE owner = ?1), 0),
-                        COALESCE(SUM(state = 'exited'), 0)
-                        + COALESCE((SELECT exited FROM child_process_counts WHERE owner = ?1), 0)
-                 FROM processes WHERE owner = ?1 AND (role = 'child' OR observed_as_child = 1)",
-                [owner],
-                |row| {
-                    Ok(eliot_core::api::ChildProcessCounts {
-                        observed: row.get(0)?,
-                        exited: row.get(1)?,
-                    })
-                },
-            )
-            .map_err(sql_error!())
+    /// The host has waited for the whole Job/group, including children
+    /// recorded before an update. A display page is not a custody boundary.
+    pub fn finish_agent_processes(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        code: Option<i32>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        let scope = ProcessSourceKind::Agent;
+        let owner = scope.owner(agent, generation);
+        let agent = parse_agent_id(agent)?;
+        self.task_write(|tx| {
+            let mut statement = db!(tx.prepare(
+                "UPDATE processes SET state='exited', updated_at=?1,
+                        exit_code=CASE WHEN role='plugin' THEN ?2 END
+                 WHERE owner=?3 AND state IN ('running','unknown')
+                 RETURNING host_boot_id,pid,start_time,owner,role,state,exit_code,updated_at",
+            ));
+            let mut rows = db!(statement.query(params![now, code, owner]));
+            let mut events = Vec::new();
+            while let Some(row) = db!(rows.next()) {
+                if db!(row.get::<_, String>("role")) != CHILD_ROLE {
+                    events.push(insert_process_event(
+                        tx,
+                        agent,
+                        generation,
+                        now,
+                        "process.exited",
+                        &db!(process_record_from_row(row)),
+                        scope,
+                    )?);
+                }
+            }
+            if let Some(last) = events.last() {
+                db!(source_state::advance_source_seq(
+                    tx,
+                    Some(last.seq),
+                    now,
+                    agent,
+                    generation,
+                    scope.source()
+                ));
+                events.extend(capacity::released_agent_slot_tx(
+                    tx, agent, generation, now,
+                )?);
+            }
+            Ok(events)
+        })
     }
 
     pub(super) fn observe_processes_inner(
@@ -101,9 +126,6 @@ impl Store {
                 ));
             }
             if let Some(old) = &old {
-                // Sampling freshness lives in the monitor cache. Retain all
-                // validation and merge rules, but do not dirty WAL pages for
-                // another observation of the same durable process facts.
                 next.updated_at = old.updated_at;
                 if &next == old {
                     continue;
@@ -114,8 +136,7 @@ impl Store {
                 "INSERT INTO processes(host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(host_boot_id, pid, start_time) DO UPDATE
-                 SET observed_as_child = observed_as_child OR (processes.role = 'child' AND excluded.role <> 'child'),
-                     role = excluded.role, state = excluded.state,
+                 SET role = excluded.role, state = excluded.state,
                      exit_code = excluded.exit_code, updated_at = excluded.updated_at",
                 params![
                     next.identity.host_boot_id, next.identity.pid, start_time, next.owner,
@@ -127,10 +148,6 @@ impl Store {
                 && old
                     .as_ref()
                     .is_some_and(|prior| prior.state != ProcessState::Exited);
-            // An enumerated descendant (`child`) is a registry row only; heavy
-            // descendants surface as `activity.heavy`. Plugin, harness and
-            // workspace-runner rows get lifecycle events; a child promoted to
-            // harness gets its start event at promotion.
             if next.role == CHILD_ROLE {
                 continue;
             }
@@ -179,6 +196,10 @@ impl Store {
             ));
         }
         if matches!(scope, ProcessSourceKind::Workspace) {
+            db!(tx.execute(
+                "DELETE FROM processes WHERE owner=?1 AND state='exited'",
+                [&expected_owner]
+            ));
             close_finished_workspace_process_source(&tx, agent_num, generation, now, &mut events)?;
         } else if exited {
             events.extend(capacity::released_agent_slot_tx(

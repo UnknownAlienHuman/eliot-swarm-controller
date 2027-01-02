@@ -436,10 +436,7 @@ impl Store {
         data: Value,
         now: i64,
     ) -> Result<Event> {
-        if !matches!(
-            kind,
-            core::ACTIVITY_HEAVY_KIND | "agent.restart_resume_blocked"
-        ) {
+        if kind != "agent.restart_resume_blocked" {
             return Err(Error::new(ErrorCode::Invalid, "unknown observe event kind"));
         }
         self.ensure_writer_healthy()?;

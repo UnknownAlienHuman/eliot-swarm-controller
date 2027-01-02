@@ -562,37 +562,30 @@ impl OwnedChild {
     /// `false` means the bounded wait expired, never that the family was killed.
     #[cfg(windows)]
     pub async fn wait_family_empty(&mut self, timeout: Duration) -> Result<bool> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.family_empty()? {
-                return Ok(true);
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(false);
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This bounded wait is owned by the surrounding operation."
-            )]
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(10))).await;
+        if !timeout.is_zero()
+            && let Ok(result) = tokio::time::timeout(timeout, self.wait_job_empty()).await
+        {
+            result?;
         }
+        self.family_empty()
+    }
+
+    /// The owner keeps the Job until its last member signals exit.
+    #[cfg(windows)]
+    pub(crate) async fn wait_job_empty(&mut self) -> Result<()> {
+        let membership = match &self.windows {
+            WindowsChild::Owned { job, .. } => job.membership()?,
+            WindowsChild::Runtime { job_name, .. } => Membership::runtime(job_name.clone()),
+        };
+        membership.wait_empty().await
     }
 
     /// Observe the Linux direct child exit without reaping its birth-checked
     /// group leader. Call `wait()` only after the retained group is settled.
     #[cfg(target_os = "linux")]
     pub async fn wait_exit_unreaped(&mut self) -> Result<()> {
-        loop {
-            if self.try_wait_exit_unreaped()? {
-                return Ok(());
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This bounded wait is owned by the surrounding operation."
-            )]
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let identity = self.root_process_identity()?;
+        super::unix::wait_process_exit(&identity).await
     }
 
     /// Nonblocking, non-reaping Linux exit observation for timeout arbitration.
@@ -622,21 +615,14 @@ impl OwnedChild {
                 "owned process-group identity is unavailable",
             )
         })?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if super::unix::process_group_empty_except_leader(&identity)? {
-                return Ok(true);
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(false);
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This bounded wait is owned by the surrounding operation."
-            )]
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+        if !timeout.is_zero()
+            && let Ok(result) =
+                tokio::time::timeout(timeout, identity.wait_empty(self.detached_runtime)).await
+        {
+            result?;
         }
+        // Only the supervisor can waitid its Runtime. The daemon has its pidfd.
+        Ok(self.try_wait_exit_unreaped()? && identity.live_member()?.is_none())
     }
 
     /// Start the configured command under a Windows Job or a new Unix group.

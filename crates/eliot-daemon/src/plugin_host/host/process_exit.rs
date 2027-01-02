@@ -9,15 +9,29 @@ pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
 /// stop, and so `agent.delete`, for 5 s.
 const FAMILY_GRACE: Duration = Duration::from_secs(1);
 
-pub(super) async fn wait_child(
+/// A Stop reply has a deadline, but the actor still owns the terminated Job.
+/// Keep the child and its reader until late exit permits producer replay.
+pub(super) async fn wait_terminated_child(
     child: &mut OwnedChild,
-    duration: Duration,
     monitoring: &Monitoring,
     agent: &Agent,
-) -> bool {
-    wait_child_family_with_exit(child, duration, duration, monitoring, agent)
-        .await
-        .0
+    until: Option<Instant>,
+) -> (bool, Option<ProcessExit>) {
+    let wait = wait_child_family_with_exit(child, STOP_GRACE, STOP_GRACE, monitoring, agent);
+    let outcome = match until {
+        Some(until) => timeout_at(until, wait).await.unwrap_or_default(),
+        None => wait.await,
+    };
+    #[cfg(windows)]
+    if !outcome.0
+        && let Ok(status) = child.wait().await
+        && child.wait_job_empty().await.is_ok()
+    {
+        let code = child.reported_exit_code(status);
+        let _ = monitoring.finish_generation(agent, code).await;
+        return (true, Some(ProcessExit::from_code(code)));
+    }
+    outcome
 }
 
 /// Linux keeps the leader unreaped until the process group drains.
@@ -37,7 +51,6 @@ async fn wait_child_family_with_exit(
         ) {
             return (false, None);
         }
-        let _ = monitoring.sample_generation(agent).await;
         if !linux_drain_owned_group(child, family).await {
             return (false, None);
         }
@@ -47,17 +60,17 @@ async fn wait_child_family_with_exit(
     let Ok(Ok(status)) = timeout_at(Instant::now() + leader, child.wait()).await else {
         return (false, None);
     };
-    let exit = Some(ProcessExit::from_code(child.reported_exit_code(status)));
-    let _ = monitoring.sample_generation(agent).await;
+    let code = child.reported_exit_code(status);
+    let exit = Some(ProcessExit::from_code(code));
     #[cfg(windows)]
     {
         if !matches!(child.wait_family_empty(family).await, Ok(true)) {
             return (false, exit);
         }
-        let _ = monitoring.sample_generation(agent).await;
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = family;
+    let _ = monitoring.finish_generation(agent, code).await;
     (true, exit)
 }
 
@@ -94,9 +107,9 @@ pub(super) async fn wait_stop_child(
     agent: &Agent,
     until: Instant,
 ) -> bool {
-    timeout_at(until, wait_child(child, STOP_GRACE, monitoring, agent))
+    wait_terminated_child(child, monitoring, agent, Some(until))
         .await
-        .unwrap_or(false)
+        .0
 }
 
 pub(super) async fn terminate_child(
@@ -104,10 +117,11 @@ pub(super) async fn terminate_child(
     monitoring: &Monitoring,
     agent: &Agent,
 ) -> bool {
-    let exited =
-        child.terminate().is_ok() && wait_child(&mut child, STOP_GRACE, monitoring, agent).await;
-    drop(child);
-    exited
+    // Pre-actor setup still holds the global startup gate.
+    child.terminate().is_ok()
+        && wait_child_family_with_exit(&mut child, STOP_GRACE, STOP_GRACE, monitoring, agent)
+            .await
+            .0
 }
 
 pub(super) async fn terminate_child_with_exit(
@@ -121,7 +135,7 @@ pub(super) async fn terminate_child_with_exit(
     let early_exit = None;
     let terminated = child.terminate().is_ok();
     let (exited, waited_exit) = if terminated {
-        wait_child_family_with_exit(&mut child, STOP_GRACE, STOP_GRACE, monitoring, agent).await
+        wait_terminated_child(&mut child, monitoring, agent, None).await
     } else {
         (false, None)
     };

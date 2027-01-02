@@ -165,8 +165,8 @@ and recovery state survive ordinary event pruning.
   If a retained parent has lost children, `command.children` reports `history_gap`.
 - Ordinary mutation results stay through the retry window plus clock skew.
   Acknowledged mail expires seven days after reading. Ordinary unread mail stays.
-- `processes_seconds` controls pruning of exited child processes. Records
-  needed to establish custody are protected.
+- Once custody and reader drain are settled, exited process rows are removed.
+  The OS source records family exit independently of the reader.
 
 See [retention predicates](../../crates/eliot-store/src/retention.rs)
 and [event replay](api.md#event-replay).

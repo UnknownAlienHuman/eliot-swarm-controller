@@ -2,7 +2,7 @@
 //! Store authorization and the exact workspace target remain Router decisions.
 
 use super::instructions::InstructionDeliveryView;
-use super::{GitView, HeavySummaryView, ObservationView, StatsCoverage, WorkSummaryView};
+use super::{GitView, ObservationView, StatsCoverage, WorkSummaryView};
 use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
@@ -300,10 +300,6 @@ pub struct AgentSummary {
     /// wire payloads, when the UI falls back to `project`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heavy: Option<HeavySummaryView>,
     /// The `chat.organization` group this row reads in, from the same
     /// committed predicate as the projection: the execution project when
     /// it is a retained registration, a chat's placement link when that
@@ -486,15 +482,6 @@ impl AgentSummary {
                 agent_id,
                 "must be nonnegative milliseconds",
             ));
-        }
-        if let Some(heavy) = &self.heavy {
-            heavy.validate().map_err(|_| {
-                invalid_response_detail(
-                    "agent.heavy",
-                    agent_id,
-                    "must satisfy the heavy summary rules",
-                )
-            })?;
         }
         if let Some(work) = &self.work {
             work.validate().map_err(|_| {
@@ -732,9 +719,8 @@ pub struct AgentGetResponse {
         deserialize_with = "optional_object"
     )]
     pub config: Option<AgentConfigView>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // The desktop still references this field; it is not part of the wire response.
+    #[serde(skip)]
     pub heavy: Option<HeavySummaryView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
@@ -1223,9 +1209,16 @@ pub struct AgentProcessesResponse {
     pub next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Cumulative for this process owner, including rows pruned by retention.
+    /// Not collected for live snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_counts: Option<ChildProcessCounts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeavySummaryView {
+    pub episodes: u64,
+    pub latest_category: Option<String>,
+    pub total_cpu_ms: u64,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1239,10 +1232,6 @@ pub struct AgentStatsResponse {
     /// committed. Never a turn total and never billing.
     #[serde(default, deserialize_with = "optional_object")]
     pub session_usage: Option<SessionUsage>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heavy: Option<HeavySummaryView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2127,8 +2116,8 @@ impl CloudMcpStatus {
 }
 
 /// Retention and store-size visibility for `daemon.status`. Day settings
-/// remain available for compatibility; the seconds fields expose effective
-/// event and child-process ages. `db_bytes` and
+/// remain available for compatibility; `events_seconds` exposes the effective
+/// event age. `db_bytes` and
 /// `wal_bytes` are the `eliot.db` main and WAL file sizes;
 /// `pruned_through` is the retained-event watermark. `auto_vacuum_mode`,
 /// `page_count`, and `freelist_pages` show whether deleted pages can shrink
@@ -2142,7 +2131,8 @@ pub struct RetentionView {
     pub mail_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_seconds: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // The desktop still reads this field. Custody no longer has an age window.
+    #[serde(skip)]
     pub processes_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance_interval_seconds: Option<i64>,
@@ -2172,11 +2162,7 @@ impl RetentionView {
                 return Err(invalid_response());
             }
         }
-        for seconds in [
-            self.events_seconds,
-            self.processes_seconds,
-            self.maintenance_interval_seconds,
-        ] {
+        for seconds in [self.events_seconds, self.maintenance_interval_seconds] {
             if seconds.is_some_and(|value| value <= 0) {
                 return Err(invalid_response());
             }
@@ -2195,8 +2181,7 @@ impl RetentionView {
         let unset = self.events_days.is_none()
             && self.commands_days.is_none()
             && self.mail_days.is_none()
-            && self.events_seconds.is_none()
-            && self.processes_seconds.is_none();
+            && self.events_seconds.is_none();
         let known = match &self.config_error {
             None => true,
             Some(error)

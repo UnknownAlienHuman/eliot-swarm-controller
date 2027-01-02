@@ -298,7 +298,6 @@ pub(crate) fn dispatch(
         CliCommand::Stats(args) => Box::pin(reads::run_stats(args, data_dir, json_output)),
         CliCommand::Usage(args) => Box::pin(reads::run_usage(args, data_dir, json_output)),
         CliCommand::Doctor => Box::pin(reads::run_doctor(data_dir, json_output, doctor_acl_report)),
-        CliCommand::Heavy(args) => Box::pin(reads::run_heavy(args, data_dir, json_output)),
         CliCommand::Git(args) => {
             Box::pin(async move { git::run(args.command, &data_dir, json_output, id).await })
         }

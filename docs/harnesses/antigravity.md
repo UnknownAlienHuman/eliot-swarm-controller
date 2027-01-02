@@ -368,9 +368,7 @@ cancelled and unconfirmed turns close their open calls with unknown tool outcome
 
 A send received while this native turn is open stays in the shared daemon queue;
 the plugin does not merge it into the native turn or emit `turn.input_bound`.
-Interrupt sends `session/cancel` and waits for a native terminal. The shared Runtime progress-stall
-detector records `native_progress_stalled` only when native events and verified
-process-family CPU/IO growth are both absent for 30 minutes. A later exact
+Interrupt sends `session/cancel` and waits for a native terminal. Silence alone does not interrupt a turn. A later exact
 `Stop` that passes the read fence settles the retained turn and releases the
 send gate.
 The [native wake gate](../spec/automation.md#automatic-background-process-wake)

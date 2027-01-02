@@ -108,12 +108,8 @@ pub use native_data::{
 };
 pub use native_store::NativeStoreBinding;
 pub use observe::{
-    ACTIVITY_HEAVY_KIND, BUILD_WORKER_PROGRAMS, CATEGORY_SOURCE_CMDLINE, CATEGORY_SOURCE_IMAGE,
-    CONSOLE_HOST_PROGRAMS, DEFAULT_HEAVY_CPU_SECS, DEFAULT_HEAVY_RSS_BYTES,
-    DEFAULT_HEAVY_WALL_SECS, HeavyEpisode, HeavyThresholds, OBSERVE_LEVEL_DEBUG,
-    OBSERVED_ROLLOUT_FAMILIES, SHELL_WRAPPER_PROGRAMS, classify_heavy_command, harness_doc_section,
-    merge_heavy_episodes, normalize_harness_version, resolve_heavy_category, same_harness_version,
-    split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
+    CONSOLE_HOST_PROGRAMS, OBSERVED_ROLLOUT_FAMILIES, SHELL_WRAPPER_PROGRAMS, harness_doc_section,
+    normalize_harness_version, same_harness_version, split_windows_command_line,
 };
 pub use presentation::{
     AgentClass, AgentTone, AgentVerdict, agent_verdict, count_words, elapsed_milliseconds_words,

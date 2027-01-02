@@ -49,7 +49,7 @@ AND NOT ((task_id IS NOT NULL OR kind GLOB 'task.*') AND EXISTS (
       AND t.id=COALESCE(events.task_id, json_extract(events.data,'$.scope.task'),
                         json_extract(events.data,'$.task_id'), json_extract(events.data,'$.start.task'))
 ))";
-/// Process, command and write retention delete at most this many rows
+/// Command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
 const RETENTION_BATCH_ENTRIES: i64 = 128;
 /// Incremental auto-vacuum work is page-bounded for fairness with writers.
@@ -90,9 +90,6 @@ pub struct RetentionReport {
     pub command_scan_more: bool,
     pub writes_deleted: i64,
     pub mail_deleted: i64,
-    pub processes_deleted: i64,
-    pub processes_examined: i64,
-    pub process_scan_more: bool,
     pub pages_reclaimed: i64,
     pub freelist_pages: i64,
     pub auto_vacuum_mode: i64,
@@ -103,17 +100,11 @@ pub struct RetentionReport {
 
 impl RetentionReport {
     pub fn rows_deleted(&self) -> i64 {
-        self.events_deleted
-            + self.commands_deleted
-            + self.writes_deleted
-            + self.mail_deleted
-            + self.processes_deleted
+        self.events_deleted + self.commands_deleted + self.writes_deleted + self.mail_deleted
     }
 
     pub fn work_count(&self) -> i64 {
-        self.rows_deleted() - self.processes_deleted
-            + self.processes_examined
-            + self.pages_reclaimed
+        self.rows_deleted() + self.pages_reclaimed
     }
 
     pub fn accumulate(&mut self, batch: Self) {
@@ -123,9 +114,6 @@ impl RetentionReport {
         self.command_scan_more = batch.command_scan_more;
         self.writes_deleted += batch.writes_deleted;
         self.mail_deleted += batch.mail_deleted;
-        self.processes_deleted += batch.processes_deleted;
-        self.processes_examined += batch.processes_examined;
-        self.process_scan_more = batch.process_scan_more;
         self.pages_reclaimed += batch.pages_reclaimed;
         self.freelist_pages = batch.freelist_pages;
         self.auto_vacuum_mode = batch.auto_vacuum_mode;
@@ -138,7 +126,7 @@ impl RetentionReport {
 /// One prepared, bounded retention transaction. Build one value per Store
 /// writer acquisition; command discovery and its membership checks happen on
 /// a projection snapshot before this value reaches the writer.
-pub struct RetentionBatch<'a>(RetentionOperation<'a>, i64);
+pub struct RetentionBatch<'a>(RetentionOperation<'a>);
 
 /// Independent Store-owned retention families between history passes.
 #[derive(Clone, Copy)]
@@ -157,10 +145,6 @@ enum RetentionOperation<'a> {
         delivery_cutoff: i64,
         acknowledged: String,
     },
-    Processes {
-        cutoff: i64,
-    },
-    ProcessesDisabled,
     ReclaimSpace,
 }
 
@@ -170,7 +154,6 @@ impl Store {
     pub fn retention_batches(
         &self,
         events_seconds: i64,
-        processes_seconds: Option<i64>,
         now: i64,
         limit: i64,
     ) -> Result<(i64, Vec<RetentionBatch<'static>>)> {
@@ -178,15 +161,13 @@ impl Store {
         let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES);
         let event_limit = limit.min(RETENTION_EVENT_BATCH_ENTRIES);
         let _snapshot = self.begin_projection()?;
-        if events_seconds <= 0 || processes_seconds.is_some_and(|seconds| seconds <= 0) {
+        if events_seconds <= 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "event and process retention windows must be positive seconds",
+                "event retention window must be positive seconds",
             ));
         }
-        let seconds_cutoff =
-            |seconds: i64| now.saturating_sub(seconds.saturating_mul(MS_PER_SECOND));
-        let cutoff = seconds_cutoff(events_seconds);
+        let cutoff = now.saturating_sub(events_seconds.saturating_mul(MS_PER_SECOND));
         let delivery_cutoff = now.saturating_sub(7 * MS_PER_DAY);
         let conn = &self.connection;
         let floor = coverage_pruned_through(conn)?;
@@ -215,19 +196,10 @@ impl Store {
                 delivery_cutoff,
                 acknowledged,
             }),
-            Some(
-                processes_seconds.map_or(ProcessesDisabled, |seconds| Processes {
-                    cutoff: seconds_cutoff(seconds),
-                }),
-            ),
         ];
         Ok((
             floor,
-            batches
-                .into_iter()
-                .flatten()
-                .map(|op| RetentionBatch(op, limit))
-                .collect(),
+            batches.into_iter().flatten().map(RetentionBatch).collect(),
         ))
     }
 
@@ -250,14 +222,14 @@ impl Store {
                 (!writes.is_empty()).then_some(RetentionOperation::Writes(writes))
             }
         };
-        Ok(op.map(|op| RetentionBatch(op, limit)))
+        Ok(op.map(RetentionBatch))
     }
 }
 
 impl RetentionBatch<'static> {
     /// One bounded reclaim per writer acquisition.
     pub fn reclaim_space() -> Self {
-        Self(RetentionOperation::ReclaimSpace, 0)
+        Self(RetentionOperation::ReclaimSpace)
     }
 }
 
@@ -265,7 +237,6 @@ impl RetentionBatch<'_> {
     /// Apply exactly one prepared bounded retention transaction.
     pub fn apply(self, store: &mut Store) -> Result<RetentionReport> {
         store.ensure_writer_healthy()?;
-        let limit = self.1;
         let result = (|| {
             let mut report = RetentionReport::default();
             match self.0 {
@@ -289,16 +260,6 @@ impl RetentionBatch<'_> {
                         delivery_cutoff,
                         &acknowledged
                     )) as i64;
-                }
-                RetentionOperation::Processes { cutoff } => {
-                    (
-                        report.processes_deleted,
-                        report.processes_examined,
-                        report.process_scan_more,
-                    ) = store.prune_exited_processes(cutoff, limit)?;
-                }
-                RetentionOperation::ProcessesDisabled => {
-                    store.retention_processes_cursor = None;
                 }
                 RetentionOperation::ReclaimSpace => {
                     let (pages, space) = store.reclaim_retention_space()?;
@@ -327,7 +288,7 @@ pub struct CommandRetention {
 
 impl CommandRetention {
     pub fn batch(&mut self) -> RetentionBatch<'_> {
-        RetentionBatch(RetentionOperation::Commands(self), 0)
+        RetentionBatch(RetentionOperation::Commands(self))
     }
 
     pub fn discover(&mut self, readers: &ProjectionReaders, limit: i64) -> Result<()> {
@@ -636,56 +597,6 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted)
     }
-
-    /// Delete one bounded batch of exited child rows older than the separate
-    /// process cutoff, oldest change first, using the schema's partial index.
-    /// Plugin and harness rows stay as owned-exit and restart-custody evidence;
-    /// live rows and generations holding capacity never match.
-    /// Deletion is silent and never replays a process.
-    fn prune_exited_processes(&mut self, cutoff: i64, limit: i64) -> Result<(i64, i64, bool)> {
-        let (after_time, after_row) = self
-            .retention_processes_cursor
-            .unwrap_or((i64::MIN, i64::MIN));
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        // Apply the limit before custody filtering so a retained reservation
-        // cannot make this pass scan an arbitrarily long prefix.
-        let candidates = {
-            let mut statement = tx
-                .prepare(PROCESS_RETENTION_CANDIDATES)
-                .map_err(sql_error!())?;
-            statement
-                .query_map(params![cutoff, after_time, after_row, limit], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, bool>(2)?,
-                    ))
-                })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?
-        };
-        let examined = candidates.len() as i64;
-        let rowids: Vec<i64> = candidates
-            .iter()
-            .filter_map(|&(id, _, eligible)| eligible.then_some(id))
-            .collect();
-        let deleted = if rowids.is_empty() {
-            0
-        } else {
-            processes::delete_expired_process_rows(&tx, &rowids)?
-        };
-        commit_transaction(tx, &self.write_faulted)?;
-        let more = examined == limit;
-        self.retention_processes_cursor = candidates
-            .last()
-            .filter(|_| more)
-            .map(|&(rowid, time, _)| (time, rowid));
-        Ok((deleted as i64, examined, more))
-    }
 }
 
 fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> {
@@ -700,16 +611,6 @@ fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> 
         busy != 0 || checkpointed < frames,
     ))
 }
-
-const PROCESS_RETENTION_CANDIDATES: &str = "
-    SELECT rowid, updated_at, NOT EXISTS (
-        SELECT 1 FROM agents
-        WHERE id = CAST(substr(processes.owner, 8, instr(processes.owner, '#') - 8) AS INTEGER)
-          AND processes.owner = 'agent:a' || id || '#' || capacity_generation
-    ) AS eligible
-    FROM processes INDEXED BY processes_exited_child_updated
-    WHERE state = 'exited' AND role = 'child' AND updated_at < ?1
-      AND (updated_at, rowid) > (?2, ?3) ORDER BY updated_at, rowid LIMIT ?4";
 
 fn prunable_tree(members: &[SubtreeMember], cutoff: i64) -> bool {
     members.iter().any(|m| !m.first_owner_message_ref)
@@ -964,7 +865,7 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
         .unwrap();
     let readers = ProjectionReaders::new(path);
     let (floor, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, 5_000, 16))
+        .read(|reader| reader.retention_batches(1, 5_000, 16))
         .unwrap();
     assert_eq!(floor, event.seq);
     let event_batch = batches
@@ -975,7 +876,7 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
     assert_eq!(applied.events_deleted, 1);
     assert_eq!(applied.pruned_through, floor);
     let (_, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, 5_000, 16))
+        .read(|reader| reader.retention_batches(1, 5_000, 16))
         .unwrap();
     assert!(
         batches
@@ -983,7 +884,7 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
             .all(|batch| !matches!(batch.0, RetentionOperation::Events { .. }))
     );
     let (_, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, 5_001, 16))
+        .read(|reader| reader.retention_batches(1, 5_001, 16))
         .unwrap();
     let expired = batches
         .into_iter()

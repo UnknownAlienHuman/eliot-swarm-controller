@@ -2,7 +2,7 @@
 
 use super::{Principal, Router};
 use crate::common::now_ms;
-use eliot_core::{Command, CommandState, Event, ProcessState, Result, SecretPolicy};
+use eliot_core::{Command, CommandState, Event, Result, SecretPolicy};
 use eliot_store::{BackgroundWakeArmInput, BackgroundWakeRecord};
 use serde_json::json;
 
@@ -153,117 +153,66 @@ impl Router {
     }
 
     async fn process_one_background_wake(&self, wake: &BackgroundWakeRecord) -> Result<()> {
-        let now = now_ms();
-        if wake.state == "waiting" {
-            let agent = {
-                let mut store = self.inner.store.admission().await;
-                let agent = store.read()?.get_agent(&wake.agent)?;
-                let has_stop = store
-                    .read()?
-                    .agent_has_active_stop(&wake.agent, wake.generation)?;
-                match agent {
-                    Some(agent)
-                        if agent.generation == wake.generation
-                            && !agent.is_terminal()
-                            && !has_stop =>
-                    {
-                        agent
-                    }
-                    _ => {
-                        self.settle_held_wake(&mut store, wake, None, "stale", now)?;
-                        self.signal_progress();
-                        return Ok(());
-                    }
-                }
-            };
-
-            let force_sample = now >= wake.expires_at;
-            let process = self
-                .inner
-                .monitoring
-                .check_background_wake_process(&agent, &wake.process, force_sample)
-                .await?;
-            match process {
-                Some(record) if record.state == ProcessState::Exited => {
-                    let tail = wake.output_tail.clone();
-                    let max_wait_secs = (self.inner.background_wake_max_wait_ms / 1_000).max(1);
-                    let body = eliot_core::format_background_wake_note_body(
-                        "exited",
-                        wake.process.pid,
-                        &wake.command_line,
-                        wake.command_truncated,
-                        record.exit_code,
-                        tail.as_deref(),
-                        max_wait_secs,
-                    );
-                    let transitioned = self.inner.store.write(|s, _| {
-                        s.background_wake_begin_delivery(
-                            &wake.id,
-                            wake.generation,
-                            "exited",
-                            record.exit_code,
-                            tail.as_deref(),
-                            &body,
-                        )
-                    })?;
-                    self.signal_progress();
-                    if transitioned {
-                        let mut delivering = wake.clone();
-                        delivering.state = "delivering".to_owned();
-                        delivering.outcome_kind = Some("exited".to_owned());
-                        delivering.exit_code = record.exit_code;
-                        delivering.output_tail = tail;
-                        delivering.note_text = Some(body);
-                        return self.deliver_background_wake(&delivering, now).await;
-                    }
-                }
-                Some(record) if record.state == ProcessState::Unknown => {
-                    self.settle_wake(wake, None, "unknown", now).await?;
-                    self.signal_progress();
-                }
-                _ if now >= wake.expires_at => {
-                    self.inner
-                        .monitoring
-                        .release_background_wake_pin(&wake.agent, wake.generation);
-                    let max_wait_secs = wake
-                        .expires_at
-                        .saturating_sub(wake.created_at)
-                        .saturating_div(1_000)
-                        .max(1);
-                    let body = eliot_core::format_background_wake_note_body(
-                        "expired",
-                        wake.process.pid,
-                        &wake.command_line,
-                        wake.command_truncated,
-                        None,
-                        None,
-                        max_wait_secs,
-                    );
-                    let transitioned = self.inner.store.write(|s, _| {
-                        s.background_wake_begin_delivery(
-                            &wake.id,
-                            wake.generation,
-                            "expired",
-                            None,
-                            None,
-                            &body,
-                        )
-                    })?;
-                    self.signal_progress();
-                    if transitioned {
-                        let mut delivering = wake.clone();
-                        delivering.state = "delivering".to_owned();
-                        delivering.outcome_kind = Some("expired".to_owned());
-                        delivering.note_text = Some(body);
-                        return self.deliver_background_wake(&delivering, now).await;
-                    }
-                }
-                _ => {}
-            }
-            return Ok(());
+        if wake.state != "waiting" {
+            return self.deliver_background_wake(wake, now_ms()).await;
         }
-
-        self.deliver_background_wake(wake, now).await
+        let remaining = wake.expires_at.saturating_sub(now_ms()).max(0) as u64;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining);
+        let result =
+            tokio::time::timeout_at(deadline, crate::platform::wait_process_exit(&wake.process))
+                .await;
+        let now = now_ms();
+        let (kind, code, tail) = match result {
+            Ok(Ok(())) => (
+                "exited",
+                self.inner.monitoring.take_exit_code(wake),
+                wake.output_tail.as_deref(),
+            ),
+            Err(_) => ("expired", None, None),
+            Ok(Err(error)) => {
+                self.settle_wake(wake, None, "unknown", now).await?;
+                self.signal_progress();
+                return Err(error);
+            }
+        };
+        let body = eliot_core::format_background_wake_note_body(
+            kind,
+            wake.process.pid,
+            &wake.command_line,
+            wake.command_truncated,
+            code,
+            tail,
+            ((wake.expires_at - wake.created_at) / 1_000).max(1),
+        );
+        let transitioned = {
+            let mut store = self.inner.store.admission().await;
+            if !store
+                .read()?
+                .get_agent(&wake.agent)?
+                .is_some_and(|agent| agent.generation == wake.generation && !agent.is_terminal())
+                || store
+                    .read()?
+                    .agent_has_active_stop(&wake.agent, wake.generation)?
+            {
+                self.settle_held_wake(&mut store, wake, None, "stale", now)?;
+                self.signal_progress();
+                return Ok(());
+            }
+            store.write(|s, _| {
+                s.background_wake_begin_delivery(&wake.id, wake.generation, kind, code, tail, &body)
+            })?
+        };
+        self.signal_progress();
+        if transitioned {
+            let mut delivering = wake.clone();
+            delivering.state = "delivering".to_owned();
+            delivering.outcome_kind = Some(kind.to_owned());
+            delivering.exit_code = code;
+            delivering.output_tail = tail.map(str::to_owned);
+            delivering.note_text = Some(body);
+            self.deliver_background_wake(&delivering, now).await?;
+        }
+        Ok(())
     }
 
     async fn deliver_background_wake(&self, wake: &BackgroundWakeRecord, now: i64) -> Result<()> {

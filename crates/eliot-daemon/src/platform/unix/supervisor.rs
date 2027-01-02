@@ -31,7 +31,7 @@ use tokio::process::Command;
 const MAX_ENVIRONMENT: usize = 256;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGNAL_GRACE: Duration = Duration::from_secs(10);
-const RUNTIME_CLEANUP_BOUND: Duration = Duration::from_secs(2);
+const RUNTIME_CLEANUP_RETRY: Duration = Duration::from_secs(2);
 
 struct RuntimeChild {
     child: Child,
@@ -899,27 +899,13 @@ async fn reap(children: &mut Vec<RuntimeChild>) {
                 Ok(true)
             )
         {
-            // The Child pins the group through every scan. After the cleanup
-            // window switch to observation only, keeping custody on error.
+            // Keep the leader unreaped until the group has drained. Retry
+            // only failed observations, not a member that is still running.
             runtime.cleanup = Some(tokio::spawn(async move {
-                let until = tokio::time::Instant::now() + RUNTIME_CLEANUP_BOUND;
                 let _ = super::terminate_process_group(&group);
-                loop {
-                    if matches!(
-                        tokio::task::spawn_blocking(move || {
-                            super::process_group_empty_except_leader(&group)
-                        })
-                        .await,
-                        Ok(Ok(true))
-                    ) {
-                        return;
-                    }
-                    let delay = if tokio::time::Instant::now() < until {
-                        Duration::from_millis(50)
-                    } else {
-                        RUNTIME_CLEANUP_BOUND
-                    };
-                    tokio::time::sleep_until(tokio::time::Instant::now() + delay).await;
+                while group.wait_empty(false).await.is_err() {
+                    tokio::time::sleep_until(tokio::time::Instant::now() + RUNTIME_CLEANUP_RETRY)
+                        .await;
                 }
             }));
         }

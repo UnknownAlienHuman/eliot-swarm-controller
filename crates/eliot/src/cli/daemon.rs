@@ -650,8 +650,7 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                 |days| window(Some(days), "d"),
             );
             outln!(
-                "Store retention | events {events} | child processes {} | commands {} | mail {}",
-                window(retention.processes_seconds, "s"),
+                "Store retention | events {events} | commands {} | mail {}",
                 window(retention.commands_days, "d"),
                 window(retention.mail_days, "d"),
             );

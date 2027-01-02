@@ -15,8 +15,8 @@ use eliot_core::{
         AgentGitRequest, AgentGitResponse, AgentHistoryRequest, AgentListRequest,
         AgentListResponse, AgentListRow, AgentProcessesRequest, AgentProcessesResponse,
         AgentResultRequest, AgentStatsRequest, AgentStatsResponse, AgentSummary, GitView,
-        HeavySummaryView, MAX_OBSERVATION_PAGE_BYTES, ObservationPage, ObservationQuery,
-        ObservationView, ProcessPageCursor, SourceState, TurnGetRequest, WorkSummaryView,
+        MAX_OBSERVATION_PAGE_BYTES, ObservationPage, ObservationQuery, ObservationView,
+        ProcessPageCursor, SourceState, TurnGetRequest, WorkSummaryView,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -323,9 +323,7 @@ impl Router {
                 "persisted Agent state has no live source owner",
             ));
         }
-        let observation = Monitoring::read_observation_facts(store, &agent)
-            .map(|facts| self.inner.monitoring.render_observation(&facts))
-            .unwrap_or_else(|error| ObservationView::unavailable(error.code.as_str().to_owned()));
+        let observation = self.inner.monitoring.view(store, &agent);
         let source_states = source_states
             .into_iter()
             .map(|value| {
@@ -341,7 +339,7 @@ impl Router {
             Some(usage) => Some(usage),
             None => store.get_session_usage(&agent.id, agent.generation)?,
         };
-        let (heavy, work) = Self::advisory_agent_readbacks(store, &agent);
+        let work = Self::advisory_work(store, &agent);
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -383,7 +381,7 @@ impl Router {
             source_states,
             session_usage,
             config,
-            heavy,
+            heavy: None,
             work,
             provider_hold,
             native_notice,
@@ -414,32 +412,15 @@ impl Router {
         .await
     }
 
-    /// Heavy-process and work readbacks are advisory: a degraded
-    /// journal yields `None` instead of failing the Agent view.
-    fn advisory_agent_readbacks(
-        store: &eliot_store::Store,
-        agent: &Agent,
-    ) -> (Option<HeavySummaryView>, Option<WorkSummaryView>) {
-        (
-            store
-                .heavy_rollup(&agent.id, agent.generation)
-                .unwrap_or(None),
-            store
-                .work_summary(
-                    &agent.id,
-                    agent.generation,
-                    agent.workspace.as_deref(),
-                    agent.active_turn.as_deref(),
-                )
-                .ok(),
-        )
-    }
-
-    async fn observation_view(&self, agent: &Agent) -> ObservationView {
-        match self.inner.monitoring.view(agent).await {
-            Ok(value) => value,
-            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
-        }
+    fn advisory_work(store: &eliot_store::Store, agent: &Agent) -> Option<WorkSummaryView> {
+        store
+            .work_summary(
+                &agent.id,
+                agent.generation,
+                agent.workspace.as_deref(),
+                agent.active_turn.as_deref(),
+            )
+            .ok()
     }
 
     pub(super) async fn agent_processes(
@@ -455,7 +436,8 @@ impl Router {
         let after = request.cursor()?;
         let limit = request.limit;
         let (caller, target, kind) = (principal.clone(), id.to_owned(), scope.to_owned());
-        let (generation, mut processes, child_counts) = self
+        let monitoring = self.inner.monitoring.clone();
+        let (generation, processes) = self
             .read_snapshot(move |store| {
                 let (id, scope) = (target.as_str(), kind.as_str());
                 hierarchy::authorize_agent_read(store, &caller, id, generation)?;
@@ -495,20 +477,23 @@ impl Router {
                     cursor.validate_binding(id, generation, scope)?;
                 }
                 let owner = format!("{scope}:{id}#{generation}");
-                Ok((
-                    generation,
-                    store.list_processes(
-                        &owner,
-                        after.as_ref().map(|cursor| &cursor.identity),
-                        limit,
-                    )?,
-                    store.child_process_counts(&owner)?,
-                ))
+                let cursor = after.as_ref().map(|cursor| &cursor.identity);
+                let mut processes = store.list_processes(&owner, cursor, limit)?;
+                if let Some(snapshot) =
+                    monitoring.snapshot(id, generation, scope == "workspace", &processes)?
+                {
+                    processes = snapshot
+                        .samples
+                        .into_iter()
+                        .map(|sample| sample.record)
+                        .filter(|record| cursor.is_none_or(|identity| &record.identity > identity))
+                        .collect();
+                    processes.sort_by(|a, b| a.identity.cmp(&b.identity));
+                    processes.truncate(limit);
+                }
+                Ok((generation, processes))
             })
             .await?;
-        self.inner
-            .monitoring
-            .refresh_process_timestamps(id, generation, scope, &mut processes);
         let next = processes
             .last()
             .map(|process| {
@@ -527,7 +512,7 @@ impl Router {
             processes,
             next,
             scope: (scope == "workspace").then(|| scope.to_owned()),
-            child_counts: Some(child_counts),
+            child_counts: None,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "process page could not be encoded"))
     }
@@ -617,19 +602,16 @@ impl Router {
                 "stats require the current Agent generation",
             ));
         }
-        let observation = self.observation_view(&agent).await;
-        let live = self
-            .inner
-            .monitoring
-            .live_session_usage(&agent.id, agent.generation);
-        let (agent, session_usage, (heavy, work)) = self
+        let monitoring = self.inner.monitoring.clone();
+        let (agent, observation, session_usage, work) = self
             .read_snapshot(move |store| {
-                let usage = match live {
+                let observation = monitoring.view(store, &agent);
+                let usage = match monitoring.live_session_usage(&agent.id, agent.generation) {
                     Some(usage) => Some(usage),
                     None => store.get_session_usage(&agent.id, agent.generation)?,
                 };
-                let advisory = Self::advisory_agent_readbacks(store, &agent);
-                Ok((agent, usage, advisory))
+                let advisory = Self::advisory_work(store, &agent);
+                Ok((agent, observation, usage, advisory))
             })
             .await?;
         RpcReply::encode(AgentStatsResponse {
@@ -637,7 +619,6 @@ impl Router {
             generation: agent.generation,
             observation,
             session_usage,
-            heavy,
             work,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "stats view could not be encoded"))

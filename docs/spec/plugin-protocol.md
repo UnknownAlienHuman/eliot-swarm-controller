@@ -173,7 +173,7 @@ An initial plugin may declare:
 The [`PluginManifest`](../../crates/eliot-plugin/src/protocol.rs) DTO owns the manifest
 field catalog. Its version identifies the adapter package. Swarm reads the installed
 vendor version once per changed executable and reports ordinary Agent results in
-[`harness.doctor`](monitoring.md#heavy-work-and-harness-checks).
+[`harness.doctor`](monitoring.md#harness-checks).
 
 `proxy` remains a string capability. "none" remains valid for direct native
 adapters (for example direct Codex). A controlled Codex profile with an adopted Responses route
@@ -970,11 +970,9 @@ daemon reads the session before settling work. Codex looks up the turn or input
 ID through `native.session_history`; attached Runtimes expose
 `agent.snapshot`.
 
-The shared Runtime stall detector observes native progress bound to the turn,
-including live deltas that the adapter does not journal, and CPU/IO growth in
-the verified turn process family. After 30 minutes without either, the monitor
-reports a stall. Silence is not completion; the turn stays
-open until its terminal event or the end of its process.
+Without native events, active tools or worktree changes, Swarm asks the
+Agent once. One more quiet interval notifies the Owner. Silence does not
+end the turn or create another attempt.
 Every plugin command runs through the shared `native_lifecycle::run_plugin_entry`
 runtime owner. Each per-Agent runtime uses two async workers rather than a worker
 per host core; Tokio's separate on-demand blocking pool remains available for
