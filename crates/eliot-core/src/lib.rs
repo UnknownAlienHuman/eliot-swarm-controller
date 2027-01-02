@@ -171,8 +171,8 @@ pub use usage::{
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key, workspace_paths_equal};
 pub use workspace::{
-    AgentEdit, FileChangeHint, FrozenSetupFile, GeneratedWorktreeNaming, GitBaseDependency,
-    GitBaseline, GitCommit, GitHintPage, GitPathStatus, GitSnapshot, GitUpstreamMoved,
-    GitUpstreamTip, GitWorkProbe, PROJECT_POLICY_APPLIED_ARG, WorkspacePhase, WorkspacePreparation,
-    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetup, WorkspaceSetupArg,
+    AgentEdit, FrozenSetupFile, GeneratedWorktreeNaming, GitBaseDependency, GitCommit,
+    GitPathStatus, GitSnapshot, GitUpstreamMoved, GitUpstreamTip, GitWorkProbe,
+    PROJECT_POLICY_APPLIED_ARG, WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput,
+    WorkspaceRemovalOutcome, WorkspaceSetup, WorkspaceSetupArg,
 };

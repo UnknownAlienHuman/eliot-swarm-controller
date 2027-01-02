@@ -1009,34 +1009,8 @@ fn event_prune_end(
     batch_end: i64,
     cutoff: i64,
 ) -> Result<EventPruneBoundary> {
-    // A live Git cursor protects unconsumed native file hints from its own
-    // Agent generation. A source without a cursor holds no pin.
-    let git: Option<i64> = tx
-        .query_row(
-            "SELECT MIN(e.seq) - 1 FROM events e
-                 CROSS JOIN source_state s
-                    ON s.agent = e.agent AND s.generation = e.generation AND s.source = 'git'
-                 CROSS JOIN agents a ON a.id = e.agent AND a.generation = e.generation
-                 WHERE s.state = 'open'
-                   AND s.cursor IS NOT NULL AND e.seq > CAST(s.cursor AS INTEGER)
-                   AND e.seq > ?1 AND e.seq <= ?2
-                   AND e.family = 'tool' AND e.kind = 'tool.completed'
-                   AND e.native_id IS NOT NULL AND e.source NOT IN ('git', 'os', 'daemon')
-                   AND json_extract(e.data, '$.tool') = 'fileChange'
-                   AND json_extract(e.data, '$.status') = 'completed'
-                   AND (json_array_length(e.data, '$.changed_paths') > 0
-                        OR json_extract(e.data, '$.changed_paths_truncated') = 1
-                        OR json_extract(e.data, '$.redacted') = 1)",
-            params![pruned_through, batch_end],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
     let mut end = batch_end;
     let mut blocker = None;
-    if let Some(pin) = git.filter(|pin| *pin < end) {
-        end = pin;
-        blocker = Some("source");
-    }
     {
         let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
         if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
@@ -1105,34 +1079,6 @@ fn event_prune_end(
             end = pinned - 1;
             blocker = Some("task_done_submission");
         }
-    }
-    // `source.gap` events carry no native_id, so the native pin never covers
-    // them — yet the Git coverage check re-reads the retained gap event by
-    // `gap_seq` while its boundary is still live. Keep every event at or
-    // after the oldest live gap of an open current-generation source: the
-    // check reads the gap only while `gap_from` still equals the source
-    // cursor (a NULL cursor reads as zero), so a superseded gap pins nothing
-    // and can never stall pruning. Stale generations keep their open git rows
-    // (generation transitions never close them), but like the Git cursor
-    // floor above, only the readable current generation pins. Closed sources
-    // pin nothing either: `record_git_observation` refuses them before the
-    // coverage check, and gap re-acknowledgement returns the stored seq
-    // without reading the event row.
-    let first_gap: Option<i64> = tx
-        .query_row(
-            "SELECT MIN(s.gap_seq) FROM source_state s INDEXED BY source_state_open_gap_seq
-             JOIN agents a ON a.id = s.agent
-             WHERE s.state = 'open' AND s.gap_seq IS NOT NULL
-               AND s.gap_from IS NOT NULL AND s.gap_from = COALESCE(s.cursor, '0')
-               AND s.generation = a.generation
-               AND s.gap_seq > ?1 AND s.gap_seq <= ?2",
-            params![pruned_through, ceiling],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if let Some(gap) = first_gap.filter(|gap| *gap - 1 < end) {
-        end = gap - 1;
-        blocker = Some("source");
     }
     Ok(EventPruneBoundary {
         end: end.max(pruned_through),

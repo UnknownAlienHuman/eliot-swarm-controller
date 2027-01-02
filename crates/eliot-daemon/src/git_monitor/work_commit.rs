@@ -101,14 +101,13 @@ impl GitProbe {
                 "deletion proof requires a commit strictly descended from the observed HEAD",
             ));
         }
-        let overrides = self.safe_overrides_for(root, None, Some(binding)).await?;
         let mut args = vec!["ls-tree", "-z", "--full-tree", &request.commit, "--"];
         for entry in &work.dirty {
             git_path(&entry.path)?;
             args.push(&entry.path);
         }
         let tree = self
-            .run_scoped(root, &args, &overrides, &[], None, Some(binding))
+            .run_scoped(root, &args, &[], &[], None, Some(binding))
             .await?;
         if tree.code != 0 {
             return Err(unavailable("could not read commit paths"));
@@ -143,7 +142,7 @@ impl GitProbe {
             // Stream the blob through the digest in bounded memory: the
             // proof reproduces digests the fingerprint no longer caps.
             let command =
-                self.build_command(root, &["cat-file", "blob", oid], &overrides, Some(binding))?;
+                self.build_command(root, &["cat-file", "blob", oid], &[], Some(binding))?;
             let (code, file) = Self::capture_git(command, &[], None, |stdout| async move {
                 let mut reader = stdout;
                 let mut file_hasher = Sha256::new();

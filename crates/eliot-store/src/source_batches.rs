@@ -1130,13 +1130,7 @@ impl Store {
         ) {
             observer::require_controlled(&agent)?;
         }
-        let historical_git = gap.source == GIT_SOURCE
-            && gap.generation > 0
-            && gap.generation < agent.generation
-            && families
-                .iter()
-                .all(|family| matches!(family.as_str(), "git" | "file"));
-        if agent.generation != gap.generation && !historical_git {
+        if agent.generation != gap.generation {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
                 format!(
@@ -1212,11 +1206,10 @@ impl Store {
                 from: gap.from.as_deref(),
                 to: gap.to.as_deref(),
                 seq: event.seq,
-                updated_at: Some(now),
+                updated_at: now,
                 agent: agent_num,
                 generation: gap.generation,
                 source: &gap.source,
-                empty_only: false,
             },
             false,
         )
@@ -1801,6 +1794,18 @@ impl Store {
                     )
                 },
             )?;
+            if !observed && let Some((workspace, paths)) = stored.edited_paths() {
+                for path in paths {
+                    db!(agent_edits::record_edit_tx(
+                        tx,
+                        agent_num,
+                        batch.generation,
+                        workspace,
+                        &path,
+                        now
+                    ));
+                }
+            }
             if !observed
                 && batch.source == "stream"
                 && native_event.kind == "session.ready"

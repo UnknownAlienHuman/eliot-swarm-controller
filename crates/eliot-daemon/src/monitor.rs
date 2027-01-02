@@ -5,16 +5,16 @@ use crate::{
     bus::Bus,
     common::{OrJsonError, PAGE_MAX, now_ms},
     fs_invalidation::WorkspaceInvalidation,
-    git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
+    git_monitor::GitProbe,
     platform::CustodyObserver,
     redaction::SecretSet,
     workspace_git::{DiffCheckout, ProjectReadbackReporter, watch_checkout},
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, AgentEdit, AgentState, Error, FileChangeHint, GitBaseline, GitHintPage, GitSnapshot,
-    ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
-    SessionUsage, SourceGap, WorkspacePhase, WorkspacePreparation,
+    Agent, AgentEdit, AgentState, Error, GitSnapshot, ProcessIdentity, ProcessRecord,
+    ProcessSample, ProcessSnapshot, ProcessState, Result, SessionUsage, WorkspacePhase,
+    WorkspacePreparation,
     api::{
         FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
         LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,
@@ -38,15 +38,7 @@ use tokio::{
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const SAMPLE_TTL_MS: i64 = 4_000;
-const QUIET_GIT_RECONCILE: Duration = Duration::from_secs(300);
-const QUIET_GIT_TTL_MS: i64 = 306_000;
 const PAGE_LIMIT: usize = 1_000;
-/// Maximum Git bindings snapshotted under one Store mutex acquisition.
-/// Each binding costs a handful of small reads plus one bounded hint page
-/// (at most `PAGE_LIMIT` entries); chunking keeps that work bounded while
-/// filesystem and native probe work stays outside the lock.
-const GIT_INPUTS_PER_SNAPSHOT: usize = 32;
-const GIT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const WATCH_RETRY: Duration = Duration::from_secs(30);
 
 type Key = (String, i64);
@@ -99,7 +91,6 @@ struct WorkspaceFacts {
 
 struct GitFacts {
     workspace: String,
-    baseline: Option<GitBaseline>,
     edits: Vec<AgentEdit>,
     source: Option<MonitoringSourceState>,
     source_checked: bool,
@@ -227,7 +218,6 @@ struct Cache {
 
 #[derive(Default)]
 struct GitWorkspace {
-    probe: AsyncMutex<Option<GitProbe>>,
     cache: Mutex<GitCache>,
     watch: Mutex<WatchSlot>,
 }
@@ -285,52 +275,22 @@ impl WatchSlot {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct GitCache {
     snapshot: Option<GitSnapshot>,
     error: Option<String>,
-    last_attempt: Option<Instant>,
-    next_attempt: Instant,
-    backoff: Duration,
-    watched: bool,
     observed_bindings: HashSet<Key>,
-    history_cursor: Option<GitHistoryCursor>,
 }
 
-impl Default for GitCache {
-    fn default() -> Self {
-        Self {
-            snapshot: None,
-            error: None,
-            last_attempt: None,
-            next_attempt: Instant::now(),
-            backoff: SAMPLE_INTERVAL,
-            watched: false,
-            observed_bindings: HashSet::new(),
-            history_cursor: None,
-        }
-    }
-}
-
-struct GitBindingInput {
-    key: Key,
-    terminal: bool,
-    native_closed: bool,
-    cursor: u64,
-    page: GitHintPage,
-    barrier: u64,
-}
-
+#[derive(Default)]
 struct GitGroup {
-    baseline: Option<GitBaseline>,
     base_oid: Option<String>,
     base_ref: Option<String>,
     common_dir: Option<String>,
-    quiet: bool,
     observe_upstream: bool,
-    inputs: Vec<GitBindingInput>,
-    edited_paths: Vec<String>,
-    paths_complete: bool,
+    busy: bool,
+    bindings: Vec<Key>,
+    closing: HashSet<Key>,
 }
 
 impl Monitoring {
@@ -1189,7 +1149,6 @@ impl Monitoring {
                 "Git observation requires an admitted workspace",
             )
         })?;
-        let baseline = store.git_baseline(workspace)?;
         let edits = store.list_agent_edits(&agent.id, agent.generation, None, PAGE_LIMIT)?;
         let source = store.read_source_state(&agent.id, agent.generation, "git");
         let source_checked = source.is_ok()
@@ -1204,7 +1163,6 @@ impl Monitoring {
             .map_err(|_| Error::new(ErrorCode::Internal, "invalid Git source-state projection"))?;
         Ok(GitFacts {
             workspace: workspace.to_owned(),
-            baseline,
             edits,
             source,
             source_checked,
@@ -1223,57 +1181,35 @@ impl Monitoring {
             .as_ref()
             .map(|target| target.cache.lock_recover().clone())
             .unwrap_or_default();
-        let (invalidation, quiet_watch) = target.as_ref().map_or_else(
-            || (FilesystemInvalidationView::inactive(), false),
-            |target| {
-                let watch = target.watch.lock_recover();
-                let quiet = watch.healthy()
-                    && watch
-                        .watcher
-                        .as_ref()
-                        .is_some_and(|watcher| !watcher.is_dirty());
-                (watch.view(), quiet)
-            },
-        );
+        let invalidation = target
+            .as_ref()
+            .map_or_else(FilesystemInvalidationView::inactive, |target| {
+                target.watch.lock_recover().view()
+            });
         let unavailable = self.inner.git_unavailable.lock_recover().clone();
         let snapshot = cache.snapshot.as_ref();
         let sampled_at = snapshot.map(|snapshot| snapshot.observed_at);
         let now = now_ms();
         let age = sampled_at.and_then(|at| age_ms(now, at));
         let clock_regressed = sampled_at.is_some_and(|at| at > now);
-        let ttl_ms = if quiet_watch && cache.watched {
-            QUIET_GIT_TTL_MS
-        } else {
-            SAMPLE_TTL_MS
-        };
-        let stale = unavailable.is_some()
-            || cache.error.is_some()
-            || clock_regressed
-            || age.is_some_and(|age| age > ttl_ms);
+        let stale = unavailable.is_some() || cache.error.is_some() || clock_regressed;
         let value = GitView::Data(Box::new(GitObservation {
             available: snapshot.is_some() && !stale,
             workspace: workspace.to_owned(),
             observed_at: sampled_at,
             age_ms: age,
-            ttl_ms,
             clock_regressed,
-            retry_after_ms: cache
-                .next_attempt
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
             filesystem_invalidation: invalidation,
             head: snapshot.and_then(|snapshot| snapshot.head.clone()),
             branch: snapshot.and_then(|snapshot| snapshot.branch.clone()),
             dirty: snapshot.map(|snapshot| snapshot.dirty.clone()),
             commits: snapshot.map(|snapshot| snapshot.commits.clone()),
             complete: snapshot.map(|snapshot| snapshot.complete),
-            history_complete: snapshot.map(|snapshot| snapshot.history_complete),
-            history_gap: snapshot.map(|snapshot| snapshot.history_gap),
             base_oid: snapshot.and_then(|snapshot| snapshot.base_oid.clone()),
             committed_paths: snapshot.map(|snapshot| snapshot.committed_paths.clone()),
             base_complete: snapshot.map(|snapshot| snapshot.base_complete),
             line_counts: snapshot.and_then(|snapshot| {
-                let work = snapshot.work.as_ref()?;
+                let work = &snapshot.work;
                 if !work.available {
                     return None;
                 }
@@ -1283,7 +1219,6 @@ impl Monitoring {
                     deletions: work.deletions?,
                 })
             }),
-            baseline: facts.baseline.clone(),
             edits_truncated: facts.edits.len() == PAGE_LIMIT,
             edits: facts.edits.clone(),
             source: facts.source.clone(),
@@ -1337,15 +1272,21 @@ impl Monitoring {
 
     pub(crate) async fn finish_git(&self) {
         self.inner.project_readbacks.clear();
-        // Finish cursor/gap bookkeeping even when the Git task failed or was cancelled.
-        self.finish_git_unavailable().await;
-        self.release_inactive_watchers(&HashSet::new(), true);
+        if let Ok(groups) = self.git_inputs(true) {
+            for group in groups.into_values() {
+                for key in group.bindings {
+                    self.finish_binding(&key, "stale", group.closing.contains(&key));
+                }
+            }
+            self.retire_git_workspaces();
+        }
+        self.release_git_watchers();
     }
 
     pub(crate) fn mark_git_unavailable(&self, code: &str) {
         self.inner.project_readbacks.clear();
         *self.inner.git_unavailable.lock_recover() = Some(code.to_owned());
-        self.release_inactive_watchers(&HashSet::new(), true);
+        self.release_git_watchers();
     }
 
     pub(crate) fn project_git_fallbacks(&self) -> usize {
@@ -1446,15 +1387,20 @@ impl Monitoring {
                 break;
             }
             tokio::select! {
-                _ = ticks.tick() => self.sample_git(false).await,
+                _ = ticks.tick() => self.sample_git(false, None).await,
                 event = async { committed.as_mut().expect("guarded receiver").recv().await },
                     if committed.is_some() =>
                 {
                     match event {
-                        Ok(event) if self.closes_git_binding(&event) => self.sample_git(false).await,
+                        Ok(event) if event.kind == "turn.completed"
+                            || (event.kind == "source.closed" && event.data["source"] == "stream") => {
+                            if let Some(key) = event.agent.clone().zip(event.generation) {
+                                self.sample_git(false, Some(&key)).await;
+                            }
+                        }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            self.sample_git(false).await;
+                            self.sample_git(true, None).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => committed = None,
                     }
@@ -1466,185 +1412,53 @@ impl Monitoring {
                 }
             }
         }
-        self.sample_git(true).await;
+        self.sample_git(true, None).await;
         Ok(())
     }
 
-    /// The committed `source.closed` of a Git-bound Agent's native stream.
-    fn closes_git_binding(&self, event: &eliot_core::Event) -> bool {
-        event.kind == "source.closed"
-            && event.data.get("source").and_then(Value::as_str) == Some("stream")
-            && event.agent.as_deref().is_some_and(|agent| {
-                self.inner
-                    .git_bindings
-                    .lock_recover()
-                    .keys()
-                    .any(|(bound, generation)| {
-                        bound == agent && event.generation.is_none_or(|g| g == *generation)
-                    })
-            })
-    }
-
-    async fn git_inputs(&self) -> Result<HashMap<String, GitGroup>> {
+    fn git_inputs(&self, flush: bool) -> Result<HashMap<String, GitGroup>> {
         let observe_upstream = self.git_base_notice_config().enabled;
         let bindings = self.inner.git_bindings.lock_recover().clone();
-        // Deterministic chunk order so the per-acquisition bound does not
-        // depend on `HashMap` iteration order.
-        let mut ordered: Vec<(Key, String)> = bindings.into_iter().collect();
-        ordered.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        let store = self.inner.store.readers().snapshot()?;
         let mut groups: HashMap<String, GitGroup> = HashMap::new();
-        let mut retired = Vec::new();
-        // Bounded snapshot per Store mutex acquisition: each chunk shares one
-        // high-water barrier, keeping generation/source/cursor fields exact
-        // while filesystem and native probe work stays outside the lock.
-        for chunk in ordered.chunks(GIT_INPUTS_PER_SNAPSHOT) {
-            let store = self.inner.store.readers().snapshot()?;
-            let barrier = u64::try_from(store.high_water()?)
-                .map_err(|_| Error::new(ErrorCode::Internal, "Git high-water is invalid"))?;
-            for (key, workspace) in chunk {
-                let Some(current) = store.get_agent(&key.0)? else {
-                    retired.push(key.clone());
-                    continue;
-                };
-                if key.1 > current.generation {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "Git generation is not committed",
-                    ));
-                }
-                let historical = key.1 < current.generation;
-                // A committed generation advance fences and closes the old native
-                // stream. Historical hints retain their original generation key.
-                let native_closed = historical
-                    || store
-                        .read_source_state(&key.0, key.1, "stream")?
-                        .get("state")
-                        .and_then(Value::as_str)
-                        == Some("closed");
-                let group = match groups.entry(workspace.to_owned()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let (edited_paths, paths_complete) =
-                            store.git_edit_paths(workspace, PAGE_LIMIT)?;
-                        let retained = store.get_workspace_by_path(workspace)?;
-                        entry.insert(GitGroup {
-                            baseline: store.git_baseline(workspace)?,
-                            base_oid: retained.as_ref().map(|row| row.base_oid.clone()),
-                            base_ref: retained.as_ref().and_then(|row| row.base_ref.clone()),
-                            common_dir: retained.map(|row| row.repo_common_dir),
-                            quiet: true,
-                            observe_upstream: false,
-                            inputs: Vec::new(),
-                            edited_paths,
-                            paths_complete,
-                        })
-                    }
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                };
-                let cursor = store.git_cursor(&key.0, key.1)?;
-                let page = store.git_hint_page(&key.0, key.1, cursor, PAGE_LIMIT)?;
-                group.quiet &= current.state == eliot_core::AgentState::Idle && !historical;
-                group.observe_upstream |=
-                    observe_upstream && !historical && current.receives_git_base_notices();
-                group.inputs.push(GitBindingInput {
-                    key: key.clone(),
-                    terminal: historical || current.is_terminal(),
-                    native_closed,
-                    cursor,
-                    page,
-                    barrier,
-                });
+        for (key, workspace) in bindings {
+            let Some(current) = store.get_agent(&key.0)? else {
+                self.inner.git_bindings.lock_recover().remove(&key);
+                continue;
+            };
+            let historical = key.1 < current.generation;
+            let group = groups.entry(workspace.clone()).or_default();
+            if group.bindings.is_empty()
+                && let Some(row) = store.get_workspace_by_path(&workspace)?
+            {
+                group.base_oid = Some(row.base_oid);
+                group.base_ref = row.base_ref;
+                group.common_dir = Some(row.repo_common_dir);
             }
-        }
-        let mut bindings = self.inner.git_bindings.lock_recover();
-        for key in retired {
-            bindings.remove(&key);
+            if historical
+                || ((current.is_terminal() || flush)
+                    && store.read_source_state(&key.0, key.1, "stream")?["state"] == "closed")
+            {
+                group.closing.insert(key.clone());
+            }
+            group.busy |= current.state == AgentState::Busy;
+            group.observe_upstream |=
+                observe_upstream && !historical && current.receives_git_base_notices();
+            group.bindings.push(key);
         }
         Ok(groups)
     }
 
-    async fn git_probe_paths(
-        &self,
-        workspace: &str,
-        group: &GitGroup,
-        final_flush: bool,
-    ) -> Result<(Vec<String>, bool)> {
-        let mut paths: HashSet<String> = group.edited_paths.iter().cloned().collect();
-        let mut complete = group.paths_complete;
-        for input in &group.inputs {
-            let mut page = input.page.clone();
-            let final_binding = (input.terminal || final_flush) && input.native_closed;
-            let mut cursor = input.cursor;
-            loop {
-                let page_input = GitBindingInput {
-                    key: input.key.clone(),
-                    terminal: input.terminal,
-                    native_closed: input.native_closed,
-                    cursor,
-                    page,
-                    barrier: input.barrier,
-                };
-                let (hints, _) = verified_file_hints(workspace, &page_input);
-                self.check_git_value(serde_json::to_value(&hints).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
-                })?)?;
-                for hint in hints {
-                    if paths.contains(&hint.path) {
-                        continue;
-                    }
-                    if paths.len() == PAGE_LIMIT {
-                        complete = false;
-                    } else {
-                        paths.insert(hint.path);
-                    }
-                }
-                if !final_binding || page_input.page.through >= input.barrier {
-                    break;
-                }
-                if page_input.page.through <= cursor {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Git hint cursor did not advance",
-                    ));
-                }
-                cursor = page_input.page.through;
-                page = {
-                    let store = self.inner.store.readers().snapshot()?;
-                    store.git_hint_page(&input.key.0, input.key.1, cursor, PAGE_LIMIT)?
-                };
-            }
-        }
-        let mut paths: Vec<_> = paths.into_iter().collect();
-        paths.sort_unstable();
-        Ok((paths, complete))
-    }
-
-    fn release_inactive_watchers(&self, live: &HashSet<String>, discard_pending: bool) {
+    fn release_git_watchers(&self) {
         let targets: Vec<_> = self
             .inner
             .git_workspaces
             .lock_recover()
-            .iter()
-            .filter(|(workspace, _)| !live.contains(*workspace))
-            .map(|(_, target)| Arc::clone(target))
+            .values()
+            .cloned()
             .collect();
         for target in targets {
-            let retired = {
-                let mut slot = target.watch.lock_recover();
-                slot.active = false;
-                let result = slot.pending.as_ref().map(|pending| pending.try_recv());
-                if matches!(
-                    &result,
-                    Some(Ok(_)) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected))
-                ) {
-                    slot.pending = None;
-                }
-                let pending = if discard_pending {
-                    slot.pending.take()
-                } else {
-                    None
-                };
-                (slot.watcher.take(), result, pending)
-            };
+            let retired = std::mem::take(&mut *target.watch.lock_recover());
             drop(retired);
         }
     }
@@ -1739,113 +1553,42 @@ impl Monitoring {
         (dirty, healthy)
     }
 
-    async fn sample_git(&self, final_flush: bool) {
-        let groups = match self.git_inputs().await {
+    async fn sample_git(&self, flush: bool, ended: Option<&Key>) {
+        let groups = match self.git_inputs(flush) {
             Ok(groups) => groups,
             Err(error) => {
-                self.release_inactive_watchers(&HashSet::new(), false);
                 self.note_git_read_error(error.code.as_str());
-                self.retire_git_workspaces();
                 return;
             }
         };
-        let live_workspaces: HashSet<_> = groups
-            .iter()
-            .filter(|(_, group)| group.inputs.iter().any(|input| !input.terminal))
-            .map(|(workspace, _)| workspace.clone())
-            .collect();
-        self.release_inactive_watchers(&live_workspaces, false);
         for (workspace, group) in groups {
-            let target = self
-                .inner
-                .git_workspaces
-                .lock_recover()
-                .entry(workspace.clone())
-                .or_insert_with(|| Arc::new(GitWorkspace::default()))
-                .clone();
-            let (dirty, healthy) = self.update_watcher(
-                &target,
-                &workspace,
-                group.common_dir.as_deref(),
-                live_workspaces.contains(&workspace),
-            );
-            let (due, earliest, quiet, history_cursor) = {
-                let mut cache = target.cache.lock_recover();
-                let earliest = cache.last_attempt.map(|at| at + SAMPLE_INTERVAL);
-                if dirty && cache.error.is_none() {
-                    // Keep this invalidation if the two-second floor defers this pass.
-                    cache.watched = false;
-                }
-                let quiet = healthy
-                    && group.quiet
-                    && cache.watched
-                    && cache.error.is_none()
-                    && cache
-                        .last_attempt
-                        .is_some_and(|at| at.elapsed() < QUIET_GIT_RECONCILE)
-                    && group.inputs.iter().all(|input| {
-                        input.page.events.is_empty() && cache.observed_bindings.contains(&input.key)
-                    });
-                let same_bindings = cache.observed_bindings.len() == group.inputs.len()
-                    && group
-                        .inputs
-                        .iter()
-                        .all(|input| cache.observed_bindings.contains(&input.key));
-                let history_cursor = cache.history_cursor.clone().filter(|_| same_bindings);
-                (cache.next_attempt, earliest, quiet, history_cursor)
-            };
-            // A binding's final read (terminal generation, native stream
-            // closed) is what closes its Git source. Like the shutdown flush
-            // it bypasses error backoff: a workspace that is not a Git
-            // repository (a chat directory) otherwise backs off to 30 s and
-            // holds a stopped Agent's custody for that long.
-            let final_read = final_flush
-                || group
-                    .inputs
+            let target = self.inner.git_workspaces.lock_recover()[&workspace].clone();
+            let live = group.closing.len() < group.bindings.len();
+            let (dirty, healthy) =
+                self.update_watcher(&target, &workspace, group.common_dir.as_deref(), live);
+            if !flush
+                && !dirty
+                && group.closing.is_empty()
+                && (healthy || !group.busy)
+                && !ended.is_some_and(|key| group.bindings.contains(key))
+                && group
+                    .bindings
                     .iter()
-                    .any(|input| input.terminal && input.native_closed);
-            if (!final_read && (quiet || Instant::now() < due))
-                || (!final_flush && earliest.is_some_and(|earliest| Instant::now() < earliest))
+                    .all(|key| target.cache.lock_recover().observed_bindings.contains(key))
             {
                 continue;
             }
-            if final_flush && let Some(earliest) = earliest {
-                // A final read may bypass error backoff, but never the minimum probe interval.
-                sleep_until(earliest).await;
-            }
             let started = Instant::now();
-            {
-                let mut cache = target.cache.lock_recover();
-                cache.last_attempt = Some(started);
-                cache.watched = false;
-            }
             let result = async {
-                let (edited_paths, paths_complete) = self
-                    .git_probe_paths(&workspace, &group, final_flush)
+                let previous = self
+                    .inner
+                    .store
+                    .read(|s| s.previous_git_head(&workspace, &group.bindings))?;
+                let mut snapshot = GitProbe::new()?
+                    .probe(&workspace, group.base_oid.as_deref(), previous, now_ms())
                     .await?;
-                let mut probe = target.probe.lock().await;
-                if probe.is_none() {
-                    *probe = Some(GitProbe::new()?);
-                }
-                let (mut snapshot, next_history) = probe
-                    .as_ref()
-                    .expect("initialized Git probe")
-                    .probe_history_page(
-                        &workspace,
-                        group.baseline.as_ref(),
-                        group.base_oid.as_deref(),
-                        &edited_paths,
-                        now_ms(),
-                        history_cursor.as_ref(),
-                    )
-                    .await?;
-                if !paths_complete {
-                    snapshot.complete = false;
-                    snapshot.history_complete = false;
-                    snapshot.history_gap = true;
-                }
                 if group.observe_upstream
-                    && !final_flush
+                    && !flush
                     && let Some(branch) = snapshot.branch.as_deref()
                     && branch.len() <= 256
                     && eliot_core::api::valid_diff_path(branch)
@@ -1870,302 +1613,57 @@ impl Monitoring {
                 self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
                     Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
                 })?)?;
-                Ok::<_, Error>((snapshot, next_history))
+                let events = self
+                    .inner
+                    .store
+                    .write(|s, _| s.record_git_observation(&group.bindings, &snapshot))?;
+                self.inner.bus.publish(&events);
+                Ok::<_, Error>(snapshot)
             }
             .await;
-            let slow = started.elapsed() >= SAMPLE_INTERVAL;
+            let health = match &result {
+                Err(_) => "error",
+                Ok(snapshot) if !snapshot.complete || started.elapsed() >= SAMPLE_INTERVAL => {
+                    "slow"
+                }
+                Ok(_) => "ok",
+            };
+            let mut observed = HashSet::new();
+            for key in group.bindings {
+                let closed = group.closing.contains(&key);
+                if self.finish_binding(&key, health, closed) && !closed {
+                    observed.insert(key);
+                }
+            }
+            let mut cache = target.cache.lock_recover();
+            cache.observed_bindings = observed;
             match result {
-                Ok((snapshot, next_history)) => {
-                    let mut failed = None;
-                    let mut observed_bindings = HashSet::new();
-                    let binding_count = group.inputs.len();
-                    for (index, input) in group.inputs.into_iter().enumerate() {
-                        let final_binding = (input.terminal || final_flush) && input.native_closed;
-                        let key = input.key.clone();
-                        let checkpoint = index + 1 == binding_count && failed.is_none();
-                        if let Err(error) = self
-                            .commit_git_pages(&snapshot, input, final_binding, slow, checkpoint)
-                            .await
-                        {
-                            let _ = self.git_source_status(&key, "error", false).await;
-                            if failed.as_deref() != Some("secret_in_payload") {
-                                failed = Some(error.code.as_str().to_owned());
-                            }
-                        } else if !final_binding {
-                            observed_bindings.insert(key);
-                        }
-                    }
-                    let cache_check = serde_json::to_value(&snapshot)
-                        .or_json_error(ErrorCode::Internal, "Git snapshot could not be encoded")
-                        .and_then(|value| self.check_git_value(value));
-                    let cache_rejected = cache_check.is_err();
-                    if let Err(error) = cache_check
-                        && failed.as_deref() != Some("secret_in_payload")
-                    {
-                        failed = Some(error.code.as_str().to_owned());
-                    }
-                    let mut cache = target.cache.lock_recover();
-                    cache.watched = healthy
-                        && !slow
-                        && failed.is_none()
-                        && snapshot.complete
-                        && snapshot.history_complete;
-                    cache.observed_bindings = observed_bindings;
-                    cache.history_cursor = next_history
-                        .filter(|_| failed.is_none() && snapshot.complete && !cache_rejected);
-                    cache.backoff = if slow || failed.is_some() {
-                        cache.backoff.saturating_mul(2).min(GIT_MAX_BACKOFF)
-                    } else {
-                        SAMPLE_INTERVAL
-                    };
-                    cache.next_attempt = Instant::now() + cache.backoff;
-                    if cache_rejected || failed.as_deref() == Some("secret_in_payload") {
-                        cache.snapshot = None;
-                    } else {
-                        cache.snapshot = Some(snapshot);
-                    }
-                    cache.error = failed;
+                Ok(snapshot) => {
+                    cache.snapshot = Some(snapshot);
+                    cache.error = None;
                 }
                 Err(error) => {
-                    if error.code.as_str() == crate::git_monitor::GIT_LISTING_LIMIT
-                        && target.cache.lock_recover().error.as_deref() != Some(error.code.as_str())
-                        && let Some(input) = group.inputs.first()
-                    {
-                        let policy =
-                            eliot_core::SecretPolicy::new(self.inner.secrets.lock_recover().iter());
-                        crate::logging::record(
-                            &policy,
-                            error.code.as_str(),
-                            &[("agent", &input.key.0), ("method", "agent.git")],
-                            Some(&error),
-                        );
-                    }
-                    for input in group.inputs {
-                        if (input.terminal || final_flush) && input.native_closed {
-                            let _ = self
-                                .commit_unavailable_git(
-                                    &workspace,
-                                    group.base_oid.as_deref(),
-                                    input,
-                                )
-                                .await;
-                        } else {
-                            let _ = self.git_source_status(&input.key, "error", false).await;
-                        }
-                    }
-                    let mut cache = target.cache.lock_recover();
-                    if error.code == ErrorCode::SecretInPayload {
-                        cache.snapshot = None;
-                    }
+                    cache.snapshot = None;
                     cache.error = Some(error.code.as_str().to_owned());
-                    cache.backoff = cache.backoff.saturating_mul(2).min(GIT_MAX_BACKOFF);
-                    cache.next_attempt = Instant::now() + cache.backoff;
                 }
             }
         }
-        // Final bindings remain registered through hint attribution and source
-        // closure. Consult the current registry, not this sweep's input snapshot,
-        // so a concurrent new binding keeps its shared cache slot.
         self.retire_git_workspaces();
     }
 
-    async fn commit_git_pages(
-        &self,
-        snapshot: &GitSnapshot,
-        mut input: GitBindingInput,
-        final_binding: bool,
-        slow_probe: bool,
-        checkpoint: bool,
-    ) -> Result<()> {
-        loop {
-            let (hints, metadata_gap) = verified_file_hints(&snapshot.workspace, &input);
-            self.check_git_value(
-                serde_json::to_value(&hints).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
-                })?,
-            )?;
-            {
-                let mut store = self.inner.store.admission().await;
-                // Recheck at the persistence boundary against the current shared secret set.
-                self.check_git_value(serde_json::to_value(snapshot).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
-                })?)?;
-                self.check_git_value(serde_json::to_value(&hints).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
-                })?)?;
-                if metadata_gap {
-                    let change = store.write(|s, now| {
-                        s.record_source_gap(
-                            SourceGap {
-                                gap_id: format!(
-                                    "git-file-hints:{}:{}:{}",
-                                    input.key.0, input.key.1, input.page.through
-                                ),
-                                agent_id: input.key.0.clone(),
-                                generation: input.key.1,
-                                source: "git".to_owned(),
-                                families: vec!["file".to_owned()],
-                                reason: "native_file_change_metadata_incomplete".to_owned(),
-                                from: Some(input.cursor.to_string()),
-                                to: Some(input.page.through.to_string()),
-                            },
-                            now,
-                        )
-                    })?;
-                    self.inner.bus.publish(&change.events);
-                }
-                let events = store.write(|s, now| {
-                    s.record_git_observation(
-                        &input.key.0,
-                        input.key.1,
-                        snapshot,
-                        &hints,
-                        input.page.through,
-                        now,
-                        checkpoint && (!final_binding || input.page.through >= input.barrier),
-                    )
-                })?;
-                self.inner.bus.publish(&events);
-            }
-            if !final_binding || input.page.through >= input.barrier {
-                break;
-            }
-            if input.page.through <= input.cursor {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Git hint cursor did not advance",
-                ));
-            }
-            input.cursor = input.page.through;
-            let store = self.inner.store.readers().snapshot()?;
-            input.page =
-                store.git_hint_page(&input.key.0, input.key.1, input.cursor, PAGE_LIMIT)?;
-        }
-        let slow = slow_probe || !snapshot.complete || !snapshot.history_complete;
-        self.git_source_status(&input.key, if slow { "slow" } else { "ok" }, final_binding)
-            .await?;
-        if final_binding {
-            self.inner.git_bindings.lock_recover().remove(&input.key);
-        }
-        Ok(())
-    }
-
-    async fn commit_unavailable_git(
-        &self,
-        workspace: &str,
-        base_oid: Option<&str>,
-        mut input: GitBindingInput,
-    ) -> Result<()> {
-        // This is an explicit unknown readback: no paths, clean proofs, or HEAD
-        // update. The durable gap precedes acknowledging the unobservable hint interval.
-        let snapshot = GitSnapshot {
-            workspace: workspace.to_owned(),
-            head: None,
-            branch: None,
-            dirty: Vec::new(),
-            commits: Vec::new(),
-            clean_paths: Vec::new(),
-            observed_at: now_ms(),
-            complete: false,
-            history_complete: false,
-            history_gap: true,
-            base_oid: base_oid.map(ToOwned::to_owned),
-            committed_paths: Vec::new(),
-            base_complete: false,
-            upstream: None,
-            upstream_dependency: None,
-            work: None,
-        };
-        loop {
-            let mut store = self.inner.store.admission().await;
-            self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
-                Error::new(ErrorCode::Internal, "Git observation could not be encoded")
-            })?)?;
-            let change = store.write(|s, now| {
-                s.record_source_gap(
-                    SourceGap {
-                        gap_id: format!(
-                            "git-unavailable:{}:{}:{}",
-                            input.key.0, input.key.1, input.page.through
-                        ),
-                        agent_id: input.key.0.clone(),
-                        generation: input.key.1,
-                        source: "git".to_owned(),
-                        families: vec!["git".to_owned(), "file".to_owned()],
-                        reason: "git_observation_unavailable".to_owned(),
-                        from: Some(input.cursor.to_string()),
-                        to: Some(input.page.through.to_string()),
-                    },
-                    now,
-                )
-            })?;
-            self.inner.bus.publish(&change.events);
-            let events = store.write(|s, now| {
-                s.record_git_observation(
-                    &input.key.0,
-                    input.key.1,
-                    &snapshot,
-                    &[],
-                    input.page.through,
-                    now,
-                    false,
-                )
-            })?;
-            self.inner.bus.publish(&events);
-            if input.page.through >= input.barrier {
-                let events = store.write(|s, now| {
-                    s.set_git_source_status(&input.key.0, input.key.1, "error", true, now)
-                })?;
-                self.inner.bus.publish(&events);
-                drop(store);
-                self.inner.git_bindings.lock_recover().remove(&input.key);
-                return Ok(());
-            }
-            if input.page.through <= input.cursor {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Git hint cursor did not advance",
-                ));
-            }
-            input.cursor = input.page.through;
-            input.page =
-                store
-                    .read()?
-                    .git_hint_page(&input.key.0, input.key.1, input.cursor, PAGE_LIMIT)?;
-        }
-    }
-
-    async fn git_source_status(&self, key: &Key, health: &str, closed: bool) -> Result<()> {
-        let events = self
+    fn finish_binding(&self, key: &Key, health: &str, closed: bool) -> bool {
+        let Ok(events) = self
             .inner
             .store
-            .write(|s, now| s.set_git_source_status(&key.0, key.1, health, closed, now))?;
+            .write(|s, now| s.set_git_source_status(&key.0, key.1, health, closed, now))
+        else {
+            return false;
+        };
         self.inner.bus.publish(&events);
-        Ok(())
-    }
-
-    async fn finish_git_unavailable(&self) {
-        match self.git_inputs().await {
-            Ok(groups) => {
-                for (workspace, group) in groups {
-                    for input in group.inputs {
-                        if input.native_closed {
-                            let _ = self
-                                .commit_unavailable_git(
-                                    &workspace,
-                                    group.base_oid.as_deref(),
-                                    input,
-                                )
-                                .await;
-                        } else {
-                            let _ = self.git_source_status(&input.key, "stale", false).await;
-                        }
-                    }
-                }
-            }
-            Err(error) => self.mark_git_unavailable(error.code.as_str()),
+        if closed {
+            self.inner.git_bindings.lock_recover().remove(key);
         }
-        self.retire_git_workspaces();
+        true
     }
 
     fn note_git_read_error(&self, code: &str) {
@@ -2620,63 +2118,6 @@ impl Monitoring {
         self.inner.bus.publish(&events);
         Ok(())
     }
-}
-
-fn verified_file_hints(workspace: &str, input: &GitBindingInput) -> (Vec<FileChangeHint>, bool) {
-    let mut hints = Vec::new();
-    let mut seen = HashSet::new();
-    let mut gap = false;
-    for event in &input.page.events {
-        if event.agent.as_deref() != Some(input.key.0.as_str())
-            || event.generation != Some(input.key.1)
-            || event.source != "stream"
-            || event.native_id.as_deref().is_none_or(str::is_empty)
-            || event.kind != "tool.completed"
-            || event.data.get("tool").and_then(Value::as_str) != Some("fileChange")
-            || event.data.get("status").and_then(Value::as_str) != Some("completed")
-        {
-            continue;
-        }
-        gap |= event
-            .data
-            .get("changed_paths_truncated")
-            .and_then(Value::as_bool)
-            == Some(true);
-        if event.data.get("redacted").and_then(Value::as_bool) == Some(true) {
-            gap = true;
-            continue;
-        }
-        let Some(paths) = event.data.get("changed_paths").and_then(Value::as_array) else {
-            gap = true;
-            continue;
-        };
-        let Some(event_seq) = u64::try_from(event.seq).ok().filter(|seq| *seq > 0) else {
-            gap = true;
-            continue;
-        };
-        for raw in paths {
-            let Some(path) = raw
-                .as_str()
-                .and_then(|raw| normalize_hint(workspace, raw).ok())
-            else {
-                gap = true;
-                continue;
-            };
-            if !seen.insert((path.to_owned(), event_seq)) {
-                continue;
-            }
-            if hints.len() == PAGE_LIMIT {
-                gap = true;
-                continue;
-            }
-            hints.push(FileChangeHint {
-                path: path.to_owned(),
-                event_seq,
-                ts: event.ts,
-            });
-        }
-    }
-    (hints, gap)
 }
 
 pub(crate) fn decode_source_states(sources: Vec<Value>) -> Result<Vec<SourceState>> {

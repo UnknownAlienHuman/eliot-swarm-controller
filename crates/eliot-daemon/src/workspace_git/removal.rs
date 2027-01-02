@@ -30,14 +30,7 @@ impl WorkspaceGit {
         let checkout = self.subject(p, None).await?;
         self.finish_initializing(p, &checkout).await?;
         let root = &checkout.target.root;
-        let status = self
-            .git
-            .probe_cleanup(&p.worktree_path, &checkout.head, crate::common::now_ms())
-            .await?;
-        if !status.complete {
-            return Err(problem(ErrorCode::Dirty, "Cannot inspect worktree changes"));
-        }
-        if status.dirty.is_empty()
+        if self.git.tracked_clean(&p.worktree_path).await?
             && self
                 .read(
                     root,

@@ -1,8 +1,7 @@
 //! Cached monitoring projections. Null counters and coverage remain unknown facts.
 use super::{SourceState, WaitLineCounts};
 use crate::{
-    AgentEdit, AgentState, GitBaseline, GitCommit, GitPathStatus, ProcessRecord, ProcessSample,
-    WorkspacePhase,
+    AgentEdit, AgentState, GitCommit, GitPathStatus, ProcessRecord, ProcessSample, WorkspacePhase,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -166,10 +165,7 @@ pub struct GitObservation {
     pub observed_at: Option<i64>,
     #[serde(deserialize_with = "nullable")]
     pub age_ms: Option<i64>,
-    pub ttl_ms: i64,
     pub clock_regressed: bool,
-    #[serde(deserialize_with = "retry_ms")]
-    pub retry_after_ms: u128,
     #[serde(deserialize_with = "object")]
     pub filesystem_invalidation: FilesystemInvalidationView,
     #[serde(deserialize_with = "nullable")]
@@ -183,10 +179,6 @@ pub struct GitObservation {
     #[serde(deserialize_with = "nullable")]
     pub complete: Option<bool>,
     #[serde(deserialize_with = "nullable")]
-    pub history_complete: Option<bool>,
-    #[serde(deserialize_with = "nullable")]
-    pub history_gap: Option<bool>,
-    #[serde(deserialize_with = "nullable")]
     pub base_oid: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub committed_paths: Option<Vec<String>>,
@@ -195,8 +187,6 @@ pub struct GitObservation {
     /// Complete workspace patch line counts when the Git work probe succeeded.
     #[serde(default, deserialize_with = "nullable_object")]
     pub line_counts: Option<WaitLineCounts>,
-    #[serde(deserialize_with = "nullable_object")]
-    pub baseline: Option<GitBaseline>,
     pub edits_truncated: bool,
     #[serde(deserialize_with = "objects")]
     pub edits: Vec<AgentEdit>,
@@ -289,13 +279,6 @@ fn present_retry<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<u128>>, D::Error> {
     Option::<u128>::deserialize(deserializer).map(Some)
-}
-
-// serde's untagged buffer does not deserialize u128 directly. JSON durations
-// already use serde_json's unsigned integer range; retain Duration::as_millis
-// at the producer without changing its serialized numeric value.
-fn retry_ms<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
-    u64::deserialize(deserializer).map(u128::from)
 }
 
 fn object<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(

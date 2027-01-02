@@ -955,11 +955,10 @@ fn record_child_unavailable_gap_tx(
             from: from.as_deref(),
             to: None,
             seq: event.seq,
-            updated_at: Some(now),
+            updated_at: now,
             agent: child,
             generation,
             source: INITIAL_SOURCE,
-            empty_only: false,
         },
         false,
     ));

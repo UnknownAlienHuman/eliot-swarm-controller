@@ -19,7 +19,7 @@ const TRIGGER_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 enum EventSlot {
     Wait,
     Gap,
-    Advance(i64, bool),
+    Advance(i64, usize),
 }
 
 pub(crate) async fn run_trigger_scheduler(
@@ -121,9 +121,9 @@ impl Router {
             else {
                 return Ok(());
             };
-            self.inner.store.write(|s, _| {
-                s.select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, true)
-            })
+            self.inner
+                .store
+                .write(|s, _| s.select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, 1))
         } else {
             let subscription = trigger.and_then(|t| t.on_event.as_ref());
             // The write rechecks the replay floor, firing and checkpoint CAS.
@@ -145,16 +145,19 @@ impl Router {
                         break;
                     }
                     through = event.seq;
-                    if subscription.is_some_and(|s| event_matches(s, event))
-                        || repair && repair_event(event)
-                    {
-                        return Ok(EventSlot::Advance(through, true));
+                    let matches = if repair {
+                        usize::from(repair_event(event))
+                    } else {
+                        subscription.map_or(0, |s| event_matches(s, event))
+                    };
+                    if matches > 0 {
+                        return Ok(EventSlot::Advance(through, matches));
                     }
                 }
                 if through == checkpoint.cursor {
                     Ok(EventSlot::Gap)
                 } else {
-                    Ok(EventSlot::Advance(through, false))
+                    Ok(EventSlot::Advance(through, 0))
                 }
             })?;
             match slot {
@@ -325,10 +328,38 @@ fn repair_event(event: &Event) -> bool {
         }
 }
 
-fn event_matches(subscription: &TriggerOnEvent, event: &Event) -> bool {
-    if event.kind != subscription.kind {
-        return false;
+fn event_matches(subscription: &TriggerOnEvent, event: &Event) -> usize {
+    // Commit and edit subscriptions use the original event's slot, not another Store event.
+    if subscription.kind == "git.committed"
+        && event.kind == "git.changed"
+        && let Some(commits) = event.data["new_commits"].as_array()
+    {
+        let mut change = event.clone();
+        change.kind.clone_from(&subscription.kind);
+        change.data = serde_json::json!({"workspace":event.data["workspace"]});
+        return commits
+            .iter()
+            .filter(|oid| {
+                change.data["oid"] = (*oid).clone();
+                matches_filter(subscription, &change)
+            })
+            .count();
     }
+    if subscription.kind == "file.changed"
+        && let Some((workspace, mut paths)) = event.edited_paths()
+    {
+        let mut change = event.clone();
+        change.source = "git".into();
+        return usize::from(paths.any(|path| {
+            change.data =
+                serde_json::json!({"workspace":workspace,"path":path,"cause_seq":event.seq});
+            matches_filter(subscription, &change)
+        }));
+    }
+    usize::from(event.kind == subscription.kind && matches_filter(subscription, event))
+}
+
+fn matches_filter(subscription: &TriggerOnEvent, event: &Event) -> bool {
     if subscription.filter.is_empty() {
         return true;
     }

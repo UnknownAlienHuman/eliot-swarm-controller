@@ -2,21 +2,16 @@
 
 use rusqlite::{Connection, params, types::Value};
 
-/// One gap record for a source row. `updated_at` is `None` for the git
-/// gaps, which predate the column's use in gap writes and leave it alone;
-/// `empty_only` guards the git restart seed so it cannot overwrite an
-/// already acknowledged gap.
 pub(super) struct GapWrite<'a> {
     pub id: &'a str,
     pub digest: Option<&'a [u8]>,
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
     pub seq: i64,
-    pub updated_at: Option<i64>,
+    pub updated_at: i64,
     pub agent: i64,
     pub generation: i64,
     pub source: &'a str,
-    pub empty_only: bool,
 }
 
 pub(super) struct BatchReceiptWrite<'a> {
@@ -112,54 +107,11 @@ pub(super) fn record_gap(
     write: GapWrite<'_>,
     only_open: bool,
 ) -> rusqlite::Result<usize> {
-    let mut sql = String::from(
-        "UPDATE source_state SET gap_id = ?, gap_digest = ?, gap_from = ?, gap_to = ?, gap_seq = ?",
-    );
-    let mut values: Vec<Value> = vec![
-        Value::Text(write.id.to_owned()),
-        write
-            .digest
-            .map_or(Value::Null, |digest| Value::Blob(digest.to_vec())),
-        write
-            .from
-            .map_or(Value::Null, |text| Value::Text(text.to_owned())),
-        write
-            .to
-            .map_or(Value::Null, |text| Value::Text(text.to_owned())),
-        Value::from(write.seq),
-    ];
-    if let Some(updated_at) = write.updated_at {
-        sql.push_str(", updated_at = ?");
-        values.push(Value::from(updated_at));
-    }
-    sql.push_str(" WHERE agent = ? AND generation = ? AND source = ?");
-    values.push(Value::from(write.agent));
-    values.push(Value::from(write.generation));
-    values.push(Value::Text(write.source.to_owned()));
-    if write.empty_only {
-        sql.push_str(
-            " AND gap_id IS NULL AND gap_digest IS NULL AND gap_from IS NULL
-              AND gap_to IS NULL AND gap_seq IS NULL",
-        );
-    }
-    if only_open {
-        sql.push_str(" AND state = 'open'");
-    }
-    connection.execute(&sql, rusqlite::params_from_iter(values.iter()))
-}
-
-pub(super) fn advance_git_cursor(
-    connection: &Connection,
-    cursor: &str,
-    last_store_seq: Option<i64>,
-    updated_at: i64,
-    agent: i64,
-    generation: i64,
-) -> rusqlite::Result<usize> {
     connection.execute(
-        "UPDATE source_state SET cursor = ?1, last_store_seq = COALESCE(?2, last_store_seq), updated_at = ?3
-         WHERE agent = ?4 AND generation = ?5 AND source = 'git'",
-        params![cursor, last_store_seq, updated_at, agent, generation],
+        "UPDATE source_state SET gap_id=?1, gap_digest=?2, gap_from=?3, gap_to=?4, gap_seq=?5, updated_at=?6
+         WHERE agent=?7 AND generation=?8 AND source=?9 AND (NOT ?10 OR state='open')",
+        params![write.id, write.digest, write.from, write.to, write.seq, write.updated_at,
+                write.agent, write.generation, write.source, only_open],
     )
 }
 
@@ -229,7 +181,7 @@ pub(super) fn update_observed_health(
     )
 }
 
-pub(super) fn advance_process_source_seq(
+pub(super) fn advance_source_seq(
     connection: &Connection,
     last_store_seq: Option<i64>,
     updated_at: i64,

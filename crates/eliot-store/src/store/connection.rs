@@ -221,9 +221,6 @@ pub struct Store {
     pub(crate) remote_manager_policy: Option<std::sync::Arc<remote_managers::Policy>>,
     /// Armed only for one synchronous remote manager mutation.
     pub(crate) delegated_task_fence: Option<tasks::DelegatedTaskFence>,
-    /// Live readback watermark, including unchanged probes. This is not a
-    /// durable heartbeat; committed Git views and HEAD transitions fence restart.
-    pub(crate) git_observed_at: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -271,7 +268,6 @@ impl Store {
             startup_recovery: None,
             remote_manager_policy: None,
             delegated_task_fence: None,
-            git_observed_at: BTreeMap::new(),
         })
     }
 
@@ -362,7 +358,6 @@ impl Store {
             snapshot_agent: RefCell::new(None),
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
-            git_observed_at: BTreeMap::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             startup_recovery: None,
             remote_manager_policy: None,

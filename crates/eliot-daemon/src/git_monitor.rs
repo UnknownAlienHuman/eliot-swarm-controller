@@ -1,14 +1,10 @@
-//! Local, bounded Git readback. Wire formats follow the official Git 2.55
-//! git-status (porcelain v2/-z), git-ls-files, git-log and git-check-ignore docs.
-//! No donor application code, shell, or network reads. Reads require leaf
-//! custody. Transport uses the same supervisor with explicitly admitted helpers.
-
+//! Worktree observations use Git status, log and diff. Integration separately
+//! binds its commands to the selected repository and index.
 use crate::platform::is_reparse_point;
 use crate::scripts::process::{GitProcess, GitStdout, git_output};
 use eliot_core::api::{MAX_WHO_PATHS, is_git_oid};
 use eliot_core::{
-    Error, ErrorCode, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result,
-    hex_digest,
+    Error, ErrorCode, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result, hex_digest,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,7 +21,7 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     time::Instant,
 };
 
@@ -34,22 +30,13 @@ mod work_commit;
 
 const OUTPUT_BYTES: usize = 1024 * 1024;
 const STDERR_BYTES: usize = 32 * 1024;
-const INPUT_BYTES: usize = 32 * 1024;
 const CONFIG_PAIRS: usize = 256;
 const CONFIG_BYTES: usize = 16 * 1024;
-const HISTORY_COMMITS: usize = 64;
-const WORK_MAX_COMMITS_AHEAD: u64 = 10_000;
 /// Streaming fingerprint reads hold one chunk per file. Dirty-path and
 /// content digests take no count or size cap: every dirty path is hashed,
 /// so large workspaces stay verifiable instead of refusing their check.
 const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
-const INDEX_ARGS: &[&str] = &["ls-files", "--stage", "-v", "-z"];
-const NUL_LISTING_RECORDS: usize = 100_000;
-const NUL_LISTING_RECORD_BYTES: usize = 32 * 1024;
-const NUL_LISTING_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const GIT_LISTING_LIMIT: &str = "git_listing_limit";
-const ATTRIBUTE_BATCH_BYTES: usize = OUTPUT_BYTES / 4;
 pub(crate) const WORKTREE_CACHE_TAG_ARGS: &[&str] = &[
     "ls-files",
     "--others",
@@ -67,48 +54,6 @@ pub(crate) const WORKTREE_IGNORED_CACHE_TAG_ARGS: &[&str] = &[
     "--",
     ":(glob)**/CACHEDIR.TAG",
 ];
-
-/// These exact built-ins inspect refs or repository metadata. They cannot use
-/// worktree filters, executable aliases or merge drivers.
-fn is_metadata_read(args: &[&str]) -> bool {
-    match args {
-        [
-            "config",
-            "--local",
-            "--no-includes",
-            "--get",
-            "remote.origin.url",
-        ]
-        | ["worktree", "list", "--porcelain", "-z"]
-        | ["ls-tree", "-r", "--name-only", "-z", "HEAD"]
-        | ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]
-        | ["symbolic-ref", "--quiet", "HEAD"]
-        | [
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--absolute-git-dir",
-            "--git-common-dir",
-        ] => true,
-        ["rev-parse", "--verify", "--end-of-options", reference] => {
-            reference.ends_with("^{commit}") || reference.ends_with("^{tree}")
-        }
-        ["show-ref", "--verify", "--quiet" | "--hash", reference] => {
-            reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/")
-        }
-        ["for-each-ref", "--format=%(refname)", reference] | ["check-ref-format", reference] => {
-            reference.starts_with("refs/heads/")
-        }
-        ["merge-base", "--is-ancestor", base, tip] => is_git_oid(base) && is_git_oid(tip),
-        _ => false,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Gitlinks<'a> {
-    Reject,
-    RequireUnpopulated(&'a Path),
-}
 
 fn sorted_unique_paths(paths: Vec<String>) -> Vec<String> {
     paths
@@ -178,13 +123,6 @@ const SCOPE_STATUS_ARGS: &[&str] = &[
 ];
 
 #[derive(Clone)]
-pub(crate) struct GitHistoryCursor {
-    from: Option<String>,
-    through: String,
-    offset: usize,
-}
-
-#[derive(Clone)]
 pub(crate) struct GitProbe {
     program: PathBuf,
 }
@@ -220,15 +158,16 @@ pub(crate) struct ScopeState {
     pub tracked_dirty: bool,
 }
 
+#[derive(Default)]
 struct Status {
     head: Option<String>,
     branch: Option<String>,
     dirty: Vec<GitPathStatus>,
     staged_index: BTreeMap<String, Vec<String>>,
-    renamed_from: BTreeSet<String>,
 }
 
 pub(crate) enum GitEnvironment {
+    Read,
     Local,
     Transport,
 }
@@ -250,7 +189,7 @@ pub(crate) fn git_command(program: &Path, root: &Path, environment: GitEnvironme
             command.env("GIT_ALLOW_PROTOCOL", "");
             &["HOME", "XDG_CONFIG_HOME"]
         }
-        GitEnvironment::Transport => {
+        GitEnvironment::Read | GitEnvironment::Transport => {
             command.env("GCM_INTERACTIVE", "Never");
             &[
                 "HOME",
@@ -300,6 +239,11 @@ pub(crate) fn git_command(program: &Path, root: &Path, environment: GitEnvironme
     }
 
     command.args(["--no-pager", "--no-optional-locks"]);
+    if matches!(environment, GitEnvironment::Read) {
+        #[cfg(windows)]
+        command.args(["-c", "core.longpaths=true"]);
+        return command;
+    }
     for setting in [
         "core.fsmonitor=false",
         "core.preloadIndex=false",
@@ -375,292 +319,214 @@ impl GitProbe {
         ))
     }
 
+    /// Worktree reads use the owner's normal Git settings, including filters.
+    /// Publication and workspace mutations still use their own bound commands.
+    async fn read<T, F: Future<Output = Result<T>>>(
+        &self,
+        root: &Path,
+        args: &[&str],
+        read_stdout: impl FnOnce(GitStdout) -> F,
+    ) -> Result<T> {
+        let mut command = git_command(&self.program, root, GitEnvironment::Read);
+        command.args(args);
+        let (status, value) =
+            Self::capture_git_status(command, &[], None, true, read_stdout).await?;
+        require_git_success(git_exit_code(status)?, "Git worktree read failed")?;
+        Ok(value)
+    }
+
+    async fn output(&self, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+        self.read(root, args, |stdout| bounded_read(stdout, OUTPUT_BYTES))
+            .await
+    }
+
     pub(crate) async fn probe(
         &self,
         workspace: &str,
-        baseline: Option<&GitBaseline>,
         base_oid: Option<&str>,
-        edited_paths: &[String],
+        previous: Option<Option<String>>,
         now: i64,
     ) -> Result<GitSnapshot> {
-        self.probe_history_page(workspace, baseline, base_oid, edited_paths, now, None)
-            .await
-            .map(|(snapshot, _)| snapshot)
-    }
-
-    pub(crate) async fn probe_history_page(
-        &self,
-        workspace: &str,
-        baseline: Option<&GitBaseline>,
-        base_oid: Option<&str>,
-        edited_paths: &[String],
-        now: i64,
-        cursor: Option<&GitHistoryCursor>,
-    ) -> Result<(GitSnapshot, Option<GitHistoryCursor>)> {
-        self.probe_with_gitlinks(
-            workspace,
-            baseline,
-            base_oid,
-            edited_paths,
-            now,
-            false,
-            cursor,
-        )
-        .await
-    }
-
-    pub(crate) async fn probe_cleanup(
-        &self,
-        workspace: &str,
-        base_oid: &str,
-        now: i64,
-    ) -> Result<GitSnapshot> {
-        self.probe_with_gitlinks(workspace, None, Some(base_oid), &[], now, true, None)
-            .await
-            .map(|(snapshot, _)| snapshot)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One bounded Git observation includes its history position"
-    )]
-    async fn probe_with_gitlinks(
-        &self,
-        workspace: &str,
-        baseline: Option<&GitBaseline>,
-        base_oid: Option<&str>,
-        edited_paths: &[String],
-        now: i64,
-        for_cleanup: bool,
-        cursor: Option<&GitHistoryCursor>,
-    ) -> Result<(GitSnapshot, Option<GitHistoryCursor>)> {
-        let edit_root = eliot_plugin::edit_path::CanonicalEditRoot::new(workspace)?;
-        let root = edit_root.as_path();
-        let root_text = root
-            .to_str()
-            .ok_or_else(|| unavailable("workspace is not UTF-8"))?;
-        let overrides = self.safe_overrides(root, None).await?;
-        self.require_exact_root(root, &overrides, None).await?;
-
-        let gitlinks = if for_cleanup {
-            Gitlinks::RequireUnpopulated(root)
-        } else {
-            Gitlinks::Reject
+        let root = canonical_root(workspace)?;
+        self.require_exact_root(&root).await?;
+        let status = self
+            .read(
+                &root,
+                &status_args("--untracked-files=all"),
+                parse_status_stream,
+            )
+            .await?;
+        let base = base_oid;
+        let (ahead, commits, committed_paths, base_complete) = match (base, status.head.as_deref())
+        {
+            (Some(base), Some(head)) if base == head => (0, vec![], vec![], true),
+            (Some(base), Some(head)) => {
+                let range = format!("{base}..{head}");
+                let (ahead, commits) = self
+                    .read(
+                        &root,
+                        &[
+                            "log",
+                            "--format=%x00%H",
+                            "--no-show-signature",
+                            "--no-notes",
+                            "--name-only",
+                            "--no-renames",
+                            "--diff-merges=first-parent",
+                            "-z",
+                            &range,
+                            "--",
+                        ],
+                        read_commits,
+                    )
+                    .await?;
+                let paths = self.scope_committed(&root, base, head).await?;
+                (ahead, commits, paths, true)
+            }
+            _ => (0, vec![], vec![], false),
         };
-        // Cleanup streams untracked and ignored paths separately.
-        let status_args = status_args(if for_cleanup {
-            "--untracked-files=no"
-        } else {
-            "--untracked-files=all"
-        });
-        let (index_digest, index) = self
-            .index_snapshot(root, &overrides, None, gitlinks)
-            .await?;
-        let (status, status_digest) = self
-            .status_snapshot(root, &status_args, &overrides, None)
-            .await?;
-
-        let mut edited = BTreeSet::new();
-        let mut input = Vec::new();
-        let mut hint_bytes = 0;
-        #[cfg(windows)]
-        let hint_root = (!edited_paths.is_empty())
-            .then(|| crate::platform::script_file::Directory::open(root).ok())
-            .flatten();
-        for path in edited_paths {
-            #[cfg(windows)]
-            let path = if let Some(anchor) = &hint_root
-                && let Some(relative) = anchor.canonical_edit_hint(path)?
-            {
-                git_path(&relative)?
-            } else {
-                git_path(&edit_root.normalize(path)?)?
-            };
-            #[cfg(not(windows))]
-            let path = git_path(&edit_root.normalize(path)?)?;
-            if edited.insert(path.clone()) {
-                hint_bytes += path.len() + 1;
-                if hint_bytes > INPUT_BYTES {
-                    return Err(unavailable(
-                        "edited-path input exceeds the observation bound",
-                    ));
-                }
-                // By default Git check-ignore excludes paths in the index.
-                // The final index/status read still checks the same snapshot.
-                if !index.contains_key(&path) {
-                    input.extend_from_slice(path.as_bytes());
-                    input.push(0);
-                }
+        let new_commits = match (previous, status.head.as_deref()) {
+            (Some(old), Some(head)) if old.as_deref() != Some(head) => {
+                let range = old.map_or_else(|| head.to_owned(), |oid| format!("{oid}..{head}"));
+                let output = self
+                    .output(
+                        &root,
+                        &["log", "--format=%H", "-z", "--max-count=64", &range, "--"],
+                    )
+                    .await?;
+                nul_records(&output)?
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
             }
-        }
-        if !edited_paths.is_empty() && canonical_root(workspace)? != root {
-            return Err(unavailable("Git worktree root changed during hint read"));
-        }
-        #[cfg(windows)]
-        drop(hint_root);
-        let ignored = if input.is_empty() {
-            BTreeSet::new()
-        } else {
-            let output = self
-                .run(
-                    root,
-                    &["check-ignore", "--stdin", "-z"],
-                    &overrides,
-                    &input,
-                    None,
-                )
-                .await?;
-            if !matches!(output.code, 0 | 1) {
-                return Err(unavailable("Git ignore readback failed"));
-            }
-            parse_paths(&output.stdout)?.into_iter().collect()
+            _ => Vec::new(),
         };
-        let mut attribute_paths: BTreeSet<String> = index.keys().cloned().collect();
-        attribute_paths.extend(edited.iter().cloned());
-        for dirty in &status.dirty {
-            attribute_paths.insert(dirty.path.clone());
-            attribute_paths.extend(dirty.original_path.iter().cloned());
-        }
-        let filter_affected = self
-            .filter_attributes(root, &overrides, attribute_paths)
-            .await?;
-        // Disabling executable conversions can differ from the owner's normal
-        // comparison. Publish bounded raw status as partial, never normal-Git
-        // clean coverage, when an applicable filter attribute is present.
-        let complete = filter_affected.is_empty() && index.values().all(|covered| *covered);
-        let mut clean_paths = Vec::new();
-        for path in edited {
-            if ignored.contains(&path)
-                || status
-                    .dirty
-                    .iter()
-                    .any(|dirty| related_path(&dirty.path, &path))
-                || status
-                    .renamed_from
-                    .iter()
-                    .any(|original| related_path(original, &path))
-            {
-                continue;
-            }
-            match index.get(&path) {
-                Some(true) if !filter_affected.contains(&path) => clean_paths.push(path),
-                Some(true) => {}
-                Some(false) => {} // assume-unchanged/skip-worktree/unmerged is not proof.
-                None => match fs::symlink_metadata(root.join(&path)) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        clean_paths.push(path)
-                    }
-                    Ok(_) => {}
-                    Err(_) => return Err(unavailable("edited-path existence is unavailable")),
-                },
-            }
-        }
-
-        let (commits, history_complete, history_gap, next_history) = self
-            .history(root, baseline, status.head.as_deref(), &overrides, cursor)
-            .await?;
-        let (committed_paths, base_complete, work) = if for_cleanup {
-            // Cleanup only consumes tracked cleanliness and checkout identity.
-            (Vec::new(), false, None)
-        } else {
-            let (paths, base_complete) = self
-                .committed_paths(root, base_oid, status.head.as_deref(), &overrides)
-                .await?;
-            let work = self
-                .work_probe(
-                    root,
-                    base_oid,
-                    status.head.as_deref(),
-                    &status,
-                    complete,
-                    &overrides,
-                )
-                .await?;
-            (paths, base_complete, Some(work))
-        };
-        // Do not clear attribution from a poll that crossed a checkout/index/status
-        // change. The history commands themselves use immutable object IDs.
-        let (final_index_digest, _) = self
-            .index_snapshot(root, &overrides, None, gitlinks)
-            .await?;
-        let (_, final_status_digest) = self
-            .status_snapshot(root, &status_args, &overrides, None)
-            .await?;
-        if index_digest != final_index_digest || status_digest != final_status_digest {
-            return Err(unavailable("Git worktree changed during observation"));
-        }
-        if !complete || !base_complete {
-            clean_paths.clear();
-        } else {
-            clean_paths.retain(|path| {
-                !committed_paths
-                    .iter()
-                    .any(|changed| related_path(changed, path))
-            });
-        }
-        let snapshot = GitSnapshot {
-            workspace: root_text.to_owned(),
+        let work = self.work_probe(&root, base, &status, ahead).await;
+        Ok(GitSnapshot {
+            workspace: workspace.to_owned(),
+            base_oid: base.map(str::to_owned),
             head: status.head,
             branch: status.branch,
             dirty: status.dirty,
             commits,
-            clean_paths,
-            observed_at: now,
-            complete,
-            history_complete,
-            history_gap,
-            base_oid: base_oid.map(str::to_owned),
+            new_commits,
             committed_paths,
             base_complete,
+            observed_at: now,
+            complete: true,
             upstream: None,
             upstream_dependency: None,
             work,
-        };
-        Ok((snapshot, next_history))
-    }
-
-    async fn index_snapshot(
-        &self,
-        root: &Path,
-        overrides: &[(String, String)],
-        deadline: Option<Instant>,
-        gitlinks: Gitlinks<'_>,
-    ) -> Result<([u8; 32], BTreeMap<String, bool>)> {
-        let command = self.build_command(root, INDEX_ARGS, overrides, None)?;
-        let (code, index) = Self::capture_git(command, &[], deadline, |stdout| {
-            read_index(stdout, gitlinks)
         })
-        .await?;
-        require_git_success(code, "Git index readback failed")?;
-        Ok(index)
     }
 
-    async fn filter_attributes(
+    async fn work_probe(
         &self,
         root: &Path,
-        overrides: &[(String, String)],
-        paths: BTreeSet<String>,
-    ) -> Result<BTreeSet<String>> {
-        let mut affected = BTreeSet::new();
-        let mut input = Vec::new();
-        let mut batch = BTreeSet::new();
-        let args = ["check-attr", "--stdin", "-z", "filter"];
-        for path in paths {
-            if !input.is_empty() && input.len() + path.len() + 1 > ATTRIBUTE_BATCH_BYTES {
-                let output = self.checked(root, &args, overrides, &input, None).await?;
-                affected.extend(parse_filter_attributes(&output, &batch)?);
-                batch.clear();
-                input.clear();
+        base: Option<&str>,
+        status: &Status,
+        commits: u64,
+    ) -> GitWorkProbe {
+        let mut work = GitWorkProbe::default();
+        let (digest, untracked) =
+            match dirty_worktree_digest(root, &status.dirty, &status.staged_index) {
+                Ok(result) => result,
+                Err(reason) => {
+                    work.error = Some(reason.to_owned());
+                    return work;
+                }
+            };
+        work.dirty_digest = Some(digest);
+        let Some(base) = base else {
+            work.error = Some("no_base_oid".into());
+            return work;
+        };
+        let mut paths = BTreeSet::new();
+        let (mut insertions, mut deletions) = (0, 0);
+        if !status.dirty.is_empty() || status.head.as_deref() != Some(base) {
+            let output = self
+                .output(
+                    root,
+                    &["diff", "--numstat", "--no-renames", "-z", base, "--"],
+                )
+                .await;
+            let Some(records) = output
+                .as_deref()
+                .ok()
+                .and_then(|output| nul_records(output).ok())
+            else {
+                work.error = Some("git_unavailable".into());
+                return work;
+            };
+            for record in records {
+                let mut fields = record.splitn(3, '\t');
+                // Git reports '-' rather than a line count for binary files.
+                insertions += fields
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
+                deletions += fields
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if let Some(path) = fields.next() {
+                    paths.insert(path.to_owned());
+                }
             }
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
-            batch.insert(path);
         }
-        if !input.is_empty() {
-            let output = self.checked(root, &args, overrides, &input, None).await?;
-            affected.extend(parse_filter_attributes(&output, &batch)?);
+        for (path, lines) in untracked {
+            if paths.insert(path) {
+                insertions += lines;
+            }
         }
-        Ok(affected)
+        work.available = true;
+        work.commits_ahead = Some(commits);
+        work.files_changed = Some(paths.len() as u64);
+        work.insertions = Some(insertions);
+        work.deletions = Some(deletions);
+        work
+    }
+
+    /// Cleanup handles untracked files separately and cannot discard hidden index entries.
+    pub(crate) async fn tracked_clean(&self, workspace: &str) -> Result<bool> {
+        let root = canonical_root(workspace)?;
+        self.require_exact_root(&root).await?;
+        self.read(
+            &root,
+            &["ls-files", "--stage", "-v", "-z"],
+            |stdout| async {
+                let mut entries = BufReader::new(stdout).split(0);
+                while let Some(record) = entries
+                    .next_segment()
+                    .await
+                    .map_err(|_| unavailable("Git index read failed"))?
+                {
+                    let entry = std::str::from_utf8(&record)
+                        .map_err(|_| unavailable("Git path is not UTF-8"))?;
+                    let (meta, path) = entry
+                        .split_once('\t')
+                        .ok_or_else(|| unavailable("Invalid Git index entry"))?;
+                    if !meta.starts_with("H ") || !meta.ends_with(" 0") {
+                        return Err(unavailable(
+                            "Cannot inspect hidden or unmerged index entries",
+                        ));
+                    }
+                    if meta.starts_with("H 160000 ") {
+                        require_unpopulated_gitlink(&root, Path::new(path))?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        let status = self
+            .read(
+                &root,
+                &status_args("--untracked-files=no"),
+                parse_status_stream,
+            )
+            .await?;
+        Ok(status.dirty.is_empty())
     }
 
     async fn safe_overrides(
@@ -730,387 +596,11 @@ impl GitProbe {
         bounded_config(overrides)
     }
 
-    async fn history(
-        &self,
-        root: &Path,
-        baseline: Option<&GitBaseline>,
-        head: Option<&str>,
-        overrides: &[(String, String)],
-        cursor: Option<&GitHistoryCursor>,
-    ) -> Result<(Vec<GitCommit>, bool, bool, Option<GitHistoryCursor>)> {
-        let Some(baseline) = baseline else {
-            return Ok((Vec::new(), false, true, None));
-        };
-        if baseline.head.as_deref() == head {
-            return Ok((Vec::new(), true, false, None));
-        }
-        let Some(head) = head else {
-            return Ok((Vec::new(), false, baseline.head.is_some(), None));
-        };
-        if !is_git_oid(head) {
-            return Err(unavailable("Git HEAD is malformed"));
-        }
-        let mut gap = false;
-        let range = if let Some(previous) = baseline.head.as_deref() {
-            if !is_git_oid(previous) {
-                return Err(unavailable("stored Git baseline is malformed"));
-            }
-            let ancestor = self
-                .run(
-                    root,
-                    &["merge-base", "--is-ancestor", previous, head],
-                    overrides,
-                    &[],
-                    None,
-                )
-                .await?;
-            match ancestor.code {
-                0 | 1 => {
-                    gap = ancestor.code == 1;
-                    format!("{previous}..{head}")
-                }
-                // Only exit 1 proves non-ancestry. A failed read must retry
-                // rather than permanently gapping otherwise intact history.
-                _ => return Err(unavailable("Git ancestry readback failed")),
-            }
-        } else {
-            head.to_owned()
-        };
-        let offset = cursor
-            .filter(|cursor| !gap && baseline.head == cursor.from && cursor.through == head)
-            .map_or(0, |cursor| cursor.offset);
-        let skip = format!("--skip={offset}");
-        let limit = format!("--max-count={}", HISTORY_COMMITS + 1);
-        let output = self
-            .checked(
-                root,
-                &[
-                    "log",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-decorate",
-                    "--no-notes",
-                    "--no-show-signature",
-                    "--format=%H",
-                    "-z",
-                    &skip,
-                    &limit,
-                    &range,
-                    "--",
-                ],
-                overrides,
-                &[],
-                None,
-            )
-            .await?;
-        let ids = nul_records(&output)?;
-        if ids.iter().any(|oid| !is_git_oid(oid)) {
-            return Err(unavailable("Git history contains a malformed object id"));
-        }
-        let mut complete = ids.len() <= HISTORY_COMMITS;
-        let mut commits = Vec::new();
-        for oid in ids.into_iter().take(HISTORY_COMMITS) {
-            let paths = match self
-                .checked(root, &diff_tree_name_only_args(oid), overrides, &[], None)
-                .await
-            {
-                Ok(paths) => parse_paths(&paths)?,
-                Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
-                    return Err(error);
-                }
-                Err(_) => {
-                    complete = false;
-                    break;
-                }
-            };
-            commits.push(GitCommit {
-                oid: oid.to_owned(),
-                paths: sorted_unique_paths(paths),
-            });
-        }
-        let next = (!complete && !gap).then(|| GitHistoryCursor {
-            from: baseline.head.clone(),
-            through: head.to_owned(),
-            offset: offset + commits.len(),
-        });
-        Ok((commits, complete && !gap, gap, next))
-    }
-
-    async fn committed_paths(
-        &self,
-        root: &Path,
-        base: Option<&str>,
-        head: Option<&str>,
-        overrides: &[(String, String)],
-    ) -> Result<(Vec<String>, bool)> {
-        let (Some(base), Some(head)) = (base, head) else {
-            return Ok((Vec::new(), false));
-        };
-        if !is_git_oid(base) || !is_git_oid(head) {
-            return Err(unavailable(
-                "committed-path comparison requires exact object ids",
-            ));
-        }
-        if head == base {
-            return Ok((Vec::new(), true));
-        }
-        let output = match self
-            .run(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    "--no-renames",
-                    "-z",
-                    base,
-                    head,
-                    "--",
-                ],
-                overrides,
-                &[],
-                None,
-            )
-            .await
-        {
-            Ok(output) if output.code == 0 => output,
-            Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
-            _ => return Ok((Vec::new(), false)),
-        };
-        let paths = parse_paths(&output.stdout)?;
-        Ok((sorted_unique_paths(paths), true))
-    }
-
-    async fn work_probe(
-        &self,
-        root: &Path,
-        base: Option<&str>,
-        head: Option<&str>,
-        status: &Status,
-        complete: bool,
-        overrides: &[(String, String)],
-    ) -> Result<GitWorkProbe> {
-        let dirty = status.dirty.as_slice();
-        let has_dirty = !dirty.is_empty();
-        let unavailable_work =
-            |error: &str, dirty_digest: Option<String>, has_changes: bool| GitWorkProbe {
-                available: false,
-                error: Some(error.to_owned()),
-                commits_ahead: None,
-                files_changed: None,
-                insertions: None,
-                deletions: None,
-                diff_digest: None,
-                dirty_digest,
-                has_changes,
-            };
-        if !complete {
-            return Ok(unavailable_work("partial_status", None, has_dirty));
-        }
-        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index);
-        let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
-        let Some(base) = base else {
-            return Ok(unavailable_work("no_base_oid", dirty_digest, has_dirty));
-        };
-        let Some(head) = head else {
-            return Ok(unavailable_work("unborn_head", dirty_digest, has_dirty));
-        };
-        if !is_git_oid(base) || !is_git_oid(head) {
-            return Ok(unavailable_work("invalid_oid", dirty_digest, has_dirty));
-        }
-        let (dirty_digest, untracked_lines) = match dirty_result {
-            Ok(value) => value,
-            Err(reason) => return Ok(unavailable_work(reason, None, has_dirty)),
-        };
-        if head == base && dirty.is_empty() {
-            return Ok(GitWorkProbe {
-                available: true,
-                error: None,
-                commits_ahead: Some(0),
-                files_changed: Some(0),
-                insertions: Some(0),
-                deletions: Some(0),
-                diff_digest: Some(hex_digest(&Sha256::digest([]))),
-                dirty_digest: Some(dirty_digest),
-                has_changes: false,
-            });
-        }
-        let commits_ahead = if head == base {
-            0_u64
-        } else {
-            let unavailable =
-                |reason| unavailable_work(reason, Some(dirty_digest.clone()), !dirty.is_empty());
-            let max_arg = format!("--max-count={}", WORK_MAX_COMMITS_AHEAD + 1);
-            let range = format!("{base}...{head}");
-            let output = match self
-                .run(
-                    root,
-                    &[
-                        "rev-list",
-                        "--left-right",
-                        "--count",
-                        &max_arg,
-                        &range,
-                        "--",
-                    ],
-                    overrides,
-                    &[],
-                    None,
-                )
-                .await
-            {
-                Ok(output) => output,
-                Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
-                    return Err(error);
-                }
-                Err(_) => return Ok(unavailable("git_unavailable")),
-            };
-            let ahead = if output.code == 0 {
-                let counts = std::str::from_utf8(&output.stdout).ok().and_then(|text| {
-                    let mut counts = text.split_ascii_whitespace();
-                    let left = counts.next()?.parse::<u64>().ok()?;
-                    let right = counts.next()?.parse::<u64>().ok()?;
-                    counts.next().is_none().then_some((left, right))
-                });
-                match counts {
-                    Some((0, count)) => Some(count),
-                    Some(_) => return Ok(unavailable("diverged_from_base")),
-                    None => return Ok(unavailable("git_unavailable")),
-                }
-            } else {
-                None
-            };
-            if let Some(count) = ahead.filter(|&count| count <= WORK_MAX_COMMITS_AHEAD) {
-                count
-            } else {
-                // A saturated walk may stop before visiting a left-side
-                // commit. A failed walk also leaves ancestry undetermined.
-                let ancestor = match self
-                    .run(
-                        root,
-                        &["merge-base", "--is-ancestor", base, head],
-                        overrides,
-                        &[],
-                        None,
-                    )
-                    .await
-                {
-                    Ok(output) => output,
-                    Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
-                        return Err(error);
-                    }
-                    Err(_) => return Ok(unavailable("git_unavailable")),
-                };
-                let reason = if ancestor.code != 0 {
-                    "diverged_from_base"
-                } else if ahead.is_some() {
-                    "cap_exceeded"
-                } else {
-                    "git_unavailable"
-                };
-                return Ok(unavailable(reason));
-            }
-        };
-        let has_work_changes = has_dirty || commits_ahead > 0;
-        let unavailable_diff = |has_changes| {
-            unavailable_work("git_unavailable", Some(dirty_digest.clone()), has_changes)
-        };
-        let diff_out = match self
-            .run(
-                root,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--numstat",
-                    "--no-renames",
-                    "-z",
-                    base,
-                    "--",
-                ],
-                overrides,
-                &[],
-                None,
-            )
-            .await
-        {
-            Ok(output) if output.code == 0 => output,
-            Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
-            _ => return Ok(unavailable_diff(has_work_changes)),
-        };
-        let mut changed_paths = BTreeSet::new();
-        let mut insertions = 0_u64;
-        let mut deletions = 0_u64;
-        let mut diff_hasher = Sha256::new();
-        let Ok(records) = nul_records(&diff_out.stdout) else {
-            return Ok(unavailable_diff(has_work_changes));
-        };
-        for record in records {
-            let mut parts = record.splitn(3, '\t');
-            let (Some(added), Some(removed), Some(raw_path)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                return Ok(unavailable_diff(has_work_changes));
-            };
-            let Ok(path) = git_path(raw_path) else {
-                return Ok(unavailable_diff(has_work_changes));
-            };
-            changed_paths.insert(path.clone());
-            if added != "-" {
-                let Ok(value) = added.parse::<u64>() else {
-                    return Ok(unavailable_diff(true));
-                };
-                insertions = insertions.saturating_add(value);
-            }
-            if removed != "-" {
-                let Ok(value) = removed.parse::<u64>() else {
-                    return Ok(unavailable_diff(true));
-                };
-                deletions = deletions.saturating_add(value);
-            }
-            hash_digest_part(&mut diff_hasher, b"diff");
-            hash_digest_part(&mut diff_hasher, path.as_bytes());
-            hash_digest_part(&mut diff_hasher, added.as_bytes());
-            hash_digest_part(&mut diff_hasher, removed.as_bytes());
-        }
-        for (path, lines) in untracked_lines {
-            if !changed_paths.contains(&path) {
-                changed_paths.insert(path.clone());
-                insertions = insertions.saturating_add(lines);
-                hash_digest_part(&mut diff_hasher, b"untracked");
-                hash_digest_part(&mut diff_hasher, path.as_bytes());
-                hash_digest_part(&mut diff_hasher, &lines.to_le_bytes());
-            }
-        }
-        let files_changed = changed_paths.len() as u64;
-        let diff_digest = hex_digest(diff_hasher.finalize().as_slice());
-        Ok(GitWorkProbe {
-            available: true,
-            error: None,
-            commits_ahead: Some(commits_ahead),
-            files_changed: Some(files_changed),
-            insertions: Some(insertions),
-            deletions: Some(deletions),
-            diff_digest: Some(diff_digest),
-            dirty_digest: Some(dirty_digest),
-            has_changes: files_changed > 0 || !dirty.is_empty(),
-        })
-    }
-
-    async fn require_exact_root(
-        &self,
-        root: &Path,
-        overrides: &[(String, String)],
-        deadline: impl Into<Option<Instant>>,
-    ) -> Result<()> {
+    async fn require_exact_root(&self, root: &Path) -> Result<()> {
         let top = self
-            .checked(
+            .output(
                 root,
                 &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-                overrides,
-                &[],
-                deadline,
             )
             .await?;
         let top = std::str::from_utf8(&top).map_err(|_| unavailable("Git root is not UTF-8"))?;
@@ -1130,10 +620,9 @@ impl GitProbe {
     /// HEAD and the changed paths of a Task checkout.
     pub(crate) async fn scope_state(&self, workspace: &str) -> Result<ScopeState> {
         let root = canonical_root(workspace)?;
-        let overrides = self.safe_overrides(&root, None).await?;
-        self.require_exact_root(&root, &overrides, None).await?;
-        let (status, _) = self
-            .status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, None)
+        self.require_exact_root(&root).await?;
+        let status = self
+            .read(&root, SCOPE_STATUS_ARGS, parse_status_stream)
             .await?;
         let mut changed = BTreeSet::new();
         let mut tracked_dirty = false;
@@ -1211,26 +700,12 @@ impl GitProbe {
         base: Option<&str>,
     ) -> Result<PatchRead> {
         let root = canonical_root(workspace)?;
-        // rev-parse uses no filters or aliases. Resolve the root and the
-        // overrides concurrently before starting the status and diff reads.
-        let (overrides, exact_root) = tokio::join!(
-            self.safe_overrides(&root, None),
-            self.require_exact_root(&root, &[], None),
-        );
-        let overrides = overrides?;
-        exact_root?;
+
+        self.require_exact_root(&root).await?;
         let base = base.filter(|oid| is_git_oid(oid)).map(ToOwned::to_owned);
-        let status_read = self.status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, None);
-        let (snapshot, prefetched_patch) = if let Some(from) = base.as_deref() {
-            let (status, patch) = tokio::join!(
-                status_read,
-                self.read_tracked_patch(&root, from, &overrides),
-            );
-            (status?, Some(patch))
-        } else {
-            (status_read.await?, None)
-        };
-        let (status, _) = snapshot;
+        let status = self
+            .read(&root, SCOPE_STATUS_ARGS, parse_status_stream)
+            .await?;
         let untracked = status
             .dirty
             .iter()
@@ -1241,10 +716,8 @@ impl GitProbe {
             .clone()
             .or_else(|| status.head.clone())
             .ok_or_else(|| unavailable("the patch needs a base commit or a HEAD"))?;
-        let (diff, complete) = match prefetched_patch {
-            Some(patch) => patch?,
-            None => self.read_tracked_patch(&root, &from, &overrides).await?,
-        };
+
+        let (diff, complete) = self.read_tracked_patch(&root, &from).await?;
         Ok(PatchRead {
             root,
             base,
@@ -1255,15 +728,9 @@ impl GitProbe {
         })
     }
 
-    async fn read_tracked_patch(
-        &self,
-        root: &Path,
-        from: &str,
-        overrides: &[(String, String)],
-    ) -> Result<(String, bool)> {
+    async fn read_tracked_patch(&self, root: &Path, from: &str) -> Result<(String, bool)> {
         // Non-ASCII paths stay readable instead of octal-quoted.
-        let mut overrides = overrides.to_vec();
-        overrides.push(("core.quotepath".to_owned(), "false".to_owned()));
+        let overrides = [("core.quotepath".to_owned(), "false".to_owned())];
         let (diff, complete) = match self
             .run(
                 root,
@@ -1296,12 +763,9 @@ impl GitProbe {
         // Even the name list may exceed the bound: then no paths.
         if !complete
             && let Ok(names) = self
-                .checked(
+                .output(
                     root,
                     &["diff", "--name-only", "--no-renames", "-z", from, "--"],
-                    &overrides,
-                    &[],
-                    None,
                 )
                 .await
         {
@@ -1319,15 +783,22 @@ impl GitProbe {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>> {
-        let overrides = self.safe_overrides(root, None).await?;
-        let (paths, complete) = self
-            .committed_paths(root, Some(base), Some(head), &overrides)
+        let paths = self
+            .output(
+                root,
+                &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    base,
+                    head,
+                    "--",
+                ],
+            )
             .await?;
-        complete
-            .then_some(paths)
-            .ok_or_else(|| unavailable("Git could not compare the starting commit with HEAD"))
+        Ok(sorted_unique_paths(parse_paths(&paths)?))
     }
-
     /// Read actual workspace identity without masking it with frozen bindings.
     pub(crate) async fn workspace_command(
         &self,
@@ -1335,14 +806,8 @@ impl GitProbe {
         args: &[&str],
         deadline: impl Into<Option<Instant>>,
     ) -> Result<Captured> {
-        let deadline = deadline.into();
-        if is_metadata_read(args) {
-            return self.run(root, args, &[], &[], deadline).await;
-        }
-        let overrides = self.safe_overrides(root, deadline).await?;
-        self.run(root, args, &overrides, &[], deadline).await
+        self.run(root, args, &[], &[], deadline).await
     }
-
     /// Return path evidence only when the exact retained object carries the
     /// expected Task and generation trailers in the registered repository.
     pub(crate) async fn task_commit_attribution(
@@ -1549,37 +1014,18 @@ impl GitProbe {
         binding: GitBinding<'_>,
         deadline: impl Into<Option<Instant>>,
     ) -> Result<Captured> {
-        let deadline = deadline.into();
-        let overrides = self
-            .safe_overrides_for(root, deadline, Some(binding))
-            .await?;
-        if deadline.is_some_and(|at| Instant::now() >= at) {
-            return Err(unavailable(
-                "bound workspace command preparation deadline elapsed",
-            ));
-        }
-        self.run_scoped(root, args, &overrides, &[], deadline, Some(binding))
+        self.run_scoped(root, args, &[], &[], deadline, Some(binding))
             .await
     }
 
-    /// These built-in metadata reads do not run filters, aliases, or merge
-    /// drivers. Use the ordinary monitored leaf without inventorying
-    /// executable configuration for each repository and checkout.
     pub(crate) async fn project_git_metadata(
         &self,
         root: &Path,
         args: &[&str],
         binding: Option<GitBinding<'_>>,
     ) -> Result<Captured> {
-        if !is_metadata_read(args) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "unsupported project Git metadata read",
-            ));
-        }
         self.run_scoped(root, args, &[], &[], None, binding).await
     }
-
     /// Run merge-tree with output objects confined to the private view.
     pub(crate) async fn preview_merge(
         &self,
@@ -1682,39 +1128,6 @@ impl GitProbe {
             }
         }
         bounded_config(merged)
-    }
-
-    async fn checked(
-        &self,
-        root: &Path,
-        args: &[&str],
-        overrides: &[(String, String)],
-        input: &[u8],
-        deadline: impl Into<Option<Instant>>,
-    ) -> Result<Vec<u8>> {
-        let output = self.run(root, args, overrides, input, deadline).await?;
-        require_git_success(output.code, "Git local readback failed")?;
-        Ok(output.stdout)
-    }
-
-    /// Stream one `git status --porcelain=v2 -z` capture into its parsed
-    /// form plus the SHA-256 of the exact raw byte stream, which stability
-    /// checks compare instead of the bytes. A Task read can keep streaming
-    /// while Git makes progress, without a record-count or byte cap.
-    async fn status_snapshot(
-        &self,
-        root: &Path,
-        args: &[&str],
-        overrides: &[(String, String)],
-        deadline: impl Into<Option<Instant>>,
-    ) -> Result<(Status, [u8; 32])> {
-        let command = self.build_command(root, args, overrides, None)?;
-        let (code, snapshot) = Self::capture_git(command, &[], deadline, |stdout| async move {
-            parse_status_stream(stdout).await
-        })
-        .await?;
-        require_git_success(code, "Git local readback failed")?;
-        Ok(snapshot)
     }
 
     async fn run(
@@ -1869,7 +1282,7 @@ impl GitProbe {
         })?;
         // Optional filters may swallow a denied child spawn and return success.
         // Never retain the diagnostics or possible command secrets.
-        if matches!(status.code(), Some(0 | 1)) && !stderr.is_empty() {
+        if !allow_helpers && matches!(status.code(), Some(0 | 1)) && !stderr.is_empty() {
             return Err(unavailable(
                 "Git emitted diagnostics under the leaf process fence",
             ));
@@ -1938,312 +1351,114 @@ async fn bounded_read<R: AsyncRead + Unpin>(reader: R, cap: usize) -> Result<Vec
         .map_err(|error| unavailable(&error.message))
 }
 
-async fn parse_status_stream(stdout: GitStdout) -> Result<(Status, [u8; 32])> {
-    let mut reader = stdout;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0u8; 8192];
-    let mut record: Vec<u8> = Vec::new();
-    let mut builder = StatusBuilder::default();
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| unavailable("Git status read failed"))?;
-        if read == 0 {
-            break;
+async fn read_commits(stdout: GitStdout) -> Result<(u64, Vec<GitCommit>)> {
+    // Count the full range but keep only a recent preview in observation rows.
+    const HISTORY_COMMITS: u64 = 64;
+    let mut ahead = 0;
+    let mut path_bytes = 0;
+    // --format=%x00%H -z separates commits by an empty record. Git prefixes
+    // the first path after each object ID with a single line feed.
+    let mut records = BufReader::new(stdout).split(0);
+    let mut commits: Vec<GitCommit> = Vec::new();
+    let mut header = false;
+    while let Some(record) = records
+        .next_segment()
+        .await
+        .map_err(|_| unavailable("Git log read failed"))?
+    {
+        if record.is_empty() {
+            ahead += 1;
+            header = true;
+            continue;
         }
-        digest.update(&buffer[..read]);
-        for byte in buffer[..read].split_inclusive(|byte| *byte == 0) {
-            if let Some(payload) = byte.strip_suffix(&[0]) {
-                record.extend_from_slice(payload);
-                let text = std::str::from_utf8(&record)
-                    .map_err(|_| unavailable("Git output contains non-UTF-8 data"))?;
-                if text.is_empty() {
-                    return Err(unavailable("Git output contains an empty record"));
-                }
-                builder.push(text)?;
-                record.clear();
-            } else {
-                record.extend_from_slice(byte);
-            }
+        if ahead > HISTORY_COMMITS {
+            continue;
         }
-    }
-    if !record.is_empty() {
-        return Err(unavailable("Git NUL record is truncated"));
-    }
-    let status = builder.finish()?;
-    Ok((status, digest.finalize().into()))
-}
-
-#[derive(Default)]
-struct StatusBuilder {
-    head: Option<String>,
-    branch: Option<String>,
-    seen_head: bool,
-    seen_branch: bool,
-    dirty: Vec<GitPathStatus>,
-    staged_index: BTreeMap<String, Vec<String>>,
-    renamed_from: BTreeSet<String>,
-    pending_rename: Option<PendingRename>,
-}
-
-struct PendingRename {
-    status: String,
-    mode_head: String,
-    mode_index: String,
-    oid_head: String,
-    oid_index: String,
-    score: String,
-    path: String,
-}
-
-impl StatusBuilder {
-    fn push(&mut self, record: &str) -> Result<()> {
-        if let Some(pending) = self.pending_rename.take() {
-            let original = git_path(record)?;
-            if pending.score.starts_with('R') {
-                self.renamed_from.insert(original.clone());
-            }
-            let path = git_path(&pending.path)?;
-            if pending.mode_head != pending.mode_index || pending.oid_head != pending.oid_index {
-                self.staged_index
-                    .insert(path.clone(), vec![pending.mode_index, pending.oid_index]);
-            }
-            self.dirty.push(GitPathStatus {
-                path,
-                status: pending.status,
-                original_path: Some(original),
+        let text =
+            std::str::from_utf8(&record).map_err(|_| unavailable("Git history is not UTF-8"))?;
+        if header {
+            commits.push(GitCommit {
+                oid: text.to_owned(),
+                paths: Vec::new(),
             });
-            return Ok(());
+            header = false;
+        } else if let Some(commit) = commits.last_mut() {
+            let path = if commit.paths.is_empty() {
+                text.strip_prefix('\n').unwrap_or(text)
+            } else {
+                text
+            };
+            path_bytes += path.len() + 3;
+            if path_bytes <= eliot_core::limits::MAX_EVENT_BYTES {
+                commit.paths.push(git_path(path)?);
+            }
         }
+    }
+    Ok((ahead, commits))
+}
+
+async fn parse_status_stream(stdout: GitStdout) -> Result<Status> {
+    let mut records = BufReader::new(stdout).split(0);
+    let mut result = Status::default();
+    let read_error = |_| unavailable("Git status read failed");
+    while let Some(record) = records.next_segment().await.map_err(read_error)? {
+        let record =
+            std::str::from_utf8(&record).map_err(|_| unavailable("Git status is not UTF-8"))?;
         if let Some(oid) = record.strip_prefix("# branch.oid ") {
-            if self.seen_head || (oid != "(initial)" && !is_git_oid(oid)) {
-                return Err(unavailable("Git branch header is malformed"));
-            }
-            self.seen_head = true;
-            self.head = (oid != "(initial)").then(|| oid.to_owned());
+            result.head = (oid != "(initial)").then(|| oid.to_owned());
         } else if let Some(name) = record.strip_prefix("# branch.head ") {
-            if self.seen_branch || name.is_empty() {
-                return Err(unavailable("Git branch name is malformed"));
-            }
-            self.seen_branch = true;
-            self.branch = (name != "(detached)").then(|| name.to_owned());
-        } else if record.starts_with("# ") {
-            // Other headers carry no observation facts.
-        } else if let Some((kind, path)) = record
-            .split_once(' ')
-            .filter(|(kind, _)| matches!(*kind, "?" | "!"))
-        {
-            // Git can report a directory as one opaque untracked or ignored
-            // entry. The trailing slash marks its type in porcelain output.
-            let path = git_path(path.strip_suffix('/').unwrap_or(path))?;
-            if kind == "?" {
-                self.dirty.push(GitPathStatus {
-                    path,
-                    status: "??".to_owned(),
-                    original_path: None,
-                });
-            }
-        } else {
+            result.branch = (name != "(detached)").then(|| name.to_owned());
+        } else if let Some(path) = record.strip_prefix("? ") {
+            result.dirty.push(GitPathStatus {
+                path: git_path(path.trim_end_matches('/'))?,
+                status: "??".into(),
+                original_path: None,
+            });
+        } else if !record.starts_with("# ") {
             let fields = match record.as_bytes().first() {
                 Some(b'1') => 9,
                 Some(b'2') => 10,
                 Some(b'u') => 11,
-                _ => return Err(unavailable("Git status contains an unsupported record")),
+                _ => return Err(unavailable("Unsupported Git status record")),
             };
             let parts: Vec<_> = record.splitn(fields, ' ').collect();
-            if parts.len() != fields
-                || !matches!(parts[0], "1" | "2" | "u")
-                || parts[1].len() != 2
-                || !parts[1].is_ascii()
-            {
-                return Err(unavailable("Git tracked status is malformed"));
-            }
-            if parts[2].starts_with('S') || parts[3..fields - 1].contains(&"160000") {
-                return Err(unavailable(
-                    "Git submodule status is not covered by this local probe",
-                ));
-            }
-            if parts[0] == "2" {
-                parts[8]
-                    .strip_prefix('R')
-                    .or_else(|| parts[8].strip_prefix('C'))
-                    .and_then(|score| score.parse::<u8>().ok())
-                    .filter(|score| *score <= 100)
-                    .ok_or_else(|| unavailable("Git rename/copy score is malformed"))?;
-                self.pending_rename = Some(PendingRename {
-                    status: parts[1].to_owned(),
-                    mode_head: parts[3].to_owned(),
-                    mode_index: parts[4].to_owned(),
-                    oid_head: parts[6].to_owned(),
-                    oid_index: parts[7].to_owned(),
-                    score: parts[8].to_owned(),
-                    path: parts[9].to_owned(),
-                });
-                return Ok(());
+            if parts.len() != fields || parts[2].starts_with('S') {
+                return Err(unavailable("Cannot read Git status or nested submodule"));
             }
             let path = git_path(parts[fields - 1])?;
-            // Keep the old digest for an index entry identical to HEAD. A
-            // staged mode or blob change can change a check that reads Git.
-            let index_identity = if parts[0] == "u" {
-                Some(
-                    [parts[3], parts[4], parts[5], parts[7], parts[8], parts[9]]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                )
-            } else if parts[3] != parts[4] || parts[6] != parts[7] {
-                Some(vec![parts[4].to_owned(), parts[7].to_owned()])
+            let original_path = if parts[0] == "2" {
+                let name = records
+                    .next_segment()
+                    .await
+                    .map_err(read_error)?
+                    .ok_or_else(|| unavailable("Git rename omitted its original path"))?;
+                Some(git_path(
+                    std::str::from_utf8(&name)
+                        .map_err(|_| unavailable("Git rename is not UTF-8"))?,
+                )?)
             } else {
                 None
             };
-            if let Some(identity) = index_identity {
-                self.staged_index.insert(path.clone(), identity);
+            // A check can read staged content even when the file on disk did not change.
+            if parts[0] == "u" {
+                result.staged_index.insert(
+                    path.clone(),
+                    [3, 4, 5, 7, 8, 9].map(|i| parts[i].to_owned()).into(),
+                );
+            } else if parts[3] != parts[4] || parts[6] != parts[7] {
+                result
+                    .staged_index
+                    .insert(path.clone(), vec![parts[4].to_owned(), parts[7].to_owned()]);
             }
-            self.dirty.push(GitPathStatus {
+            result.dirty.push(GitPathStatus {
                 path,
                 status: parts[1].to_owned(),
-                original_path: None,
+                original_path,
             });
         }
-        Ok(())
     }
-
-    fn finish(mut self) -> Result<Status> {
-        if self.pending_rename.is_some() {
-            return Err(unavailable("Git rename omitted its original path"));
-        }
-        if !self.seen_head || !self.seen_branch {
-            return Err(unavailable("Git status omitted its exact HEAD/branch"));
-        }
-        self.dirty.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(Status {
-            head: self.head,
-            branch: self.branch,
-            dirty: self.dirty,
-            staged_index: self.staged_index,
-            renamed_from: self.renamed_from,
-        })
-    }
-}
-
-async fn read_index(
-    stdout: GitStdout,
-    gitlinks: Gitlinks<'_>,
-) -> Result<([u8; 32], BTreeMap<String, bool>)> {
-    let mut index = BTreeMap::<String, bool>::new();
-    let digest = read_nul_records(stdout, |record| {
-        add_index_record(&mut index, record, gitlinks)
-    })
-    .await?;
-    Ok((digest, index))
-}
-
-/// Stream NUL records into a caller-owned reducer. Bounds are shared by index
-/// and workspace path listings; the digest covers the exact raw byte stream.
-async fn read_nul_records(
-    mut stdout: GitStdout,
-    mut on_record: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<[u8; 32]> {
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0u8; 8192];
-    let mut record = Vec::new();
-    let mut records = 0usize;
-    let mut bytes = 0usize;
-    loop {
-        // Read no more than one byte past the total bound so the reported size
-        // is precise and an over-limit child is terminated promptly.
-        let read_limit = (NUL_LISTING_TOTAL_BYTES - bytes + 1).min(buffer.len());
-        let read = stdout
-            .read(&mut buffer[..read_limit])
-            .await
-            .map_err(|_| unavailable("Git NUL listing capture failed"))?;
-        if read == 0 {
-            break;
-        }
-        bytes += read;
-        if bytes > NUL_LISTING_TOTAL_BYTES {
-            return Err(listing_limit(
-                records,
-                bytes,
-                &format!("the {NUL_LISTING_TOTAL_BYTES}-byte limit"),
-            ));
-        }
-        digest.update(&buffer[..read]);
-        for chunk in buffer[..read].split_inclusive(|byte| *byte == 0) {
-            let observed_record_bytes = record.len() + chunk.len();
-            if observed_record_bytes > NUL_LISTING_RECORD_BYTES {
-                return Err(listing_limit(
-                    records,
-                    bytes,
-                    &format!(
-                        "the {NUL_LISTING_RECORD_BYTES}-byte record limit with a record of at least {observed_record_bytes} bytes"
-                    ),
-                ));
-            }
-            if let Some(payload) = chunk.strip_suffix(&[0]) {
-                records += 1;
-                if records > NUL_LISTING_RECORDS {
-                    return Err(listing_limit(
-                        records,
-                        bytes,
-                        &format!("the {NUL_LISTING_RECORDS}-record limit"),
-                    ));
-                }
-                record.extend_from_slice(payload);
-                on_record(&record)?;
-                record.clear();
-            } else {
-                record.extend_from_slice(chunk);
-            }
-        }
-    }
-    if !record.is_empty() {
-        return Err(unavailable("Git NUL record is truncated"));
-    }
-    Ok(digest.finalize().into())
-}
-
-fn listing_limit(records: usize, bytes: usize, limit: &str) -> Error {
-    Error::new(
-        ErrorCode::GitListingLimit,
-        format!("Git listing reached {records} records and {bytes} bytes and exceeded {limit}"),
-    )
-}
-
-fn add_index_record(
-    index: &mut BTreeMap<String, bool>,
-    record: &[u8],
-    gitlinks: Gitlinks<'_>,
-) -> Result<()> {
-    let record = std::str::from_utf8(record)
-        .map_err(|_| unavailable("Git index record contains non-UTF-8 data"))?;
-    let (metadata, path) = record
-        .split_once('\t')
-        .ok_or_else(|| unavailable("Git index record is malformed"))?;
-    let fields: Vec<_> = metadata.split(' ').collect();
-    if fields.len() != 4 || fields[0].len() != 1 || !is_git_oid(fields[2]) {
-        return Err(unavailable("Git index metadata is malformed"));
-    }
-    let path = git_path(path)?;
-    if fields[1] == "160000" {
-        match gitlinks {
-            Gitlinks::Reject => {
-                return Err(unavailable(
-                    "Git submodule worktrees are not covered by this local probe",
-                ));
-            }
-            Gitlinks::RequireUnpopulated(root) => {
-                require_unpopulated_gitlink(root, Path::new(&path))?
-            }
-        }
-    }
-    let clean_eligible = fields[0] == "H" && fields[3] == "0";
-    index
-        .entry(path)
-        .and_modify(|eligible| *eligible &= clean_eligible)
-        .or_insert(clean_eligible);
-    Ok(())
+    result.dirty.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(result)
 }
 
 fn require_unpopulated_gitlink(root: &Path, relative: &Path) -> Result<()> {
@@ -2292,35 +1507,6 @@ fn nul_records(bytes: &[u8]) -> Result<Vec<&str>> {
 
 fn parse_paths(bytes: &[u8]) -> Result<Vec<String>> {
     nul_records(bytes)?.into_iter().map(git_path).collect()
-}
-
-fn parse_filter_attributes(bytes: &[u8], expected: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-    let records = nul_records(bytes)?;
-    if records.len() != expected.len() * 3 {
-        return Err(unavailable("Git filter attribute coverage is incomplete"));
-    }
-    let mut seen = BTreeSet::new();
-    let mut affected = BTreeSet::new();
-    for entry in records.as_chunks::<3>().0 {
-        let path = git_path(entry[0])?;
-        if entry[1] != "filter" || !expected.contains(&path) || !seen.insert(path.clone()) {
-            return Err(unavailable("Git filter attribute identity is malformed"));
-        }
-        if !matches!(entry[2], "unspecified" | "unset") {
-            affected.insert(path);
-        }
-    }
-    Ok(affected)
-}
-
-fn related_path(left: &str, right: &str) -> bool {
-    left == right
-        || left
-            .strip_prefix(right)
-            .is_some_and(|tail| tail.starts_with('/'))
-        || right
-            .strip_prefix(left)
-            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn git_path(path: &str) -> Result<String> {

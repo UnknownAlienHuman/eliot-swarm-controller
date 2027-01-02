@@ -140,7 +140,7 @@ impl Router {
             return Ok(BriefFacts::default());
         };
         let snapshot = match crate::git_monitor::GitProbe::new() {
-            Ok(git) => git.probe(workspace, None, None, &[], now_ms()).await.ok(),
+            Ok(git) => git.probe(workspace, None, None, now_ms()).await.ok(),
             Err(_) => None,
         };
         let git = snapshot.map_or_else(

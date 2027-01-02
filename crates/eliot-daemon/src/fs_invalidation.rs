@@ -136,10 +136,6 @@ impl WorkspaceInvalidation {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
-    }
-
     /// Latched after a backend error, rescan notice or watched binding change.
     pub(crate) fn is_degraded(&self) -> bool {
         self.coverage.load(Ordering::Acquire) == WatchChange::Lost as u8

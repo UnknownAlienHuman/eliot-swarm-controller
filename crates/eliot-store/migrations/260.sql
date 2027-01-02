@@ -1,0 +1,10 @@
+DROP TABLE git_workspaces;
+DROP INDEX events_git_hints;
+DROP INDEX events_git_commits;
+DROP INDEX events_git_progress_time;
+DROP INDEX source_state_open_gap_seq;
+ALTER TABLE git_work_state DROP COLUMN base_oid;
+ALTER TABLE git_work_state DROP COLUMN diff_digest;
+ALTER TABLE git_work_state DROP COLUMN updated_at;
+UPDATE source_state SET cursor=NULL WHERE source='git';
+ALTER TABLE trigger_checkpoints ADD COLUMN pending_remaining INTEGER NOT NULL DEFAULT 0;

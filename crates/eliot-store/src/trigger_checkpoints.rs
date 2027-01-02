@@ -577,9 +577,9 @@ impl Store {
         checkpoint: &TriggerCheckpointView,
         cursor: i64,
         source: TriggerSlotSource,
-        matches: bool,
+        matches: usize,
     ) -> Result<Option<TriggerFiringView>> {
-        let mut pending = if matches {
+        let mut pending = if matches > 0 {
             let digest = canonical::digest(&json!([
                 "trigger-firing",
                 checkpoint.trigger_id,
@@ -607,7 +607,7 @@ impl Store {
                     if checkpoint.cursor < floor {
                         return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
                     }
-                    if matches {
+                    if matches > 0 {
                         let ancestry = event_trigger_path(tx, cursor)?;
                         if !can_follow(&ancestry, &checkpoint.trigger_id) {
                             pending = None;
@@ -626,12 +626,13 @@ impl Store {
                          pending_id=?5,
                          pending_revision=CASE WHEN ?5 IS NOT NULL THEN ?2 END,
                          pending_cursor=CASE WHEN ?5 IS NOT NULL THEN ?4 END,
-                         pending_event_seq=CASE WHEN ?5 IS NOT NULL AND ?6 THEN ?4 END
+                         pending_event_seq=CASE WHEN ?5 IS NOT NULL AND ?6 THEN ?4 END,
+                         pending_remaining=CASE WHEN ?5 IS NOT NULL THEN ?7 ELSE 0 END
                      WHERE trigger_id=?1 AND revision=?2 AND cursor=?3 AND cursor < ?4
                        AND pending_id IS NULL AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
                     params![checkpoint.trigger_id, checkpoint.revision, checkpoint.cursor, cursor,
                             pending.as_ref().map(|firing| firing.id.as_str()),
-                            matches!(source, TriggerSlotSource::Event)],
+                            matches!(source, TriggerSlotSource::Event), matches.saturating_sub(1) as i64],
                 )
                 .map_err(sql_error!())?;
             Ok(pending.filter(|_| changed == 1))
@@ -713,6 +714,21 @@ fn clear_pending_tx(
     trigger_id: &str,
     firing: &TriggerFiringView,
 ) -> Result<()> {
+    // Several commits can match the same event. Complete one admission at a
+    // time, advancing the event cursor only after the last matching commit.
+    if db!(tx.execute(
+        "UPDATE trigger_checkpoints SET pending_remaining=pending_remaining-1, pending_id=?3
+         WHERE trigger_id=?1 AND pending_id=?2 AND pending_remaining>0
+           AND revision=pending_revision AND retired=0 AND disabled_reason IS NULL",
+        params![
+            trigger_id,
+            firing.id,
+            Ulid::from_parts(0, u128::from(Ulid::generate())).to_string()
+        ]
+    )) > 0
+    {
+        return Ok(());
+    }
     tx.execute(
         "DELETE FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2 AND retired=1",
         params![trigger_id, firing.id],
@@ -721,7 +737,7 @@ fn clear_pending_tx(
     tx.execute(
         "UPDATE trigger_checkpoints SET cursor=CASE WHEN revision=pending_revision
              THEN pending_cursor ELSE cursor END, pending_id=NULL, pending_revision=NULL,
-             pending_cursor=NULL, pending_event_seq=NULL
+             pending_cursor=NULL, pending_event_seq=NULL, pending_remaining=0
          WHERE trigger_id=?1 AND pending_id=?2",
         params![trigger_id, firing.id],
     )

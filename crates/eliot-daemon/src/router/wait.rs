@@ -489,23 +489,13 @@ impl Router {
                         .and_then(|counts| counts.get(workspace).copied())
                         == Some(1)
                 });
-            let commits = exclusively_bound
-                .then(|| store.observed_git_commits(agent, generation, MAX_WAIT_COMMITS + 1))
-                .and_then(Result::ok);
+
             let settled_at = turn_id
                 .and_then(|turn| store.get_turn(agent, generation, turn).ok().flatten())
                 .and_then(|turn| turn.completed_at);
-            (
-                target,
-                edits,
-                goal,
-                claims,
-                exclusively_bound,
-                commits,
-                settled_at,
-            )
+            (target, edits, goal, claims, exclusively_bound, settled_at)
         };
-        let (target, edits, goal, claims, exclusively_bound, commits, settled_at) = captured;
+        let (target, edits, goal, claims, exclusively_bound, settled_at) = captured;
         if let Some(edits) = edits.as_ref().filter(|edits| !edits.is_empty()) {
             facts.changed_files = observed_changes(
                 edits
@@ -554,8 +544,10 @@ impl Router {
             if let Some(counts) = view.line_counts {
                 facts.line_counts = WaitFact::Observed(counts);
             }
-            if view.history_complete == Some(true)
-                && let Some(commits) = commits
+            if let Ok(commits) = self
+                .inner
+                .store
+                .read(|s| s.observed_git_commits(agent, generation))
                 && commits.len() <= MAX_WAIT_COMMITS
             {
                 facts.commits = WaitFact::Observed(commits);

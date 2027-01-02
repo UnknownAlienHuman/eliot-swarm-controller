@@ -95,22 +95,6 @@ impl Directory {
         fs::create_dir(&path).map_err(io)?;
         Self::open(&path)
     }
-    #[cfg(windows)]
-    pub(crate) fn canonical_edit_hint(&self, hint: &str) -> Result<Option<String>> {
-        if !Path::new(hint).is_relative() {
-            return Ok(None);
-        }
-        let Ok(path) = self.path.join(hint).canonicalize() else {
-            return Ok(None);
-        };
-        let root = self.path.canonicalize().map_err(io)?;
-        Ok(Some(
-            path.strip_prefix(root)
-                .map_err(|_| refused())?
-                .to_string_lossy()
-                .replace('\\', "/"),
-        ))
-    }
     pub(crate) fn replace(
         &self,
         name: &str,

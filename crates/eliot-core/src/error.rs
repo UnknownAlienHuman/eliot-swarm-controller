@@ -414,7 +414,6 @@ error_codes! {
     FrameTooLarge => "frame_too_large",
     GitCleanupUnconfirmed => "git_cleanup_unconfirmed",
     GitLeafFenceUnavailable => "git_leaf_fence_unavailable",
-    GitListingLimit => "git_listing_limit",
     HandedOff => "handed_off",
     HandoffUnavailable => "handoff_unavailable",
     HardLink => "hard_link",

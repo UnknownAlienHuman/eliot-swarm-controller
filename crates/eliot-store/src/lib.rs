@@ -64,12 +64,11 @@ use eliot_core::api::{
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
     self as core, Agent, AgentControl, AgentEdit, AgentState, BatchAck, Command, CommandState,
-    Effect, Event, EventSubject, FileChangeHint, FrozenSetupFile, GitBaseline, GitCommit,
-    GitHintPage, GitPathStatus, GitSnapshot, InjectPoint, NativeEvent, NativeStoreBinding,
-    PendingRequest, ProcessIdentity, ProcessRecord, ProcessSnapshot, ProcessState, SessionUsage,
-    SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn, TurnOutcome, TurnState, TurnUsage,
-    WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput, WorkspaceRemovalOutcome,
-    WorkspaceSetupArg, parse_agent_id,
+    Effect, Event, EventSubject, FrozenSetupFile, GitSnapshot, InjectPoint, NativeEvent,
+    NativeStoreBinding, PendingRequest, ProcessIdentity, ProcessRecord, ProcessSnapshot,
+    ProcessState, SessionUsage, SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn,
+    TurnOutcome, TurnState, TurnUsage, WorkspacePhase, WorkspacePreparation,
+    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupArg, parse_agent_id,
 };
 pub use eliot_core::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};

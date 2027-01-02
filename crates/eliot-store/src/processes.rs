@@ -169,7 +169,7 @@ impl Store {
             }
         }
         if changed {
-            db!(source_state::advance_process_source_seq(
+            db!(source_state::advance_source_seq(
                 &tx,
                 events.last().map(|event| event.seq),
                 now,

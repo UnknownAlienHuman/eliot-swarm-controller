@@ -393,8 +393,7 @@ impl Store {
         Ok(records)
     }
 
-    /// Native model facts and validated file-change causes count at their original timestamps.
-    /// Ownership was verified on commit; later handoff cannot erase those facts.
+    /// Native activity and changes observed in the Agent's worktree.
     pub fn last_model_progress(&self, agent: &str, generation: i64) -> Result<Option<i64>> {
         let (latest, _) = self.model_progress_times(agent, generation)?;
         Ok(latest)
@@ -423,7 +422,7 @@ impl Store {
 }
 
 const GIT_PROGRESS_SQL: &str = "SELECT ts FROM events WHERE agent = ?1 AND generation = ?2
-    AND source = 'git' AND kind = 'file.changed' ORDER BY ts DESC LIMIT 1";
+    AND source = 'git' AND kind = 'git.changed' ORDER BY seq DESC LIMIT 1";
 
 #[cfg(test)]
 #[test]
@@ -441,8 +440,8 @@ fn git_advances_model_progress_but_not_native_progress() {
                  'idle','native',0,NULL,NULL,NULL,0,'self',1,40,0,'fixture');
              INSERT INTO events(ts,kind,agent,generation,source,native_id,data) VALUES
                  (10,'message.completed',1,1,'stream','message-1','{}'),
-                 (30,'file.changed',1,1,'git',NULL,'{}'),
-                 (40,'file.changed',1,2,'git',NULL,'{}');",
+                 (30,'git.changed',1,1,'git',NULL,'{}'),
+                 (40,'git.changed',1,2,'git',NULL,'{}');",
         )
         .unwrap();
     crate::ProjectionReaders::new(path.clone())

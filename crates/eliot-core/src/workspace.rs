@@ -172,13 +172,7 @@ pub struct GitCommit {
     pub paths: Vec<String>,
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GitBaseline {
-    pub head: Option<String>,
-    pub updated_at: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitWorkProbe {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,11 +186,7 @@ pub struct GitWorkProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletions: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_digest: Option<String>,
-    #[serde(default)]
-    pub has_changes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,11 +196,9 @@ pub struct GitSnapshot {
     pub branch: Option<String>,
     pub dirty: Vec<GitPathStatus>,
     pub commits: Vec<GitCommit>,
-    pub clean_paths: Vec<String>,
+    pub new_commits: Vec<String>,
     pub observed_at: i64,
     pub complete: bool,
-    pub history_complete: bool,
-    pub history_gap: bool,
     #[serde(default)]
     pub base_oid: Option<String>,
     #[serde(default)]
@@ -221,8 +209,7 @@ pub struct GitSnapshot {
     pub upstream: Option<GitUpstreamTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_dependency: Option<GitBaseDependency>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work: Option<GitWorkProbe>,
+    pub work: GitWorkProbe,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,13 +260,6 @@ impl GitBaseDependency {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileChangeHint {
-    pub path: String,
-    pub event_seq: u64,
-    pub ts: i64,
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentEdit {
     pub agent: String,
@@ -289,8 +269,30 @@ pub struct AgentEdit {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GitHintPage {
-    pub events: Vec<Event>,
-    pub through: u64,
+impl Event {
+    /// Native tools can report absolute paths (Codex) or relative ones (Claude).
+    pub fn edited_paths(&self) -> Option<(&str, impl Iterator<Item = String>)> {
+        if self.source != "stream"
+            || self.kind != "tool.completed"
+            || self.data["status"] != "completed"
+            || self.data["redacted"] == true
+        {
+            return None;
+        }
+        let workspace = self.subject.as_ref()?.workspace.as_deref()?;
+        let paths = self.data["changed_paths"].as_array()?;
+        let root = crate::display_path(workspace).replace('\\', "/");
+        let paths = paths.iter().filter_map(move |value| {
+            let path = crate::display_path(value.as_str()?).replace('\\', "/");
+            let relative = match path.get(..root.len()) {
+                Some(prefix) if crate::workspace_paths_equal(prefix, &root) => {
+                    path[root.len()..].strip_prefix('/').unwrap_or(&path)
+                }
+                _ => &path,
+            }
+            .trim_start_matches("./");
+            api::valid_diff_path(relative).then(|| relative.to_owned())
+        });
+        Some((workspace, paths))
+    }
 }

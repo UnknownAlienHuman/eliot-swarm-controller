@@ -13,7 +13,7 @@ async fn switch_source_clean(source: &eliot_core::Agent) -> Option<bool> {
     };
     let snapshot = crate::git_monitor::GitProbe::new()
         .ok()?
-        .probe(workspace, None, source.base_oid.as_deref(), &[], now_ms())
+        .probe(workspace, source.base_oid.as_deref(), None, now_ms())
         .await
         .ok()?;
     snapshot.complete.then_some(snapshot.dirty.is_empty())
