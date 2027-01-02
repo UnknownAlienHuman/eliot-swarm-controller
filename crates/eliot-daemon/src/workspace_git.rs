@@ -16,4 +16,4 @@ pub(crate) use readback::{
     ProjectReadCache, ProjectReadbackEvent, ProjectReadbackReporter, watch_checkout,
 };
 pub(crate) use removal::*;
-pub(crate) use repository::{Repository, WorkspaceGit};
+pub(crate) use repository::{Repository, WorkspaceGit, git_path_matches};

@@ -26,11 +26,12 @@ impl Store {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<WorkspaceRow> = db!(conn
             .query_row(
                 "SELECT t.project_id,c.workspace_json,c.workspace_state,
-                    c.workspace_ready,c.workspace_process_json,a.stop_proof_json,a.wip_json
+                    c.workspace_ready,c.workspace_process_json,a.stop_proof_json,a.wip_json,c.workspace_archive_oid
              FROM task_attempts a JOIN tasks t ON t.id=a.task_id
              JOIN task_custody_with_workspace c
                ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
@@ -43,11 +44,13 @@ impl Store {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    row.get(6)?
+                    row.get(6)?,
+                    row.get(7)?
                 )),
             )
             .optional());
-        let Some((project_id, raw, state, ready, process, stop_proof, wip)) = row else {
+        let Some((project_id, raw, state, ready, process, stop_proof, wip, archive_oid)) = row
+        else {
             return Ok(None);
         };
         let Some(raw) = raw else { return Ok(None) };
@@ -73,6 +76,7 @@ impl Store {
             task_definition,
             stop_proof,
             wip,
+            archive_oid,
         }))
     }
 
@@ -253,16 +257,6 @@ impl Store {
             }
             let worktree_identity = copy_from.map(|prior| {
                 let source = &prior.scope;
-                let cleanup_open: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM integration_steps
-                     WHERE task_id=?1 AND gen=?2 AND kind='cleanup' AND state IN ('sending','unknown'))",
-                    params![source.task, source.r#gen],
-                    |row| row.get(0),
-                ).map_err(sql_error!())?;
-                if cleanup_open {
-                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
-                        "Previous Task Workspace cleanup must settle before handoff"));
-                }
                 let raw: String = tx.query_row(
                     "SELECT workspace_json FROM task_custody_with_workspace
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
@@ -272,7 +266,7 @@ impl Store {
                 let retained: TaskWorkspaceReadback = tasks::decode(&raw)?;
                 // Keep the original Workspace record for readback, but release its
                 // cleanup and writer custody in the same commit as the successor.
-                workspace::settle_task_cleanup_workspace_tx(tx, source, None, true, now)?;
+                workspace::settle_task_cleanup_workspace_tx(tx, source, now)?;
                 Ok::<_, Error>(retained.worktree_identity)
             }).transpose()?.flatten();
             // A bound predecessor relinquishes its path above in this same transaction.
@@ -394,27 +388,6 @@ impl Store {
             workspace::settle_task_creation(tx, stop, None, present, true, now)
         })
     }
-}
-
-pub(crate) fn task_cleanup_workspace_on(
-    conn: &Connection,
-    scope: &CommandScope,
-) -> Result<(TaskWorkspaceCustody, Option<String>, bool)> {
-    let custody = read_workspace(conn, scope)?;
-    if custody.scope != *scope {
-        return Err(stale_workspace());
-    }
-    let archive = db!(conn.query_row(
-        "SELECT workspace_archive_oid FROM task_custody_with_workspace WHERE attempt_id=?1",
-        [&scope.attempt_id],
-        |row| row.get(0)
-    ));
-    let quiescent = custody.ready
-        && custody.state == "ready"
-        && (custody.attempt.status != AttemptStatus::Lost
-            || custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-        && workspace_writer_stopped(conn, &custody)?;
-    Ok((custody, archive, quiescent))
 }
 
 fn workspace_predecessor(
@@ -720,6 +693,8 @@ pub struct TaskWorkspaceCustody {
     pub stop_proof: Option<TaskStopProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wip: Option<TaskWip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_oid: Option<String>,
 }
 
 impl TaskWorkspaceCustody {

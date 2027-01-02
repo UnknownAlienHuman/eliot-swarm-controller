@@ -8,10 +8,7 @@ mod merge_gate;
 mod queue;
 mod settlement;
 mod train;
-use crate::projects::{
-    publication_registration_unavailable, publication_target_if_registered,
-    verify_publication_target,
-};
+use crate::projects::verify_publication_target;
 use forge::*;
 pub(crate) use queue::queued_publication_blocker_on;
 use queue::*;
@@ -53,7 +50,6 @@ pub use super::task_attempts::checkpoint::{
 };
 use super::task_attempts::checkpoint::{checkpoint_authorized, checkpoint_step_on};
 pub(crate) use cleanup::task_cleanup_gate_on;
-pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
 const ORIGIN_RECOVERY_BACKOFF_MS: i64 = 30_000;
 const EXTERNAL_CI_POLL_MS: i64 = 60_000;
@@ -115,8 +111,6 @@ pub enum IntegrationPhase {
     PrUnknown,
 }
 
-// The journal also owns cleanup, which reuses a step for successive effects.
-// Only a proved cleanup effect can return an in-flight row to planned.
 #[derive(Clone, Copy, PartialEq)]
 enum StepFrom {
     LocalPlanned,
@@ -126,9 +120,6 @@ enum StepFrom {
     MainPending,
     ForgePlanned,
     ForgePending,
-    CleanupPlanned,
-    CleanupPending,
-    CleanupUnstarted,
 }
 
 impl StepFrom {
@@ -138,7 +129,7 @@ impl StepFrom {
             (LocalPlanned, "sending") => "kind IN ('merge_test','squash') AND state='planned'",
             (LocalSending, "done") => "kind IN ('merge_test','squash') AND state='sending'",
             (Unsent, "failed" | "cancelled") => {
-                "kind NOT IN ('cleanup','checkpoint_branch') AND
+                "kind<>'checkpoint_branch' AND
                 (state='planned' OR (kind IN ('merge_test','squash') AND state='sending'))"
             }
             (MainPlanned, "sending") => {
@@ -153,13 +144,6 @@ impl StepFrom {
             (ForgePending, "done" | "failed") => {
                 "kind IN ('push_branch','pr') AND state IN ('sending','unknown')"
             }
-            (CleanupPlanned, "planned" | "sending" | "cancelled" | "done") => {
-                "kind='cleanup' AND state='planned'"
-            }
-            (CleanupPending, "unknown" | "planned" | "done" | "cancelled" | "failed") => {
-                "kind='cleanup' AND state IN ('sending','unknown')"
-            }
-            (CleanupUnstarted, "cancelled") => "kind='cleanup' AND state IN ('planned','failed')",
             _ => return Err(stale("Invalid IntegrationStep transition")),
         })
     }
@@ -970,16 +954,11 @@ impl Store {
 
     pub fn arm_task_integration_sender(&mut self, id: &str) -> Result<()> {
         self.task_write(|tx| {
-            cleanup::require_cleanup_sender_tx(tx, id)?;
-            // One open sender at a time: a closed sender (armed=0, process
-            // cleared) may arm again for the next effect on the same step.
-            // Each effect is proven before the next arms, and a crash leaves
-            // the sender open, which reconcile treats as unsettled.
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_armed=1,sender_started=1,
                    admissions=CASE WHEN kind='pr' THEN json_set(admissions,'$.sender_custody',?2)
                                    ELSE admissions END
-                 WHERE id=?1 AND kind IN ('push_main','push_branch','pr','cleanup')
+                 WHERE id=?1 AND kind IN ('push_main','push_branch','pr')
                    AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0
                    AND (kind<>'pr' OR json_type(admissions)='object')",
                 params![id, PR_SENDER_CUSTODY],
@@ -1337,198 +1316,40 @@ fn stale(message: &str) -> Error {
     Error::new(ErrorCode::StaleSubject, message)
 }
 
-// Keep all integration_steps writes in the journal owner.
-fn plan_cleanup_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute("INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,new_oid,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,'cleanup','planned',?6,'null',?7,?8,?9)",values));
-    Ok(())
-}
-
-fn retain_cleanup_admission_tx(tx: &Connection, values: impl rusqlite::Params) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE integration_steps SET admissions=?2 WHERE id=?1",
-        values
-    ));
-    Ok(())
-}
-
-/// The ledger owns scheduling and process custody. The publication owner
-/// authenticates the exact receipt and rechecks workflow authority at send.
-fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<PublicationRemovalRead> {
-    let task = row
-        .task
-        .as_deref()
-        .ok_or_else(|| stale("Missing publication owner"))?;
-    let (_, workflow) = accepted_task_workflow(conn)?;
-    let pr = row
-        .pr
-        .map(i64::try_from)
-        .transpose()
-        .map_err(|_| stale("Invalid PR number"))?;
-    let raw=db!(conn.query_row(
-        "SELECT COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author')
-                   ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END,
-                   json_extract(p.input,'$.scope')) AS owner,
-                p.transport,t.project_id
-         FROM git_resources a JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
-         JOIN tasks t ON t.id=json_extract(a.body,'$.task')
-         JOIN task_attempts x ON x.task_id=t.id AND x.gen=a.generation AND x.role='executor'
-           AND x.attempt_id=COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author.attempt_id')
-                    ELSE json_extract(p.input,'$.train.members[#-1].candidate.author.attempt_id') END,
-                    json_extract(p.input,'$.scope.attempt_id'))
-         JOIN workspaces w ON w.id=x.workspace_id AND w.agent IS NULL AND w.repo_common_dir=p.common_dir
-         WHERE a.id=?1 AND p.id=?2 AND t.id=?3 AND p.new_oid=?4 AND p.observed_oid=p.new_oid
-           AND x.status IN ('stopped','parked','lost') AND w.target_generation=a.generation
-           AND (x.status<>'lost' OR x.native_work='confirmed_absent')
-           AND p.state='done' AND p.outcome IN ('published','checkpoint_published') AND p.sender_armed=0 AND p.sender_process IS NULL
-           AND (a.generation<t.gen OR t.status IN ('done','cancelled'))
-           AND (?7 OR (w.phase='removed' AND EXISTS (
-             SELECT 1 FROM integration_steps l WHERE l.task_id=t.id AND l.kind='cleanup'
-               AND json_extract(l.input,'$.scope.attempt_id')=x.attempt_id AND l.state='done' AND l.outcome='ok'
-               AND json_extract(l.admissions,'$.gate.view.state')='approved')))
-           AND ((?6 IS NULL AND p.kind='push_branch' AND json_extract(p.admissions,'$.forge.head_ref')=?5
-                 AND (p.sender_started=1 OR json_extract(p.admissions,'$.forge.old_oid')=p.new_oid))
-             OR (p.kind='pr' AND json_extract(p.admissions,'$.pr_receipt.number')=?6
-                 AND 'refs/heads/'||json_extract(p.admissions,'$.pr_receipt.head_ref')=?5
-                 AND json_extract(p.admissions,'$.pr_receipt.head_oid')=?4
-                 AND json_extract(p.admissions,'$.pr_receipt.repository_id')=json_extract(a.body,'$.repository_id'))
-             OR (?6 IS NULL AND p.kind='checkpoint_branch'
-                 AND json_extract(p.input,'$.workspace.head_ref')=?5
-                 AND json_extract(p.admissions,'$.phase') IN ('released','published_retained')
-                 AND json_extract(p.admissions,'$.observed_tip')=p.new_oid))",
-        params![row.id,row.op_id,task,row.oid,row.reference,pr,workflow.gate.cleanup=="auto"],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional())
-        .ok_or_else(||stale("Publication custody or cleanup approval is missing"))?;
-    let scope: CommandScope = decode_step(&raw.0)?;
-    scope.validate()?;
-    let transport: PublicationTarget = decode_step(&raw.1)?;
-    if scope.task != task
-        || (row.reference
-            != format!(
-                "refs/heads/{}",
-                scope.workspace_branch(core::AttemptRole::Executor)
-            )
-            && row.reference != format!("refs/heads/swarm/{task}"))
-    {
-        return Err(stale("Publication owner changed"));
-    }
-    let Some(publication) = publication_target_if_registered(conn, &raw.2, &transport)? else {
-        return Ok(PublicationRemovalRead::RegistrationMissing { project: raw.2 });
-    };
-    let github = match publication.task_publication {
-        TaskPublicationMode::Branch if pr.is_none() => None,
-        TaskPublicationMode::PullRequest => Some(
-            publication
-                .github_cli
-                .ok_or_else(|| stale("Missing GitHub binding"))?,
-        ),
-        _ => return Err(stale("Publication mode changed")),
-    };
-    Ok(PublicationRemovalRead::Ready(
-        scope,
-        Box::new(transport),
-        github,
-    ))
-}
-
-fn missing_cleanup_registration_on(
-    conn: &Connection,
-    row: &GitResource,
-    project: &str,
-) -> Result<bool> {
-    if !can_park_missing_cleanup_registration(row) {
-        return Ok(false);
-    }
-    match publication_removal_on(conn, row) {
-        Ok(PublicationRemovalRead::RegistrationMissing { project: current }) => {
-            Ok(current == project)
-        }
-        Ok(PublicationRemovalRead::Ready(..)) => Ok(false),
-        Err(error) if error.code == ErrorCode::StaleSubject => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-pub fn can_park_missing_cleanup_registration(row: &GitResource) -> bool {
-    row.kind == "remote_branch"
-        && row.state == "retained"
-        && row.task.is_some()
-        && row.pr.is_none()
-        && row.remote.is_none()
-        && row.removal.is_none()
-        && row.boot.is_none()
-        && row.process.is_none()
-        && !row.armed
-}
-
-/// Committed publication cleanup evidence before starting Git. The missing
-/// registration case carries the exact Task project key, not a repository path.
-pub enum PublicationRemovalRead {
-    Ready(
-        CommandScope,
-        Box<PublicationTarget>,
-        Option<ProjectGitHubCliView>,
-    ),
-    RegistrationMissing {
-        project: String,
-    },
-}
-
-impl PublicationRemovalRead {
-    fn require_ready(
-        self,
-    ) -> Result<(
-        CommandScope,
-        PublicationTarget,
-        Option<ProjectGitHubCliView>,
-    )> {
-        match self {
-            Self::Ready(scope, transport, github) => Ok((scope, *transport, github)),
-            Self::RegistrationMissing { .. } => Err(publication_registration_unavailable()),
-        }
-    }
-}
-
 impl Store {
-    pub fn settle_git_removal(
-        &mut self,
+    /// Only the publication which created the resource supplies its endpoint.
+    pub fn publication_removal(
+        &self,
+        workspace: &TaskWorkspaceCustody,
         row: &GitResource,
-        outcome: &GitRemovalOutcome,
-        now: i64,
-    ) -> Result<Option<Event>> {
-        self.settle_git_removal_when(row, outcome, now, |tx| match outcome {
-            // The writer closure runs inside the same transaction as the
-            // park. If registration won, preserve the existing deadline.
-            GitRemovalOutcome::RegistrationMissing { project, .. } => {
-                missing_cleanup_registration_on(tx, row, project)
-            }
-            _ => Ok(true),
-        })
+    ) -> Result<(PublicationTarget, Option<ProjectGitHubCliView>)> {
+        self.ensure_committed_reads()?;
+        let scope = &workspace.scope;
+        let pr = row
+            .pr
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| stale("Invalid PR number"))?;
+        let raw: String = db!(self.connection.query_row(
+            "SELECT transport FROM integration_steps p
+             WHERE p.id=?1 AND p.state='done' AND p.outcome IN ('published','checkpoint_published')
+               AND p.new_oid=?2 AND p.observed_oid=p.new_oid
+               AND coalesce(CASE WHEN p.task_id=?3 THEN json_extract(p.input,'$.author.attempt_id')
+                      ELSE json_extract(p.input,'$.train.members[#-1].candidate.author.attempt_id') END,
+                      json_extract(p.input,'$.scope.attempt_id'))=?4
+               AND ((p.kind='push_branch' AND json_extract(p.admissions,'$.forge.head_ref')=?5)
+                 OR (p.kind='checkpoint_branch' AND json_extract(p.input,'$.workspace.head_ref')=?5)
+                 OR (p.kind='pr' AND json_extract(p.admissions,'$.pr_receipt.number')=?6
+                     AND 'refs/heads/'||json_extract(p.admissions,'$.pr_receipt.head_ref')=?5))",
+            params![row.op_id,row.oid,scope.task,scope.attempt_id,row.reference,pr],
+            |r| r.get(0)).optional()).ok_or_else(||stale("Missing Task publication"))?;
+        let target = decode_step(&raw)?;
+        let policy = verify_publication_target(&self.connection, &workspace.project_id, &target)?;
+        Ok((target, policy.github_cli))
     }
 
     pub fn begin_git_removal(&mut self, row: &GitResource, op: &str, boot: &str) -> Result<()> {
-        self.task_write(|tx| {
-            if row.task.is_some() && matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
-                publication_removal_on(tx, row)?.require_ready()?;
-            }
-            Self::begin_git_removal_tx(tx, row, op, boot)
-        })
-    }
-
-    pub fn publication_removal(
-        &self,
-        row: &GitResource,
-    ) -> Result<(
-        CommandScope,
-        PublicationTarget,
-        Option<ProjectGitHubCliView>,
-    )> {
-        self.publication_removal_read(row)?.require_ready()
-    }
-
-    pub fn publication_removal_read(&self, row: &GitResource) -> Result<PublicationRemovalRead> {
-        self.ensure_committed_reads()?;
-        publication_removal_on(&self.connection, row)
+        self.task_write(|tx| Self::begin_git_removal_tx(tx, row, op, boot))
     }
 
     pub fn claim_task(
@@ -2232,7 +2053,7 @@ fn arm_checkpoint_effect(
 fn checkpoint_repository_busy_on(conn: &Connection, repository: &str) -> Result<bool> {
     let active = db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM integration_steps
-         WHERE common_dir=?1 AND kind<>'cleanup' AND state IN ('planned','sending','unknown')
+         WHERE common_dir=?1 AND state IN ('planned','sending','unknown')
            AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait'))",
         [repository],
         |row| row.get::<_, bool>(0),

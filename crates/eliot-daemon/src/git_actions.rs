@@ -31,7 +31,6 @@ use eliot_core::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -145,43 +144,6 @@ fn parse_remote_ref(bytes: &[u8], expected_ref: &str) -> Result<Option<String>> 
         ));
     }
     Ok(Some(oid.to_owned()))
-}
-
-/// Parse every advertised head of one origin read. Any malformed line
-/// fails the whole read: an incomplete view must never close a record.
-pub(crate) fn parse_remote_heads(bytes: &[u8]) -> Result<HashSet<String>> {
-    if bytes.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git remote heads readback is not UTF-8",
-        )
-    })?;
-    let table = text.strip_suffix('\n').ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git remote heads readback is truncated",
-        )
-    })?;
-    let mut heads = HashSet::new();
-    for line in table.lines() {
-        let (oid, found) = line.split_once('\t').ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Git remote heads readback is malformed",
-            )
-        })?;
-        if !is_git_oid(oid) || !found.starts_with("refs/heads/") || !heads.insert(found.to_owned())
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Git remote heads readback is invalid",
-            ));
-        }
-    }
-    Ok(heads)
 }
 
 pub(crate) fn cleanup_after_settlement(data_root: &Path, view: &Path) {
@@ -637,20 +599,10 @@ fn valid_cleanup_remote(remote: &str) -> bool {
         && !remote.contains("..")
 }
 
-/// One network git operation for cleanup branch verification and deletion.
-pub(crate) enum CleanupTransportOp {
-    /// Read the upstream HEAD symref and its object id.
-    ListSymrefHead,
-    /// List remote heads: the named branch when given, every head otherwise.
-    ListHeads,
-}
-
 pub(crate) async fn run_cleanup_transport(
     checkout: &str,
     remote: &str,
     endpoint: &str,
-    branch: Option<&str>,
-    op: CleanupTransportOp,
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<ProcessResult> {
     if !valid_cleanup_remote(remote) {
@@ -659,24 +611,10 @@ pub(crate) async fn run_cleanup_transport(
             "cleanup remote name is not admissible",
         ));
     }
-    if let Some(branch) = branch
-        && !valid_cleanup_branch(branch)
-    {
-        return Err(Error::new(
-            ErrorCode::InvalidBranch,
-            "branch name is not admissible",
-        ));
-    }
     let protocol = endpoint_protocol(endpoint)?;
     let native = native_endpoint_argument(endpoint)?;
     let checkout = canonical_root(checkout)?;
     let process = GitProcessContext::new(protocol)?;
-    let args: &[&str] = match op {
-        CleanupTransportOp::ListSymrefHead => &["ls-remote", "--symref", &native, "HEAD"],
-        CleanupTransportOp::ListHeads => match branch {
-            Some(branch) => &["ls-remote", "--heads", "--refs", &native, branch],
-            None => &["ls-remote", "--heads", "--refs", &native],
-        },
-    };
+    let args = &["ls-remote", "--symref", &native, "HEAD"];
     run_owned_git(&process, &checkout, args, &[], cancellation).await
 }

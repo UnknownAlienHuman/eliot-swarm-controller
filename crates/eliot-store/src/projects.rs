@@ -30,11 +30,11 @@ impl Store {
         &mut self,
         principal: &str,
         input: &ProjectRegistrationInput,
-        now: i64,
+        _now: i64,
     ) -> Result<Change<(ProjectRegistrationView, bool)>> {
         require_project_owner(principal)?;
         self.task_write(|tx| {
-            let rearmed = upsert_project(tx, input, now)?;
+            let rearmed = upsert_project(tx, input)?;
             let project = registered(tx, &input.id)?;
             Ok(Change {
                 value: (project, rearmed),
@@ -47,7 +47,7 @@ impl Store {
         &mut self,
         principal: &str,
         inputs: &[ProjectRegistrationInput],
-        now: i64,
+        _now: i64,
     ) -> Result<bool> {
         require_project_owner(principal)?;
         if inputs.len() > MAX_PAGE_ENTRIES {
@@ -63,7 +63,7 @@ impl Store {
                 unregister(tx, &id)?;
             }
             for input in inputs {
-                rearmed |= upsert_project(tx, input, now)?;
+                rearmed |= upsert_project(tx, input)?;
             }
             Ok(rearmed)
         })
@@ -232,11 +232,7 @@ fn unregister(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn upsert_project(
-    tx: &Transaction<'_>,
-    input: &ProjectRegistrationInput,
-    now: i64,
-) -> Result<bool> {
+fn upsert_project(tx: &Transaction<'_>, input: &ProjectRegistrationInput) -> Result<bool> {
     // Compare settings, not their JSON spelling: old rows can contain retired keys.
     let previous = project_registration_tx(tx, &input.id)?
         .filter(|p| p.checkout == input.checkout && p.repo_common_dir == input.repo_common_dir);
@@ -268,7 +264,7 @@ fn upsert_project(
                 encode_json(&input.actions)?,input.git.as_ref().map(encode_json).transpose()?,
                 input.policy.as_ref().map(encode_json).transpose()?,input.name,input.shared_workspace,
                 encode_json(&input.command_guards)?,same_registration,same_publication]));
-    Ok(!same_registration && Store::rearm_publication_registration_tx(tx, &input.id, now)?)
+    Ok(!same_registration)
 }
 
 fn publication_settings(git: Option<&core::api::ProjectGitView>) -> Option<impl Eq + '_> {

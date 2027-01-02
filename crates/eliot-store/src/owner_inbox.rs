@@ -373,17 +373,9 @@ fn project_task_scoped_waits(
             "WITH stopping_attempts AS MATERIALIZED (
                SELECT task_id,gen,attempt_id,status FROM task_attempts
                WHERE status='stopping'
-             ),
-             cleanup_open AS MATERIALIZED (
-               SELECT task_id,json_extract(input,'$.scope.attempt_id') AS attempt_id,state
-               FROM integration_steps INDEXED BY integration_steps_workspace_open
-               WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
              )
              SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
-                w.key GLOB 'task-custody:*',
-                EXISTS (
-             SELECT 1 FROM cleanup_open o WHERE o.task_id=t.id AND o.state='unknown'
-               AND 'task-cleanup:' || o.attempt_id=w.key)
+                w.key GLOB 'task-custody:*'
          FROM tasks t, json_each(t.counters,'$.waits') w
          WHERE w.key NOT GLOB 'task-steer:*'
            -- A superseded check can still own a writer. Its old timer
@@ -399,21 +391,7 @@ fn project_task_scoped_waits(
            AND NOT (w.key='task-custody:' || t.current_attempt_id
              AND json_extract(w.value,'$.value.owner_action') IS NULL
              AND EXISTS (SELECT 1 FROM stopping_attempts a
-               WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id))
-           -- An older release may have stored a retry for this parked cleanup.
-           AND NOT (w.key='task-cleanup:' || t.current_attempt_id
-             AND json_extract(w.value,'$.value.reason') IS 'task_cleanup_agent_not_quiescent'
-             AND json_extract(w.value,'$.value.owner_action') IS NULL
-             AND EXISTS (
-               SELECT 1 FROM integration_steps j JOIN task_custody_with_workspace c
-                 ON c.task_id=j.task_id AND c.gen=j.gen
-                AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
-               WHERE j.task_id=t.id AND j.gen=t.gen AND j.kind='cleanup'
-                 AND j.state IN ('planned','sending','unknown')
-                 AND json_extract(j.input,'$.scope.attempt_id')=t.current_attempt_id
-                 AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
-                 AND {}))",
-            super::task_attempts::CUSTODY_BLOCKED_CLEANUP,
+               WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id))",
             superseded = super::tasks::SUPERSEDED_CHECK_WRITER,
         ),
         predicate,
@@ -442,20 +420,18 @@ fn project_task_scoped_waits(
         if wait.reason == "task_cleanup_dirty_workspace"
             && let Some(attempt) = subject.strip_prefix("task-cleanup:")
         {
-            let row:Option<(String,String)>=db.query_row(
-                "SELECT s.id,w.worktree_path FROM integration_steps s JOIN task_custody_with_workspace c
-                 ON c.task_id=s.task_id AND c.gen=s.gen AND c.attempt_id=?2
-                 JOIN workspaces w ON w.id=c.workspace_id
-                 WHERE s.task_id=?1 AND s.kind='cleanup' AND s.state='planned'
-                   AND s.outcome='dirty_workspace' AND json_extract(s.input,'$.scope.attempt_id')=?2",
-                params![task,attempt],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql_error!())?;
-            if let Some((step, path)) = row {
+            let path:Option<String>=db.query_row(
+                "SELECT w.worktree_path FROM task_attempts a JOIN workspaces w ON w.id=a.workspace_id
+                 WHERE a.task_id=?1 AND a.attempt_id=?2 AND w.phase='ready'",
+                params![task,attempt],|r|r.get(0)).optional().map_err(sql_error!())?;
+            if let Some(path) = path {
+                let scope = crate::task_attempts::task_start_scope_on(db, attempt)?;
                 detail = Some(format!("Uncommitted changes: {path}"));
                 choices = worktree_choices(
                     action(
                         "discard",
                         "task.workspace.discard",
-                        json!({"task_id":task,"step":step}),
+                        json!({"task_id":task,"scope":scope}),
                     ),
                     &path,
                 );
@@ -473,9 +449,14 @@ fn project_task_scoped_waits(
             } = &gate.subject
         {
             binding = json!([binding, gate.id]).to_string();
-            detail = Some(format!(
-                "Workspace {workspace}\nArchive {archive_ref} at {archive_oid}"
-            ));
+            detail = Some(match archive_ref {
+                Some(reference) => {
+                    format!("Workspace {workspace}\nArchive {reference} at {archive_oid}")
+                }
+                None => {
+                    format!("Workspace {workspace}\nCommit {archive_oid} is already preserved.")
+                }
+            });
             choices[0] = action(
                 "inspect",
                 "task.gate.get",
@@ -483,7 +464,7 @@ fn project_task_scoped_waits(
             );
             let mut args = json!({"task_id":task,"expected_rev":gate.rev,"gate_id":gate.id});
             choices.push(action("approve_removal", "task.gate.decide", args.clone()));
-            args["reject"] = json!("Keep the archived Workspace.");
+            args["reject"] = json!("Keep the Task branch.");
             choices.push(action("keep_workspace", "task.gate.decide", args));
         }
         if wait.reason == "gate:dependency"
@@ -504,7 +485,7 @@ fn project_task_scoped_waits(
         entry.detail = detail;
         apply_owner_wait(&mut entry, wait);
         entry.blocks_work = custody_unknown || check_custody;
-        entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error!())?;
+        entry.outcome_unknown = entry.blocks_work;
         items.push(entry);
     }
     Ok(())
@@ -526,7 +507,7 @@ fn project_checkpoint_custody(
     let mut statement = db
         .prepare_cached(&format!(
             "SELECT id,task_id,updated_at FROM integration_steps{path}
-             WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+             WHERE state IN ('planned','sending','unknown')
                AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
                AND kind='checkpoint_branch' AND sender_armed=1 AND sender_process IS NULL{exact}"
         ))
@@ -2848,7 +2829,7 @@ fn action(choice: &str, method: &str, args: Value) -> OwnerAction {
         args,
         confirmation: match (choice, method) {
             ("approve_removal", "task.gate.decide") => {
-                Some("Allow Swarm to remove this archived Task Workspace.".to_owned())
+                Some("Allow Swarm to remove the Task branch and close its PR.".to_owned())
             }
             ("cancel_task", "task.cancel") => {
                 Some("Cancel this Task and stop its current work.".to_owned())

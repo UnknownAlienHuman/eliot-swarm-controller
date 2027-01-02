@@ -542,21 +542,18 @@ pub(crate) async fn read_task_pr(
     }))
 }
 
-pub(crate) async fn read_cleanup_pr(
+pub(crate) async fn close_cleanup_pr(
     gh: &ProjectGitHubCliView,
     remote: &PublicationTarget,
-    head: &str,
-    expected: &str,
-    closing: Option<(u64, u64, Option<u64>)>,
+    resource: &eliot_store::GitResource,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
-) -> Result<Option<u64>> {
-    gh.validate()?;
-    validate_github_paths(gh)?;
-    remote.validate()?;
-    validate_publication_branch_ref(&format!("refs/heads/{head}"))?;
+) -> Result<()> {
     let workspace = &remote.canonical_checkout;
-    let repository_id = task_pr_repository(
+    let number = resource
+        .pr
+        .ok_or_else(|| not_allowed("Missing Task PR number"))?;
+    let repository = task_pr_repository(
         gh,
         &remote.endpoint,
         workspace,
@@ -564,85 +561,44 @@ pub(crate) async fn read_cleanup_pr(
         cancellation.clone(),
     )
     .await?;
-    if gh.base_ref != "main" || closing.is_some_and(|(_, repo, _)| repo != repository_id) {
+    if resource.repository_id != Some(repository) || gh.base_ref != "main" {
         return Err(not_allowed("GitHub cleanup repository or base changed"));
     }
-    let invalid = || {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "GitHub cleanup PR identity or state is ambiguous",
-        )
-    };
-    let check = |row: &Value| -> Result<u64> {
-        if row.pointer("/head/repo/id").and_then(Value::as_u64) != Some(repository_id)
-            || row.pointer("/base/repo/id").and_then(Value::as_u64) != Some(repository_id)
-            || row.pointer("/head/ref").and_then(Value::as_str) != Some(head)
-            || row.pointer("/base/ref").and_then(Value::as_str) != Some("main")
-            || row.pointer("/head/sha").and_then(Value::as_str) != Some(expected)
-        {
-            return Err(invalid());
-        }
-        row["number"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(invalid)
-    };
-    if let Some((number, _, expected_id)) = closing {
-        let path = format!("repos/{}/pulls/{number}", gh.repository);
-        let args = [
-            "api",
-            "--hostname",
-            &gh.host,
-            "--method",
-            "GET",
-            "-H",
-            TASK_PR_API_VERSION,
-            &path,
-        ];
-        let row = task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation).await?;
-        if check(&row)? != number || expected_id.is_some_and(|id| row["id"].as_u64() != Some(id)) {
-            return Err(invalid());
-        }
-        return match row["state"].as_str() {
-            Some("closed") => Ok(None),
-            Some("open") => Ok(Some(number)),
-            _ => Err(invalid()),
-        };
-    }
-    let pages = list_task_prs(
+    let path = format!("repos/{}/pulls/{number}", gh.repository);
+    let args = [
+        "api",
+        "--hostname",
+        &gh.host,
+        "--method",
+        "GET",
+        "-H",
+        TASK_PR_API_VERSION,
+        &path,
+    ];
+    let row = task_gh_json(
         gh,
-        head,
-        "main",
-        "state=open",
+        &args,
+        Vec::new(),
         workspace,
         policy,
-        cancellation,
+        cancellation.clone(),
     )
     .await?;
-    let mut found = None;
-    for page in pages
-        .as_array()
-        .filter(|pages| !pages.is_empty())
-        .ok_or_else(invalid)?
-    {
-        for row in page.as_array().ok_or_else(invalid)? {
-            if row["state"] != "open" || found.replace(check(row)?).is_some() {
-                return Err(invalid());
-            }
-        }
+    if row["state"] == "closed" {
+        return Ok(());
     }
-    Ok(found)
-}
-
-pub(crate) async fn close_cleanup_pr(
-    gh: &ProjectGitHubCliView,
-    number: u64,
-    workspace: &str,
-    policy: &Arc<SecretPolicy>,
-    cancellation: watch::Receiver<bool>,
-    lease: IntegrationLease,
-) -> Result<()> {
-    let path = format!("repos/{}/pulls/{number}", gh.repository);
+    if row["state"] != "open"
+        || row["number"] != number
+        || row["head"]["repo"]["id"] != repository
+        || row["base"]["repo"]["id"] != repository
+        || row["head"]["ref"].as_str() != resource.reference.strip_prefix("refs/heads/")
+        || row["head"]["sha"] != resource.oid
+        || row["base"]["ref"] != "main"
+    {
+        return Err(not_allowed(
+            "GitHub PR no longer matches the Task publication",
+        ));
+    }
     send_pr_request(
         gh,
         ("PATCH", &path),
@@ -650,7 +606,7 @@ pub(crate) async fn close_cleanup_pr(
         workspace,
         policy,
         cancellation,
-        lease,
+        None,
     )
     .await
 }
@@ -708,7 +664,7 @@ pub(crate) async fn send_task_pr(
         workspace,
         policy,
         cancellation,
-        lease,
+        Some(lease),
     )
     .await
 }
@@ -720,7 +676,7 @@ async fn send_pr_request(
     workspace: &str,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
-    lease: IntegrationLease,
+    lease: Option<IntegrationLease>,
 ) -> Result<()> {
     let args = [
         "api",
@@ -735,15 +691,23 @@ async fn send_pr_request(
         path,
     ];
     let command = build_task_gh_command(gh, &args, workspace)?;
-    let outcome = run_integration_process_with_input(
-        command,
-        serde_json::to_vec(&payload)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "PR payload cannot be encoded"))?,
-        Arc::clone(policy),
-        cancellation,
-        lease,
-    )
-    .await;
+    let input = serde_json::to_vec(&payload)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "PR payload cannot be encoded"))?;
+    let outcome = match lease {
+        Some(lease) => {
+            run_integration_process_with_input(
+                command,
+                input,
+                Arc::clone(policy),
+                cancellation,
+                lease,
+            )
+            .await
+        }
+        None => {
+            run_check_process(command, input, Arc::clone(policy), cancellation, None, None).await
+        }
+    };
     match outcome {
         ProcessOutcome::Completed(capture)
             if capture.status.success() && capture.stdout_complete =>

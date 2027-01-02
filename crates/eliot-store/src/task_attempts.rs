@@ -63,11 +63,7 @@ pub(crate) use infra::retain_infra_failure_tx;
 pub(crate) use launch::{agent_command_failed_tx, agent_start_result_tx};
 pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits};
 pub(crate) use providers::{provider_failed_tx, task_account_blocker_on};
-pub(crate) use restart_cleanup::{
-    CLEANUP_FACT_WAIT, CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUPS,
-    TaskRestartCleanReleaseAuthorization, task_restart_clean_release_authorization_on,
-    task_restart_clean_release_authorization_valid_on,
-};
+pub(crate) use restart_cleanup::task_workspace_cleanups;
 pub use rework::TaskIntegrationRework;
 pub(super) use rework::{
     accepted_base_on, failed_check, rework_instructions_on, task_integration_rework_on,
@@ -80,10 +76,10 @@ pub(crate) use transitions::{
     load_task_attempt_on, load_task_execution_state_on, persist_task_execution_transition_tx,
     persist_task_result_transition_tx, require_current_task_scope_on, task_check_continuation_on,
 };
+pub(crate) use workspaces::TaskWorkspaceReadback;
 pub use workspaces::{
     TaskCheckpointWatch, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
-pub(crate) use workspaces::{TaskWorkspaceReadback, task_cleanup_workspace_on};
 
 use transitions::authorize_edited_attempt_tx;
 pub(crate) use transitions::{

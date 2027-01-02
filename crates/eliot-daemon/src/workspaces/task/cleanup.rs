@@ -1,22 +1,234 @@
-//! Performs and reads back released Workspace cleanup.
+//! Git cleanup of a released Task Workspace.
 
 use super::*;
-use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
 use crate::platform::script_file::Directory;
-use crate::scripts::process::run_integration_process_with_input;
-use crate::workspace_git::WorkspaceGit;
-use eliot_core::Event;
-use eliot_core::api::is_git_oid;
-use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
+use crate::workspace_git::git_path_matches;
+
 impl WorkspaceManager {
-    async fn cleanup_step(&self, id: String) -> Result<TaskCleanupStep> {
-        crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
-            store.task_cleanup_step(&id)
-        })
-        .await
+    pub(super) async fn cleanup_task_git(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+        discard: bool,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<bool> {
+        let preparation = workspace.git_preparation()?;
+        let scope = &workspace.scope;
+        let role = workspace.attempt.role;
+        let (branch, bound) = self.task_workspace_branch(scope, role).await?;
+        let path = Path::new(&preparation.worktree_path);
+        if preparation.project != workspace.project_id
+            || preparation.requested_branch != branch
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                scope,
+                role,
+                &preparation.worktree_path,
+                bound,
+            )
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task checkout or branch changed",
+            ));
+        }
+        prove_task_workspace_mutator_exit(scope, workspace.workspace_process.as_ref()).await?;
+        let mut git = WorkspaceGit::new()?;
+        let source = git.source(&preparation, None).await?;
+        let entries = git.entries(&source.root, None).await?;
+        let registered = entries
+            .iter()
+            .any(|entry| git_path_matches(&entry.path, path));
+        let branch_ref = format!("refs/heads/{branch}");
+        let branch_tip = git.branch_oid(&source.root, &branch, None).await?;
+        if entries.iter().any(|entry| {
+            entry.branch.as_ref() == Some(&branch_ref) && !git_path_matches(&entry.path, path)
+        }) {
+            return Err(problem(
+                ErrorCode::Busy,
+                "Task branch is in use by another checkout",
+            ));
+        }
+        if observe_worktree_absence(path)?.is_none() {
+            require_managed_cleanup_path(&self.inner.data_root, path)?;
+            if !registered || observe_worktree_absence(&path.join(".git"))?.is_some() {
+                // Git can lose .git or unregister the checkout before deleting all files.
+                // Without a preserved tip, only the Owner can discard unknown files.
+                if !discard && workspace.archive_oid.is_none() {
+                    std::fs::remove_dir(path).map_err(|_| {
+                        problem(
+                            ErrorCode::Dirty,
+                            "Files remain in a Task folder without a checkout",
+                        )
+                    })?;
+                } else {
+                    crate::workspace_git::remove_worktree_residue(
+                        &self.inner.data_root,
+                        &preparation.worktree_path,
+                    )?;
+                }
+            } else {
+                let deadline = Instant::now()
+                    + Duration::from_secs(crate::config::external_timings().git_secs);
+                if role == eliot_core::AttemptRole::Reviewer
+                    && let Some(head) = git.reviewer_head(&preparation, deadline).await?
+                {
+                    git.pin_detached_cleanup(head);
+                }
+                let (_, _, changed) = git.task_wip_paths(&preparation, deadline).await?;
+                if !discard {
+                    if let Some(file) = changed.first() {
+                        return Err(problem(
+                            ErrorCode::Dirty,
+                            &format!("Uncommitted changes: {file}"),
+                        ));
+                    }
+                    if path.join(".swarm/task.md").exists() {
+                        let dir = Directory::open(&path.join(".swarm"))?;
+                        let bytes = crate::platform::script_file::read(&mut dir.file("task.md")?)?;
+                        if !self.matches_retained_task_card(workspace, &bytes)? {
+                            return Err(problem(
+                                ErrorCode::Dirty,
+                                "Task card has uncommitted edits",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let own = scope.workspace_branch(role);
+        let archive = format!("refs/swarm/archive/{}", own.trim_start_matches("swarm/"));
+        let mut tip = branch_tip.as_deref();
+        if let Some(wip) = &workspace.wip {
+            require_task_wip(&preparation, wip, tip.unwrap_or(&wip.parent)).await?;
+            tip = Some(&wip.commit);
+        }
+        let archived = if let Some(oid) = tip {
+            self.archive_task_tip(workspace, &archive, oid).await?
+        } else {
+            false
+        };
+        if let Some(head) = git.detached_cleanup() {
+            self.archive_task_tip(workspace, &format!("{archive}-detached"), head)
+                .await?;
+        }
+        if registered {
+            let target = crate::git_monitor::git_path_argument(path)?;
+            let mut args = vec!["worktree", "remove"];
+            if discard {
+                args.push("--force");
+            }
+            args.extend(["--", &target]);
+            // Worktree removal runs a child Git status; it is not a leaf probe.
+            let command = GitProbe::new()?
+                .prepare_workspace_command_with_config_roots(
+                    &source.root,
+                    &args,
+                    GitBinding {
+                        git_dir: &source.git_dir,
+                        common_dir: &source.common_dir,
+                    },
+                    if path.exists() {
+                        std::slice::from_ref(&path)
+                    } else {
+                        &[]
+                    },
+                    None,
+                )
+                .await?;
+            use crate::scripts::process::{ProcessOutcome, run_check_process};
+            match run_check_process(
+                command,
+                Vec::new(),
+                Arc::new(SecretPolicy::default()),
+                shutdown,
+                None,
+                None,
+            )
+            .await
+            {
+                ProcessOutcome::Completed(capture) if capture.status.success() => {}
+                ProcessOutcome::Completed(capture)
+                | ProcessOutcome::Failed {
+                    capture: Some(capture),
+                    ..
+                } => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        &format!("git worktree remove: {}", capture.stderr.text.trim()),
+                    ));
+                }
+                ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
+                    return Err(error);
+                }
+                _ => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "git worktree remove interrupted",
+                    ));
+                }
+            }
+        }
+        if let Some(oid) = branch_tip.as_deref() {
+            let gate = self
+                .inner
+                .store
+                .allow_task_branch_removal(
+                    scope,
+                    archived.then_some(archive.as_str()),
+                    tip.unwrap_or(oid),
+                )
+                .await?;
+            self.inner.bus.publish(&gate.events);
+            if !gate.value {
+                return Ok(false);
+            }
+            cleanup_git(
+                &preparation,
+                &["update-ref", "--no-deref", "-d", &branch_ref, oid],
+            )
+            .await?;
+        }
+        Ok(true)
     }
 
-    async fn matches_retained_task_card(
+    pub(super) async fn archive_task_tip(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+        reference: &str,
+        oid: &str,
+    ) -> Result<bool> {
+        let preparation = workspace.git_preparation()?;
+        let holders = cleanup_git(
+            &preparation,
+            &[
+                "for-each-ref",
+                "--contains",
+                oid,
+                "--format=%(refname)",
+                "refs/heads/main",
+                "refs/swarm/archive",
+            ],
+        )
+        .await?;
+        let archived = holders.is_empty()
+            || String::from_utf8_lossy(&holders)
+                .lines()
+                .any(|line| line == reference);
+        if holders.is_empty() {
+            cleanup_git(
+                &preparation,
+                &["update-ref", "--no-deref", reference, oid, ""],
+            )
+            .await?;
+        }
+        self.inner
+            .store
+            .track_task_archive(workspace, archived.then_some(reference), oid)
+            .await?;
+        Ok(archived)
+    }
+
+    fn matches_retained_task_card(
         &self,
         workspace: &TaskWorkspaceCustody,
         bytes: &[u8],
@@ -36,16 +248,11 @@ impl WorkspaceManager {
         self.inner.store.read(|snapshot| {
             let exported = snapshot.task_cleanup_card_definition(scope, revision)?;
             let history = snapshot.task_request_history(&scope.task, revision)?;
-            let mut candidates: Vec<&eliot_core::api::TaskDefinition> = Vec::new();
-            if revision == workspace.attempt.authorized_rev
-                && let Some(definition) = &workspace.task_definition
-            {
-                candidates.push(definition);
-            }
-            if let Some(definition) = &exported {
-                candidates.push(definition);
-            }
-            for definition in candidates {
+            let retained = workspace
+                .task_definition
+                .as_ref()
+                .filter(|_| revision == workspace.attempt.authorized_rev);
+            for definition in retained.into_iter().chain(exported.as_ref()) {
                 if crate::work_truth::matches_workspace_card(
                     workspace,
                     revision,
@@ -59,617 +266,15 @@ impl WorkspaceManager {
             Ok(false)
         })
     }
-
-    pub(crate) async fn cleanup_task_workspace(
-        &self,
-        scope: &CommandScope,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<bool> {
-        let id = self
-            .inner
-            .store
-            .plan_task_cleanup(
-                scope,
-                &super::super::task_cleanup_root_key(&self.inner.data_root),
-            )
-            .await?;
-        let Some(id) = id else { return Ok(false) };
-        self.finish_checkout(id, false, shutdown).await
-    }
-
-    pub(crate) async fn finish_checkout(
-        &self,
-        id: String,
-        discard: bool,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<bool> {
-        let step = self.cleanup_step(id).await?;
-        if discard && (step.effect != Effect::RemoveWorktree || step.reconciling()) {
-            return Err(identity_changed());
-        }
-        let mut events = Vec::new();
-        let result = self
-            .drive_task_cleanup(&step, shutdown, &mut events, discard)
-            .await;
-        let settlement = match result {
-            Ok(Some(applied)) => {
-                self.inner
-                    .store
-                    .settle_task_cleanup_effect(&step.id, applied)
-                    .await?
-            }
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                let reason = match error.code {
-                    ErrorCode::Dirty => "dirty_workspace",
-                    _ => error.code.as_str(),
-                };
-                let events = self
-                    .inner
-                    .store
-                    .defer_task_cleanup(&step.id, reason)
-                    .await?;
-                if discard {
-                    self.inner.bus.publish(&events);
-                    return Err(error);
-                }
-                events
-            }
-        };
-        events.extend(settlement);
-        self.inner.bus.publish(&events);
-        Ok(true)
-    }
-
-    /// Reclaim a remaining empty directory through the managed path. Swarm
-    /// made it and there is nothing to verify or retain; remove_dir only
-    /// succeeds for an empty directory, so a file appearing concurrently, a
-    /// mount point or any other content errors visibly instead of deleting
-    /// anything. Anything but an empty directory is left untouched.
-    fn remove_empty_task_worktree_dir(data_root: &Path, worktree_path: &str) -> Result<()> {
-        let path = Path::new(worktree_path);
-        let usable = std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if !usable {
-            return Ok(());
-        }
-        require_managed_cleanup_path(data_root, path)?;
-        match std::fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            // Vanished concurrently, or a file appeared concurrently: the
-            // ordinary flow below observes the path as it is now.
-            Err(_) if Self::gone_or_filled(path) => Ok(()),
-            Err(error) => Err(problem(
-                ErrorCode::PlatformIo,
-                &format!("Task worktree directory cannot be reclaimed: {worktree_path} ({error})"),
-            )),
-        }
-    }
-
-    fn gone_or_filled(path: &Path) -> bool {
-        match std::fs::symlink_metadata(path) {
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            Ok(metadata) => {
-                metadata.is_dir()
-                    && !metadata.file_type().is_symlink()
-                    && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
-            }
-        }
-    }
-
-    async fn drive_task_cleanup(
-        &self,
-        step: &TaskCleanupStep,
-        shutdown: watch::Receiver<bool>,
-        events: &mut Vec<Event>,
-        discard: bool,
-    ) -> Result<Option<bool>> {
-        if !step.quiescent {
-            return Err(problem(
-                ErrorCode::AgentNotQuiescent,
-                "Task Workspace has no confirmed writer exit",
-            ));
-        }
-        let workspace = &step.workspace;
-        let input = workspace.git_preparation()?;
-        let (branch, bound) = self
-            .task_workspace_branch(&workspace.scope, workspace.attempt.role)
-            .await?;
-        if input.project != workspace.project_id || input.requested_branch != branch {
-            return Err(identity_changed());
-        }
-        if !task_workspace_path_matches(
-            &self.inner.data_root,
-            &workspace.scope,
-            workspace.attempt.role,
-            &input.worktree_path,
-            bound,
-        ) {
-            let root = super::super::task_cleanup_root_key(&self.inner.data_root);
-            if !step.reconciling()
-                && eliot_core::task_checkout_outside_root(&root, &input.worktree_path)
-            {
-                let change = self
-                    .inner
-                    .store
-                    .park_task_cleanup_outside_root(
-                        &step.id,
-                        &workspace.scope,
-                        &root,
-                        &input.worktree_path,
-                    )
-                    .await?;
-                if change.value {
-                    events.extend(change.events);
-                    return Ok(None);
-                }
-            }
-            return Err(identity_changed());
-        }
-        prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
-            .await?;
-        // A remaining empty directory is not a checkout: Swarm made it and
-        // there is nothing to verify or retain. Reclaim it through the
-        // managed path so the ordinary flow below observes it as absent.
-        // Anything else is left for that flow, which names it.
-        Self::remove_empty_task_worktree_dir(&self.inner.data_root, &input.worktree_path)?;
-        let mut preparation = input;
-        preparation.phase = WorkspacePhase::Removing;
-        let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
-        let deadline = Instant::now()
-            + std::time::Duration::from_secs(crate::config::external_timings().git_secs);
-        let refs = match git.refs(deadline).await {
-            Err(error) if frozen_worktree_repository_absent(&git.preparation)? => {
-                // Git can no longer manage this checkout. Leave any surviving files alone.
-                let closed = self.inner.store.park_missing_task_repository(step).await?;
-                if !closed.value {
-                    return Err(error);
-                }
-                events.extend(closed.events);
-                return Ok(None);
-            }
-            result => result?,
-        };
-        // A reviewer can check out the candidate detached. Archive both tips
-        // atomically, keeping the launch branch as the journal's original OID.
-        if workspace.attempt.role == eliot_core::AttemptRole::Reviewer
-            && workspace.wip.is_none()
-            && step.removal_wip().is_none()
-            && step.effect != Effect::RemoveBranch
-        {
-            let detached = if step.effect == Effect::Archive && refs.archive.is_none() {
-                git.workspace
-                    .reviewer_head(&git.preparation, deadline)
-                    .await?
-            } else {
-                refs.detached.clone()
-            };
-            if let Some(head) = detached {
-                if refs.branch.as_deref() != Some(&git.preparation.base_oid) {
-                    return Err(identity_changed());
-                }
-                git.workspace.pin_detached_cleanup(head);
-            }
-        }
-        if step.reconciling() {
-            return git.reconcile(step, &self.inner.data_root).await.map(Some);
-        }
-
-        let tip = match step.tip.as_ref() {
-            Some(tip) => tip.clone(),
-            None => {
-                let head = git.retained_tip().await?;
-                if let Some(wip) = &workspace.wip {
-                    require_task_wip(&git.preparation, wip, &head).await?;
-                    wip.commit.clone()
-                } else {
-                    head
-                }
-            }
-        };
-        let branch_tip = step.branch_tip(&tip);
-        let mutation = match step.effect {
-            Effect::Archive if refs.archive.as_deref() == Some(&tip) => None,
-            Effect::Archive if refs.archive.is_some() => {
-                return Err(problem(
-                    ErrorCode::ArchiveCollision,
-                    "Task archive ref already has a different tip",
-                ));
-            }
-            Effect::Archive => {
-                if refs.branch.as_deref() != Some(branch_tip)
-                    || git.retained_tip().await? != branch_tip
-                {
-                    return Err(identity_changed());
-                }
-                let detached = git
-                    .workspace
-                    .detached_cleanup()
-                    .map_or_else(String::new, |head| {
-                        format!("option no-deref\ncreate {}-detached {head}\n", git.archive)
-                    });
-                Some(format!(
-                    "start\noption no-deref\nverify {} {branch_tip}\noption no-deref\ncreate {} {tip}\n{detached}prepare\ncommit\n",
-                    git.branch, git.archive
-                ))
-            }
-            Effect::RemoveWorktree => {
-                git.require_archive(&refs, &tip, deadline).await?;
-                if refs
-                    .branch
-                    .as_deref()
-                    .is_some_and(|branch| branch != branch_tip)
-                {
-                    return Err(identity_changed());
-                }
-                None
-            }
-            Effect::RemoveBranch => {
-                git.require_archive(&refs, &tip, deadline).await?;
-                git.require_unused_branch(branch_tip, refs.branch.as_deref(), deadline)
-                    .await?;
-                if refs.branch.is_some()
-                    && git
-                        .read_git(&["rev-list", "-1", branch_tip, "--not", "HEAD"], deadline)
-                        .await?
-                        .is_empty()
-                {
-                    Some(format!(
-                        "option no-deref\ndelete {} {branch_tip}\n",
-                        git.branch
-                    ))
-                } else {
-                    None
-                }
-            }
-        };
-        let remove = step.effect == Effect::RemoveWorktree
-            && !git
-                .checkout_absent(refs.branch.as_deref(), branch_tip)
-                .await;
-        if remove {
-            let path = Path::new(&git.preparation.worktree_path);
-            require_managed_cleanup_path(&self.inner.data_root, path)?;
-            let card = path.join(".swarm/task.md");
-            if !discard && card.exists() {
-                let dir = Directory::open(&path.join(".swarm"))?;
-                let bytes = crate::platform::script_file::read(&mut dir.file("task.md")?)?;
-                if !self.matches_retained_task_card(workspace, &bytes).await? {
-                    return Err(problem(ErrorCode::Dirty, "Task card has uncommitted edits"));
-                }
-            }
-        }
-        if *shutdown.borrow() {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Task cleanup was deferred during daemon shutdown",
-            ));
-        }
-        let boot = boot_id()?;
-        let admission = self
-            .inner
-            .store
-            .begin_task_cleanup_effect(
-                &step.id,
-                step.effect,
-                (&tip, git.workspace.detached_cleanup(), mutation.is_some()),
-                &boot,
-            )
-            .await?;
-        events.extend(admission.events);
-        if !admission.value {
-            return Ok(None);
-        }
-
-        if remove {
-            let command = git
-                .workspace
-                .prepare_remove(
-                    &git.preparation,
-                    git.workspace.detached_cleanup().unwrap_or(branch_tip),
-                    discard,
-                    deadline,
-                )
-                .await?;
-            self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
-                .await;
-        } else if let Some(transaction) = mutation {
-            let command = git.prepare_ref_transaction(deadline).await?;
-            self.run_cleanup_git(&step.id, command, transaction.into_bytes(), shutdown)
-                .await;
-        } else if step.effect == Effect::RemoveBranch {
-            return Ok(Some(true));
-        }
-        let sent = self.cleanup_step(step.id.clone()).await?;
-        git.reconcile(&sent, &self.inner.data_root).await.map(Some)
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "Task Workspace hands each prepared Git effect to its journaled process lease."
-    )]
-    async fn run_cleanup_git(
-        &self,
-        id: &str,
-        command: Command,
-        input: Vec<u8>,
-        shutdown: watch::Receiver<bool>,
-    ) {
-        let lease = IntegrationLease::for_task_step(&self.inner.store, id);
-        let _ = run_integration_process_with_input(
-            command,
-            input,
-            Arc::new(SecretPolicy::default()),
-            shutdown,
-            lease,
-        )
-        .await;
-    }
 }
 
-struct CleanupRefs {
-    branch: Option<String>,
-    archive: Option<String>,
-    detached: Option<String>,
-}
-
-struct TaskCleanupGit {
-    workspace: WorkspaceGit,
-    preparation: WorkspacePreparation,
-    probe: GitProbe,
-    branch: String,
-    archive: String,
-}
-
-impl TaskCleanupGit {
-    fn new(preparation: WorkspacePreparation, archive_ref: &str) -> Result<Self> {
-        Ok(Self {
-            workspace: WorkspaceGit::new()?,
-            probe: GitProbe::new()?,
-            branch: format!("refs/heads/{}", preparation.requested_branch),
-            archive: archive_ref.to_owned(),
-            preparation,
-        })
+async fn cleanup_git(preparation: &WorkspacePreparation, args: &[&str]) -> Result<Vec<u8>> {
+    let output = task_repo_git(preparation, args).await?;
+    if output.code != 0 {
+        return Err(problem(
+            ErrorCode::Unavailable,
+            &format!("Git {} failed with exit code {}", args[0], output.code),
+        ));
     }
-
-    fn binding(&self) -> GitBinding<'_> {
-        let common = Path::new(&self.preparation.repo_common_dir);
-        GitBinding {
-            git_dir: common,
-            common_dir: common,
-        }
-    }
-
-    async fn refs(&self, deadline: Instant) -> Result<CleanupRefs> {
-        let detached = format!("{}-detached", self.archive);
-        let bytes = self
-            .read_git(
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%00%(objectname)%00%(symref)",
-                    &self.branch,
-                    &self.archive,
-                    &detached,
-                ],
-                deadline,
-            )
-            .await?;
-        let mut refs = CleanupRefs {
-            branch: None,
-            archive: None,
-            detached: None,
-        };
-        for line in bytes.split(|byte| *byte == b'\n') {
-            let mut fields = line
-                .strip_suffix(b"\r")
-                .unwrap_or(line)
-                .split(|byte| *byte == 0);
-            let slot = match fields.next() {
-                Some(name) if name == self.branch.as_bytes() => &mut refs.branch,
-                Some(name) if name == self.archive.as_bytes() => &mut refs.archive,
-                Some(name) if name == detached.as_bytes() => &mut refs.detached,
-                _ => continue,
-            };
-            let oid = fields
-                .next()
-                .and_then(|oid| std::str::from_utf8(oid).ok())
-                .filter(|oid| is_git_oid(oid))
-                .ok_or_else(identity_changed)?;
-            if fields.next() != Some(b"")
-                || fields.next().is_some()
-                || slot.replace(oid.to_owned()).is_some()
-            {
-                return Err(identity_changed());
-            }
-        }
-        Ok(refs)
-    }
-
-    async fn read_git(&self, args: &[&str], deadline: Instant) -> Result<Vec<u8>> {
-        let output = self
-            .probe
-            .workspace_command_bound(
-                Path::new(&self.preparation.repo_path),
-                args,
-                self.binding(),
-                deadline,
-            )
-            .await?;
-        if output.code == 0 {
-            Ok(output.stdout)
-        } else {
-            Err(unknown_effect())
-        }
-    }
-
-    /// Read back a staged move: the live path must be gone, the staged path
-    /// must be a directory, and Git registration must name the staged copy
-    /// and not the live one. Anything else defers instead of deleting.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares a CAS transaction for the owned Workspace refs."
-    )]
-    async fn prepare_ref_transaction(&self, deadline: Instant) -> Result<Command> {
-        self.probe
-            .prepare_workspace_command(
-                Path::new(&self.preparation.repo_path),
-                &["update-ref", "--stdin"],
-                self.binding(),
-                deadline,
-            )
-            .await
-    }
-    async fn retained_tip(&self) -> Result<String> {
-        match self.workspace.inspect_retained(&self.preparation).await {
-            WorkspaceCreationOutcome::Verified { head, .. } => {
-                if self.workspace.detached_cleanup().is_some() {
-                    Ok(self.preparation.base_oid.clone())
-                } else {
-                    Ok(head)
-                }
-            }
-            WorkspaceCreationOutcome::Unknown { code, message, .. }
-                if code == ErrorCode::Unavailable.as_str() =>
-            {
-                Err(problem(ErrorCode::Unavailable, &message))
-            }
-            _ => Err(identity_changed()),
-        }
-    }
-
-    async fn require_archive(
-        &self,
-        refs: &CleanupRefs,
-        tip: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        if refs.archive.as_deref() != Some(tip)
-            || self
-                .workspace
-                .detached_cleanup()
-                .is_some_and(|head| refs.detached.as_deref() != Some(head))
-        {
-            return Err(problem(
-                ErrorCode::ArchiveCollision,
-                "Task archive ref no longer preserves the frozen tip",
-            ));
-        }
-        let kind = self.read_git(&["cat-file", "-t", tip], deadline).await?;
-        if !matches!(kind.as_slice(), b"commit\n" | b"commit\r\n") {
-            return Err(identity_changed());
-        }
-        Ok(())
-    }
-
-    async fn checkout_absent(&self, branch: Option<&str>, tip: &str) -> bool {
-        let expected = if branch.is_some() {
-            RemovalBranch::At(tip)
-        } else {
-            RemovalBranch::Absent
-        };
-        matches!(
-            self.workspace
-                .inspect_removal(&self.preparation, expected)
-                .await,
-            WorkspaceRemovalOutcome::Removed { .. }
-        )
-    }
-
-    async fn require_unused_branch(
-        &self,
-        tip: &str,
-        branch: Option<&str>,
-        deadline: Instant,
-    ) -> Result<()> {
-        if !self.checkout_absent(branch, tip).await {
-            return Err(unknown_effect());
-        }
-        let list = self
-            .read_git(&["worktree", "list", "--porcelain", "-z"], deadline)
-            .await?;
-        let entries =
-            WorkspaceGit::parse_worktree_entries(&list).map_err(|_| identity_changed())?;
-        if entries
-            .iter()
-            .any(|entry| entry.branch.as_deref() == Some(self.branch.as_str()))
-        {
-            return Err(identity_changed());
-        }
-        Ok(())
-    }
-
-    async fn reconcile(&self, step: &TaskCleanupStep, data_root: &Path) -> Result<bool> {
-        let tip = step
-            .tip
-            .as_deref()
-            .filter(|tip| is_git_oid(tip))
-            .ok_or_else(identity_changed)?;
-        require_closed_sender(step)?;
-        let deadline = Instant::now()
-            + std::time::Duration::from_secs(crate::config::external_timings().git_secs);
-        let refs = self.refs(deadline).await?;
-        let branch_tip = step.branch_tip(tip);
-        match step.effect {
-            Effect::Archive
-                if refs.archive.is_none()
-                    && refs.branch.as_deref() == Some(branch_tip)
-                    && self.retained_tip().await? == branch_tip =>
-            {
-                Ok(false)
-            }
-            Effect::Archive => {
-                self.require_archive(&refs, tip, deadline).await?;
-                Ok(true)
-            }
-            Effect::RemoveWorktree => {
-                self.require_archive(&refs, tip, deadline).await?;
-                if step.sender_started {
-                    self.workspace
-                        .finish_removed_directory(data_root, &self.preparation)
-                        .await?;
-                }
-                if self
-                    .checkout_absent(refs.branch.as_deref(), branch_tip)
-                    .await
-                {
-                    return Ok(true);
-                }
-                Err(unknown_effect())
-            }
-            Effect::RemoveBranch => {
-                self.require_archive(&refs, tip, deadline).await?;
-                self.require_unused_branch(branch_tip, refs.branch.as_deref(), deadline)
-                    .await?;
-                Ok(refs.branch.is_none())
-            }
-        }
-    }
-}
-
-fn require_closed_sender(step: &TaskCleanupStep) -> Result<()> {
-    let boot = step.sender_boot.as_deref().ok_or_else(unknown_effect)?;
-    if !sender_closed(
-        &step.id,
-        boot,
-        step.sender_armed,
-        step.sender_process.as_ref(),
-    )? {
-        return Err(unknown_effect());
-    }
-    Ok(())
-}
-
-fn identity_changed() -> Error {
-    problem(
-        ErrorCode::IdentityChanged,
-        "Task cleanup could not verify the exact Workspace and its refs",
-    )
-}
-
-fn unknown_effect() -> Error {
-    problem(
-        ErrorCode::Unknown,
-        "Task cleanup needs authoritative Workspace and Git readback",
-    )
+    Ok(output.stdout)
 }

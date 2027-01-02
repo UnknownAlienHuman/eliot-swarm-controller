@@ -980,9 +980,9 @@ fn assigned_agent_uses_launch_and_owns_the_writer() {
     assert_eq!(status, AttemptStatus::Stopping);
     assert_eq!(stopping.op_id, format!("owner-stop-{}", stop.id));
     assert!(store.finish_task_agent(&stopping, now).unwrap().is_empty());
-    store.task_controller_keys(now, "").unwrap();
+    store.task_controller_keys(now).unwrap();
     store
-        .task_controller_deadlines(now, &Default::default(), None, &[], "")
+        .task_controller_deadlines(now, &Default::default(), None, &[])
         .unwrap();
     store
         .settle_unspawned_start(&admitted.command.id, json!({"code":"cancelled"}), now)

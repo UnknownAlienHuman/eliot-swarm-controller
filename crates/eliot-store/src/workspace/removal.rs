@@ -551,17 +551,14 @@ fn terminal_agent_ended_at(
 impl Store {
     /// Match the source dependency in check_workspace_removal, including
     /// Windows path aliases. A missing binding must not suppress the wake.
-    pub fn task_affects_agent_cleanup(&self, step: &str) -> Result<bool> {
+    pub fn task_affects_agent_cleanup(&self, attempt: &str) -> Result<bool> {
         self.ensure_committed_reads()?;
         let Some((source, checkout)) = db!(self
             .connection
             .query_row(
-                "SELECT w.repo_path,w.worktree_path FROM integration_steps s
-             JOIN task_attempts c ON c.task_id=s.task_id AND c.gen=s.gen
-               AND c.attempt_id=json_extract(s.input,'$.scope.attempt_id')
-             JOIN workspaces w ON w.id=c.workspace_id
-             WHERE s.id=?1 AND s.kind='cleanup'",
-                [step],
+                "SELECT w.repo_path,w.worktree_path FROM task_attempts c
+             JOIN workspaces w ON w.id=c.workspace_id WHERE c.attempt_id=?1",
+                [attempt],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             )
             .optional())

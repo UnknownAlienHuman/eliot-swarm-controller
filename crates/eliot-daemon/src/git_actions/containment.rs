@@ -1,4 +1,4 @@
-use super::{CleanupTransportOp, run_cleanup_transport};
+use super::run_cleanup_transport;
 use crate::workspace_git::branch_retirement::valid_cleanup_branch;
 use eliot_core::{Error, ErrorCode, Result, api::is_git_oid};
 use std::path::Path;
@@ -48,15 +48,7 @@ pub(crate) async fn branch_default(
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<(String, String)> {
     // Read the remote HEAD, not the cached upstream pointer.
-    if let Ok(symref) = run_cleanup_transport(
-        checkout,
-        remote,
-        url,
-        None,
-        CleanupTransportOp::ListSymrefHead,
-        cancellation,
-    )
-    .await
+    if let Ok(symref) = run_cleanup_transport(checkout, remote, url, cancellation).await
         && symref.exit_code == Some(0)
         && symref.quiescent
         && !symref.interrupted

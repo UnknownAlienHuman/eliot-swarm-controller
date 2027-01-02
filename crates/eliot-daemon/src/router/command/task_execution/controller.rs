@@ -11,17 +11,10 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 const WORKTREE_READERS: usize = 4;
-/// In-memory retry of an unchanged cleanup wait without an Owner action.
-/// Matches the 30 s clock the Store writes on the first occurrence.
-const CLEANUP_UNCHANGED_RETRY_MS: i64 = 30_000;
 
 struct SuppressedDispatch {
     through: i64,
     failure: Option<String>,
-    /// Next in-memory retry of a cleanup row that owns no Owner wait.
-    /// The Store no longer advances such rows, so the dispatcher keeps
-    /// their 30 s clock here instead of in the row.
-    retry_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -338,12 +331,6 @@ impl Router {
             .store
             .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
             .await?;
-        // Boot also re-arms the finished Task origin sweep: one origin read
-        // per project answers every retained ref without a timer.
-        self.inner
-            .store
-            .rearm_parked_git_resources(None, GitParkReason::OriginSweep)
-            .await?;
         let mut initial = true;
         let mut wakes = Wakes {
             rebuild: true,
@@ -422,22 +409,10 @@ impl Router {
                 let router = self.clone();
                 let bus = bus.clone();
                 let task = key.clone();
-                // A due in-memory retry rejoins selection but stays in the
-                // map: the same map is the source of the dispatch wait text,
-                // so removing the row would rewrite that text on every retry.
-                // The Store deadline below still covers the due row with its
-                // in-flight exclusion and deferred clamp, and
-                // finish_task_dispatch arms the next retry.
-                let now = now_ms();
                 let skipped = queue
                     .suppressed
                     .get(&key)
-                    .map(|rows| {
-                        rows.iter()
-                            .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
-                            .map(|(key, _)| key.clone())
-                            .collect()
-                    })
+                    .map(|rows| rows.keys().cloned().collect())
                     .unwrap_or_default();
                 queue.reconciling.insert(key.clone(), false);
                 let worker = reconciles.spawn(async move {
@@ -711,8 +686,8 @@ impl Router {
             )
         });
         // The previous daemon cannot deliver an exit event. An inconclusive
-        // custody or cleanup read has its own Store deadline. Suppression
-        // would strand that exact run until an unrelated Task event.
+        // custody read has its own Store deadline. Suppression would strand
+        // that exact run until an unrelated Task event.
         if matches!(&dispatch, TaskDispatch::Result(_, phase)
             if phase.starts_with("check:") || phase.starts_with("superseded_check_writer:"))
             && matches!(&result, Err(error) if error.code == ErrorCode::CustodyUnproven)
@@ -724,15 +699,18 @@ impl Router {
         if matches!(dispatch, TaskDispatch::Result(..)) && matches!(result, Ok(false)) {
             return Ok(());
         }
+        let cleanup_wait = matches!(result, Ok(false));
         // Read back after settlement. The snapshot fence prevents an older
         // buffered wake (including the worker's own events) from rearming it.
         let key = task.clone();
         let prior = dispatch.clone();
         let transient = matches!(&result, Err(error) if error.code.is_transient());
         let stop_sent = result.is_ok() && dispatch.control();
-        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let readback = self
             .read_snapshot(move |store| {
+                if matches!(prior, TaskDispatch::Cleanup(_)) {
+                    return cleanup_wait.then(|| store.high_water()).transpose();
+                }
                 // A transient failure before settlement leaves the submission eligible.
                 if transient
                     && let TaskDispatch::Result(id, _) = &prior
@@ -750,8 +728,7 @@ impl Router {
                 {
                     return Ok(None);
                 }
-                let current =
-                    TaskDispatch::select(store, &key, true, &[], Some(prior.key()), &cleanup_root)?;
+                let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()))?;
                 (current.as_ref() == Some(&prior))
                     .then(|| store.high_water())
                     .transpose()
@@ -774,33 +751,11 @@ impl Router {
                     }
                     return Ok(());
                 }
-                // An unchanged cleanup wait without an Owner action keeps its
-                // 30 s retry in memory: the Store row no longer advances, so
-                // only this timer brings the row back. A wait that asks the
-                // Owner for an action is retried on Task events instead. A
-                // failed Owner-action read suppresses nothing: the refresh
-                // below rearms the row from its Store deadline instead.
-                let retry_ms = if matches!(&dispatch, TaskDispatch::Cleanup(..)) {
-                    let key = dispatch.key();
-                    match self.inner.store.read(|store| {
-                        store.prepare_task_dispatch_wait(&task, &[(key.0, key.1.as_str(), None)])
-                    }) {
-                        Ok(owner_wait) => owner_wait
-                            .is_some()
-                            .then(|| now_ms().saturating_add(CLEANUP_UNCHANGED_RETRY_MS)),
-                        Err(_) => return Ok(()),
-                    }
-                } else {
-                    None
-                };
-                queue.suppressed.entry(task.clone()).or_default().insert(
-                    dispatch.key(),
-                    SuppressedDispatch {
-                        through,
-                        failure,
-                        retry_ms,
-                    },
-                );
+                queue
+                    .suppressed
+                    .entry(task.clone())
+                    .or_default()
+                    .insert(dispatch.key(), SuppressedDispatch { through, failure });
                 queue.changed_waits.insert(task.clone());
                 queue.wake(&task);
             }
@@ -809,16 +764,13 @@ impl Router {
                     .await?
             }
             Ok(None) => match result {
-                Ok(progress) => match dispatch {
+                Ok(_) => match dispatch {
                     TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
                     TaskDispatch::Agent(..) => {
                         if stop_sent {
                             queue.ready.insert(task.clone());
                         }
                         wakes.check_results.push(task);
-                    }
-                    TaskDispatch::Cleanup(..) if !progress => {
-                        queue.deferred.insert(task);
                     }
                     _ => {
                         queue.ready.insert(task);
@@ -853,8 +805,6 @@ impl Router {
             let waits = self
                 .read_snapshot(move |store| {
                     let mut waits = Vec::new();
-                    // A suppressed cleanup can own its wait directly. Its
-                    // fence still needs missed-event readback after lag.
                     let mut keys: BTreeSet<_> =
                         store.task_dispatch_wait_keys()?.into_iter().collect();
                     keys.extend(fences.keys().cloned());
@@ -883,23 +833,29 @@ impl Router {
             }
         }
         for task in queue.changed_waits.drain() {
-            let mut rows: Vec<_> = queue
-                .suppressed
-                .get(&task)
-                .into_iter()
-                .flat_map(|rows| {
-                    rows.iter()
-                        .map(|((kind, id), row)| (*kind, id.as_str(), row.failure.as_deref()))
-                })
-                .collect();
-            rows.sort_unstable();
-            let wait = if rows.is_empty() {
-                None
-            } else {
-                self.inner
-                    .store
-                    .read(|store| store.prepare_task_dispatch_wait(&task, &rows))?
-            };
+            let mut pending = BTreeSet::new();
+            for ((kind, _), row) in queue.suppressed.get(&task).into_iter().flatten() {
+                let step = match *kind {
+                    "cleanup" => continue, // Already reported for this Workspace.
+                    "analysis" => "analysis",
+                    "result" => "result processing",
+                    "runtime" => "the agent operation",
+                    _ => "the next step",
+                };
+                pending.insert(match &row.failure {
+                    Some(detail) => format!("{step}: {detail}"),
+                    None => step.to_owned(),
+                });
+            }
+            let wait = (!pending.is_empty()).then(|| eliot_core::api::OwnerWait {
+                reason: format!(
+                    "Swarm could not confirm progress on {}",
+                    pending.into_iter().collect::<Vec<_>>().join("; ")
+                ),
+                next_step: "Swarm will check again when the task changes.".into(),
+                next_at_ms: None,
+                owner_action: None,
+            });
             self.inner
                 .store
                 .sync_task_dispatch_wait(&task, wait.as_ref())
@@ -922,10 +878,6 @@ impl Router {
         for task in &wakes.refresh {
             queue.disarm(task);
         }
-        // A due retry stays in the map so the wait text does not change,
-        // but it must not be skipped: selection and the Store deadline
-        // below both need to see it.
-        let now = now_ms();
         let deadline_bindings = |task: &String| {
             let active: HashMap<_, _> = in_flight
                 .get(task)
@@ -937,9 +889,8 @@ impl Router {
                 .get(task)
                 .into_iter()
                 .flat_map(|rows| {
-                    rows.iter()
-                        .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
-                        .map(|((kind, id), _)| (task.clone(), *kind, id.clone()))
+                    rows.keys()
+                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
                 })
                 .collect();
             (active, skipped)
@@ -958,22 +909,20 @@ impl Router {
                 .suppressed
                 .iter()
                 .flat_map(|(task, rows)| {
-                    rows.iter()
-                        .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
-                        .map(|((kind, id), _)| (task.clone(), *kind, id.clone()))
+                    rows.keys()
+                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let (keys, parents, deadlines, in_flight, through, worktrees) = self
             .read_snapshot(move |store| {
                 let now = now_ms();
                 let mut keys = Vec::new();
                 let through = if rebuild {
                     let high_water = store.high_water()?;
-                    keys = store.task_controller_keys(now, &cleanup_root)?;
+                    keys = store.task_controller_keys(now)?;
                     keys.extend(store.task_aggregate_work_keys()?);
                     keys.extend(store.task_result_work_keys()?);
                     Some(high_water)
@@ -1013,13 +962,7 @@ impl Router {
                     }
                 }
                 let deadlines = if rebuild {
-                    store.task_controller_deadlines(
-                        now,
-                        &in_flight,
-                        None,
-                        &suppressed,
-                        &cleanup_root,
-                    )?
+                    store.task_controller_deadlines(now, &in_flight, None, &suppressed)?
                 } else {
                     let mut deadlines = Vec::new();
                     for (task, (active, skipped)) in scoped_deadlines {
@@ -1028,7 +971,6 @@ impl Router {
                             &active,
                             Some(&task),
                             &skipped,
-                            &cleanup_root,
                         )?);
                     }
                     deadlines
@@ -1063,40 +1005,6 @@ impl Router {
                 queue.armed.insert(key.clone(), at);
                 queue.timers.insert((at, key));
             }
-        }
-        // A refreshed or rebuilt Task loses its armed timer to the disarm
-        // above, and a suppressed cleanup row owns no Store deadline to
-        // rearm from. Restore the earlier of the armed Store deadline and
-        // the row's in-memory retry so neither starves the other. Only a
-        // retry still in the future is armed: a due retry stays in the map
-        // (so the wait text does not change) and stays covered by the Store
-        // deadline above, with its in-flight exclusion and deferred clamp.
-        for (task, rows) in &queue.suppressed {
-            if !rebuild && !wakes.refresh.contains(task) {
-                continue;
-            }
-            if queue.reconciling.contains_key(task) {
-                continue;
-            }
-            let Some(retry) = rows
-                .values()
-                .filter_map(|row| row.retry_ms)
-                .filter(|at| *at > now)
-                .min()
-            else {
-                continue;
-            };
-            let at = queue
-                .armed
-                .get(task)
-                .map_or(retry, |armed| (*armed).min(retry));
-            // The earlier retry may replace an armed Store deadline: drop
-            // its timer entry instead of leaving a stray wake behind.
-            if let Some(prev) = queue.armed.get(task).copied() {
-                queue.timers.remove(&(prev, task.clone()));
-            }
-            queue.armed.insert(task.clone(), at);
-            queue.timers.insert((at, task.clone()));
         }
         for key in keys {
             queue.wake(&key);
@@ -1191,8 +1099,10 @@ impl Router {
             }
             TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await,
             TaskDispatch::Analysis(_) => self.claim_task_analyst(task).await.map(|_| true),
-            TaskDispatch::Cleanup(scope, ..) => {
-                workspaces.cleanup_task_workspace(&scope, shutdown).await
+            TaskDispatch::Cleanup(scope) => {
+                workspaces
+                    .cleanup_task_workspace(&scope, false, shutdown)
+                    .await
             }
         }
     }

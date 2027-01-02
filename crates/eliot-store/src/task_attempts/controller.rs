@@ -24,50 +24,6 @@ pub enum TaskControllerAction {
 impl Store {
     pub const TASK_RECHECK_MS: i64 = 2_000;
 
-    pub fn prepare_task_dispatch_wait(
-        &self,
-        task: &str,
-        rows: &[(&str, &str, Option<&str>)],
-    ) -> Result<Option<core::api::OwnerWait>> {
-        self.ensure_committed_reads()?;
-        let mut pending = Vec::new();
-        for &(kind, id, failure) in rows {
-            // A cleanup that waits on an Owner action already owns an
-            // actionable, untimed wait. Do not advertise a second generic
-            // dispatch failure for it.
-            if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM integration_steps j JOIN tasks t ON t.id=j.task_id
-                 JOIN task_custody_with_workspace c ON c.task_id=j.task_id AND c.gen=j.gen
-                   AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
-                 WHERE j.id=?1 AND t.id=?2 AND j.kind='cleanup' AND j.state IN ('planned','unknown')
-                   AND {CLEANUP_FACT_WAIT})"),
-                params![id,task], |r| r.get::<_,bool>(0)
-            )) {
-                continue;
-            }
-            let step = match kind {
-                "analysis" => "analysis",
-                "cleanup" => "workspace cleanup",
-                "result" => "result processing",
-                "runtime" => "the agent operation",
-                _ => "the next step",
-            };
-            let label = match failure {
-                Some(detail) => format!("{step}: {detail}"),
-                None => step.to_owned(),
-            };
-            if !pending.contains(&label) {
-                pending.push(label);
-            }
-        }
-        Ok((!pending.is_empty()).then(|| core::api::OwnerWait {
-            reason: format!("Swarm could not confirm progress on {}", pending.join("; ")),
-            next_step: "Swarm will check again when the task changes.".to_owned(),
-            next_at_ms: None,
-            owner_action: None,
-        }))
-    }
-
     pub fn sync_task_dispatch_wait(
         &mut self,
         task: &str,
@@ -211,7 +167,7 @@ impl Store {
 
     /// Rebuild the controller's queue from committed facts, including pending
     /// work with a future deadline.
-    pub fn task_controller_keys(&self, now: i64, cleanup_root: &str) -> Result<Vec<String>> {
+    pub fn task_controller_keys(&self, now: i64) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let ready = format!(
             "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready'
@@ -229,7 +185,7 @@ impl Store {
                 "{ready}
                  UNION SELECT task_id FROM ({}) WHERE deadline<=?1
                  UNION SELECT task_id FROM task_attempts WHERE status IN ('starting','stopping','lost','running')
-                 UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
+                 UNION SELECT task_id FROM ({})
                  UNION SELECT t.id FROM tasks t
                       WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -238,15 +194,10 @@ impl Store {
                       WHERE t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
                         AND a.status IN ('stopped','lost')
                  ORDER BY task_id",
-                crate::tasks::task_infra_retries()
+                crate::tasks::task_infra_retries(), task_workspace_cleanups()
             );
-        let mut statement = self
-            .connection
-            .prepare_cached(&sql.replace(":cleanup_root", "?2"))
-            .map_err(sql_error!())?;
-        let mut rows = statement
-            .query(params![now, cleanup_root])
-            .map_err(sql_error!())?;
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
+        let mut rows = statement.query(params![now]).map_err(sql_error!())?;
         let mut keys = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error!())? {
             keys.push(row.get(0).map_err(sql_error!())?);
@@ -275,7 +226,6 @@ impl Store {
         in_flight: &std::collections::HashMap<String, bool>,
         task: Option<&str>,
         suppressed: &[(String, &str, String)],
-        cleanup_root: &str,
     ) -> Result<Vec<(Option<String>, i64)>> {
         self.ensure_committed_reads()?;
         // Use equality (rather than an optional OR) so SQLite seeks the Task
@@ -327,17 +277,12 @@ impl Store {
                         AND (t.id,c.id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
                     UNION ALL SELECT task_id,deadline FROM ({})
                        WHERE task_id NOT IN (SELECT key FROM json_each(?2))
-                    UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
-                      WHERE task_id NOT IN (SELECT key FROM json_each(?2))
-                      AND (task_id,COALESCE(id,json_extract(scope_json,'$.op_id'))) NOT IN
-                          (SELECT task_id,op_id FROM skipped WHERE kind='cleanup')
                 )
                 SELECT task_id,MIN(deadline) AS due_at FROM deadlines
                 {key_filter}
                 GROUP BY task_id
                 UNION ALL SELECT NULL,MIN(deadline) FROM ({}) {key_filter} HAVING COUNT(*)>0",
                 crate::tasks::task_infra_retries(), Self::publication_deadlines())
-            .replace(":cleanup_root", "?5")
         ).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
@@ -345,7 +290,6 @@ impl Store {
                 encode_json(in_flight)?,
                 task,
                 encode_json(&suppressed)?,
-                cleanup_root,
             ])
             .map_err(sql_error!())?;
         let mut deadlines = Vec::new();

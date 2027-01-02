@@ -38,7 +38,7 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.gate_opened','task.gate_auto_approved','task.gate_approved','task.gate_rejected',
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',
-    'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
+    'task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
     'remote.mutation','task.manager_mutation'
 )";
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (

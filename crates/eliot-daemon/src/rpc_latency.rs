@@ -814,7 +814,7 @@ mod writer {
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> bool;
             background_wake_prune(now: i64, limit: usize) -> usize;
             begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, sender_boot: &str;) -> ();
-            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str;) -> Change<bool>;
+            allow_task_branch_removal(scope: &CommandScope, reference: Option<&str>, tip: &str;) -> Change<bool>;
             begin_git_removal(row: &GitResource, op: &str, boot: &str) -> ();
             bind_git_sender(op: &str, armed: bool, process: Option<&ProcessIdentity>) -> ();
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
@@ -832,7 +832,7 @@ mod writer {
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
             defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
-            defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
+            finish_task_cleanup(scope: &CommandScope, failure: Option<&eliot_core::Error>;) -> Vec<Event>;
             defer_task_done(task: &str, seq: i64, detail: &str;) -> ();
             dispatch_interrupt_stop(interrupt_id: &str, runtime_unavailable: bool;) -> Option<Change<(Agent, Command)>>;
             edit_routes(request: &RoutesEditRequest;) -> Change<RoutesGetResponse>;
@@ -849,10 +849,7 @@ mod writer {
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
             mark_integration_ref_pending(id: &str, pending: bool) -> ();
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
-            plan_task_cleanup(candidate: &CommandScope; cleanup_root: &str) -> Option<String>;
-            park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
-            park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
-            park_origin_sweep_project(project: &str, ids: &[String];) -> ();
+            track_task_archive(workspace: &TaskWorkspaceCustody, reference: Option<&str>, oid: &str) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
             put_batch(batch: PreparedSourceBatch;) -> BatchCommit;
@@ -869,7 +866,6 @@ mod writer {
             #[allow(clippy::too_many_arguments, reason = "Stall evidence is a flat Owner-visible fact row.")]
             record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
-            record_task_tip_archive(row: &GitResource;) -> ();
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
             record_task_export(task_id: &str, rev: i64, oid: &str) -> ();
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback], sessions: &[eliot_store::RestartSession];) -> Vec<Event>;
@@ -890,7 +886,6 @@ mod writer {
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>;) -> Vec<Event>;
-            settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
             settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
             settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();
             settle_work_commit(request: &WorkCommitRequest, item: &OwnerInboxItemRef, proof: &WorkCommitProof;) -> Value;

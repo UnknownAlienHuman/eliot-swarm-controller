@@ -172,11 +172,11 @@ fn changes_cleanup_eligibility(router: &Router, event: &eliot_core::Event) -> bo
         "capacity.released" => event.agent.is_some(),
         // Task Git artifacts have their own controller. A released checkout
         // can unblock its Agent source. If the binding is unknown, wake.
-        "task.workspace_checkout_removed" | "task.workspace_removed" => {
-            event.data["step_id"].as_str().is_none_or(|step| {
+        "task.workspace_removed" => {
+            event.data["workspace_id"].as_str().is_none_or(|attempt| {
                 router
                     .projection_readers()
-                    .read(|store| store.task_affects_agent_cleanup(step))
+                    .read(|store| store.task_affects_agent_cleanup(attempt))
                     .unwrap_or(true)
             })
         }

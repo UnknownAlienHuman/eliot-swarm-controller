@@ -38,7 +38,7 @@ impl Repository {
     }
 }
 
-pub(super) fn git_path_matches(left: &Path, right: &Path) -> bool {
+pub(crate) fn git_path_matches(left: &Path, right: &Path) -> bool {
     left == right
         || left
             .to_str()
@@ -193,7 +193,7 @@ impl WorkspaceGit {
         Ok((path_text(&checkout)?, path_text(&common_dir)?, linked))
     }
 
-    pub(super) async fn source(
+    pub(crate) async fn source(
         &self,
         preparation: &WorkspacePreparation,
         deadline: Option<Instant>,
@@ -478,7 +478,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    pub(super) async fn branch_oid(
+    pub(crate) async fn branch_oid(
         &self,
         root: &Path,
         branch: &str,

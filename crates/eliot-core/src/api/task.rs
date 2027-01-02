@@ -753,9 +753,8 @@ pub enum TaskGateSubject {
         registration_rev: i64,
     },
     Cleanup {
-        step_id: String,
         workspace_id: String,
-        archive_ref: String,
+        archive_ref: Option<String>,
         archive_oid: String,
     },
     AcceptReview {
@@ -855,14 +854,14 @@ impl TaskGateView {
                         .all(|oid| super::is_git_oid(oid))
             }
             TaskGateSubject::Cleanup {
-                step_id,
                 workspace_id,
                 archive_ref,
                 archive_oid,
             } => {
-                validate_ulid(step_id).is_ok()
-                    && crate::validate_command_id(workspace_id).is_ok()
-                    && archive_ref.starts_with(&format!("refs/swarm/archive/{}-g", self.task_id))
+                crate::validate_command_id(workspace_id).is_ok()
+                    && archive_ref.as_ref().is_none_or(|r| {
+                        r.starts_with(&format!("refs/swarm/archive/{}-g", self.task_id))
+                    })
                     && super::is_git_oid(archive_oid)
             }
             TaskGateSubject::AcceptReview { result, verdict_id } => {

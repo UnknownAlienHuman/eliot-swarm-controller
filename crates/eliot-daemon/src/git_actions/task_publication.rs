@@ -294,6 +294,7 @@ pub(crate) enum PushReply {
     LeaseLost,
     RemoteRejected,
     AlreadyPresent,
+    Succeeded,
     AccessDenied,
     Unsettled,
     Other,
@@ -885,7 +886,7 @@ impl PublicationGit {
                 "Task publication requires distinct, full Git object IDs",
             ));
         }
-        self.push_ref(MAIN, Some(old_oid), new_oid, lease, policy)
+        self.push_ref(MAIN, Some(old_oid), new_oid, Some(lease), policy)
             .await
     }
 
@@ -909,7 +910,7 @@ impl PublicationGit {
                 "Task branch publication requires a changed Git object ID",
             ));
         }
-        self.push_ref(full_ref, old_oid, new_oid, lease, policy)
+        self.push_ref(full_ref, old_oid, new_oid, Some(lease), policy)
             .await
     }
 
@@ -918,7 +919,7 @@ impl PublicationGit {
         scope: Option<&eliot_core::CommandScope>,
         full_ref: &str,
         expected: &str,
-        lease: IntegrationLease,
+        lease: Option<IntegrationLease>,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
         // Only cleanup can retire a journaled pre-generation publication.
@@ -948,15 +949,16 @@ impl PublicationGit {
         full_ref: &str,
         old_oid: Option<&str>,
         new_oid: &str,
-        lease: IntegrationLease,
+        lease: Option<IntegrationLease>,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
+        let unjournaled = lease.is_none();
         let expected = format!(
             "--force-with-lease={full_ref}:{}",
             old_oid.unwrap_or_default()
         );
         let refspec = format!("{new_oid}:{full_ref}");
-        self.process.integration_sender = Some((lease, policy));
+        self.process.integration_sender = lease.map(|lease| (lease, policy));
         let result = self
             .run(&[
                 "push",
@@ -970,18 +972,24 @@ impl PublicationGit {
             .await;
         self.process.integration_sender = None;
         let result = result?;
-        Ok(if !result.quiescent {
-            PushReply::Unsettled
-        } else if let Some(reply) = (!result.interrupted)
-            .then(|| exact_unsent_push_reply(result.exit_code, &result.stdout, &refspec))
-            .flatten()
-        {
-            reply
-        } else if result.quiescent && !result.interrupted && result.access_denied {
-            PushReply::AccessDenied
-        } else {
-            PushReply::Other
-        })
+        Ok(
+            if !result.quiescent || (unjournaled && result.interrupted) {
+                PushReply::Unsettled
+            } else if let Some(reply) = (!result.interrupted)
+                .then(|| exact_unsent_push_reply(result.exit_code, &result.stdout, &refspec))
+                .flatten()
+            {
+                reply
+            } else if result.quiescent && !result.interrupted && result.access_denied {
+                PushReply::AccessDenied
+            } else if new_oid.is_empty() && result.exit_code == Some(0) && !result.interrupted {
+                PushReply::Succeeded
+            } else if unjournaled {
+                PushReply::RemoteRejected
+            } else {
+                PushReply::Other
+            },
+        )
     }
 
     pub(crate) fn local_endpoint(&self) -> bool {
@@ -1207,6 +1215,6 @@ fn check_diagnosis_distinguishes_real_environment_changes_not_job_paths() {
 /// The endpoint check is deliberately performed before any forge effect.
 mod forge;
 pub(crate) use forge::{
-    close_cleanup_pr, read_cleanup_pr, read_task_external_ci, read_task_pr, read_task_pr_remarks,
-    send_task_pr, task_pr_repository, validate_github_paths,
+    close_cleanup_pr, read_task_external_ci, read_task_pr, read_task_pr_remarks, send_task_pr,
+    task_pr_repository, validate_github_paths,
 };

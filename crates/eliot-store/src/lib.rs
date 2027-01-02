@@ -26,9 +26,7 @@ mod online_backup;
 use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 mod cleanup;
-pub use cleanup::{
-    DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, OriginSweepInput,
-};
+pub use cleanup::{DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource};
 mod git_integration_custody;
 mod projects;
 pub use git_integration_custody::IntegrationCustody;
@@ -167,11 +165,10 @@ pub use task_attempts::{
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
-    PublicationRemovalRead, TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase,
-    TaskCheckpointStep, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
-    TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
-    TaskPrReceipt, TaskPrRemarkTarget, TaskPublicationCandidate, TaskPublicationText,
-    TaskPublicationWork, TaskPushAdmission, TaskPushTarget, can_park_missing_cleanup_registration,
+    TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase, TaskCheckpointStep,
+    TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
+    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPrRemarkTarget, TaskPublicationCandidate,
+    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,

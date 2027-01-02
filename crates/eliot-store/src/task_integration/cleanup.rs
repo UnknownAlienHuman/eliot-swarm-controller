@@ -1,618 +1,135 @@
-//! Released Workspace effects use the integration journal without a publication ticket.
+//! A released Task Workspace stays ready until Git cleanup succeeds.
 
 use super::*;
-use crate::task_attempts::{
-    RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
-    task_cleanup_workspace_on,
-};
-use crate::workspace::settle_task_cleanup_workspace_tx;
+use crate::task_attempts::task_workspace_cleanups;
 use eliot_core::api::{
-    OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView, is_git_oid,
+    OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskCleanupEffect {
-    Archive,
-    RemoveWorktree,
-    RemoveBranch,
-}
-
-#[derive(PartialEq, Serialize, Deserialize)]
-struct CleanupAdmission {
-    effect: TaskCleanupEffect,
-    workflow_rev: Option<i64>,
-    // A late snapshot supplements the frozen archive. Never rewrite a Stop
-    // receipt or move the archive ref to cover changes found at removal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    removal_wip: Option<TaskWip>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gate: Option<CleanupGate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    restart_clean_release: Option<TaskRestartCleanReleaseAuthorization>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    outside_root: Option<OutsideCleanupRoot>,
-}
-
-#[derive(PartialEq, Serialize, Deserialize)]
-struct OutsideCleanupRoot {
-    root: String,
-    path: String,
-}
-
-#[derive(PartialEq, Serialize, Deserialize)]
-struct CleanupGate {
-    view: TaskGateView,
-    writer_basis: String,
-    decision_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CleanupInput {
-    scope: CommandScope,
-}
-
-#[derive(PartialEq)]
-pub struct TaskCleanupStep {
-    pub id: String,
-    pub workspace: TaskWorkspaceCustody,
-    pub quiescent: bool,
-    pub archive_ref: String,
-    pub archive_tip: Option<String>,
-    pub tip: Option<String>,
-    pub effect: TaskCleanupEffect,
-    state: String,
-    pub sender_boot: Option<String>,
-    pub sender_armed: bool,
-    pub sender_started: bool,
-    pub sender_process: Option<ProcessIdentity>,
-    task_rev: i64,
-    admission: CleanupAdmission,
-}
-
-impl TaskCleanupStep {
-    pub fn reconciling(&self) -> bool {
-        self.state != "planned"
-    }
-
-    fn ordinary_quiescent(&self) -> bool {
-        !self.sender_armed
-            && self.sender_process.is_none()
-            && self.quiescent
-            && self.admission.restart_clean_release.is_none()
-            && self.admission.gate.is_none()
-    }
-
-    /// The Stop WIP is a child of the checked-out tip. A later removal
-    /// snapshot never changes either side of this original archive binding.
-    pub fn branch_tip<'a>(&'a self, archive_tip: &'a str) -> &'a str {
-        self.workspace
-            .wip
-            .as_ref()
-            .filter(|wip| wip.commit == archive_tip)
-            .map_or(archive_tip, |wip| wip.parent.as_str())
-    }
-
-    pub fn removal_wip(&self) -> Option<&TaskWip> {
-        self.admission.removal_wip.as_ref()
-    }
-}
 
 impl Store {
-    /// The dispatch key stays the step ID. A planned step can advance to
-    /// another effect or freeze a removal WIP without changing its state.
     pub fn due_task_cleanup(
         &self,
         task: &str,
-        now: i64,
-        cleanup_root: &str,
         accept: impl Fn(&str) -> bool,
-    ) -> Result<Option<(CommandScope, String, Option<String>)>> {
+    ) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
-        let mut due = db!(self.connection.prepare_cached(&format!(
-            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),dispatch_phase FROM ({TASK_WORKSPACE_CLEANUPS})
-             WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json"
-        ).replace(":cleanup_root", "?3")));
-        let mut rows = db!(due.query(params![task, now, cleanup_root]));
+        let mut query = db!(self.connection.prepare_cached(&format!(
+            "SELECT id,scope_json FROM ({}) WHERE task_id=?1 ORDER BY id",
+            task_workspace_cleanups()
+        )));
+        let mut rows = db!(query.query([task]));
         while let Some(row) = db!(rows.next()) {
-            let id: String = db!(row.get(1));
-            if accept(&id) {
-                let scope: CommandScope = decode_step(&db!(row.get::<_, String>(0)))?;
-                scope.validate()?;
-                if scope.task != task {
-                    return Err(cleanup_integrity());
-                }
-                return Ok(Some((scope, id, db!(row.get(2)))));
+            if accept(&db!(row.get::<_, String>(0))) {
+                return decode_step(&db!(row.get::<_, String>(1))).map(Some);
             }
         }
         Ok(None)
     }
 
-    /// Return only the journal key. Project the full active step from a
-    /// committed snapshot before preflight, never from inside this write.
-    pub fn plan_task_cleanup(
-        &mut self,
-        candidate: &CommandScope,
-        now: i64,
-        cleanup_root: &str,
-    ) -> Result<Option<String>> {
-        self.task_write(|tx| {
-            let task = &candidate.task;
-            let mut due = db!(tx.prepare_cached(&format!(
-                "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUPS})
-                 WHERE task_id=?1 AND deadline<=?2 AND json_extract(scope_json,'$.op_id')=?3
-                 ORDER BY deadline,scope_json LIMIT 1"
-            ).replace(":cleanup_root", "?4")));
-            let row = db!(due
-                .query_row(
-                    params![task, now, candidate.op_id, cleanup_root],
-                    |row| Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)?
-                    )),
-                )
-                .optional());
-            let Some((scope, id, state, rev)) = row else {
-                return Ok(None);
-            };
-            let scope: CommandScope = decode_step(&scope)?;
-            scope.validate()?;
-            if scope != *candidate {
-                return Err(cleanup_integrity());
-            }
-            let released = released_workspace_on(tx, &scope, rev)?;
-            let mut removal_wip = None;
-            let inherited_authorization = if let Some(id) = id {
-                let (input, raw, sent): (String, String, bool) = db!(tx.query_row(
-                    "SELECT input,admissions,
-                            sender_armed OR sender_started OR sender_process IS NOT NULL
-                     FROM integration_steps WHERE id=?1 AND kind='cleanup'",
-                    [&id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                ));
-                if decode_step::<CleanupInput>(&input)?.scope != scope {
-                    return Err(cleanup_integrity());
-                }
-                // Arming a sender sets both flags at once: without them the
-                // effect was never sent and the step starts anew.
-                if state.as_deref() == Some("unknown")
-                    && !sent
-                {
-                    advance(
-                        tx,
-                        StepFrom::CleanupPending,
-                        "planned",
-                        "sender_boot=NULL,outcome=NULL,updated_at=?2",
-                        params![id.as_str(), now],
-                    )?;
-                    crate::tasks::sync_task_notice_tx(tx, &wait_key(&scope), None, now)?;
-                    return Ok(Some(id));
-                }
-                let previous = decode_step::<CleanupAdmission>(&raw)?;
-                let authorization = previous.restart_clean_release;
-                // An already sent effect must still be reconciled after revocation.
-                if matches!(state.as_deref(), Some("planned" | "failed"))
-                    && let Some(proof) = &authorization
-                    && !crate::task_attempts::task_restart_clean_release_authorization_valid_on(tx, &scope, proof)?
-                {
-                    cancel_unstarted_cleanup_tx(tx, &id, &scope, now)?;
-                    return Ok(None);
-                }
-                if state.as_deref() != Some("failed") {
-                    return Ok(Some(id));
-                }
-                // A prior move can leave the only checkout at a staged path.
-                removal_wip = previous.removal_wip;
-                authorization
-            } else {
-                None
-            };
-            let restart_clean_release = if let Some(authorization) = inherited_authorization {
-                Some(authorization)
-            } else if released {
-                None
-            } else {
-                crate::task_attempts::task_restart_clean_release_authorization_on(tx, &scope, rev)?
-            };
-            if !cleanup_task_eligible_on(tx, &scope, rev, restart_clean_release.as_ref())? {
-                return Ok(None);
-            }
-            // Freeze the original Start and its Workspace, without projecting
-            // unrelated Runtime fields or scanning for live writers here.
-            let (common, archive): (String, Option<String>) = db!(tx.query_row(
-                "SELECT w.repo_common_dir,w.archive_oid FROM task_attempts a
-                 JOIN workspaces w ON w.id=a.workspace_id AND w.agent IS NULL AND w.target_generation=a.gen
-                 WHERE a.start_op_id=?1 AND a.task_id=?2 AND a.gen=?3
-                   AND a.attempt_id=?4 AND a.authorized_rev=?5
-                   AND (a.gen<>0 OR a.role<>'executor')",
-                params![scope.op_id, task, scope.r#gen, scope.attempt_id, scope.rev],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()).ok_or_else(cleanup_integrity)?;
-            let id = ulid::Ulid::generate().to_string();
-            let admission = CleanupAdmission {
-                effect: TaskCleanupEffect::Archive,
-                workflow_rev: None,
-                removal_wip,
-                gate: None,
-                restart_clean_release,
-                outside_root: None,
-            };
-            let generation = scope.r#gen;
-            plan_cleanup_tx(
-                tx,
-                params![
-                    id,
-                    task,
-                    rev,
-                    generation,
-                    common,
-                    encode_json(&CleanupInput { scope })?,
-                    encode_json(&admission)?,
-                    archive,
-                    now
-                ],
-            )?;
-            Ok(Some(id))
-        })
+    pub fn released_task_workspace(&self, scope: &CommandScope) -> Result<TaskWorkspaceCustody> {
+        if self
+            .due_task_cleanup(&scope.task, |id| id == scope.attempt_id)?
+            .as_ref()
+            != Some(scope)
+            || !self.task_writer_stopped(&scope.attempt_id)?
+        {
+            return Err(stale("Task Workspace is still in use"));
+        }
+        let workspace = self
+            .task_workspace_custody(scope)?
+            .ok_or_else(|| stale("Missing Task Workspace"))?;
+        if !workspace.ready {
+            // Only the old publication belongs to this Attempt, not the checkout.
+            return Ok(workspace);
+        }
+        let path = &workspace
+            .preparation
+            .as_ref()
+            .ok_or_else(|| stale("Missing checkout"))?
+            .worktree_path;
+        crate::work_truth::require_workspace_agents_idle(&self.connection, path, None)?;
+        if self.has_open_git_sources_within(path)? {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "A Git source in the Task Workspace is still open",
+            ));
+        }
+        Ok(workspace)
     }
 
-    pub fn task_cleanup_step(&self, id: &str) -> Result<TaskCleanupStep> {
-        self.ensure_committed_reads()?;
-        read_cleanup(&self.connection, id)
-    }
-
-    pub fn begin_task_cleanup_effect(
+    pub fn allow_task_branch_removal(
         &mut self,
-        id: &str,
-        effect: TaskCleanupEffect,
-        (tip, detached, creating): (&str, Option<&str>, bool),
-        boot: &str,
+        scope: &CommandScope,
+        reference: Option<&str>,
+        tip: &str,
         now: i64,
     ) -> Result<Change<bool>> {
         self.task_write(|tx| {
-            let Some(mut step) = read_active_cleanup(tx, id)? else {
-                return Ok(Change::without_events(false));
+            let (revision, workflow) = accepted_task_workflow(tx)?;
+            let task = task_summary(tx, &scope.task)?;
+            if workflow.gate.cleanup == "auto" || task.r#gen > scope.r#gen {
+                return Ok(Change::without_events(true));
+            }
+            let subject = TaskGateSubject::Cleanup {
+                workspace_id: scope.attempt_id.clone(),
+                archive_ref: reference.map(str::to_owned),
+                archive_oid: tip.to_owned(),
             };
-            if step.reconciling() || step.effect != effect {
-                return Ok(Change::without_events(false));
+            if let Some(gate) = task_cleanup_gate_on(tx, &scope.task, Some(&scope.attempt_id))?
+                && gate.subject == subject {
+                return Ok(Change::without_events(gate.state == TaskGateState::Approved));
             }
-            let scope = &step.workspace.scope;
-            if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
-                return Err(cleanup_integrity());
-            }
-            require_cleanup_workspace_tx(tx, &step, false)?;
-            require_cleanup_writers_closed(tx, &step)?;
-            let mut events = Vec::new();
-            if step.effect != TaskCleanupEffect::Archive {
-                if step.archive_tip.as_deref() != Some(tip) {
-                    return Err(cleanup_integrity());
-                }
-                let (rev, workflow) = accepted_task_workflow(tx)?;
-                let automatic = automatic_local_cleanup(tx, &step)?;
-                if let Some(gate) = step.admission.gate.take() {
-                    if workflow.gate.cleanup == "owner"
-                        && (!automatic || gate.view.state == TaskGateState::Approved)
-                        && cleanup_gate_matches(tx, &step, &gate, rev)?
-                    {
-                        step.admission.gate = Some(gate);
-                    } else {
-                        events.push(crate::tasks::task_gate_event(
-                            tx,
-                            &gate.view,
-                            "task.gate_superseded",
-                            now,
-                        )?);
-                    }
-                }
-                if workflow.gate.cleanup == "owner" && !automatic && !cleanup_approved(&step) {
-                    if step.admission.gate.is_none() {
-                        let gate = open_cleanup_gate(tx, &step, rev)?;
-                        events.push(crate::tasks::task_gate_event(
-                            tx,
-                            &gate.view,
-                            "task.gate_opened",
-                            now,
-                        )?);
-                        step.admission.gate = Some(gate);
-                        retain_cleanup_admission_tx(
-                            tx,
-                            params![id, encode_json(&step.admission)?],
-                        )?;
-                    }
-                    events.extend(record_cleanup_wait_tx(
-                        tx, id, scope, "planned", "gate", now,
-                    )?);
-                    return Ok(Change {
-                        value: false,
-                        events,
-                    });
-                }
-                if !matches!(workflow.gate.cleanup.as_str(), "auto" | "owner") {
-                    return Err(cleanup_integrity());
-                }
-                step.admission.workflow_rev = Some(rev);
-            } else if creating {
-                let input = step
-                    .workspace
-                    .preparation
-                    .as_ref()
-                    .ok_or_else(cleanup_integrity)?;
-                crate::cleanup::reserve_task_ref_tx(tx, id, scope, input, &step.archive_ref, tip)?;
-                if let Some(head) = detached {
-                    if !is_git_oid(head)
-                        || step.workspace.attempt.role != core::AttemptRole::Reviewer
-                    {
-                        return Err(cleanup_integrity());
-                    }
-                    crate::cleanup::reserve_task_ref_tx(
-                        tx,
-                        id,
-                        scope,
-                        input,
-                        &format!("{}-detached", step.archive_ref),
-                        head,
-                    )?;
-                }
-            }
-            advance(
-                tx,
-                StepFrom::CleanupPlanned,
-                "sending",
-                "new_oid=?2,admissions=?3,sender_boot=?4,sender_started=0,outcome=NULL,updated_at=?5",
-                params![id, tip, encode_json(&step.admission)?, boot, now],
-            )?;
-            Ok(Change {
-                value: true,
-                events,
-            })
+            let gate = crate::tasks::open_task_gate_on(tx, &task, revision, subject)?;
+            db!(tx.execute(
+                "UPDATE workspaces SET outcome=json_set(coalesce(outcome,'{}'),'$.cleanup_gate',json(?2))
+                 WHERE id=(SELECT workspace_id FROM task_attempts WHERE attempt_id=?1)",
+                params![scope.attempt_id, encode_json(&gate)?]));
+            let wait = OwnerWait {
+                reason: "task_cleanup_gate".into(),
+                next_step: "Swarm will wait before deleting the branch.".into(),
+                next_at_ms: None,
+                owner_action: Some("Approve removal or keep the branch.".into()),
+            };
+            crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), Some(&wait), now)?;
+            Ok(Change {value:false,events:vec![crate::tasks::task_gate_event(tx,&gate,"task.gate_opened",now)?]})
         })
     }
 
-    pub fn settle_task_cleanup_effect(
+    pub fn finish_task_cleanup(
         &mut self,
-        id: &str,
-        applied: bool,
+        scope: &CommandScope,
+        failure: Option<&Error>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let mut step = read_cleanup(tx, id)?;
-            if !step.reconciling() {
-                return Err(cleanup_integrity());
-            }
-            require_cleanup_workspace_tx(tx, &step, true)?;
-            let tip = step
-                .tip
-                .as_deref()
-                .filter(|tip| is_git_oid(tip))
-                .ok_or_else(cleanup_integrity)?;
-            let scope = &step.workspace.scope;
-            let terminal = cleanup_task_terminal_on(tx, scope, step.task_rev)?;
-            let release_authorized = match step.admission.restart_clean_release.as_ref() {
-                Some(authorization) => {
-                    crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-                        tx,
-                        scope,
-                        authorization,
-                    )?
-                }
-                None => terminal,
-            };
-            let authority_invalid =
-                !terminal && step.admission.restart_clean_release.is_some() && !release_authorized;
-            if !applied {
-                if authority_invalid {
-                    advance(tx, StepFrom::CleanupPending, "cancelled",
-                        "outcome='restart_clean_authority_invalid',updated_at=?2", params![id, now])?;
-                    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
-                    return Ok(vec![integration_event(
-                        tx,
-                        &scope.task,
-                        id,
-                        "task.workspace_cleanup_wait",
-                        now,
-                    )?]);
-                }
-                advance(tx, StepFrom::CleanupPending, "failed",
-                    "outcome='not_sent',sender_armed=0,sender_process=NULL,updated_at=?2", params![id, now])?;
-                crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
-                return cleanup_wait_event(tx, id, scope, "effect_absent", now);
-            }
-            if authority_invalid && step.effect != TaskCleanupEffect::RemoveBranch {
-                if step.effect == TaskCleanupEffect::Archive {
-                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
-                }
-                advance(tx, StepFrom::CleanupPending, "cancelled",
-                    "outcome='restart_clean_authority_invalid',sender_boot=NULL,sender_armed=0,
-                     sender_started=0,sender_process=NULL,observed_oid=?2,updated_at=?3",
-                    params![id, tip, now])?;
-                crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
-                return Ok(vec![integration_event(
-                    tx,
-                    &scope.task,
-                    id,
-                    "task.workspace_cleanup_wait",
-                    now,
-                )?]);
-            }
-            let (state, effect, event) = match step.effect {
-                TaskCleanupEffect::Archive => {
-                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), false, now)?;
-                    (
-                        "planned",
-                        TaskCleanupEffect::RemoveWorktree,
-                        "task.workspace_archived",
-                    )
-                }
-                TaskCleanupEffect::RemoveWorktree => (
-                    "planned",
-                    TaskCleanupEffect::RemoveBranch,
-                    "task.workspace_checkout_removed",
-                ),
-                TaskCleanupEffect::RemoveBranch => {
-                    settle_task_cleanup_workspace_tx(tx, scope, Some(tip), true, now)?;
-                    (
-                        "done",
-                        TaskCleanupEffect::RemoveBranch,
-                        "task.workspace_removed",
-                    )
-                }
-            };
-            step.admission.effect = effect;
-            step.admission.workflow_rev = None;
-            advance(tx, StepFrom::CleanupPending, state,
-                "admissions=?2,sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
-                 outcome=?3,observed_oid=?4,updated_at=?5",
-                params![id, encode_json(&step.admission)?, (state == "done").then_some("ok"), tip, now],
-            )?;
-            crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
-            Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
-        })
-    }
-
-    /// Park only an unsent ordinary step at its exact immutable Workspace.
-    /// Restart-clean steps keep their authority-revocation path even when the
-    /// lexical checkout cannot be used by this daemon.
-    pub fn park_task_cleanup_outside_root(
-        &mut self,
-        id: &str,
-        scope: &CommandScope,
-        root: &str,
-        path: &str,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        self.task_write(|tx| {
-            let Some(mut step) = read_active_cleanup(tx, id)? else {
-                return Ok(Change::without_events(false));
-            };
-            if step.reconciling()
-                || !step.ordinary_quiescent()
-                || step.workspace.scope != *scope
-                || step
-                    .workspace
-                    .preparation
-                    .as_ref()
-                    .is_none_or(|p| p.worktree_path != path)
-                || !core::task_checkout_outside_root(root, path)
-            {
-                return Ok(Change::without_events(false));
-            }
-            if step
-                .admission
-                .outside_root
-                .as_ref()
-                .is_some_and(|park| park.root == root && park.path == path)
-                && db!(tx.query_row(
-                    "SELECT outcome IS 'workspace_outside_root' FROM integration_steps WHERE id=?1",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                ))
-            {
-                return Ok(Change::without_events(true));
-            }
-            step.admission.outside_root = Some(OutsideCleanupRoot {
-                root: root.to_owned(),
-                path: path.to_owned(),
-            });
-            retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
-            let events =
-                record_cleanup_wait_tx(tx, id, scope, "planned", "workspace_outside_root", now)?;
-            Ok(Change {
-                value: true,
-                events,
-            })
-        })
-    }
-
-    /// The repository is gone. Release custody without deleting any remaining files.
-    pub fn park_missing_task_repository(
-        &mut self,
-        observed: &TaskCleanupStep,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        self.task_write(|tx| {
-            let Some(step) = read_active_cleanup(tx, &observed.id)? else {
-                return Ok(Change::without_events(false));
-            };
-            // Terminal tasks close as before; released and restart-clean
-            // steps are normally eligible too, so absence ends them as well
-            // instead of deferring another 30 s platform_io retry.
-            if step != *observed
-                || !step.quiescent
-                || !(cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
-                    || cleanup_task_eligible_on(
-                        tx,
-                        &step.workspace.scope,
-                        step.task_rev,
-                        step.admission.restart_clean_release.as_ref(),
-                    )?)
-            {
-                return Ok(Change::without_events(false));
-            }
-            let from = if step.reconciling() {
-                StepFrom::CleanupPending
+            let key = wait_key(scope);
+            let kind = if let Some(error) = failure {
+                let dirty = error.code == ErrorCode::Dirty;
+                let wait = OwnerWait {
+                    reason: if dirty { "task_cleanup_dirty_workspace".into() } else { format!("task_cleanup_{}",error.code.as_str()) },
+                    next_step: format!("{}. Swarm will retry on Task change or daemon start.", error.message),
+                    next_at_ms: None,
+                    owner_action: dirty.then(|| "Keep or discard the uncommitted files.".into()),
+                };
+                let previous: Option<String> = db!(tx.query_row(
+                    "SELECT json_extract(counters,'$.waits.'||?2||'.value') FROM tasks WHERE id=?1",
+                    params![scope.task,key],|row|row.get(0)));
+                if previous == Some(encode_json(&wait)?) { return Ok(Vec::new()); }
+                crate::tasks::sync_task_notice_tx(tx, &key, Some(&wait), now)?;
+                "task.workspace_cleanup_wait"
             } else {
-                StepFrom::CleanupPlanned
+                crate::workspace::settle_task_cleanup_workspace_tx(tx,scope,now)?;
+                crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
+                "task.workspace_removed"
             };
-            let tip = step.tip.as_deref().filter(|tip| is_git_oid(tip));
-            settle_task_cleanup_workspace_tx(tx, &step.workspace.scope, tip, true, now)?;
-            advance(tx, from, "done",
-                "admissions=?2,sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
-                 outcome='repository_absent',observed_oid=?3,updated_at=?4",
-                params![step.id.as_str(), encode_json(&step.admission)?, tip, now])?;
-            crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
-            let events = vec![integration_event(
-                tx,
-                &step.workspace.scope.task,
-                &step.id,
-                "task.workspace_removed",
-                now,
-            )?];
-            Ok(Change {
-                value: true,
-                events,
-            })
+            Ok(vec![insert_task_event(tx,now,kind,&scope.task,
+                json!({"task_id":scope.task,"workspace_id":scope.attempt_id,"reason":failure.map(|e|e.code.as_str())}))?])
         })
     }
+}
 
-    pub fn defer_task_cleanup(&mut self, id: &str, reason: &str, now: i64) -> Result<Vec<Event>> {
-        self.task_write(|tx| {
-            // Planning froze the original start in the immutable cleanup input.
-            // Recheck that exact receipt and Workspace by key. A wait authorizes
-            // no effect, so it needs no Runtime, WIP or quiescence projection.
-            let row = db!(tx
-                .query_row(
-                    "SELECT s.input,s.state,w.id IS NOT NULL
-                 FROM integration_steps s
-                 LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
-                   AND a.task_id=json_extract(s.input,'$.scope.task')
-                   AND a.gen=json_extract(s.input,'$.scope.gen')
-                   AND a.attempt_id=json_extract(s.input,'$.scope.attempt_id')
-                   AND a.start_op_id=json_extract(s.input,'$.scope.op_id')
-                   AND a.authorized_rev=json_extract(s.input,'$.scope.rev')
-                 LEFT JOIN workspaces w ON w.id=a.workspace_id AND w.agent IS NULL
-                   AND w.repo_common_dir=s.common_dir AND w.target_generation=a.gen
-                 WHERE s.id=?1 AND s.kind='cleanup' AND s.state IN ('planned','sending','unknown')",
-                    [id],
-                    |row| Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, bool>(2)?
-                    )),
-                )
-                .optional());
-            let Some((input, state, start)) = row else {
-                return Ok(Vec::new());
-            };
-            let CleanupInput { scope } = decode_step(&input)?;
-            scope.validate()?;
-            if !start {
-                return Err(cleanup_integrity());
-            }
-            record_cleanup_wait_tx(tx, id, &scope, &state, reason, now)
-        })
-    }
+fn wait_key(scope: &CommandScope) -> String {
+    format!("task-cleanup:{}", scope.attempt_id)
 }
 
 pub(crate) fn task_cleanup_gate_on(
@@ -624,24 +141,16 @@ pub(crate) fn task_cleanup_gate_on(
     if workflow.gate.cleanup != "owner" {
         return Ok(None);
     }
-    let mut statement = db!(conn.prepare(
-        "SELECT id FROM integration_steps
-         WHERE task_id=?1 AND kind='cleanup' AND state='planned'
-           AND json_extract(admissions,'$.gate.view.workflow_rev')=?2
-           AND (?3 IS NULL OR json_extract(input,'$.scope.attempt_id')=?3)
-         ORDER BY CASE json_extract(admissions,'$.gate.view.state') WHEN 'open' THEN 0 ELSE 1 END,id",
-    ));
-    let mut rows = db!(statement.query(params![task, rev, workspace]));
-    while let Some(row) = db!(rows.next()) {
-        let id: String = db!(row.get(0));
-        let mut step = read_cleanup(conn, &id)?;
-        if let Some(gate) = step.admission.gate.take()
-            && cleanup_gate_matches(conn, &step, &gate, rev)?
-        {
-            return Ok(Some(gate.view));
-        }
-    }
-    Ok(None)
+    let raw:Option<String> = db!(conn.query_row(
+        "SELECT json_extract(w.outcome,'$.cleanup_gate') AS gate
+         FROM task_attempts a JOIN workspaces w ON w.id=a.workspace_id JOIN tasks t ON t.id=a.task_id
+         WHERE t.id=?1 AND w.phase='ready' AND (?2 IS NULL OR a.attempt_id=?2)
+           AND json_extract(gate,'$.workflow_rev')=?3 AND json_extract(gate,'$.rev')=t.rev
+           AND json_extract(gate,'$.gen')=t.gen AND json_extract(gate,'$.policy_rev')=coalesce(t.policy_rev,0)
+           AND json_extract(gate,'$.state') IN ('open','approved')
+         ORDER BY json_extract(gate,'$.state')='open' DESC LIMIT 1",
+        params![task,workspace,rev],|row|row.get(0)).optional());
+    raw.as_deref().map(decode_step).transpose()
 }
 
 pub(super) fn decide_cleanup_gate_tx(
@@ -649,642 +158,30 @@ pub(super) fn decide_cleanup_gate_tx(
     request: &TaskGateDecisionRequest,
     now: i64,
 ) -> Result<bool> {
-    let id: Option<String> = db!(tx
+    let attempt: Option<String> = db!(tx
         .query_row(
-            "SELECT id FROM integration_steps
-         WHERE task_id=?1 AND kind='cleanup' AND state='planned'
-           AND json_extract(admissions,'$.gate.view.id')=?2",
+            "SELECT a.attempt_id FROM task_attempts a JOIN workspaces w ON w.id=a.workspace_id
+         WHERE a.task_id=?1 AND json_extract(w.outcome,'$.cleanup_gate.id')=?2",
             params![request.task_id, request.gate_id],
-            |row| row.get(0),
+            |row| row.get(0)
         )
         .optional());
-    let Some(id) = id else { return Ok(false) };
-    let mut step = read_cleanup(tx, &id)?;
-    let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
-    let (rev, workflow) = accepted_task_workflow(tx)?;
-    crate::tasks::require_open_task_gate(request, &gate.view)?;
-    if workflow.gate.cleanup != "owner" || !cleanup_gate_matches(tx, &step, &gate, rev)? {
-        return Err(stale(
-            "Cleanup Gate changed. Read the current Workspace Gate.",
-        ));
-    }
-    let (state, outcome) = if request.reject.is_some() {
-        gate.view.state = TaskGateState::Rejected;
-        ("cancelled", Some("gate_rejected"))
-    } else {
-        require_cleanup_workspace_tx(tx, &step, false)?;
-        require_cleanup_writers_closed(tx, &step)?;
-        gate.view.state = TaskGateState::Approved;
-        ("planned", None)
-    };
-    gate.decision_id = Some(request.id.clone());
-    step.admission.gate = Some(gate);
-    advance(
-        tx,
-        StepFrom::CleanupPlanned,
-        state,
-        "outcome=?2,admissions=?3,updated_at=?4",
-        params![id, outcome, encode_json(&step.admission)?, now],
-    )?;
-    crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
-    Ok(true)
-}
-
-fn open_cleanup_gate(conn: &Connection, step: &TaskCleanupStep, rev: i64) -> Result<CleanupGate> {
-    let task = &step.workspace.scope.task;
-    let summary = task_summary(conn, task)?;
-    Ok(CleanupGate {
-        view: crate::tasks::open_task_gate_on(conn, &summary, rev, cleanup_subject(step)?)?,
-        writer_basis: cleanup_writer_basis(step)?,
-        decision_id: None,
-    })
-}
-
-fn cleanup_subject(step: &TaskCleanupStep) -> Result<TaskGateSubject> {
-    Ok(TaskGateSubject::Cleanup {
-        step_id: step.id.clone(),
-        workspace_id: step.workspace.scope.attempt_id.clone(),
-        archive_ref: step.archive_ref.clone(),
-        archive_oid: step.archive_tip.clone().ok_or_else(cleanup_integrity)?,
-    })
-}
-
-fn cleanup_writer_basis(step: &TaskCleanupStep) -> Result<String> {
-    let workspace = &step.workspace;
-    Ok(core::task_revision_digest(
-        encode_json(&(
-            &workspace.scope,
-            &workspace.preparation,
-            &workspace.workspace_process,
-            &workspace.stop_proof,
-        ))?
-        .as_bytes(),
-    ))
-}
-
-fn cleanup_gate_matches(
-    conn: &Connection,
-    step: &TaskCleanupStep,
-    gate: &CleanupGate,
-    workflow_rev: i64,
-) -> Result<bool> {
-    let task = &step.workspace.scope.task;
-    let summary = task_summary(conn, task)?;
-    Ok(
-        matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled)
-            && &gate.view.task_id == task
-            && gate.view.rev == summary.rev
-            && gate.view.rev == step.task_rev
-            && gate.view.r#gen == summary.r#gen
-            && gate.view.workflow_rev == workflow_rev
-            && gate.view.policy_rev == crate::tasks::task_gate_policy_revision(conn, task)?
-            && step.effect != TaskCleanupEffect::Archive
-            && gate.view.subject == cleanup_subject(step)?
-            && gate.writer_basis == cleanup_writer_basis(step)?,
-    )
-}
-
-fn cleanup_approved(step: &TaskCleanupStep) -> bool {
-    step.admission.gate.as_ref().is_some_and(|gate| {
-        gate.view.state == TaskGateState::Approved && gate.decision_id.is_some()
-    })
-}
-
-fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
-    read_active_cleanup(conn, id)?.ok_or_else(|| stale("Cleanup Step is no longer active"))
-}
-
-fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
-    let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,sender_started
-         FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
-        [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get(9)?)),
-    ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common, sender_started)) =
-        row
-    else {
-        return Ok(None);
-    };
-    let input: CleanupInput = decode_step(&input)?;
-    let admission: CleanupAdmission = decode_step(&admission)?;
-    let (workspace, archive_tip, quiescent) = task_cleanup_workspace_on(conn, &input.scope)?;
-    if workspace
-        .preparation
-        .as_ref()
-        .is_none_or(|workspace| workspace.repo_common_dir != common)
-    {
-        return Err(cleanup_integrity());
-    }
-    let branch = workspace.scope.workspace_branch(workspace.attempt.role);
-    let suffix = branch
-        .strip_prefix("swarm/")
-        .ok_or_else(cleanup_integrity)?;
-    Ok(Some(TaskCleanupStep {
-        id: id.to_owned(),
-        workspace,
-        quiescent,
-        archive_ref: format!("refs/swarm/archive/{suffix}"),
-        archive_tip,
-        tip,
-        effect: admission.effect,
-        state,
-        sender_boot: boot,
-        sender_armed: armed,
-        sender_started,
-        sender_process: process.as_deref().map(decode_step).transpose()?,
-        task_rev: rev,
-        admission,
-    }))
-}
-
-pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Result<()> {
-    let (cleanup, sending): (bool, bool) = db!(conn.query_row(
-        "SELECT kind='cleanup',state='sending' FROM integration_steps WHERE id=?1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    if !cleanup {
-        return Ok(());
-    }
-    if !sending {
-        return Err(cleanup_integrity());
-    }
-    let step = read_cleanup(conn, id)?;
-    require_cleanup_workspace_tx(conn, &step, false)?;
-    require_cleanup_writers_closed(conn, &step)?;
-    if step.effect != TaskCleanupEffect::Archive {
-        let (rev, workflow) = accepted_task_workflow(conn)?;
-        let authorized = match workflow.gate.cleanup.as_str() {
-            "auto" => step.admission.gate.is_none(),
-            "owner" if automatic_local_cleanup(conn, &step)? => true,
-            "owner" => match &step.admission.gate {
-                Some(gate) if cleanup_approved(&step) => {
-                    cleanup_gate_matches(conn, &step, gate, rev)?
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        if step.admission.workflow_rev != Some(rev) || !authorized {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "The cleanup Gate changed before the effect",
-            ));
-        }
-    }
-    Ok(())
-}
-
-// The archive already pins the work. An explicit Owner gate still governs
-// retirement of the final branch, independently of the checkout's lifetime.
-fn automatic_local_cleanup(conn: &Connection, step: &TaskCleanupStep) -> Result<bool> {
-    let scope = &step.workspace.scope;
-    Ok(step.effect == TaskCleanupEffect::RemoveWorktree
-        || db!(conn.query_row(
-            "SELECT gen>?2 FROM tasks WHERE id=?1",
-            params![scope.task, scope.r#gen],
-            |row| row.get::<_, bool>(0),
-        )))
-}
-
-fn require_cleanup_workspace_tx(
-    conn: &Connection,
-    step: &TaskCleanupStep,
-    allow_reconciled_effect: bool,
-) -> Result<()> {
-    let scope = &step.workspace.scope;
-    let eligible = cleanup_task_eligible_on(
-        conn,
-        scope,
-        step.task_rev,
-        step.admission.restart_clean_release.as_ref(),
-    )?;
-    let settling_previous_effect = allow_reconciled_effect
-        && step.reconciling()
-        && step.admission.restart_clean_release.is_some();
-    if !(eligible || settling_previous_effect) || !step.quiescent {
-        return Err(Error::new(
-            ErrorCode::AgentNotQuiescent,
-            "Terminal Workspace needs confirmed writer exit",
-        ));
-    }
-    Ok(())
-}
-
-fn cleanup_task_eligible_on(
-    conn: &Connection,
-    scope: &CommandScope,
-    task_rev: i64,
-    restart_clean_release: Option<&TaskRestartCleanReleaseAuthorization>,
-) -> Result<bool> {
-    if released_workspace_on(conn, scope, task_rev)? {
-        return Ok(true);
-    }
-    let Some(authorization) = restart_clean_release else {
+    let Some(attempt) = attempt else {
         return Ok(false);
     };
-    crate::task_attempts::task_restart_clean_release_authorization_valid_on(
-        conn,
-        scope,
-        authorization,
-    )
-}
-
-fn released_workspace_on(conn: &Connection, scope: &CommandScope, task_rev: i64) -> Result<bool> {
-    let mut query = db!(conn.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM task_custody_with_workspace c
-         JOIN tasks t ON t.id=c.task_id
-         JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
-         WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
-           AND (t.rev=?4 OR (t.rev>?4 AND c.gen<t.gen)) AND {RELEASED_TASK_WORKSPACE})"
-    )));
-    Ok(db!(query.query_row(
-        params![scope.task, scope.r#gen, scope.attempt_id, task_rev],
-        |row| row.get(0),
-    )))
-}
-
-fn cleanup_task_terminal_on(
-    conn: &Connection,
-    scope: &CommandScope,
-    task_rev: i64,
-) -> Result<bool> {
-    Ok(db!(conn.query_row(
-        "SELECT status IN ('done','cancelled') AND rev=?2 FROM tasks WHERE id=?1",
-        params![scope.task, task_rev],
-        |row| row.get(0),
-    )))
-}
-
-fn cancel_unstarted_cleanup_tx(
-    tx: &Transaction<'_>,
-    id: &str,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    advance(
-        tx,
-        StepFrom::CleanupUnstarted,
-        "cancelled",
-        "outcome='restart_clean_authority_invalid',updated_at=?2",
-        params![id, now],
-    )?;
-    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
-    Ok(())
-}
-
-fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) -> Result<()> {
-    let preparation = step
-        .workspace
-        .preparation
-        .as_ref()
-        .ok_or_else(cleanup_integrity)?;
-    let workspace = &preparation.worktree_path;
-    crate::work_truth::require_workspace_agents_idle(tx, workspace, None)?;
-    if Store::has_open_git_sources_within_on(tx, workspace)? {
-        return Err(Error::new(
-            ErrorCode::AgentNotQuiescent,
-            "A Git source in the Task Workspace is still open",
-        ));
-    }
-    Ok(())
-}
-
-fn wait_key(scope: &CommandScope) -> String {
-    format!("task-cleanup:{}", scope.attempt_id)
-}
-
-fn record_cleanup_wait_tx(
-    tx: &Transaction<'_>,
-    id: &str,
-    scope: &CommandScope,
-    state: &str,
-    reason: &str,
-    now: i64,
-) -> Result<Vec<Event>> {
-    let previous: Option<String> = db!(tx.query_row(
-        "SELECT outcome FROM integration_steps WHERE id=?1",
-        [id],
-        |row| row.get(0),
+    let gate = task_cleanup_gate_on(tx, &request.task_id, Some(&attempt))?
+        .ok_or_else(crate::tasks::stale_task_gate)?;
+    crate::tasks::require_open_task_gate(request, &gate)?;
+    let state = if request.reject.is_some() {
+        "rejected"
+    } else {
+        "approved"
+    };
+    db!(tx.execute(
+        "UPDATE workspaces SET outcome=json_set(outcome,'$.cleanup_gate.state',?2)
+         WHERE id=(SELECT workspace_id FROM task_attempts WHERE attempt_id=?1)",
+        params![attempt, state]
     ));
-    // The retry clock lives in the Store deadline, so a step whose state
-    // and outcome have not changed is not advanced again, whatever the
-    // outcome is. The first occurrence of an outcome is still written and
-    // still gives the first retry after 30 s. A wait that asks the Owner
-    // for an action has no timer: this match is the only list, and the
-    // deadline and dispatch queries read the stored wait. Every other code
-    // is a failed or racing read, a process that may still exit, or an
-    // update the step retries itself, so those keep their 30 s clock in
-    // the row the first time and in the dispatcher afterwards. A repeated
-    // wait never publishes a second event, which retention keeps forever.
-    // A selected gate try always advances: a current gate is parked out
-    // of selection, so a selected one is stale.
-    let decision = match reason {
-        "gate" => Some((
-            "Swarm will preserve the archive and recheck branch retirement policy.",
-            "Approve branch removal or reject it to keep the archived branch.",
-        )),
-        "workspace_outside_root" => Some((
-            "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
-            "Use the daemon root that owns this Workspace; do not move or rebind the checkout.",
-        )),
-        "dirty_workspace" => Some((
-            "Swarm will recheck the archived Workspace on a new Task event or daemon restart.",
-            "Preserve or remove uncommitted files before cleanup can proceed.",
-        )),
-        "archive_collision" => Some((
-            "Swarm will recheck the archive ref on a new Task event or daemon restart.",
-            "The archive ref lacks the recorded tip; restore it, keep other commits under another ref.",
-        )),
-        "protected_content" => Some((
-            "Swarm will recheck the checkout on a new Task event or daemon restart.",
-            "A reserved name or a repository or configuration entry is inside the checkout; rename it or move it out.",
-        )),
-        "identity_changed" => Some((
-            "Swarm will recheck the Workspace identity on a new Task event or daemon restart.",
-            "The Workspace has changed since cleanup was planned (project, branch or checkout identity). Let the current attempt finish, or discard the Workspace from the Task.",
-        )),
-        _ => None,
-    };
-    let same = previous.as_deref() == Some(reason);
-    let next = if state == "planned" || reason == "dirty_workspace" {
-        "planned"
-    } else {
-        "unknown"
-    };
-    let unchanged = same && state == next && reason != "gate";
-    let from = if state == "planned" {
-        StepFrom::CleanupPlanned
-    } else {
-        StepFrom::CleanupPending
-    };
-    if !unchanged {
-        advance(
-            tx,
-            from,
-            next,
-            "outcome=?2,updated_at=?3,sender_armed=CASE WHEN ?2='dirty_workspace' THEN 0 ELSE sender_armed END,sender_process=CASE WHEN ?2='dirty_workspace' THEN NULL ELSE sender_process END",
-            params![id, reason, now],
-        )?;
-    }
-    let wait = decision.map(|(next_step, action)| OwnerWait {
-        reason: format!("task_cleanup_{reason}"),
-        next_step: next_step.to_owned(),
-        next_at_ms: None,
-        owner_action: Some(action.to_owned()),
-    });
-    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), wait.as_ref(), now)?;
-    if same {
-        return Ok(Vec::new());
-    }
-    cleanup_wait_event(tx, id, scope, reason, now)
-}
-
-fn cleanup_wait_event(
-    tx: &Transaction<'_>,
-    id: &str,
-    scope: &CommandScope,
-    reason: &str,
-    now: i64,
-) -> Result<Vec<Event>> {
-    Ok(vec![insert_task_event(
-        tx,
-        now,
-        "task.workspace_cleanup_wait",
-        &scope.task,
-        json!({"task_id":scope.task,"step_id":id,"workspace_id":scope.attempt_id,"reason":reason}),
-    )?])
-}
-
-fn cleanup_integrity() -> Error {
-    Error::new(
-        ErrorCode::SourceIntegrity,
-        "Cleanup IntegrationStep does not match its retained Workspace",
-    )
-}
-
-#[cfg(test)]
-#[test]
-fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
-    crate::store_regression_tests::register_test_harness_metadata();
-    let path = std::env::temp_dir().join(format!("swarm-phase-{}.db", ulid::Ulid::generate()));
-    let mut store = Store::open(&path).unwrap();
-    let db = &store.connection;
-    db.execute_batch(
-        r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
-              budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)
-           VALUES ('t',1,1,'done','fixture','[]','report','direct',0,'[]','project','t',1,0,0,'{}',1,1,'a');
-           INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
-              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-           VALUES ('t',1,'a',1,'executor',1,'parked','spent','observed',1,'{}',1,1);
-           INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
-              requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
-           VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
-           UPDATE task_attempts SET workspace_id='task:a',start_op_id='start' WHERE attempt_id='a';
-           INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
-           SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
-              'null','{"effect":"remove_worktree"}',2 FROM task_assignment_history;"#,
-    ).unwrap();
-    let due = || {
-        store
-            .due_task_cleanup("t", 10, "", |id| id == "step")
-            .unwrap()
-            .unwrap()
-    };
-    let remove_tree = due();
-    db.execute_batch("UPDATE integration_steps SET updated_at=3")
-        .unwrap();
-    assert_eq!(due(), remove_tree);
-    db.execute_batch(
-        "UPDATE integration_steps SET admissions=json_set(admissions,'$.removal_wip.commit','tip')",
-    )
-    .unwrap();
-    let wip = due();
-    assert_ne!(wip, remove_tree);
-    db.execute_batch(
-        "UPDATE integration_steps SET admissions=json_set(admissions,'$.effect','remove_branch')",
-    )
-    .unwrap();
-    let remove_branch = due();
-    assert_ne!(remove_branch, wip);
-    assert_ne!(remove_branch, remove_tree);
-    assert_eq!(due(), remove_branch);
-
-    // A fresh controller sees the retained operation immediately. During
-    // this boot its ordinary suppression key leaves only the specific wait.
-    db.execute_batch(
-        r#"UPDATE integration_steps SET admissions=json_remove(admissions,'$.removal_wip');
-           UPDATE task_attempts SET route_binding_json='{"route_id":"r","routes_rev":1,"harness":"fixture",
-               "verified_version":"1","model":"m","account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"}';
-           UPDATE task_attempts SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
-    ).unwrap();
-    let observed = store.task_cleanup_step("step").unwrap();
-    // A concurrent settlement wins over a stale close: nothing is touched.
-    store
-        .connection
-        .execute_batch("UPDATE integration_steps SET sender_armed=1")
-        .unwrap();
-    assert!(
-        !store
-            .park_missing_task_repository(&observed, 4)
-            .unwrap()
-            .value
-    );
-    // No parked state remains: an active cleanup row is always dispatchable.
-    let cleanup = ("cleanup", "step", None);
-    assert!(
-        store
-            .prepare_task_dispatch_wait("t", &[cleanup])
-            .unwrap()
-            .is_some()
-    );
-    let mixed = store
-        .prepare_task_dispatch_wait(
-            "t",
-            &[
-                cleanup,
-                ("runtime", "other", None),
-                ("runtime", "another", None),
-            ],
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        mixed.reason,
-        "Swarm could not confirm progress on workspace cleanup; the agent operation"
-    );
-    // A lagged controller must recover the same scoped wake as the live bus.
-    let through = store.high_water().unwrap();
-    let completed = |agent: Option<i64>, task: &str| {
-        store
-            .connection
-            .execute(
-                "INSERT INTO events(ts,kind,family,agent,generation,source,data)
-             VALUES (7,'turn.completed','turn',?1,1,'runtime_exit',
-                     json_object('task_id','t','scope',json_object('task',?2)))",
-                params![agent, task],
-            )
-            .unwrap();
-        store.connection.last_insert_rowid()
-    };
-    completed(Some(1), "t");
-    completed(None, "other");
-    assert_eq!(store.task_dispatch_wake_after("t", through).unwrap(), None);
-    let seq = completed(None, "t");
-    assert_eq!(
-        store.task_dispatch_wake_after("t", through).unwrap(),
-        Some(seq)
-    );
-    assert_eq!(store.task_dispatch_wake_after("t", seq).unwrap(), None);
-    assert!(
-        store
-            .due_task_cleanup("t", 6, "", |_| true)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        store
-            .due_task_cleanup("t", 6, "", |id| id != "step")
-            .unwrap()
-            .is_none()
-    );
-    // An armed sender changes nothing when nothing is left to clean: the
-    // planned step finishes as done whatever effect it had reached.
-    let armed = store.task_cleanup_step("step").unwrap();
-    let closed = store.park_missing_task_repository(&armed, 7).unwrap();
-    assert!(closed.value);
-    assert_eq!(closed.events.len(), 1);
-    let row: (String, String, i64) = store
-        .connection
-        .query_row(
-            "SELECT state,outcome,sender_armed FROM integration_steps WHERE id='step'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(row.0, "done");
-    assert_eq!(row.1, "repository_absent");
-    assert_eq!(row.2, 0);
-    let phase: String = store
-        .connection
-        .query_row(
-            "SELECT phase FROM workspaces WHERE id='task:a'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(phase, "removed");
-    // A finished step is never driven again.
-    assert!(!store.park_missing_task_repository(&armed, 8).unwrap().value);
-    assert!(
-        store
-            .due_task_cleanup("t", 8, "", |_| true)
-            .unwrap()
-            .is_none()
-    );
-    drop(store);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[cfg(test)]
-#[test]
-fn cleanup_unstarted_unknown_step_replans_on_plan() {
-    crate::store_regression_tests::register_test_harness_metadata();
-    let path = std::env::temp_dir().join(format!("swarm-replan-{}.db", ulid::Ulid::generate()));
-    let mut store = Store::open(&path).unwrap();
-    store.connection.execute_batch(
-        r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
-              budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)
-           VALUES ('t',1,1,'done','fixture','[]','report','direct',0,'[]','project','t',1,0,0,'{}',1,1,'a');
-           INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
-              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-           VALUES ('t',1,'a',1,'executor',1,'parked','spent','observed',1,'{}',1,1);
-           INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
-              requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
-           VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
-           UPDATE task_attempts SET workspace_id='task:a',start_op_id='start' WHERE attempt_id='a';
-           INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
-           SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
-              'null','{"effect":"remove_worktree"}',2 FROM task_assignment_history;"#,
-    ).unwrap();
-    let (candidate, _, _) = store
-        .due_task_cleanup("t", 10, "", |id| id == "step")
-        .unwrap()
-        .unwrap();
-    let state_of = |store: &Store| {
-        store
-            .connection
-            .query_row(
-                "SELECT state,outcome,sender_boot FROM integration_steps WHERE id='step'",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .unwrap()
-    };
-    // The effect was journaled as begun (sender_boot set) but its sender
-    // never armed or started: the step is waiting for nothing.
-    store.connection.execute_batch(
-        "UPDATE integration_steps SET state='unknown',outcome='unknown',sender_boot='boot',updated_at=3",
-    )
-    .unwrap();
-    let planned = store.plan_task_cleanup(&candidate, 1_000_000, "").unwrap();
-    assert_eq!(planned.as_deref(), Some("step"));
-    assert_eq!(state_of(&store), ("planned".to_owned(), None, None));
-    // A sender that did start keeps the step in reconcile: no replan.
-    store.connection.execute_batch(
-        "UPDATE integration_steps SET state='unknown',outcome='unknown',sender_boot='boot',sender_started=1,updated_at=4",
-    )
-    .unwrap();
-    let kept = store.plan_task_cleanup(&candidate, 1_000_000, "").unwrap();
-    assert_eq!(kept.as_deref(), Some("step"));
-    assert_eq!(state_of(&store).0, "unknown");
-    drop(store);
-    std::fs::remove_file(path).unwrap();
+    crate::tasks::sync_task_notice_tx(tx, &format!("task-cleanup:{attempt}"), None, now)?;
+    Ok(true)
 }

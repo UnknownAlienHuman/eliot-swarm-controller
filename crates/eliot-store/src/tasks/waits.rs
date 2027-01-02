@@ -55,7 +55,7 @@ pub(crate) fn task_infra_retries() -> String {
                 AND s.verdict IS NULL AND s.closed_at IS NULL)
             WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
             WHEN 'integration' THEN t.held_reason='infra' AND NOT EXISTS(
-              SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.kind NOT IN ('cleanup','checkpoint_branch')
+              SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.kind<>'checkpoint_branch'
                 AND s.state IN ('sending','unknown','planned'))
             ELSE 0 END AND NOT {INFRA_TASK_CUSTODY_OPEN}")
 }

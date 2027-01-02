@@ -21,6 +21,114 @@ pub(crate) struct TaskWorkspaceResult {
 }
 
 impl WorkspaceManager {
+    pub(crate) async fn cleanup_task_workspace(
+        &self,
+        scope: &CommandScope,
+        discard: bool,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<bool> {
+        let cleanup = async {
+            let workspace = self
+                .inner
+                .store
+                .read(|store| store.released_task_workspace(scope))?;
+            if frozen_worktree_repository_absent(&workspace.git_preparation()?)? {
+                // Release the local path, but do not claim to have removed an
+                // upstream ref. Retry that publication only on a later wake.
+                return Ok(workspace.ready);
+            }
+            if workspace.ready
+                && !self
+                    .cleanup_task_git(&workspace, discard, shutdown.clone())
+                    .await?
+            {
+                return Ok(false);
+            }
+            self.cleanup_task_remote(&workspace, shutdown).await?;
+            Ok(true)
+        }
+        .await;
+        if matches!(cleanup, Ok(false)) {
+            return Ok(false); // Waiting for the Owner or a missing repository.
+        }
+        let events = self
+            .inner
+            .store
+            .finish_task_cleanup(scope, cleanup.as_ref().err())
+            .await?;
+        self.inner.bus.publish(&events);
+        if discard {
+            cleanup
+        } else {
+            Ok(cleanup.is_ok())
+        }
+    }
+
+    async fn cleanup_task_remote(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        use crate::git_actions::task_publication::{PublicationGit, PushReply};
+        use eliot_store::GitRemovalOutcome::{Foreign, Removed};
+        let rows = self
+            .inner
+            .store
+            .read(|store| store.task_remote_resources(workspace))?;
+        let policy = Arc::new(SecretPolicy::default());
+        for row in rows {
+            let (target, github) = self
+                .inner
+                .store
+                .read(|store| store.publication_removal(workspace, &row))?;
+            let outcome = if row.kind == "pull_request" {
+                let gh = github.as_ref().ok_or_else(|| {
+                    problem(ErrorCode::Unavailable, "Missing Task PR configuration")
+                })?;
+                task_publication::close_cleanup_pr(gh, &target, &row, &policy, shutdown.clone())
+                    .await?;
+                Removed
+            } else {
+                let mut git = PublicationGit::open(&target, shutdown.clone()).await?;
+                match git.remote_tip(&row.reference).await? {
+                    None => Removed,
+                    Some(tip) if tip != row.oid => Foreign,
+                    Some(_) => {
+                        let archive = format!(
+                            "refs/swarm/archive/{}-{}",
+                            row.reference.trim_start_matches("refs/heads/swarm/"),
+                            row.op_id
+                        );
+                        self.archive_task_tip(workspace, &archive, &row.oid).await?;
+                        match git
+                            .delete_branch(
+                                Some(&workspace.scope),
+                                &row.reference,
+                                &row.oid,
+                                None,
+                                policy.clone(),
+                            )
+                            .await?
+                        {
+                            PushReply::Succeeded | PushReply::AlreadyPresent => Removed,
+                            PushReply::LeaseLost => Foreign,
+                            _ => {
+                                return Err(problem(
+                                    ErrorCode::RemoteCheckFailed,
+                                    "Git could not delete the published Task branch",
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(event) = self.inner.store.settle_git_removal(&row, &outcome).await? {
+                self.inner.bus.publish(&[event]);
+            }
+        }
+        Ok(())
+    }
+
     /// Verify the exact managed checkout before attaching a ref observer.
     /// These directory handles must not outlive the probe: on Windows, doing
     /// so would prevent the existing Workspace owner from removing it.
@@ -796,7 +904,7 @@ async fn retain_task_wip(preparation: &WorkspacePreparation, wip: &TaskWip) -> R
     // Write-once by exact OID. Even after a lost reply two senders cannot
     // replace the ref. The authoritative read below decides the outcome.
     if !task_wip_ref_matches(preparation, wip).await? {
-        let _ = task_wip_git(
+        let _ = task_repo_git(
             preparation,
             &["update-ref", "--no-deref", &reference, &wip.commit, &absent],
         )
@@ -813,7 +921,7 @@ async fn require_task_wip(
     if head != wip.parent || !task_wip_ref_matches(preparation, wip).await? {
         return Err(wip_identity_changed());
     }
-    let output = task_wip_git(
+    let output = task_repo_git(
         preparation,
         &[
             "show",
@@ -835,7 +943,7 @@ async fn require_task_wip(
 
 async fn task_wip_ref_matches(preparation: &WorkspacePreparation, wip: &TaskWip) -> Result<bool> {
     let reference = wip.reference();
-    let output = task_wip_git(
+    let output = task_repo_git(
         preparation,
         &[
             "for-each-ref",
@@ -861,7 +969,7 @@ async fn task_wip_ref_matches(preparation: &WorkspacePreparation, wip: &TaskWip)
     Ok(true)
 }
 
-async fn task_wip_git(
+async fn task_repo_git(
     preparation: &WorkspacePreparation,
     args: &[&str],
 ) -> Result<crate::git_monitor::Captured> {

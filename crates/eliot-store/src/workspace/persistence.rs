@@ -274,7 +274,7 @@ pub(crate) fn record_work_commit_outcome_tx(
 }
 
 /// Both launch authorities reserve the same live path and branch. A removed
-/// Task row is historical evidence for its start, WIP and cleanup journal.
+/// Task row retains its start and WIP.
 pub(crate) fn reserve_workspace(
     tx: &Transaction<'_>,
     owner: core::ExecutionScope,
@@ -378,16 +378,13 @@ pub(crate) fn settle_task_creation(
 pub(crate) fn settle_task_cleanup_workspace_tx(
     tx: &Transaction<'_>,
     scope: &core::CommandScope,
-    tip: Option<&str>,
-    removed: bool,
     now: i64,
 ) -> Result<()> {
     require_workspace_change(tx.execute(
-        "UPDATE workspaces SET archive_oid=coalesce(?4,archive_oid),updated_at=?5,
-             phase=CASE WHEN ?6 THEN 'removed' ELSE phase END
+        "UPDATE workspaces SET phase='removed',updated_at=?4
          WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
-           AND phase='ready' AND (?4 IS NULL OR archive_oid IS NULL OR archive_oid=?4)",
-        params![scope.task,scope.r#gen,scope.attempt_id,tip,now,removed],
+           AND phase IN ('ready','removed')",
+        params![scope.task,scope.r#gen,scope.attempt_id,now],
     ))
 }
 

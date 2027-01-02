@@ -39,7 +39,7 @@
 | Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev; route_binding для claim/replace | task controller | Решение auto или owner; проверяет условия своего вида; изменение применимого основания или политики снимает допуск |
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |
-| Workspace | id, путь | workspace | Один пишущий ExecutionScope; Task Attempt сохраняет свои quarantine/cleanup fences и место не переиспользуется до сверки |
+| Workspace | id, путь | workspace | Один пишущий ExecutionScope; место занято до освобождения Workspace |
 | Hold | scope, reason | harness supervisor | Scope выбранной route binding либо доказанного общего Account; правила области и снятия — [routing.md](routing.md). Текстовый намёк не создаёт Hold |
 | Grant | principal, rev | владелец через конфигурацию | projects, methods, expires; доступ только к разрешённым remote-методам |
 | Note | task, n | Store по команде note | Task-specific; источник, применимость, SHA и статус; секреты отсекаются до записи |

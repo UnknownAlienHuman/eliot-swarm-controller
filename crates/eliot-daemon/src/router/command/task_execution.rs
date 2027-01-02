@@ -28,7 +28,7 @@ enum TaskDispatch {
     Agent(CommandScope, AttemptStatus),
     Result(String, String),
     Analysis(String),
-    Cleanup(CommandScope, String, Option<String>),
+    Cleanup(CommandScope),
 }
 impl TaskDispatch {
     fn control(&self) -> bool {
@@ -45,7 +45,7 @@ impl TaskDispatch {
             Self::Agent(scope, ..) => ("runtime", &scope.op_id),
             Self::Result(id, _) => ("result", id),
             Self::Analysis(id) => ("analysis", id),
-            Self::Cleanup(_, id, _) => ("cleanup", id),
+            Self::Cleanup(scope) => ("cleanup", &scope.attempt_id),
         };
         (kind, id.clone())
     }
@@ -58,7 +58,6 @@ impl TaskDispatch {
         admit: bool,
         skipped: &[DispatchKey],
         only: Option<DispatchKey>,
-        cleanup_root: &str,
     ) -> Result<Option<Self>> {
         let now = now_ms();
         let wants = |kind| only.as_ref().is_none_or(|key| key.0 == kind);
@@ -75,10 +74,9 @@ impl TaskDispatch {
         }
         if admit {
             if wants("cleanup")
-                && let Some((scope, id, phase)) =
-                    store.due_task_cleanup(task, now, cleanup_root, |id| accept("cleanup", id))?
+                && let Some(scope) = store.due_task_cleanup(task, |id| accept("cleanup", id))?
             {
-                return Ok(Some(Self::Cleanup(scope, id, phase)));
+                return Ok(Some(Self::Cleanup(scope)));
             }
             if agent.is_some() {
                 return Ok(agent);
@@ -161,11 +159,8 @@ impl Router {
         // Selecting work is a projection. The dispatchers recheck admission
         // and custody on the writer before performing an effect.
         let task = task_id.to_owned();
-        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let dispatch = self
-            .read_snapshot(move |store| {
-                TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root)
-            })
+            .read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None))
             .await?;
         Ok(dispatch.filter(|work| {
             !matches!(work, TaskDispatch::Analysis(_)) || self.task_admission_open()

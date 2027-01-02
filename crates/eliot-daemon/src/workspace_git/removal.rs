@@ -39,6 +39,12 @@ pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Res
     Ok(())
 }
 
+pub(crate) fn remove_worktree_residue(data_root: &Path, path: &str) -> Result<()> {
+    let root = canonical_root(&path_text(&data_root.join("worktrees"))?)?;
+    remove_dir_all(root, &destination_path(path)?)
+        .map_err(|error| problem(ErrorCode::Busy, &format!("{path}: {error}")))
+}
+
 // Git omits entries with a broken gitdir. For duplicate checkout names it
 // appends a number; a listed neighbour's backlink is not our registration.
 fn require_no_hidden_admin(common: &Path, target: &Path, listed: &[WorktreeEntry]) -> Result<()> {
@@ -242,13 +248,7 @@ impl WorkspaceGit {
                 ),
             ));
         }
-        let root = canonical_root(&path_text(&data_root.join("worktrees"))?)?;
-        remove_dir_all(root, &target).map_err(|error| {
-            problem(
-                ErrorCode::Busy,
-                &format!("{}: {error}", preparation.worktree_path),
-            )
-        })
+        remove_worktree_residue(data_root, &preparation.worktree_path)
     }
 
     /// Call only after confirmed mutator quiescence. Present/partial/conflicting

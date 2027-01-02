@@ -3,7 +3,7 @@ use eliot_core::api::is_git_oid;
 
 /// Snapshot changed Task files into an attributed commit without changing the
 /// checkout's index, worktree or branch. The caller must prove writer exit and
-/// journal the returned OID on this Attempt's Stop or cleanup Step.
+/// record the returned OID on this Attempt's Stop.
 pub(crate) async fn prepare_task_wip(
     workspace: &TaskWorkspaceCustody,
     (expected_branch, bound): (String, bool),

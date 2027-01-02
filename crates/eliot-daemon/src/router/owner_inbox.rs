@@ -157,16 +157,11 @@ impl Router {
                 action_id: id,
             };
             self.read_routed_task(move |s| binding.check(s)).await?;
-            let step = action.args["step"]
-                .as_str()
-                .ok_or_else(|| Error::new(ErrorCode::Invalid, "missing cleanup step"))?;
+            let scope = serde_json::from_value(action.args["scope"].take())
+                .map_err(|_| Error::new(ErrorCode::Invalid, "missing Task Workspace"))?;
             self.inner
                 .workspaces
-                .finish_checkout(
-                    step.to_owned(),
-                    true,
-                    self.operation_cancellation_receiver(),
-                )
+                .cleanup_task_workspace(&scope, true, self.operation_cancellation_receiver())
                 .await?;
             return decision_reply(false, Some(json!({"discarded":true})));
         }

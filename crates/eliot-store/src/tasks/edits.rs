@@ -286,7 +286,7 @@ pub(crate) fn held_publication_settled_tx(tx: &Transaction<'_>, task: &str) -> R
 
 pub(crate) fn task_has_open_integration_tx(conn: &Connection, task: &str) -> Result<bool> {
     Ok(db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps s WHERE kind NOT IN ('cleanup','checkpoint_branch')
+        "SELECT EXISTS(SELECT 1 FROM integration_steps s WHERE kind<>'checkpoint_branch'
          AND state IN ('planned','sending','unknown') AND (task_id=?1 OR (
              kind='push_main' AND state<>'planned' AND EXISTS(
              SELECT 1 FROM json_each(s.input,'$.train.members')

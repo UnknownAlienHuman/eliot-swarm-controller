@@ -19,7 +19,7 @@ macro_rules! publication_queue_heads {
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
          WHERE t.status='queued'
-           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
+           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir
                           AND s.state IN ('planned','sending','unknown')
                           AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait'))
          )"
@@ -33,7 +33,7 @@ impl Store {
         format!(
             "SELECT task_id,outcome,updated_at+CASE WHEN outcome='remote_unreadable' AND state<>'unknown'
                  THEN {ORIGIN_RECOVERY_BACKOFF_MS} ELSE {} END AS deadline
-             FROM integration_steps WHERE kind NOT IN ('cleanup','checkpoint_branch')
+             FROM integration_steps WHERE kind<>'checkpoint_branch'
                AND (state IN ('sending','unknown')
                  OR (state='planned' AND outcome='lease_lost'))",
             Self::TASK_RECHECK_MS
@@ -102,7 +102,7 @@ impl Store {
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "{}, retained_steps AS (
                  SELECT * FROM integration_steps INDEXED BY integration_steps_repo_open
-                 WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+                 WHERE state IN ('planned','sending','unknown')
                    AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
                    AND NOT (kind='checkpoint_branch' AND sender_armed=1 AND sender_process IS NULL)
              ), work AS (
@@ -373,7 +373,7 @@ pub(crate) fn queued_publication_blocker_on(
                            WHERE json_extract(m.value,'$.candidate.author.task')=?2),
                     s.sender_armed=1 AND s.sender_process IS NULL
              FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-             WHERE s.common_dir=?1 AND s.kind<>'cleanup' AND s.state IN ('planned','sending','unknown')
+             WHERE s.common_dir=?1 AND s.state IN ('planned','sending','unknown')
                AND NOT (s.kind='push_main' AND s.state='planned' AND s.outcome IS 'gate_wait')
              ORDER BY s.updated_at,s.id LIMIT 1",
             params![repository,task],
@@ -1062,6 +1062,7 @@ pub(super) fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationSt
 #[cfg(test)]
 mod rebuild_fifo_tests {
     use super::*;
+    use crate::projects::{publication_registration_unavailable, publication_target_if_registered};
 
     #[test]
     fn publication_registration_absence_is_not_missing_policy() {
