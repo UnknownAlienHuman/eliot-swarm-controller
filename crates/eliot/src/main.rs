@@ -300,7 +300,10 @@ async fn run_inner(cli: Cli) -> ExitCode {
     let is_plugin = matches!(&cli.command, Some(CliCommand::Plugin(_)));
     let data_dir = if matches!(&cli.command, Some(CliCommand::Stand(_))) {
         if cli.data_dir.is_some() || cli.id.is_some() {
-            return report_failure(Failure::new(2, "stand uses its own path and mutation IDs"));
+            return report_failure(Failure::new(
+                2,
+                "stand takes its folder as its argument: call swarm stand down <PATH>, without --data-dir or --id",
+            ));
         }
         PathBuf::new()
     } else {

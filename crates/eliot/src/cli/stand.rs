@@ -378,7 +378,7 @@ async fn inventory(prune: bool, json: bool) -> Result<u8, Failure> {
             .map_err(Failure::for_read)?
             .unwrap_or(false);
         if prune {
-            if !alive && expiry <= eliot_client::startup::daemon_now_ms() as i64 {
+            if expiry <= eliot_client::startup::daemon_now_ms() as i64 {
                 down(path, json).await?;
             }
         } else {
