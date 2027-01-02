@@ -6,6 +6,7 @@ const BASE: i64 = 252;
 const UPGRADES: &[&str] = &[
     include_str!("../migrations/253.sql"),
     include_str!("../migrations/254.sql"),
+    include_str!("../migrations/255.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

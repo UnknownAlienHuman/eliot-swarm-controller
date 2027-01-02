@@ -201,7 +201,7 @@ pub(super) fn verify_stand_daemon_exit(
 }
 
 async fn stop_stand_agents(data_dir: &Path, stops: &mut Vec<String>) -> Result<(), Failure> {
-    for summary in agents_inner(data_dir, true)
+    for summary in stand_agents(data_dir)
         .await?
         .into_values()
         .filter(|agent| !agent.state.is_terminal())
@@ -317,10 +317,6 @@ pub(super) fn check_same_daemon(data_dir: &Path, expected: &DaemonInfo) -> Resul
     Ok(())
 }
 
-pub(super) async fn status(data_dir: &Path) -> Result<DaemonStatusResponse, Failure> {
-    status_inner(data_dir, false).await
-}
-
 async fn status_inner(
     data_dir: &Path,
     use_stand_owner: bool,
@@ -369,37 +365,16 @@ async fn ready_status_inner(
         .map_err(Failure::for_read)
 }
 
-pub(super) async fn status_admission(data_dir: &Path) -> Option<String> {
-    ready_status_inner(data_dir, false)
-        .await
-        .ok()
-        .map(|status| status.admission)
-}
-
-pub(super) async fn agents(data_dir: &Path) -> Result<BTreeMap<String, AgentSummary>, Failure> {
-    agents_inner(data_dir, false).await
-}
-
-async fn agents_inner(
-    data_dir: &Path,
-    use_stand_owner: bool,
-) -> Result<BTreeMap<String, AgentSummary>, Failure> {
+async fn stand_agents(data_dir: &Path) -> Result<BTreeMap<String, AgentSummary>, Failure> {
     let mut request = AgentListRequest {
         archived: ArchivedFilter::Include,
         ..AgentListRequest::default()
     };
     let mut agents = BTreeMap::new();
     loop {
-        let mut page: AgentListResponse = if use_stand_owner {
-            stand_owner_call_typed(data_dir, "agent.list", &request).await
-        } else {
-            crate::cli::support::call_typed(data_dir, "agent.list", &request).await
-        }
-        .map_err(Failure::for_read)?;
-        // One agent's stale native notice must never abort a daemon
-        // update: drop notices their rows cannot vouch for, mirroring
-        // the producer, before validating (older daemons still emit
-        // them).
+        let mut page: AgentListResponse = stand_owner_call_typed(data_dir, "agent.list", &request)
+            .await
+            .map_err(Failure::for_read)?;
         for row in &mut page.agents {
             row.summary.retain_bound_native_notice();
         }

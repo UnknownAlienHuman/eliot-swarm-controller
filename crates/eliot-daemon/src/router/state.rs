@@ -3,7 +3,6 @@ use super::*;
 use crate::monitor::GitBaseNoticeConfig;
 use eliot_core::api::WorkerTaskHealth;
 use std::sync::atomic::AtomicU8;
-use tokio::sync::RwLock;
 
 pub(crate) struct RpcLogContext {
     pub(crate) principal: String,
@@ -69,8 +68,7 @@ pub(super) struct RouterInner {
     worker_registration_missing_logged: Mutex<HashSet<String>>,
     pub(super) automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
     pub(super) mode: Arc<AtomicU8>,
-    pub(super) restart_lease: Arc<Mutex<Option<RestartLease>>>,
-    pub(super) restart_writes: RwLock<()>,
+    pub(super) supervisor_restart: std::sync::OnceLock<String>,
     pub(super) shutdown_ready: AtomicBool,
     #[cfg(windows)]
     pub(super) windows: AsyncMutex<restart::Windows>,
@@ -212,8 +210,7 @@ impl Router {
                 worker_registration_missing_logged: Mutex::new(HashSet::new()),
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
                 mode: Arc::new(AtomicU8::new(MODE_OPEN)),
-                restart_lease: Arc::default(),
-                restart_writes: RwLock::new(()),
+                supervisor_restart: Default::default(),
                 shutdown_ready: AtomicBool::new(false),
                 #[cfg(windows)]
                 windows: AsyncMutex::default(),

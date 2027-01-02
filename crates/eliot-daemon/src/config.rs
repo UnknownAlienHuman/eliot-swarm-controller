@@ -1111,16 +1111,6 @@ pub(crate) struct ExternalTimings {
     pub(crate) ipc_write_secs: u64,
     /// Grace for the monitor to stop during daemon shutdown.
     pub(crate) monitor_shutdown_grace_secs: u64,
-    /// Lease a daemon restart holds while the old process drains.
-    pub(crate) restart_lease_secs: u64,
-    /// Grace between sealing the Store and the restart readback.
-    pub(crate) restart_seal_grace_secs: u64,
-    /// Sleep before the restart exit thread reopens the sealed Store;
-    /// stays below the update client's own exit wait
-    /// (`[cli] update_restart_exit_wait_secs`).
-    pub(crate) restart_readback_sleep_secs: u64,
-    /// Waiting for the restart readback to settle.
-    pub(crate) restart_readback_wait_secs: u64,
     /// One RPC to a plugin host process.
     pub(crate) plugin_rpc_deadline_secs: u64,
     /// Owner interrupt of a plugin RPC.
@@ -1159,10 +1149,6 @@ impl Default for ExternalTimings {
             ipc_read_secs: 35,
             ipc_write_secs: 10,
             monitor_shutdown_grace_secs: 20,
-            restart_lease_secs: 120,
-            restart_seal_grace_secs: 10,
-            restart_readback_sleep_secs: 110,
-            restart_readback_wait_secs: 120,
             plugin_rpc_deadline_secs: 30,
             plugin_rpc_interrupt_secs: 10,
             plugin_rpc_grace_secs: 2,
@@ -1184,22 +1170,12 @@ impl Default for ExternalTimings {
 
 impl ExternalTimings {
     fn validate(self) -> core::Result<Self> {
-        let fields: [(&str, u64); 22] = [
+        let fields = [
             ("ipc_read_secs", self.ipc_read_secs),
             ("ipc_write_secs", self.ipc_write_secs),
             (
                 "monitor_shutdown_grace_secs",
                 self.monitor_shutdown_grace_secs,
-            ),
-            ("restart_lease_secs", self.restart_lease_secs),
-            ("restart_seal_grace_secs", self.restart_seal_grace_secs),
-            (
-                "restart_readback_sleep_secs",
-                self.restart_readback_sleep_secs,
-            ),
-            (
-                "restart_readback_wait_secs",
-                self.restart_readback_wait_secs,
             ),
             ("plugin_rpc_deadline_secs", self.plugin_rpc_deadline_secs),
             ("plugin_rpc_interrupt_secs", self.plugin_rpc_interrupt_secs),

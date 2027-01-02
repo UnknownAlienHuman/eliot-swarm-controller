@@ -181,25 +181,6 @@ impl<'a> ResumeCommandArgs<'a> {
     }
 }
 
-/// An Owner continuation binds Resume to a retained Stop instead of taking text.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ResumeContinuationArgs<'a> {
-    pub continue_from_stop: &'a str,
-}
-
-impl<'a> ResumeContinuationArgs<'a> {
-    pub fn read(args: &'a Value) -> crate::Result<Self> {
-        args.as_object()
-            .and_then(|_| Self::deserialize(args).ok())
-            .ok_or_else(|| {
-                crate::Error::new(
-                    ErrorCode::Invalid,
-                    "continuation Resume requires an exact Stop command ID",
-                )
-            })
-    }
-}
-
 /// Stop's force bit and the daemon's typed escalation reason. Unknown or
 /// malformed fields in retained rows keep their historical false default.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -259,7 +240,6 @@ pub fn is_deterministic_pre_admission_rejection(code: &str) -> bool {
             | "bad_state"
             | "capacity_unavailable"
             | "conflict"
-            | "daemon_update_in_progress"
             | "frame_too_large"
             | "handed_off"
             | "invalid"

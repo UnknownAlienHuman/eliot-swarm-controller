@@ -115,7 +115,7 @@ impl OwnerBoot {
                 _ => None,
             },
             OwnerInboxKind::Stuck => match subject.split_once(':') {
-                Some(("command" | "switch" | "update-stop", id)) => return command(id),
+                Some(("command" | "switch", id)) => return command(id),
                 Some(("restart-capacity", key)) => key.split_once(":g"),
                 Some(("handoff" | "runtime-adoption" | "runtime-journal", key)) => {
                     key.strip_prefix("agent:").and_then(|s| s.split_once(':'))
@@ -214,7 +214,6 @@ fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
         ErrorCode::Busy
             | ErrorCode::Capacity
             | ErrorCode::CapacityUnavailable
-            | ErrorCode::DaemonUpdateInProgress
             | ErrorCode::Internal
             | ErrorCode::PlatformIo
             | ErrorCode::Timeout
@@ -299,7 +298,7 @@ impl Router {
             if boot.waits.is_empty() {
                 return;
             }
-            // No writer or restart lease is held while a member is fenced.
+            // No writer is held while a member is fenced.
             select_all(boot.waits.drain().map(|(_, wait)| wait)).await;
         }
     }
@@ -325,7 +324,6 @@ impl Router {
                     break;
                 }
             };
-            let _write = self.inner.restart_writes.read().await;
             if !self.background_admission_open() {
                 break;
             }
@@ -353,14 +351,13 @@ impl Router {
     pub(crate) async fn dispatch_rebuilt_commands(
         &self,
         keys: tokio::sync::mpsc::Receiver<Vec<String>>,
-        update_attempt: Option<&str>,
         on_restart: OnRestart,
         owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
     ) -> (Result<Option<Error>>, Result<Option<Error>>) {
         let mut workers = JoinSet::new();
         let mut order = ResumeOrder::default();
         let scan = self
-            .dispatch_admissions(keys, update_attempt, &mut workers, &mut order)
+            .dispatch_admissions(keys, &mut workers, &mut order)
             .await;
         if scan.is_err() {
             return (
@@ -369,11 +366,7 @@ impl Router {
             );
         }
         tokio::join!(
-            async {
-                let retry = finish_resumes(workers, scan).await?;
-                self.spawn_update_stop_recovery(None);
-                Ok(retry)
-            },
+            finish_resumes(workers, scan),
             self.recover_ordered_restart_agents(on_restart, order, Some(owner_inventory)),
         )
     }
@@ -381,16 +374,9 @@ impl Router {
     async fn dispatch_admissions(
         &self,
         mut keys: tokio::sync::mpsc::Receiver<Vec<String>>,
-        update_attempt: Option<&str>,
         workers: &mut JoinSet<Result<Option<Error>>>,
         order: &mut ResumeOrder,
     ) -> Result<()> {
-        if let Some(attempt) = update_attempt {
-            let mut store = self.inner.store.admission().await;
-            if let Some(event) = store.write(|s, now| s.import_update_commit(attempt, now))? {
-                self.publish_locked(&[event]);
-            }
-        }
         let ids = keys.recv().await.ok_or_else(incomplete_inventory)?;
         drop(keys);
         for id in ids {

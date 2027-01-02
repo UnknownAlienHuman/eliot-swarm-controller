@@ -132,7 +132,7 @@ fn dispatch_launch_tx(
         now,
     )?);
     capacity::require_reservation_tx(tx, agent_num, 1)?;
-    events.extend(super::restart_queue::retire_sealed(
+    events.extend(super::restart_queue::retire_deferred(
         tx,
         agent_num,
         agent.generation,

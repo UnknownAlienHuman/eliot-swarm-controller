@@ -457,7 +457,7 @@ impl Store {
             native_notice: status.native_notice,
         };
         // Never emit a notice this summary cannot vouch for: one odd row
-        // must not abort a whole list or a daemon update.
+        // must not abort a whole list.
         summary.retain_bound_native_notice();
         Ok(summary)
     }

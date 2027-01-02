@@ -130,7 +130,6 @@ impl Store {
                 preparation,
                 context.remote,
                 context.owner_process,
-                None,
                 now,
             )?;
             let project = admitted_project(tx, &admission)?;
@@ -407,7 +406,6 @@ impl Store {
                 preparation,
                 intent.metadata.remote_context.as_ref(),
                 intent.metadata.owner_process.as_ref(),
-                None,
                 now,
             )?;
             if admitted_project(tx, &admission)? != *project {

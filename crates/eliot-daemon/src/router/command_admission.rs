@@ -12,7 +12,6 @@ pub(crate) struct PreparedSubmission {
 pub(super) enum SubmissionScope {
     Verify,
     Verified,
-    DirectRpc,
 }
 
 impl Router {
@@ -206,35 +205,6 @@ impl Router {
                 self.check_command_admission_mode(&submission.request().verb)?;
                 self.reject_secret_command_args(submission.request())?;
                 Ok::<_, Error>((submission, None))
-            } else if request.verb == "resume"
-                && request
-                    .args
-                    .get(eliot_core::CONTINUE_FROM_STOP_ARG)
-                    .is_some()
-            {
-                require_owner(principal)?;
-                self.check_command_admission_mode("resume")?;
-                self.reject_secret_command_args(&request)?;
-                let agent = request.target.as_deref().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "continuation Resume requires an Agent target",
-                    )
-                })?;
-                let generation = request.expected_generation.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "continuation Resume requires an exact generation",
-                    )
-                })?;
-                let stop = eliot_core::ResumeContinuationArgs::read(&request.args)?;
-                let turn = self.inner.store.read(|snapshot| {
-                    snapshot.continuation_stop_turn(agent, generation, stop.continue_from_stop)
-                })?;
-                let text = self
-                    .continuation_brief(agent, generation, Some(&turn))
-                    .await?;
-                Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
                 let PreparedSubmission {
                     request,
@@ -246,11 +216,7 @@ impl Router {
                         request,
                         principal,
                         false,
-                        if context.direct_command_rpc {
-                            SubmissionScope::DirectRpc
-                        } else {
-                            SubmissionScope::Verified
-                        },
+                        SubmissionScope::Verified,
                         routing::LaunchRouting {
                             owner_automation: context.owner_automation,
                             ..Default::default()
@@ -374,23 +340,14 @@ impl Router {
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
         let request = submission.request();
-        let preflight =
-            self.preflight_command_submission(store.read()?, principal, request, context)?;
-        if let Some(admission) = preflight.retained {
+        if let Some(admission) =
+            self.preflight_command_submission(store.read()?, principal, request, context.remote)?
+        {
             return Ok(admission);
         }
         crate::rpc_latency::measure_admission(|| {
             store.write(|s, now| {
-                s.submit_with_context(
-                    principal,
-                    submission,
-                    workspace,
-                    SubmissionContext {
-                        restart_send: preflight.restart_send.as_deref(),
-                        ..context
-                    },
-                    now,
-                )
+                s.submit_with_context(principal, submission, workspace, context, now)
             })
         })
     }
@@ -400,16 +357,15 @@ impl Router {
         store: &eliot_store::Store,
         principal: &str,
         request: &SubmitCommand,
-        context: SubmissionContext<'_>,
-    ) -> Result<CommandSubmissionPreflight> {
+        remote: Option<&eliot_core::RemoteCallContext>,
+    ) -> Result<Option<Admission>> {
         let binding = crate::store_lock::command_submissions::current_binding();
         preflight_command_submission(
             store,
             principal,
             request,
-            context,
+            remote,
             &self.inner.mode,
-            &self.inner.restart_lease,
             binding.as_ref(),
         )
     }
@@ -463,8 +419,6 @@ impl Router {
                 remote: context.remote.cloned(),
                 owner_process: context.owner_process.cloned(),
                 owner_automation: context.owner_automation,
-                direct_command_rpc: context.direct_command_rpc,
-                restart_send: None,
             },
             owner_decision,
             queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
@@ -515,7 +469,6 @@ impl Router {
                 &self.inner.command_submits,
                 CommandBatchContext {
                     mode: Arc::clone(&self.inner.mode),
-                    restart_lease: Arc::clone(&self.inner.restart_lease),
                     bus: self.inner.bus.clone(),
                 },
             )
@@ -535,11 +488,7 @@ impl Router {
     }
 
     pub(super) fn check_command_admission_mode(&self, verb: &str) -> Result<()> {
-        check_command_admission_mode(&self.inner.mode, &self.inner.restart_lease, verb)
-    }
-
-    pub(super) fn lossless_quiescing(&self) -> bool {
-        lossless_quiescing(&self.inner.mode, &self.inner.restart_lease)
+        check_command_admission_mode(&self.inner.mode, verb)
     }
 
     pub(super) async fn replay_command_submission(
@@ -982,12 +931,7 @@ impl Router {
             self.verify_native_control_target(&request).await?;
         }
         self.check_safe_point_steer_target(&request).await?;
-        if !(matches!(submission_scope, SubmissionScope::DirectRpc)
-            && request.verb == "send"
-            && self.lossless_quiescing())
-        {
-            self.check_command_admission_mode(&request.verb)?;
-        }
+        self.check_command_admission_mode(&request.verb)?;
         if request.verb == "detach" {
             self.hydrate_detach_generation(&mut request).await?;
         }

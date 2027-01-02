@@ -554,7 +554,6 @@ error_codes! {
     RemoteCheckFailed => "remote_check_failed",
     RemoteTransportUnsupported => "remote_transport_unsupported",
     RepositoryBusy => "repository_busy",
-    RestartBusy => "restart_busy",
     RestartWatchdog => "restart_watchdog",
     ResumeRejected => "resume_rejected",
     RetentionAge => "retention_age",

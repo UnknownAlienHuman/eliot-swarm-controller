@@ -1938,9 +1938,8 @@ pub(super) fn stop_agent_tx(
         if pending_id == command_id {
             continue;
         }
-        // A restart preparation owns parked input across the stop; sealing
-        // then adoption promotes it. Cancelling here would lose an
-        // update-parked SEND the deadline stop races with the session end.
+        // Deferred process-loss input survives stop settlement until its
+        // Resume promotes it or retirement settles it.
         if super::restart_queue::is_parked(tx, &pending_id)? {
             continue;
         }

@@ -31,13 +31,9 @@ impl Router {
             {
                 return Ok(());
             }
-            let preflight = self.preflight_command_submission(
-                store.read()?,
-                "owner",
-                &request,
-                SubmissionContext::default(),
-            )?;
-            if preflight.retained.is_some() {
+            let preflight =
+                self.preflight_command_submission(store.read()?, "owner", &request, None)?;
+            if preflight.is_some() {
                 return Ok(());
             }
             let reaction = AttentionStep {
@@ -49,14 +45,7 @@ impl Router {
             };
             let Some((admission, event)) = store.write(|s, now| {
                 s.submit_claimed_attention_command(
-                    "owner",
-                    request,
-                    workspace,
-                    preflight.restart_send.as_deref(),
-                    agent,
-                    generation,
-                    &reaction,
-                    now,
+                    "owner", request, workspace, agent, generation, &reaction, now,
                 )
             })?
             else {

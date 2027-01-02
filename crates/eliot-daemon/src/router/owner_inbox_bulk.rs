@@ -244,8 +244,6 @@ impl Router {
                     });
                 }
                 Err(error) => {
-                    // Update quiesce is transient. Recovery reads the same
-                    // decision ID before retrying admission after reopen.
                     retry |= error.code.is_transient();
                     result.failed.push(failed_error(item, mutation_id, error));
                 }

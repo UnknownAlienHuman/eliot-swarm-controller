@@ -16,18 +16,6 @@ pub struct WriteAdmission {
     pub is_new: bool,
 }
 
-enum ReceiptWrite<'a> {
-    Ordinary(&'a str),
-    Restart(RestartSources<'a>),
-}
-
-#[derive(Default)]
-pub struct RestartSources<'a> {
-    pub live: &'a [(String, i64)],
-    /// Generations whose host read back the retained journal under the startup fence.
-    pub exited: &'a [(String, i64)],
-}
-
 impl Store {
     /// Persist an idempotent non-command write. L1 uses this for daemon shutdown;
     /// command admission remains in the commands table.
@@ -41,36 +29,7 @@ impl Store {
         now: i64,
     ) -> Result<WriteAdmission> {
         self.ensure_writer_healthy()?;
-        let outcome = self.record_write_inner(
-            id,
-            principal,
-            ReceiptWrite::Ordinary(method),
-            semantic_payload,
-            result,
-            now,
-        );
-        self.fault_on_persistence_error(&outcome);
-        outcome.map(|(admission, _)| admission)
-    }
-
-    pub fn record_restart(
-        &mut self,
-        id: &str,
-        principal: &str,
-        semantic_payload: &Value,
-        result: &Value,
-        now: i64,
-        sources: RestartSources<'_>,
-    ) -> Result<(WriteAdmission, Vec<Event>)> {
-        self.ensure_writer_healthy()?;
-        let outcome = self.record_write_inner(
-            id,
-            principal,
-            ReceiptWrite::Restart(sources),
-            semantic_payload,
-            result,
-            now,
-        );
+        let outcome = self.record_write_inner(id, principal, method, semantic_payload, result, now);
         self.fault_on_persistence_error(&outcome);
         outcome
     }
@@ -79,15 +38,11 @@ impl Store {
         &mut self,
         id: &str,
         principal: &str,
-        intent: ReceiptWrite<'_>,
+        method: &str,
         semantic_payload: &Value,
         result: &Value,
         now: i64,
-    ) -> Result<(WriteAdmission, Vec<Event>)> {
-        let (method, restart, sources) = match intent {
-            ReceiptWrite::Ordinary(method) => (method, false, RestartSources::default()),
-            ReceiptWrite::Restart(sources) => ("daemon.shutdown", true, sources),
-        };
+    ) -> Result<WriteAdmission> {
         require_nonempty(principal, "principal")?;
         require_nonempty(method, "method")?;
         validate_ulid(id)?;
@@ -103,7 +58,6 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let mut restart_events = Vec::new();
         if command_binding(&tx, id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -117,88 +71,12 @@ impl Store {
                     "write id is already bound to another principal, method, or payload",
                 ));
             }
-            // A receipt alone (including one written by an older release)
-            // cannot authorize restarting this daemon epoch.
-            if restart {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "restart receipt is already recorded",
-                ));
-            }
             let result = decode_json(&old_result)?;
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((
-                WriteAdmission {
-                    result,
-                    is_new: false,
-                },
-                Vec::new(),
-            ));
-        }
-        if restart {
-            // Recheck under the immediate transaction before gaps and receipt.
-            let lossless = semantic_payload["lossless_drain"] == true;
-            if lossless && !sources.exited.is_empty() {
-                let proven = restart_exited_agents_on(&tx, sources.live)?;
-                for (agent, generation) in proven
-                    .into_iter()
-                    .filter(|key| sources.exited.contains(key))
-                {
-                    lifecycle::transition_lost_tx(
-                        &tx,
-                        parse_agent_id(&agent)?,
-                        generation,
-                        now,
-                        core::DAEMON_RESTART_REASON,
-                        &AgentLossEvidence::default(),
-                        &mut restart_events,
-                    )?;
-                }
-            }
-            if has_restart_work_on(&tx, lossless, &[])? {
-                return Err(Error::new(
-                    ErrorCode::RestartBusy,
-                    "admitted work is still running",
-                ));
-            }
-            if lossless {
-                let prepare_id = required_string(semantic_payload, "restart_id")?;
-                restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
-            }
-            for (agent, generation) in sources.live {
-                let agent_num = parse_agent_id(agent)?;
-                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "restart gap Agent was not found")
-                })?;
-                if *generation <= 0 || current.generation != *generation {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "restart gap generation is no longer current",
-                    ));
-                }
-                observer::require_controlled(&current)?;
-                if !current.is_terminal() {
-                    restart_events.extend(source_handoff::native_restart_gaps_tx(
-                        &tx, &current, id, now,
-                    )?);
-                }
-            }
-        }
-        if method == "daemon.shutdown" && !restart {
-            match semantic_payload["mode"].as_str() {
-                Some("prepare_restart") if semantic_payload["drain_seconds"].is_u64() => {
-                    restart_queue::park(&tx, id)?;
-                }
-                Some("cancel_restart") => {
-                    if let Some(restart_id) = semantic_payload["restart_id"].as_str() {
-                        restart_queue::unpark(&tx, restart_id)?;
-                        restart_events.push(restart_queue::record_update_cancelled(
-                            &tx, restart_id, now,
-                        )?);
-                    }
-                }
-                _ => {}
-            }
+            return Ok(WriteAdmission {
+                result,
+                is_new: false,
+            });
         }
         validate_external_call_id(&tx, id, now)?;
 
@@ -212,16 +90,10 @@ impl Store {
             crate::owner_decisions::enqueue_batch_tx(&tx, id)?;
         }
         commit_transaction(tx, &self.write_faulted)?;
-        if restart {
-            self.write_faulted.restarting.set(true);
-        }
-        Ok((
-            WriteAdmission {
-                result: result.clone(),
-                is_new: true,
-            },
-            restart_events,
-        ))
+        Ok(WriteAdmission {
+            result: result.clone(),
+            is_new: true,
+        })
     }
 }
 

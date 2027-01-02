@@ -5,11 +5,6 @@ impl PluginHost {
         self.state.startup_closed.store(true, Ordering::SeqCst);
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn restart_groups(&self) -> Vec<crate::platform::unix::ProcessGroupIdentity> {
-        self.state.agent_custodies.restart_groups()
-    }
-
     #[cfg(windows)]
     async fn force_detached_agents(
         &self,
@@ -134,7 +129,7 @@ impl PluginHost {
         Ok(())
     }
 
-    pub(crate) async fn force_all(&self, restart: bool) {
+    pub(crate) async fn force_all(&self) {
         self.close_startup_admission();
         let entries: HashMap<_, _> = {
             let _startup = self.state.startup_gate.lock().await;
@@ -148,10 +143,8 @@ impl PluginHost {
         let until = Instant::now() + rpc_deadline() + STOP_GRACE + STOP_GRACE + rpc_grace();
         let signals = entries.iter().map(|(key, sender)| async move {
             #[cfg(windows)]
-            if !restart {
-                self.force_windows_agent(key, None, until).await;
-            }
-            match await_daemon_force_reply(sender, restart, until).await {
+            self.force_windows_agent(key, None, until).await;
+            match await_daemon_force_reply(sender, until).await {
                 Ok(()) => {}
                 Err(error) if error.code == ErrorCode::TransportClosed => {
                     self.mark_reader_unavailable(key).await;
@@ -172,9 +165,7 @@ impl PluginHost {
             self.cancel_discoveries(),
             async {
                 #[cfg(windows)]
-                if !restart {
-                    self.force_detached_agents(&entries, until).await;
-                }
+                self.force_detached_agents(&entries, until).await;
             },
         );
         if !closed {
@@ -191,77 +182,11 @@ impl PluginHost {
         self.state.running.lock_recover().0.len()
     }
 
-    /// Exact generations whose native readers are currently owned by this host.
-    /// The Store validates each generation and its committed source owners when
-    /// the planned-restart coverage gaps are written.
-    pub(crate) fn live_source_generations(&self) -> Vec<(String, i64)> {
-        let running = self.state.running.lock_recover();
-        let mut generations = running
-            .agents()
-            .map(|(key, _)| (key.id, key.generation))
-            .collect::<Vec<_>>();
-        generations.sort_unstable();
-        generations
-    }
-
-    pub(crate) fn try_restart_startup_gate(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        self.state.startup_gate.try_lock().map_err(|_| {
-            Error::new(
-                ErrorCode::RestartBusy,
-                "owned Runtime startup is still running",
-            )
-        })
-    }
-
-    pub(crate) fn restart_owned_generations(&self) -> Vec<(String, i64)> {
-        let mut owned = self.live_source_generations();
-        // A reader can still be draining after the route has been removed.
-        let readers = self.state.source_readers.lock_recover();
-        owned.extend(
-            readers
-                .iter()
-                .filter(|(_, reader)| {
-                    !reader.reader.is_finished()
-                        || reader
-                            .owner
-                            .as_ref()
-                            .is_some_and(|owner| !owner.is_finished())
-                })
-                .map(|(key, _)| (key.id.clone(), key.generation)),
-        );
-        owned
-    }
-
-    pub(crate) async fn replay_exited_restart_sources(
-        &self,
-        exited: &[(String, i64)],
-    ) -> Result<()> {
-        for (agent, generation) in exited {
-            replay_agent_source(
-                &self.state,
-                agent,
-                *generation,
-                AgentSourceReplay::RestartSeal,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn controls_generation(&self, agent: &str, generation: i64) -> bool {
         let key = AgentKey {
             id: agent.to_owned(),
             generation,
         };
         self.state.running.lock_recover().contains_key(&key)
-    }
-
-    pub(crate) fn set_planned_restart_cutoff(&self, cutoff: &str) {
-        *self.state.planned_restart_cutoff.lock_recover() = Some(cutoff.to_owned());
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn planned_restart_attempt(&self) -> Option<String> {
-        self.state.planned_restart_cutoff.lock_recover().clone()
     }
 }

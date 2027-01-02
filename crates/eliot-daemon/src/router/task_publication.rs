@@ -700,7 +700,9 @@ impl Router {
         workers: &mut PublicationWorkers,
         running: &mut HashMap<String, PublicationSlot>,
     ) {
-        if matches!(work, TaskPublicationWork::Candidate { .. }) && !self.task_admission_open() {
+        if matches!(work, TaskPublicationWork::Candidate { .. })
+            && !self.background_admission_open()
+        {
             return;
         }
         let repository = work.repository().to_owned();
@@ -897,7 +899,7 @@ impl Router {
         let id = Ulid::generate().to_string();
         let event = {
             let mut store = self.inner.store.control_admission().await;
-            if publication_stopping(shutdown) || !self.task_admission_open() {
+            if publication_stopping(shutdown) || !self.background_admission_open() {
                 return Ok(None);
             }
             store.write(|s, now| {

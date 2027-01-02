@@ -169,17 +169,10 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                 let update = &plan.update;
                 verify_candidate(update).and_then(|()| {
                     crate::operator::backup_store(&root)?;
-                    spawn_daemon(
-                        &update.binary,
-                        &update.cwd,
-                        &root,
-                        &mcp_url,
-                        self_birth,
-                        Some(&update.attempt),
-                    )
+                    spawn_daemon(&update.binary, &update.cwd, &root, &mcp_url, self_birth)
                 })
             } else {
-                spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None)
+                spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth)
             };
             match result {
                 Ok(child) => {
@@ -331,7 +324,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 let verified = previous_sha256.as_deref().map_or(Ok(()), |hash| {
                                     verify_rollback_executable(&executable, hash)
                                 });
-                                match verified.and_then(|()| spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None)) {
+                                match verified.and_then(|()| spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth)) {
                                     Ok(child) => {
                                         let pid = child.id();
                                         started = tokio::time::Instant::now();
@@ -940,7 +933,6 @@ fn spawn_daemon(
     root: &Path,
     mcp_url: &str,
     identity_birth: u64,
-    update_attempt: Option<&str>,
 ) -> Result<Child> {
     #[expect(
         clippy::disallowed_methods,
@@ -963,9 +955,6 @@ fn spawn_daemon(
         )
         .env("ELIOT_CONTAINER_MCP_URL", mcp_url)
         .stdin(Stdio::null());
-    if let Some(attempt) = update_attempt {
-        command.args(["--upgrade-attempt", attempt]);
-    }
     command.process_group(0);
     command.kill_on_drop(true);
     command

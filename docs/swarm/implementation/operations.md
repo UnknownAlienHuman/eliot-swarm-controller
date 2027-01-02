@@ -4,7 +4,7 @@
 
 **Зачем.** Вещи, без которых систему нельзя держать в работе неделями: триггеры, наблюдение чужих сессий, атрибуция, учёт расхода, хранение, часы, диск, обновление и откат. Большинство — вторая волна (этап 12).
 
-**Владеет.** Исполнение триггеров по [config.md](config.md); discover и swarm task adopt; трейлеры и swarm who; usage на Attempt; сроки хранения; порог диска; crash-записи; swarm daemon update (дренаж, замена, откат); Docker.
+**Владеет.** Исполнение триггеров по [config.md](config.md); discover и swarm task adopt; трейлеры и swarm who; usage на Attempt; сроки хранения; порог диска; crash-записи; swarm daemon update (проверка, замена, откат); Docker.
 
 **Вход.** Event, расписание, структурированный usage, факты диска, команда обновления.
 
@@ -15,7 +15,7 @@
 - Процессы, которые Swarm не запускал, он не сигналит никогда.
 - Новые claim требуют настроенного резерва `disk_reserve_mb` и возможности durable-записи; 5 % свободного места — предупреждение, а не самостоятельный запрет.
 - Локальный профиль работает под учётной записью владельца; операции обслуживания не требуют второй Windows-учётки, отдельного GitHub App или network jail. Более строгие ограничения включаются отдельно и должны быть реально проверены.
-- Миграции схемы Store только вперёд, перед миграцией онлайн-бэкап.
+- Миграции схемы Store только вперёд; перед миграцией офлайн-бэкап `eliot.db.backup`.
 
 **Зависит от.** [daemon.md](daemon.md), [store.md](store.md), [config.md](config.md).
 
@@ -108,21 +108,20 @@ Claude убирает правила вместе с конфигурацией 
 
 ### Рестарт, обновление, откат, упаковка
 
-- `swarm daemon update` drains the old daemon, takes a SQLite backup as `eliot.db.backup`, then starts the candidate. The candidate migrates the database and must answer before the update succeeds. If it does not answer, stop it, restore the backup with SQLite and start the previous binary. Keep one backup; remove it at the next update after success. No backup metadata or evidence may block startup.
-- Restart skips queued input for ended generations and cancelled Tasks. A chat without a process or without native progress for 30 minutes does not block restart. Dispatched commands still settle.
+- `swarm daemon update <binary> [--json]` checks the candidate on a Store copy, stops the daemon as with `daemon stop --force`, saves one offline SQLite backup (`eliot.db.backup`) and starts the candidate. If it fails to answer, the updater restores the backup, starts the previous build and reports the rollback.
+- Normal startup recovery continues the same Attempt, reruns interrupted checks and delivers accepted sends once. It skips queued input for ended generations and cancelled Tasks.
 - `daemon install` selects the initial image. A scheduled update requires its supervisor to be running; it starts the selected image after the updater releases the operator lock.
 - On Windows, `swarm app install` copies the running release's `swarm.exe` and `swarm-desktop.exe` to the current user's private `%LOCALAPPDATA%\Programs\Eliot Swarm` directory, adds the Start Menu shortcut and HKCU Uninstall entry, and never enables autostart. No administrator rights are needed. Before install or uninstall, verify the folder marker (`app-install.json`) and registry `InstallId` against the SHA-256 identity of the SID and canonical path, and the shortcut against the expected desktop path. Never adopt an unmarked folder or key. Repeat installation to repair missing files or registrations. Both commands accept `--dry-run`. `swarm app uninstall` drains this data directory's daemon and waits for its exit, removes its autostart, shortcut, Uninstall entry and app files, and prints the retained data directory. Locked images get unique temporary names in TEMP or beside the app directory on the same volume. Any retained path is reported.
-- Only the data directory selected at desktop startup is eligible for installed app refresh or rollback. A stand, a private AppData override or another root must leave the account installation untouched. Without an installation marker, skip the app step before checking write access. After a ready decision, `swarm daemon update` refreshes installed files from staged images whether or not the desktop is running. Replace only a live companion that the updater started and recorded (PID and creation time). Never reopen an exited one. Windows launched from the shortcut stay open; the updater does not look for them. If refresh fails, use the staged companion instead, report `partial` and retain the backup. Rollback happens before app refresh and leaves installed files alone.
+- Only the data directory selected at desktop startup is eligible for installed app refresh or rollback; a stand, private AppData override or other root leaves the account installation untouched. Without an installation marker, skip the app step before checking write access. After a ready decision, `swarm daemon update` refreshes installed files from staged images whether or not the desktop is running. Replace only a live companion the updater started and recorded (PID and creation time); never reopen an exited one. Windows launched from the shortcut stay open; the updater does not look for them. If refresh fails, use the staged companion, report `partial` and retain the backup. Rollback runs before app refresh and leaves installed files alone.
 - Stand check: after both update and rollback on a separate root, verify that neither installed hash changed. In an isolated Windows account with the desktop's selected root, verify both installed hashes against the staged or retained release, the recorded companion's PID with its window open and closed, the unchanged shortcut window and the `app` result in `daemon update --json`.
 - A session journal that does not match the database is moved aside; its chat is shown as interrupted and remains resumable. Other journals and old update artifacts never block startup and may be ignored or aged out.
-- A retained `prepare_restart` receipt records the original admission. Only its matching live lease holds the fence. After expiry, cancellation or daemon restart, use a new preparation ID. Replaying the old ID leaves its receipt unchanged and cannot renew the lease.
 
 #### Update and rollback runbook
 
 - A release is eligible for production after successful [release tests on Stage](../../../.agents/skills/swarm-build-test/SKILL.md) (Owner decision `01MASSSR72G6V16G62Y4QFT7ZH`, rev `1`).
 - If a checkout permission journal survives an interrupted removal, use the previous compatible release to restore permissions before retrying. Do not clear that journal by hand.
 - Before production rollout, migrate a disposable SQLite copy with `--operator-check-store <private-dir>/.eliot.db.update-check.tmp`. Rehearse on an authorized private stand, never on production.
-- Check `daemon update --json`: `ready` means status answered, `partial` means a Resume or desktop step needs attention. On `rolled_back` check the previous release with `status`; on `rollback_failed` read `rollback_error` and retain the backup. After a crash check status first and start normally if offline.
+- Check `daemon update --json`: `ready` means the new build answered, `partial` means the desktop refresh needs attention. On `rolled_back` the previous release runs; on `rollback_failed` read `rollback_error` and retain the backup. After a crash check status first and start normally if offline.
 - Before rolling back to `79e5e5df`, settle or cancel every Task awaiting executor replacement because its route changed. Verify that none remains in `gate:replace_executor` with reason `route_changed`. That release cannot decode the reason and stops the entire Task controller.
 - Before rolling back to `6d73aab0`, cancel Tasks with findings in saved local work: that release would hand the flagged snapshot to a replacement executor.
 - Before rolling back to a release that approves individual pushes, decide all open merge Gates. If a Gate was still open at rollback, edit that Task on the previous release to restart admission. The previous release supersedes an unpublished Candidate approval and asks for a decision on the prepared push.

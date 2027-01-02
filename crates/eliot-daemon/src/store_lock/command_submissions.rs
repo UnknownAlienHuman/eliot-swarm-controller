@@ -3,7 +3,7 @@ use super::StoreLock;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::{Error, ErrorCode, Result, SubmitCommand, api::OwnerInboxItemRef};
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Admission, SubmissionContext};
+use eliot_store::Admission;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -12,36 +12,11 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
 };
-use tokio::{
-    sync::{Mutex as AsyncMutex, oneshot},
-    time::Instant,
-};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 pub(crate) const MODE_OPEN: u8 = 0;
-pub(crate) const MODE_QUIESCE: u8 = 1;
-pub(crate) const MODE_RESTART: u8 = 2;
-pub(crate) const MODE_DRAIN: u8 = 3;
-pub(crate) const MODE_FORCE: u8 = 4;
-
-pub(crate) struct RestartLease {
-    pub(crate) id: String,
-    pub(crate) lossless: bool,
-    pub(crate) expires: tokio::time::Instant,
-    pub(crate) deadline: tokio::time::Instant,
-}
-
-impl RestartLease {
-    pub(crate) fn active(&self, now: Instant) -> bool {
-        now < self.expires
-    }
-}
-
-pub(crate) fn update_launch_refusal() -> Error {
-    Error::new(
-        ErrorCode::DaemonUpdateInProgress,
-        "daemon update in progress, retry after the update finishes",
-    )
-}
+pub(crate) const MODE_DRAIN: u8 = 1;
+pub(crate) const MODE_FORCE: u8 = 2;
 
 /// Only live RPCs own prepared inputs. The FIFO indexes them until the
 /// writer takes a group, without holding payloads after cancellation.
@@ -125,11 +100,6 @@ pub(crate) struct CommandSubmitReceipt {
     pub(crate) writer_wait: std::time::Duration,
 }
 
-pub(crate) struct CommandSubmissionPreflight {
-    pub(crate) retained: Option<Admission>,
-    pub(crate) restart_send: Option<String>,
-}
-
 #[derive(Clone)]
 pub(crate) struct OwnerDecisionBinding {
     pub(crate) item: OwnerInboxItemRef,
@@ -160,7 +130,6 @@ pub(crate) fn current_binding() -> Option<OwnerDecisionBinding> {
 
 pub(crate) struct CommandBatchContext {
     pub(crate) mode: Arc<AtomicU8>,
-    pub(crate) restart_lease: Arc<Mutex<Option<RestartLease>>>,
     pub(crate) bus: Bus,
 }
 
@@ -170,93 +139,36 @@ pub(crate) struct CommandSubmitDelivery {
 }
 
 /// Run every check that precedes the admission transaction: retained
-/// readback, owner binding, the restart lease and shutdown gate, and the
+/// readback, owner binding, the shutdown gate, and the
 /// answer-target read. Single and grouped admission share it so both
 /// refuse the same submissions before any COMMIT.
 pub(crate) fn preflight_command_submission(
     store: &eliot_store::Store,
     principal: &str,
     request: &SubmitCommand,
-    context: SubmissionContext<'_>,
+    remote: Option<&eliot_core::RemoteCallContext>,
     mode: &AtomicU8,
-    restart_lease: &Mutex<Option<RestartLease>>,
     owner_decision: Option<&OwnerDecisionBinding>,
-) -> Result<CommandSubmissionPreflight> {
-    if let Some(admission) = store.replay_command_submission(principal, request, context.remote)? {
-        return Ok(CommandSubmissionPreflight {
-            retained: Some(admission),
-            restart_send: None,
-        });
+) -> Result<Option<Admission>> {
+    if let Some(admission) = store.replay_command_submission(principal, request, remote)? {
+        return Ok(Some(admission));
     }
     if let Some(binding) = owner_decision {
         binding.check(store)?;
     }
-    // The direct RPC exemption must survive asynchronous preparation.
-    // The mode fence keeps the selected lease fixed through admission.
-    let restart_send = context
-        .direct_command_rpc
-        .then(|| restart_send_preparation(mode, restart_lease, &request.verb))
-        .flatten();
-    if restart_send.is_none() {
-        check_command_admission_mode(mode, restart_lease, &request.verb)?;
-    }
-    if let Some(preparation) = request.args.get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
-        && !(context.direct_command_rpc
-            && principal == "owner"
-            && context.remote.is_none()
-            && request.verb == "stop"
-            && request.args["force"] == false
-            && request.args[eliot_core::UPDATE_STOP_RESUME_ARG]
-                .as_str()
-                .is_some_and(|id| {
-                    id != request.id
-                        && ulid::Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id)
-                })
-            && request.target.is_some()
-            && request.expected_generation.is_some()
-            && request.expected_turn_id.is_some()
-            && mode.load(Ordering::SeqCst) == MODE_QUIESCE
-            && restart_lease.lock_recover().as_ref().is_some_and(|lease| {
-                preparation.as_str() == Some(lease.id.as_str())
-                    && lease.lossless
-                    && lease.active(Instant::now())
-            }))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "an update Stop requires the Owner's open preparation and an exact Agent and turn",
-        ));
-    }
+    check_command_admission_mode(mode, &request.verb)?;
     if request.verb == "answer" {
         validate_answer_request(store, request)?;
     }
-    Ok(CommandSubmissionPreflight {
-        retained: None,
-        restart_send,
-    })
+    Ok(None)
 }
 
-pub(crate) fn check_command_admission_mode(
-    mode: &AtomicU8,
-    restart_lease: &Mutex<Option<RestartLease>>,
-    verb: &str,
-) -> Result<()> {
+pub(crate) fn check_command_admission_mode(mode: &AtomicU8, verb: &str) -> Result<()> {
     let current = mode.load(Ordering::SeqCst);
-    if verb == "launch" && matches!(current, MODE_QUIESCE | MODE_RESTART) {
-        return Err(update_launch_refusal());
-    }
-    if matches!(current, MODE_FORCE | MODE_RESTART) {
+    if current == MODE_FORCE {
         return Err(Error::new(
             ErrorCode::Unavailable,
             "daemon is shutting down",
-        ));
-    }
-    if lossless_quiescing(mode, restart_lease)
-        && !matches!(verb, "stop" | "interrupt" | "approve" | "deny" | "answer")
-    {
-        return Err(Error::new(
-            ErrorCode::DaemonUpdateInProgress,
-            "daemon is waiting for admitted work to finish before update",
         ));
     }
     if matches!(verb, "launch" | "resume" | "send" | "attach") && current != MODE_OPEN {
@@ -266,32 +178,6 @@ pub(crate) fn check_command_admission_mode(
         ));
     }
     Ok(())
-}
-
-pub(crate) fn lossless_quiescing(
-    mode: &AtomicU8,
-    restart_lease: &Mutex<Option<RestartLease>>,
-) -> bool {
-    mode.load(Ordering::SeqCst) == MODE_QUIESCE
-        && restart_lease
-            .lock_recover()
-            .as_ref()
-            .is_some_and(|lease| lease.lossless)
-}
-
-fn restart_send_preparation(
-    mode: &AtomicU8,
-    restart_lease: &Mutex<Option<RestartLease>>,
-    verb: &str,
-) -> Option<String> {
-    if verb != "send" || mode.load(Ordering::SeqCst) != MODE_QUIESCE {
-        return None;
-    }
-    restart_lease
-        .lock_recover()
-        .as_ref()
-        .filter(|lease| lease.lossless && lease.active(Instant::now()))
-        .map(|lease| lease.id.clone())
 }
 
 fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) -> Result<()> {
@@ -374,7 +260,7 @@ impl StoreLock {
         // own timing scope, since every item reports its own wait.
         let mut store = self.group_admission().await;
         let acquired_at = std::time::Instant::now();
-        let mut batch = queue.take_group();
+        let batch = queue.take_group();
         if batch.is_empty() {
             return Vec::new();
         }
@@ -383,14 +269,7 @@ impl StoreLock {
         let mut replies: Vec<Option<Result<CommandSubmitReceipt>>> =
             Vec::with_capacity(batch.len());
         let mut admittable = Vec::with_capacity(batch.len());
-        for pending in batch.iter_mut() {
-            let submission_context = SubmissionContext {
-                remote: pending.item.remote.as_ref(),
-                owner_process: pending.item.owner_process.as_ref(),
-                owner_automation: pending.item.owner_automation,
-                direct_command_rpc: pending.item.direct_command_rpc,
-                restart_send: None,
-            };
+        for pending in &batch {
             let writer_wait = pending
                 .queued_at
                 .map_or(std::time::Duration::ZERO, |queued| {
@@ -401,25 +280,22 @@ impl StoreLock {
                     s,
                     &pending.item.principal,
                     pending.item.submission.request(),
-                    submission_context,
+                    pending.item.remote.as_ref(),
                     &context.mode,
-                    &context.restart_lease,
                     pending.owner_decision.as_ref(),
                 )
             }) {
-                Ok(preflight) => {
-                    if let Some(retained) = preflight.retained {
-                        replies.push(Some(Ok(CommandSubmitReceipt {
-                            admission: retained,
-                            commit: None,
-                            writer_wait,
-                        })));
-                        admittable.push(false);
-                    } else {
-                        pending.item.restart_send = preflight.restart_send;
-                        replies.push(None);
-                        admittable.push(true);
-                    }
+                Ok(Some(admission)) => {
+                    replies.push(Some(Ok(CommandSubmitReceipt {
+                        admission,
+                        commit: None,
+                        writer_wait,
+                    })));
+                    admittable.push(false);
+                }
+                Ok(None) => {
+                    replies.push(None);
+                    admittable.push(true);
                 }
                 Err(error) => {
                     replies.push(Some(Err(error)));

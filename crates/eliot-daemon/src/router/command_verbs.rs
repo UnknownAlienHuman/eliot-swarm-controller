@@ -28,15 +28,6 @@ fn interrupt_ack_matches(command: &Command, value: &Value) -> bool {
         && value["turn_id"].as_str() == command.turn_id.as_deref()
 }
 
-pub(super) fn update_stop_settle_wait() -> Duration {
-    // Include the interruption, turn proof, Host Stop phases, and time to
-    // submit the Stops and read their committed receipts.
-    owner_interrupt_timeout()
-        + STOP_TURN_GRACE
-        + super::PluginHost::stop_reply_budget()
-        + Duration::from_secs(11)
-}
-
 impl Router {
     /// Execute one frozen local branch integration and settle its short typed result.
     pub(super) async fn execute_git_integrate_command(
@@ -1225,10 +1216,7 @@ impl Router {
             return None;
         }
         let stop_basis = failed_basis.as_deref().unwrap_or_else(|| {
-            if dispatched.principal == "owner"
-                && dispatched.args.get("update_stop_preparation").is_none()
-                && proof.is_complete()
-            {
+            if dispatched.principal == "owner" && proof.is_complete() {
                 "runtime_already_exited"
             } else {
                 "owned_process_exit"

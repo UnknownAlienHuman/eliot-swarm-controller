@@ -412,7 +412,7 @@ pub(super) async fn follow(
                                 ensure_recheck(&context, &mut retained, &mut rechecks, &mut recheck_owners, &agent);
                             }
                         }
-                        "provider.hold_cleared" | "daemon.update_cancelled"
+                        "provider.hold_cleared"
                             if resume_pending || resume_running => {}
                         "process.started" | "process.exited" | "process.unknown"
                         | "session.ended" | "agent.stopped" | "agent.lost"

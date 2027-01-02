@@ -646,7 +646,7 @@ impl Store {
                    AND (c.state = 'dispatched'
                         OR (c.state IN ('accepted', 'queued') AND NOT EXISTS (
                            SELECT 1 FROM restart_deferred_sends d WHERE d.command_id = c.id
-                             AND d.sealed = 1 AND d.native_ref = a.native_ref
+                             AND d.native_ref = a.native_ref
                              AND d.native_scope = a.native_scope))
                         OR (c.verb = 'stop' AND c.principal = 'owner' AND c.state = 'applied')
                         OR (c.verb = 'stop'

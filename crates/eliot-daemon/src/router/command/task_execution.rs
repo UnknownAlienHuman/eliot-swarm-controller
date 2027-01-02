@@ -102,7 +102,7 @@ impl Router {
     // mode fence through the actual claim, never through preparation.
     async fn task_claim_admission(&self) -> Option<crate::store_lock::StoreAdmission<'_>> {
         let admission = self.inner.store.admission().await;
-        self.task_admission_open().then_some(admission)
+        self.background_admission_open().then_some(admission)
     }
 
     async fn reconcile_task(
@@ -113,7 +113,7 @@ impl Router {
         bus: &Bus,
     ) -> Result<Option<TaskDispatch>> {
         use eliot_store::TaskControllerAction as Action;
-        let claim = admit && self.task_admission_open();
+        let claim = admit && self.background_admission_open();
         let task = task_id.to_owned();
 
         let action = self
@@ -162,7 +162,7 @@ impl Router {
             .read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None))
             .await?;
         Ok(dispatch.filter(|work| {
-            !matches!(work, TaskDispatch::Analysis(_)) || self.task_admission_open()
+            !matches!(work, TaskDispatch::Analysis(_)) || self.background_admission_open()
         }))
     }
 

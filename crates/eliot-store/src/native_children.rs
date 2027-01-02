@@ -41,7 +41,6 @@ macro_rules! native_progress_select {
         )
     };
 }
-pub(super) use native_progress_select;
 const NATIVE_PROGRESS_SQL: &str = native_progress_select!("?1", "?2");
 const NATIVE_PROGRESS_PAGE_SQL: &str = concat!(
     "SELECT (",

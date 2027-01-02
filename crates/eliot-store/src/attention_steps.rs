@@ -216,7 +216,6 @@ impl Store {
         principal: &str,
         request: SubmitCommand,
         preparation: Option<WorkspacePreparationInput>,
-        restart_send: Option<&str>,
         agent: &str,
         generation: i64,
         reaction: &AttentionStep,
@@ -253,7 +252,6 @@ impl Store {
                 preparation,
                 None,
                 None,
-                restart_send,
                 now,
             )?;
             let event = insert_attention_step(&tx, agent, generation, reaction, now)?;

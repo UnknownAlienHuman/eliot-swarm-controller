@@ -449,13 +449,7 @@ pub(super) fn admit_stop_member(
         ),
         json!({"command_id": request.id, "verb": "stop"}),
     )?);
-    if principal == "owner"
-        && stop.interrupt_runtime_unavailable.is_none()
-        && request
-            .args
-            .get(core::UPDATE_STOP_PREPARATION_ARG)
-            .is_none()
-    {
+    if principal == "owner" && stop.interrupt_runtime_unavailable.is_none() {
         events.extend(task_attempts::pause_agent_task_tx(tx, agent_num, now)?);
     }
     Ok(())
@@ -1353,7 +1347,6 @@ fn admit_resume_tx(
     principal: &str,
     request: &SubmitCommand,
     payload_digest: &[u8],
-    continuation_text: Option<&str>,
     explicit_owner_resume: bool,
     now: i64,
     events: &mut Vec<Event>,
@@ -1366,46 +1359,20 @@ fn admit_resume_tx(
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     require_resume_admission_tx(tx, &agent, request, explicit_owner_resume)?;
-    if continuation_text.is_none()
-        && request
-            .args
-            .as_object()
-            .is_some_and(|args| args.keys().any(|key| key != "text"))
+    if request
+        .args
+        .as_object()
+        .is_some_and(|args| args.keys().any(|key| key != "text"))
     {
         return Err(Error::new(
             ErrorCode::Unsupported,
             "resume accepts only new linked input text; profile and subject are retained",
         ));
     }
-    let (text, resume_args) = if let Some(text) = continuation_text {
-        if principal != "owner" || request.expected_generation != Some(agent.generation) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "continuation Resume requires the Owner and exact generation",
-            ));
-        }
-        let args = core::ResumeContinuationArgs::read(&request.args)?;
-        if args.continue_from_stop.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "continue_from_stop must be a non-empty string",
-            ));
-        }
-        handoff::continuation_stop_turn_tx(
-            tx,
-            &agent.id,
-            agent.generation,
-            args.continue_from_stop,
-        )?;
-        (Some(text.to_owned()), json!(args))
-    } else {
-        (
-            core::ResumeCommandArgs::read(&request.args)?
-                .text
-                .map(str::to_owned),
-            json!({}),
-        )
-    };
+    let text = core::ResumeCommandArgs::read(&request.args)?
+        .text
+        .map(str::to_owned);
+    let resume_args = json!({});
     if let Some(text) = &text {
         require_nonempty(text, "args.text")?;
         check_input(text)?;
@@ -2092,7 +2059,6 @@ fn submit_tx_mode(
         mut request,
         reserved_launch,
         event,
-        continuation_text,
         launch_owner_rules,
         disk_available,
     } = submission;
@@ -2262,7 +2228,6 @@ fn submit_tx_mode(
             principal,
             &request,
             &payload_digest,
-            continuation_text.as_deref(),
             principal == "owner" && !restart_resume && !implicit_resume,
             now,
             &mut events,

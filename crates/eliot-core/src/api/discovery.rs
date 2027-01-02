@@ -570,15 +570,6 @@ impl Method {
         self.response_schema.get_or_init(self.output)
     }
 
-    /// Launch attempts get a specific refusal while the Store is sealed.
-    pub fn is_launch(&self, params: &Value) -> bool {
-        match self.handler {
-            MethodHandler::LaunchEnqueue | MethodHandler::ProjectAssignmentLaunch => true,
-            MethodHandler::CommandSubmit => params["verb"] == "launch",
-            _ => false,
-        }
-    }
-
     /// Intentional waits are excluded from RPC service latency.
     pub fn is_long_poll(&self, params: &Value) -> bool {
         match self.handler {
@@ -828,9 +819,6 @@ macro_rules! swarm_methods {
             DaemonShutdown: "daemon.shutdown", $crate::api::DaemonShutdownRequest => $crate::api::DaemonShutdownResponse,
                 true, [Owner], false, 150, direct shutdown(request, principal),
                 "Request drain or force shutdown; acknowledgement is not process-exit proof.", {"id":$crate::api::discovery::EXAMPLE_ID,"mode":"drain"};
-            DaemonRestartStatus: "daemon.restart_status", $crate::api::DaemonRestartStatusRequest => $crate::api::DaemonRestartStatusResponse,
-                false, [Owner], false, 30, direct rpc_restart_status(request),
-                "Read blockers and renew the in-memory lease for an exact restart preparation.", {"restart_id":$crate::api::discovery::EXAMPLE_ID};
             DaemonUpdateHealth: "daemon.update.health", $crate::api::UpdateHealthRequest => $crate::api::UpdateHealthResponse,
                 false, [Owner], false, 30, direct update_health(request, principal),
                 "Read update readiness, live inventory or boot continuation evidence.", {"action":"boot"};

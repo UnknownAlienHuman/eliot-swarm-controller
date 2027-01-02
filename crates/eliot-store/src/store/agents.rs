@@ -407,7 +407,6 @@ pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
               OR c.link_kind = 'send' AND EXISTS (
                   SELECT 1 FROM commands p WHERE p.id = c.parent_command
                     AND p.verb = 'resume'
-                    AND json_type(p.args, '$.continue_from_stop') IS NULL
                     AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
                                     WHERE r.command_id = p.id))))
 ";
@@ -841,7 +840,6 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         crate::task_attempts::close_terminal_analysis_tx(&tx)?;
-        restart_queue::close_resolved_update_stop_waits_tx(&tx, None, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {
@@ -912,8 +910,8 @@ impl Store {
                     };
                     db!(tx.execute(
                         "INSERT INTO restart_deferred_sends
-                            (command_id,restart_id,native_scope,native_ref,sealed)
-                            SELECT ?1,'daemon_restart',native_scope,native_ref,1 FROM agents WHERE id=?2",
+                            (command_id,restart_id,native_scope,native_ref)
+                            SELECT ?1,'daemon_restart',native_scope,native_ref FROM agents WHERE id=?2",
                         params![id, num]
                     ));
                     events.push(insert_daemon_command_event(
@@ -991,7 +989,6 @@ impl Store {
         }
         drop(dispatched_statement);
 
-        restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
         let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
         Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;

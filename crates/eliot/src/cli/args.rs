@@ -1758,11 +1758,6 @@ pub(crate) struct DaemonArgs {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     pub(crate) desktop: bool,
-    #[arg(long, hide = true, requires = "foreground")]
-    pub(crate) upgrade_attempt: Option<String>,
-    /// Stop active turns through normal custody when the update wait expires.
-    #[arg(long, global = true)]
-    pub(crate) interrupt_on_deadline: bool,
     #[command(subcommand)]
     pub(crate) action: Option<DaemonAction>,
 }
@@ -1786,17 +1781,10 @@ pub(crate) enum DaemonAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Drain admitted work and start a new daemon release.
+    /// Check the release, stop the daemon and start its replacement.
     Update {
         /// Release directory or path to the replacement Swarm executable.
-        #[arg(required_unless_present = "cancel", conflicts_with = "cancel")]
-        release: Option<PathBuf>,
-        /// Reopen admission for the named update drain if it has not sealed.
-        #[arg(long, value_name = "PREPARE_ID", conflicts_with = "wait_seconds")]
-        cancel: Option<String>,
-        /// Maximum seconds to let already-admitted work finish.
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=eliot_core::api::MAX_UPDATE_DRAIN_SECS))]
-        wait_seconds: u64,
+        release: PathBuf,
     },
 }
 

@@ -75,7 +75,6 @@ enum ToolBatchOutcome {
         batches: usize,
         group_bytes: usize,
     },
-    RestartCutoff(String),
     Unsettled(Error),
 }
 
@@ -104,7 +103,6 @@ impl ReadyToolBatches {
     /// A full queue uses the original single-batch path.
     async fn try_submit(
         &self,
-        host: &HostState,
         store: &StoreHandle,
         bus: &Bus,
         batch: ReadyToolBatch,
@@ -140,13 +138,8 @@ impl ReadyToolBatches {
                         let acquired = Instant::now();
                         let mut batches = Vec::with_capacity(queued.len());
                         let mut replies = Vec::with_capacity(queued.len());
-                        let cutoff = host.planned_restart_cutoff.lock_recover().clone();
                         for job in queued {
-                            if let Some(cutoff) = &cutoff {
-                                let _ = job
-                                    .reply
-                                    .send(ToolBatchOutcome::RestartCutoff(cutoff.clone()));
-                            } else if job.deadline <= acquired {
+                            if job.deadline <= acquired {
                                 let _ = job.reply.send(ToolBatchOutcome::Unsettled(Error::new(
                                     ErrorCode::Busy,
                                     "Store lock deadline elapsed for events.put",
@@ -841,10 +834,6 @@ async fn put_events(
         .iter()
         .any(|event| event.kind == "session.usage");
     let native_events = ready.events.len() as u64;
-    if let Some(cutoff) = planned_restart_cutoff(intake.host) {
-        record_planned_restart_cutoff(credentials, &gap, &batch_id, &event_kinds, &cutoff);
-        return Err(planned_restart_cutoff_error(&cutoff));
-    }
     let journaled = if runtime_source_frame.is_none() && !is_child {
         let journal = intake.journal;
         let (batch, refused) = batch.journal_source();
@@ -876,11 +865,7 @@ async fn put_events(
         && let Some(host) = intake.host.upgrade()
     {
         match ReadyToolBatch::new(batch) {
-            Ok(batch) => {
-                host.tool_batches
-                    .try_submit(&host, store, bus, batch, until)
-                    .await
-            }
+            Ok(batch) => host.tool_batches.try_submit(store, bus, batch, until).await,
             Err(error) => {
                 *rejected = rejection_gap(
                     gap,
@@ -932,27 +917,12 @@ async fn put_events(
             }
             result
         }
-        ToolBatchOutcome::RestartCutoff(cutoff) => {
-            record_planned_restart_cutoff(credentials, &gap, &batch_id, &event_kinds, &cutoff);
-            return Err(planned_restart_cutoff_error(&cutoff));
-        }
         ToolBatchOutcome::Unsettled(error) => Err(error),
         ToolBatchOutcome::Direct(batch) => {
             let queued = Instant::now();
             match timeout_at(until, store.admission()).await {
                 Ok(mut store) => {
                     let acquired = Instant::now();
-                    if let Some(cutoff) = planned_restart_cutoff(intake.host) {
-                        drop(store);
-                        record_planned_restart_cutoff(
-                            credentials,
-                            &gap,
-                            &batch_id,
-                            &event_kinds,
-                            &cutoff,
-                        );
-                        return Err(planned_restart_cutoff_error(&cutoff));
-                    }
                     let now = now_ms();
                     let started = Instant::now();
                     let result = if is_child {
@@ -1003,22 +973,10 @@ async fn put_events(
                     }
                     result
                 }
-                Err(_) => {
-                    if let Some(cutoff) = planned_restart_cutoff(intake.host) {
-                        record_planned_restart_cutoff(
-                            credentials,
-                            &gap,
-                            &batch_id,
-                            &event_kinds,
-                            &cutoff,
-                        );
-                        return Err(planned_restart_cutoff_error(&cutoff));
-                    }
-                    Err(Error::new(
-                        ErrorCode::Busy,
-                        "Store lock deadline elapsed for events.put",
-                    ))
-                }
+                Err(_) => Err(Error::new(
+                    ErrorCode::Busy,
+                    "Store lock deadline elapsed for events.put",
+                )),
             }
         }
     };
@@ -1105,43 +1063,6 @@ async fn put_events(
             }
         }
     }
-}
-
-fn planned_restart_cutoff(host: &std::sync::Weak<HostState>) -> Option<String> {
-    host.upgrade()
-        .and_then(|state| state.planned_restart_cutoff.lock_recover().clone())
-}
-
-fn planned_restart_cutoff_error(cutoff: &str) -> Error {
-    Error::new(
-        ErrorCode::Unavailable,
-        format!("planned restart native input cutoff {cutoff}; no new batch write was attempted"),
-    )
-}
-
-fn record_planned_restart_cutoff(
-    credentials: &[String],
-    gap: &SourceGap,
-    batch_id: &str,
-    event_kinds: &str,
-    cutoff: &str,
-) {
-    let policy = SecretPolicy::new(credentials.iter());
-    let generation = gap.generation.to_string();
-    crate::logging::record(
-        &policy,
-        "events_put_planned_restart_cutoff",
-        &[
-            ("agent_id", &gap.agent_id),
-            ("generation", &generation),
-            ("source", &gap.source),
-            ("batch_id", batch_id),
-            ("event_kind", event_kinds),
-            ("coverage_ref", cutoff),
-            ("outcome", "unacknowledged"),
-        ],
-        None,
-    );
 }
 
 pub(super) fn apply_command_guard(

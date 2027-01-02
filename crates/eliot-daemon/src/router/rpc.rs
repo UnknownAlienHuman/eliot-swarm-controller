@@ -228,9 +228,6 @@ impl Router {
             remote: remote.as_ref(),
             owner_process: owner_process.as_ref(),
             owner_automation: false,
-            direct_command_rpc: operation
-                .is_some_and(|op| op.handler == MethodHandler::CommandSubmit),
-            ..SubmissionContext::default()
         };
         let result = self
             .handle_authorized(method, operation, params, principal, context)
@@ -329,39 +326,6 @@ impl Router {
         }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
-        let window = operation.handler == MethodHandler::DaemonWindow;
-        let fenced = !window && operation.handler != MethodHandler::DaemonShutdown;
-        let _write = if operation.mutates && fenced {
-            let guard = self.inner.restart_writes.read().await;
-            if self.is_restart_requested() {
-                if operation.is_launch(&params) {
-                    return Err(update_launch_refusal());
-                }
-                return Err(Error::new(ErrorCode::Unavailable, "daemon is restarting"));
-            }
-            // A running Attempt must be able to finish while the updater waits
-            // for its turn. The write guard still excludes the restart commit.
-            if self.lossless_quiescing()
-                && !context.direct_command_rpc
-                && !matches!(
-                    operation.handler,
-                    MethodHandler::TaskDone
-                        | MethodHandler::TaskBlocked
-                        | MethodHandler::TaskNote
-                        | MethodHandler::TaskVerdict
-                        | MethodHandler::TaskPlan
-                        | MethodHandler::TaskStopCallback
-                )
-            {
-                return Err(Error::new(
-                    ErrorCode::DaemonUpdateInProgress,
-                    "daemon is waiting for admitted work to finish before update",
-                ));
-            }
-            Some(guard)
-        } else {
-            None
-        };
         // Direct Stop and Cancel append owner.submitted before the transition
         // in the same transaction. Refusals still get a standalone audit.
         let audit = context.owner_process.filter(|_| {
@@ -376,7 +340,7 @@ impl Router {
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok())
         };
-        if !window
+        if operation.handler != MethodHandler::DaemonWindow
             && audit.is_none()
             && let Some(process) = context.owner_process
         {

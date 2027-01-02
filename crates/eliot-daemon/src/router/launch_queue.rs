@@ -492,10 +492,7 @@ impl Router {
                 self.signal_progress();
                 return Ok(None);
             }
-            Err(error)
-                if error.code == ErrorCode::DaemonUpdateInProgress
-                    || self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN =>
-            {
+            Err(_) if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN => {
                 return Ok(None);
             }
             Err(error) => error,

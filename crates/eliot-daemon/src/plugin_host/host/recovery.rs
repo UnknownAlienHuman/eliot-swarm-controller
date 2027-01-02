@@ -27,7 +27,6 @@ pub(super) async fn open_runtime_journal(
 pub(super) enum AgentSourceReplay {
     ProducerUnsettled,
     ProducerExited,
-    RestartSeal,
 }
 
 pub(super) async fn replay_agent_source(
@@ -38,33 +37,9 @@ pub(super) async fn replay_agent_source(
 ) -> Result<bool> {
     use eliot_plugin::peer::journal::{Batch, Binding};
     let producer_exited = !matches!(replay, AgentSourceReplay::ProducerUnsettled);
-    let restart_seal = matches!(replay, AgentSourceReplay::RestartSeal);
-    let missing_journal = || {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            format!(
-                "Agent {agent_id} generation {generation} has no readable restart source journal"
-            ),
-        )
-    };
     let start = {
         let store = host.store.readers().snapshot()?;
-        let start = store.generation_start_command(agent_id, generation)?;
-        if restart_seal
-            && start.is_none()
-            && store
-                .list_source_states(agent_id, generation)?
-                .iter()
-                .any(|row| {
-                    !matches!(
-                        row["source"].as_str(),
-                        Some("daemon" | "os" | "git" | "workspace_process")
-                    )
-                })
-        {
-            return Err(missing_journal());
-        }
-        start
+        store.generation_start_command(agent_id, generation)?
     };
     let Some(start) = start else {
         return Ok(true);
@@ -80,11 +55,7 @@ pub(super) async fn replay_agent_source(
     let result = async {
         let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await?
         else {
-            return if restart_seal {
-                Err(missing_journal())
-            } else {
-                Ok(true)
-            };
+            return Ok(true);
         };
         let mut retained = false;
         for (frame, digest, batch) in journal.pending().await? {
@@ -158,8 +129,7 @@ pub(super) async fn replay_agent_source(
         Ok(true)
     }
     .await;
-    if !restart_seal
-        && let Err(error) = &result
+    if let Err(error) = &result
         && !error.is_persistence_failure()
         && let Ok(path) = binding.path(&host.data_root.join("plugins"))
     {

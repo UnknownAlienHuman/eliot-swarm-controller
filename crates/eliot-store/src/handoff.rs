@@ -63,16 +63,6 @@ impl Store {
         Ok(core::swarm_note(&text, core::RESTART_PRINCIPAL))
     }
 
-    pub fn continuation_stop_turn(
-        &self,
-        agent: &str,
-        generation: i64,
-        stop: &str,
-    ) -> Result<String> {
-        self.ensure_committed_reads()?;
-        continuation_stop_turn_tx(&self.connection, agent, generation, stop)
-    }
-
     /// Resolve a predecessor only along the committed successor chain.
     pub fn handoff_predecessor_generation(
         &self,
@@ -232,56 +222,6 @@ impl Store {
             Ok(Change { value, events })
         })
     }
-}
-
-pub(super) fn continuation_stop_turn_tx(
-    tx: &Connection,
-    agent: &str,
-    generation: i64,
-    stop: &str,
-) -> Result<String> {
-    let record = load_command_record(tx, stop)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "continuation Stop is not retained"))?;
-    let command = record.command;
-    if command.verb == "stop"
-        && command.principal == "owner"
-        && command.state == CommandState::Applied
-        && command.target.as_deref() == Some(agent)
-        && command.generation == Some(generation)
-        && command.outcome.as_ref().is_some_and(|outcome| {
-            outcome["process_custody_exit_proven"] == true
-                && outcome["native_source_drain_proven"] == true
-        })
-        && let Some(turn) = record.expected_turn_id
-    {
-        if command
-            .args
-            .get(core::UPDATE_STOP_PREPARATION_ARG)
-            .is_some()
-            && tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM commands newer, commands original
-                 WHERE original.id=?1 AND newer.target=original.target
-                   AND newer.generation=original.generation
-                   AND newer.verb='stop' AND newer.principal='owner'
-                   AND newer.state NOT IN ('rejected','cancelled','failed')
-                   AND newer.rowid>original.rowid)",
-                    [stop],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sql_error!())?
-        {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "a later Owner Stop superseded the update continuation",
-            ));
-        }
-        return Ok(turn);
-    }
-    Err(Error::new(
-        ErrorCode::NotAllowed,
-        "continuation requires an applied exact-turn Owner Stop with proven custody exit",
-    ))
 }
 
 /// Preserve the caller's explicit order, then append every other SEND this
@@ -745,7 +685,7 @@ pub(super) fn handoff_tx(
         )?;
         link_handoff_child(tx, &request.id, ordinal as i64, id).map_err(sql_error!())?;
     }
-    events.extend(super::restart_queue::retire_sealed(
+    events.extend(super::restart_queue::retire_deferred(
         tx,
         parse_agent_id(&from.id)?,
         from.generation,

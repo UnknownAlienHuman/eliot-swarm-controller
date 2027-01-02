@@ -159,20 +159,11 @@ impl DaemonShutdownRequest {
                     return Err(binding_mismatch());
                 }
             }
-            ShutdownMode::Force => {
+            ShutdownMode::Force | ShutdownMode::Restart => {
                 if response.state != CommandState::Dispatched
                     || response.blockers.is_some()
                     || response.drain.is_some()
                     || response.store_write_faulted == Some(false)
-                {
-                    return Err(binding_mismatch());
-                }
-            }
-            ShutdownMode::PrepareRestart | ShutdownMode::CancelRestart | ShutdownMode::Restart => {
-                if response.state != CommandState::Applied
-                    || response.blockers.is_some()
-                    || response.drain.is_some()
-                    || response.store_write_faulted.is_some()
                 {
                     return Err(binding_mismatch());
                 }

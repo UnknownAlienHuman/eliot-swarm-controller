@@ -104,7 +104,6 @@ impl Store {
         let SubmissionContext {
             remote,
             owner_process,
-            restart_send,
             ..
         } = context;
         if remote.is_some() || owner_process.is_some() {
@@ -126,7 +125,6 @@ impl Store {
                 preparation,
                 remote,
                 owner_process,
-                restart_send,
                 now,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -163,8 +161,6 @@ impl Store {
                 remote: item.remote.as_ref(),
                 owner_process: item.owner_process.as_ref(),
                 owner_automation: item.owner_automation,
-                direct_command_rpc: item.direct_command_rpc,
-                restart_send: item.restart_send.as_deref(),
             };
             validation.push(if item.remote.is_some() || item.owner_process.is_some() {
                 context.validate(&item.principal).err()
@@ -200,7 +196,6 @@ impl Store {
                     item.workspace,
                     item.remote.as_ref(),
                     item.owner_process.as_ref(),
-                    item.restart_send.as_deref(),
                     now,
                 );
                 if let Err(error) = &outcome {
@@ -255,12 +250,8 @@ impl Store {
         preparation: Option<WorkspacePreparationInput>,
         remote: Option<&core::RemoteCallContext>,
         owner_process: Option<&OwnerProcess>,
-        restart_send: Option<&str>,
         now: i64,
     ) -> Result<Admission> {
-        if restart_send.is_some() {
-            restart_queue::validate_new_send(submission.request())?;
-        }
         let request = submission.request();
         if remote_managers::is_remote(principal) && request.selector.is_some() {
             return Err(Error::new(
@@ -287,9 +278,6 @@ impl Store {
             hierarchy_limits,
         )?;
         if admission.is_new {
-            if let Some(restart_id) = restart_send {
-                restart_queue::park_new(tx, restart_id, &admission.command.id)?;
-            }
             if let Some((remote, rowid)) = remote.zip(previous_command_rowid) {
                 annotate_remote_submission(tx, &mut admission, remote, rowid)?;
             }
@@ -480,8 +468,6 @@ pub struct CommandSubmitGroupItem {
     pub remote: Option<core::RemoteCallContext>,
     pub owner_process: Option<OwnerProcess>,
     pub owner_automation: bool,
-    pub direct_command_rpc: bool,
-    pub restart_send: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -490,10 +476,6 @@ pub struct SubmissionContext<'a> {
     pub owner_process: Option<&'a OwnerProcess>,
     /// Internal admission provenance for a deferred launch.
     pub owner_automation: bool,
-    /// Admission came through the authenticated command submission RPC.
-    pub direct_command_rpc: bool,
-    /// The Router's live lossless preparation, selected under the Store lock.
-    pub restart_send: Option<&'a str>,
 }
 
 /// A durable envelope with any local event already decoded at preflight.
@@ -503,7 +485,6 @@ pub struct CommandSubmission {
     // Only Store's conversion of a retained direct launch can reuse a write ID.
     pub(crate) reserved_launch: bool,
     pub(crate) event: Option<core::api::UserEventCommand>,
-    pub(crate) continuation_text: Option<String>,
     pub(crate) launch_owner_rules: Option<OwnerRulesSnapshot>,
     pub(crate) disk_available: Option<u64>,
 }
@@ -516,25 +497,6 @@ impl CommandSubmission {
             request,
             reserved_launch: false,
             event: Some(event),
-            continuation_text: None,
-            launch_owner_rules: None,
-            disk_available: None,
-        })
-    }
-
-    pub fn resume_continuation(request: SubmitCommand, text: String) -> Result<Self> {
-        if request.kind() != core::CommandVerb::Resume {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "continuation Resume requires an exact Stop command ID",
-            ));
-        }
-        core::ResumeContinuationArgs::read(&request.args)?;
-        Ok(Self {
-            request,
-            reserved_launch: false,
-            event: None,
-            continuation_text: Some(text),
             launch_owner_rules: None,
             disk_available: None,
         })
@@ -565,7 +527,6 @@ impl From<SubmitCommand> for CommandSubmission {
             request,
             reserved_launch: false,
             event: None,
-            continuation_text: None,
             launch_owner_rules: None,
             disk_available: None,
         }

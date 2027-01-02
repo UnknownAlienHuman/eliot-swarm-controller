@@ -21,33 +21,6 @@ pub(crate) async fn run_daemon(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    if args.interrupt_on_deadline {
-        let Some(DaemonAction::Update {
-            release: Some(release),
-            wait_seconds,
-            ..
-        }) = args.action
-        else {
-            return Err(Failure::new(
-                2,
-                "--interrupt-on-deadline requires daemon update",
-            ));
-        };
-        if args.foreground || id.is_some() {
-            return Err(Failure::new(
-                2,
-                "--foreground and --id are invalid with daemon update",
-            ));
-        }
-        return Box::pin(super::update::run(
-            release,
-            data_dir,
-            wait_seconds,
-            true,
-            json_output,
-        ))
-        .await;
-    }
     let foreground = args.foreground;
     if matches!(
         &args.action,
@@ -88,39 +61,12 @@ pub(crate) async fn run_daemon(
         )));
     }
     match args.action {
-        Some(DaemonAction::Update {
-            cancel: Some(restart_id),
-            ..
-        }) => {
-            Box::pin(super::update::cancel(
-                &data_dir,
-                restart_id,
-                id,
-                json_output,
-            ))
-            .await
-        }
-        Some(DaemonAction::Update {
-            release: Some(release),
-            wait_seconds,
-            ..
-        }) => {
+        Some(DaemonAction::Update { release }) => {
             if id.is_some() {
                 return Err(Failure::new(2, "--id is not valid with daemon update"));
             }
-            Box::pin(super::update::run(
-                release,
-                data_dir,
-                wait_seconds,
-                false,
-                json_output,
-            ))
-            .await
+            Box::pin(super::update::run(release, data_dir, json_output)).await
         }
-        Some(DaemonAction::Update { .. }) => Err(Failure::new(
-            2,
-            "daemon update requires a release or --cancel",
-        )),
         Some(DaemonAction::Stop(args)) => {
             if args.drain == args.force {
                 return Err(Failure::new(
@@ -206,7 +152,6 @@ pub(crate) async fn run_daemon(
             use eliot_daemon::crash::RestartManager;
             let daemon = eliot_daemon::run_with_agent_mcp(
                 data_dir,
-                args.upgrade_attempt.as_deref(),
                 bridge,
                 #[cfg(windows)]
                 (args.desktop, |path, set| {

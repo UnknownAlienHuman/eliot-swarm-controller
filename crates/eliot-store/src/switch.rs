@@ -453,7 +453,6 @@ impl Store {
                 "INSERT OR REPLACE INTO agent_successors(agent,generation,successor) VALUES (?1,?2,?3)",
                 params![source_num, source.generation, created]
             ));
-            super::restart_queue::close_resolved_update_stop_waits_tx(tx, Some(source_num), now)?;
             let wait = format!("handoff:agent:{}:{}", source.id, source.generation);
             coordination::sync_owner_wait_tx(tx, &wait, None, now)?;
             let request = &work.request;

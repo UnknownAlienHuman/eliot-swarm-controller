@@ -17,7 +17,9 @@ pub use crate::platform::data_dir::{
 };
 pub use crate::platform::script_file::STAND_MARKER;
 pub use crate::stand_cleanup::{check_stand, remove_stand};
-pub use crate::update_backup::{BACKUP, backup_store, check_update_store_copy, restore_store};
+pub use crate::update_backup::{
+    BACKUP, backup_store, check_update_store_copy, copy_update_store, restore_store,
+};
 use eliot_client::DaemonInfo;
 #[cfg(target_os = "linux")]
 use eliot_client::daemon_alive;
@@ -25,10 +27,6 @@ use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
 use eliot_client::process::birth_time;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
-
-pub fn continue_after_restart(path: &Path) -> Result<bool> {
-    Ok(crate::config::load_daemon_config(path)?.on_restart == crate::config::OnRestart::Continue)
-}
 
 /// Returns the issuing parent daemon data directory when running inside a
 /// managed Agent session with complete inherited credentials.

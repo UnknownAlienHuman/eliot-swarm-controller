@@ -183,7 +183,7 @@ pub(crate) async fn run_context_notes(
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
             mode = progress.wait_for(|_| {
                 router.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
-                    || router.is_restart_requested() || router.is_force_requested()
+                    || router.is_force_requested()
             }) => {
                 mode.map_err(|_| Error::new(ErrorCode::Unavailable, "context note progress channel closed"))?;
             }
@@ -202,8 +202,7 @@ pub(crate) async fn run_context_notes(
         ));
         {
             let mut store = router.inner.store.admission().await;
-            // Restart seals the Store and publishes its mode under this lock.
-            if router.is_restart_requested() || router.is_force_requested() {
+            if router.is_force_requested() {
                 break;
             }
             if *shutdown.borrow() {
@@ -273,7 +272,7 @@ pub(crate) async fn run_context_notes(
                     format!("Git upstream notice at event {seq} was not delivered: {reason}.")
                 });
                 let mut store = router.inner.store.admission().await;
-                if router.is_restart_requested() || router.is_force_requested() {
+                if router.is_force_requested() {
                     break 'consume;
                 }
                 if *shutdown.borrow() {
@@ -302,7 +301,7 @@ pub(crate) async fn run_context_notes(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return Ok(()); }
             }
-            _ = progress.wait_for(|_| router.is_restart_requested() || router.is_force_requested()) => break,
+            _ = progress.wait_for(|_| router.is_force_requested()) => break,
             event = events.recv() => {
                 if matches!(event, Err(broadcast::error::RecvError::Closed)) {
                     return Err(Error::new(ErrorCode::Unavailable, "context note event bus is closed"));
@@ -417,12 +416,12 @@ impl Router {
                 _ = shutdown.wait_for(|stopping| *stopping) => {
                     return Err(Error::new(ErrorCode::Cancelled, "context notes are stopping"));
                 }
-                _ = stopping.wait_for(|_| self.is_restart_requested() || self.is_force_requested()) => {
+                _ = stopping.wait_for(|_| self.is_force_requested()) => {
                     return Err(Error::new(ErrorCode::Cancelled, "context notes are stopping"));
                 }
                 ready = paused => ready?,
             }
-            if self.is_restart_requested() || self.is_force_requested() {
+            if self.is_force_requested() {
                 return Err(Error::new(
                     ErrorCode::Cancelled,
                     "context notes are stopping",
@@ -611,7 +610,7 @@ impl Router {
         }
         let (request, change) = {
             let mut store = self.inner.store.admission().await;
-            if self.is_restart_requested() || self.is_force_requested() || *shutdown.borrow() {
+            if self.is_force_requested() || *shutdown.borrow() {
                 return Err(Error::new(
                     ErrorCode::Cancelled,
                     "context notes are stopping",

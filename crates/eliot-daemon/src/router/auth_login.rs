@@ -341,8 +341,7 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::auth_login::AuthDesktopPollRequest>,
     ) -> Result<RpcReply<eliot_core::api::auth_login::AuthDesktopPollResponse>> {
         params.decode()?;
-        let _write = self.inner.restart_writes.read().await;
-        if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN && !self.is_restart_requested() {
+        if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN {
             self.recover_auth_attempts().await?;
         }
         let pending = self

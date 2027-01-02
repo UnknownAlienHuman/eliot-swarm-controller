@@ -14,14 +14,17 @@ pub const BACKUP: &str = "eliot.db.backup";
 
 pub fn backup_store(root: &Path) -> Result<()> {
     let _lock = crate::operator::lock_offline(root)?;
-    let backup = root.join(BACKUP);
+    copy_update_store(root, &root.join(BACKUP))
+}
+
+pub fn copy_update_store(root: &Path, backup: &Path) -> Result<()> {
     if backup.exists() {
-        validate_private_file(&backup)?;
+        validate_private_file(backup)?;
     } else {
-        crate::platform::data_dir::create_new_private_file(&backup)
+        crate::platform::data_dir::create_new_private_file(backup)
             .map_err(|e| Error::new(ErrorCode::PlatformIo, format!("create Store backup: {e}")))?;
     }
-    Store::copy_database(&root.join("eliot.db"), &backup)
+    Store::copy_database(&root.join("eliot.db"), backup)
 }
 
 pub fn restore_store(root: &Path) -> Result<()> {

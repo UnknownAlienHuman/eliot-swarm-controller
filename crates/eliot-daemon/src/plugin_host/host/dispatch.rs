@@ -64,7 +64,6 @@ pub(super) enum RuntimeControl {
         reply: oneshot::Sender<Result<Value>>,
     },
     DaemonForce {
-        restart: bool,
         reply: oneshot::Sender<Result<()>>,
     },
 }
@@ -73,7 +72,6 @@ pub(super) enum RuntimeControl {
 /// mailbox timeout nor completion of this wait is proof of native exit.
 pub(super) async fn await_daemon_force_reply(
     sender: &mpsc::Sender<RuntimeControl>,
-    restart: bool,
     until: Instant,
 ) -> Result<()> {
     let permit = match timeout_at(until, sender.reserve()).await {
@@ -92,7 +90,7 @@ pub(super) async fn await_daemon_force_reply(
         }
     };
     let (reply, response) = oneshot::channel();
-    permit.send(RuntimeControl::DaemonForce { restart, reply });
+    permit.send(RuntimeControl::DaemonForce { reply });
     match timeout_at(until, response).await {
         Ok(Ok(Ok(()))) if Instant::now() < until => Ok(()),
         Ok(Ok(Err(_))) if Instant::now() < until => Err(Error::new(
@@ -450,25 +448,19 @@ mod daemon_force_mailbox_tests {
         let (reply, _response) = oneshot::channel();
         assert!(
             sender
-                .try_send(RuntimeControl::DaemonForce {
-                    restart: false,
-                    reply
-                })
+                .try_send(RuntimeControl::DaemonForce { reply })
                 .is_ok()
         );
         let limit = Instant::now() + Duration::from_millis(25);
         assert_eq!(
-            await_daemon_force_reply(&sender, true, limit)
+            await_daemon_force_reply(&sender, limit)
                 .await
                 .unwrap_err()
                 .code,
             ErrorCode::Busy
         );
         let original = receiver.try_recv().unwrap();
-        assert!(matches!(
-            original,
-            RuntimeControl::DaemonForce { restart: false, .. }
-        ));
+        assert!(matches!(original, RuntimeControl::DaemonForce { .. }));
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -476,7 +468,7 @@ mod daemon_force_mailbox_tests {
         drop(receiver);
         let limit = Instant::now() + Duration::from_secs(2);
         assert_eq!(
-            await_daemon_force_reply(&sender, true, limit)
+            await_daemon_force_reply(&sender, limit)
                 .await
                 .unwrap_err()
                 .code,
@@ -488,16 +480,15 @@ mod daemon_force_mailbox_tests {
     async fn queued_force_distinguishes_missing_reply_and_actor_result() {
         let (sender, mut receiver) = mpsc::channel(1);
         let limit = Instant::now() + Duration::from_millis(25);
-        let timed_out = await_daemon_force_reply(&sender, true, limit).await;
+        let timed_out = await_daemon_force_reply(&sender, limit).await;
         assert_eq!(timed_out.unwrap_err().code, ErrorCode::Unknown);
-        let Ok(RuntimeControl::DaemonForce { restart, reply }) = receiver.try_recv() else {
+        let Ok(RuntimeControl::DaemonForce { reply }) = receiver.try_recv() else {
             panic!("the first force must have been queued");
         };
-        assert!(restart);
         assert!(reply.send(Ok(())).is_err(), "late receipt has no waiter");
 
         let limit = Instant::now() + Duration::from_secs(2);
-        let (missing, ()) = tokio::join!(await_daemon_force_reply(&sender, false, limit), async {
+        let (missing, ()) = tokio::join!(await_daemon_force_reply(&sender, limit), async {
             let queued = timeout_at(limit, receiver.recv()).await.unwrap().unwrap();
             drop(queued);
         });
@@ -505,24 +496,22 @@ mod daemon_force_mailbox_tests {
 
         for actor_refuses in [false, true] {
             let limit = Instant::now() + Duration::from_secs(2);
-            let (result, ()) =
-                tokio::join!(await_daemon_force_reply(&sender, false, limit), async {
-                    let Some(RuntimeControl::DaemonForce { restart, reply }) =
-                        timeout_at(limit, receiver.recv()).await.unwrap()
-                    else {
-                        panic!("expected new force request");
-                    };
-                    assert!(!restart);
-                    let actor_result = if actor_refuses {
-                        Err(Error::new(
-                            ErrorCode::TransportClosed,
-                            "actor fixture failure",
-                        ))
-                    } else {
-                        Ok(())
-                    };
-                    assert!(reply.send(actor_result).is_ok());
-                });
+            let (result, ()) = tokio::join!(await_daemon_force_reply(&sender, limit), async {
+                let Some(RuntimeControl::DaemonForce { reply }) =
+                    timeout_at(limit, receiver.recv()).await.unwrap()
+                else {
+                    panic!("expected new force request");
+                };
+                let actor_result = if actor_refuses {
+                    Err(Error::new(
+                        ErrorCode::TransportClosed,
+                        "actor fixture failure",
+                    ))
+                } else {
+                    Ok(())
+                };
+                assert!(reply.send(actor_result).is_ok());
+            });
             if actor_refuses {
                 assert_eq!(result.unwrap_err().code, ErrorCode::Unknown);
             } else {

@@ -1002,7 +1002,7 @@ impl Router {
             // Scratch settlement does not change the original command or
             // emit a terminal event. Subscribe before checking the fence.
             let cleaned = self.inner.integration_cleaned.notified();
-            let attempt = 'dispatch: {
+            let change = 'dispatch: {
                 // Serialize only policy-sensitive dispatch with settings
                 // publication. The SQL owner can ignore unused preparation on replay.
                 let legacy_remote = command.principal.starts_with("remote:");
@@ -1023,18 +1023,7 @@ impl Router {
                         Ok(true) => return None, // Applied Resume schedules the retained SEND.
                         Ok(false) => {}
                         Err(error) => {
-                            break 'dispatch Ok((Err(error), store.is_write_faulted()));
-                        }
-                    }
-                }
-                if command.verb == "send" && self.lossless_quiescing() {
-                    match store.read().and_then(|s| s.restart_send_parked(id)) {
-                        Ok(true) => {
-                            break 'dispatch Err(self.inner.progress.subscribe());
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            break 'dispatch Ok((Err(error), store.is_write_faulted()));
+                            break 'dispatch (Err(error), store.is_write_faulted());
                         }
                     }
                 }
@@ -1160,20 +1149,7 @@ impl Router {
                     }
                     Err(error) => Err(error),
                 };
-                Ok((result, store.is_write_faulted()))
-            };
-            // Subscribe before releasing the writer, wait only after release.
-            let change = match attempt {
-                Ok(change) => change,
-                Err(mut wake) => {
-                    while self.lossless_quiescing() {
-                        wake.changed().await.ok()?;
-                    }
-                    if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
-                        return None;
-                    }
-                    continue;
-                }
+                (result, store.is_write_faulted())
             };
             match change.0 {
                 Ok((dispatched, _)) if dispatched.command.state == CommandState::Queued => {

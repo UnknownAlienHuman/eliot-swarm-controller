@@ -32,14 +32,6 @@ const UNSETTLED_COMMANDS_WHERE: &str = concat!(
     " AND NOT ",
     undispatched_swarm_note_sql!()
 );
-const RESTART_COMMANDS_WHERE: &str = concat!(
-    unsettled_commands!(),
-    " AND (state='dispatched' OR (NOT (
-        verb='inject' AND principal GLOB 'swarm_note:*'
-        AND COALESCE(json_extract(args, '$.point'), '') IN ('next_input','turn_safe_point')
-    ) AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id)))"
-);
-
 /// Only unsettled commands still awaiting dispatch. Keep the sparse index
 /// predicate and all drain exclusions, even for project-scoped overviews.
 pub(crate) fn queued_commands(conn: &Connection, project: Option<&str>) -> Result<usize> {
@@ -54,102 +46,14 @@ pub(crate) fn queued_commands(conn: &Connection, project: Option<&str>) -> Resul
         .map_err(sql_error!())
 }
 
-pub struct RestartCommandBlocker {
+pub struct QueuedInput {
     pub id: String,
     pub verb: String,
-    pub state: String,
-    pub stage: String,
     pub agent: Option<String>,
-    pub workspace_stop: Option<String>,
-}
-
-pub(super) fn restart_exited_agents_on(
-    connection: &Connection,
-    owned: &[(String, i64)],
-) -> Result<Vec<(String, i64)>> {
-    let mut statement = connection
-        .prepare_cached(
-            "SELECT id,generation FROM agents
-             WHERE observe_only=0 AND state IN ('busy','waiting') AND generation>0 ORDER BY id",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-        .map_err(sql_error!())?;
-    let mut exited = Vec::new();
-    for row in rows {
-        let (agent, generation) = row.map_err(sql_error!())?;
-        let key = (format_agent_id(agent), generation);
-        if !owned.contains(&key)
-            && capacity::has_process_custody_exit_tx(connection, agent, generation)?
-        {
-            exited.push(key);
-        }
-    }
-    Ok(exited)
-}
-
-pub(super) fn has_restart_work_on(
-    connection: &Connection,
-    lossless: bool,
-    exited: &[(String, i64)],
-) -> Result<bool> {
-    let exited = encode_json(&exited)?;
-    // Project conversations need not be scratch chats. Quota samples bump
-    // updated_at even while a turn is silent, so prefer actual progress.
-    let detached: Vec<_> = core::api::HarnessCapabilities::declarations()
-        .iter()
-        .filter(|(_, caps)| cfg!(windows) && caps.detached_runtime)
-        .map(|(name, _)| name)
-        .collect();
-    let active: bool = connection
-        .prepare_cached(concat!(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE observe_only=0 AND
-           (state IN ('created','starting') OR
-            (?1 AND (active_turn IS NOT NULL OR state IN ('busy','waiting'))
-             AND NOT (chat AND harness IN (SELECT value FROM json_each(?3)))
-             AND NOT (task_id IS NULL AND active_turn IS NOT NULL AND (
-                coalesce((",
-            native_children::native_progress_select!("agents.id", "agents.generation"),
-            "), updated_at) <= unixepoch('subsec')*1000 - ?4
-                OR NOT EXISTS (SELECT 1 FROM processes
-                    WHERE owner='agent:a'||agents.id||'#'||agents.generation
-                      AND state IN ('running','unknown') AND role IN ('plugin','harness'))))))
-           AND NOT EXISTS (SELECT 1 FROM json_each(?2)
-               WHERE json_extract(value,'$[0]')='a'||agents.id
-                 AND json_extract(value,'$[1]')=agents.generation))"
-        ))
-        .map_err(sql_error!())?
-        .query_row(
-            params![
-                lossless,
-                exited,
-                encode_json(&detached)?,
-                core::limits::NATIVE_PROGRESS_WINDOW.as_millis() as i64
-            ],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if active {
-        return Ok(true);
-    }
-    // The advisory gate may skip exact generations the seal will settle.
-    // The seal reruns this gate after settlement with an empty list.
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM commands WHERE ({RESTART_COMMANDS_WHERE})
-         AND NOT EXISTS (SELECT 1 FROM json_each(?1)
-             WHERE json_extract(value,'$[0]')='a'||commands.target
-               AND json_extract(value,'$[1]')=commands.generation))"
-    );
-    connection
-        .prepare_cached(&sql)
-        .map_err(sql_error!())?
-        .query_row([exited], |row| row.get(0))
-        .map_err(sql_error!())
 }
 
 // Startup scans after Runtime adoption and loss reconciliation. A live Agent
-// can recover a planned-update SEND for its exact native binding even when
+// can recover a deferred SEND for its exact native binding even when
 // adoption kept its generation. A process-loss SEND still needs an applied
 // Resume admitted after it.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str = "(((
@@ -166,7 +70,7 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str = "(((
                JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
                  AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
                  AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               WHERE d.command_id=commands.id AND d.sealed=1
+               WHERE d.command_id=commands.id
                  AND (d.restart_id NOT GLOB 'process-loss:*' OR EXISTS (
                      SELECT 1 FROM commands resumed
                      WHERE resumed.target=a.id AND resumed.generation=a.generation
@@ -179,63 +83,20 @@ pub(super) const RECOVER_DISPATCHED_USER_EVENT_FILTER: &str =
     "state = 'dispatched' AND verb IN ('notify', 'emit') AND target IS NULL AND generation IS NULL";
 
 impl Store {
-    /// Candidates for journal readback. The seal rechecks process exit within its transaction.
-    pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
-        self.ensure_committed_reads()?;
-        restart_exited_agents_on(&self.connection, owned)
-    }
-
-    /// Advisory gate before backing up. The seal repeats it after settling the candidates.
-    pub fn has_restart_work(&self, lossless: bool, exited: &[(String, i64)]) -> Result<bool> {
-        has_restart_work_on(&self.connection, lossless, exited)
-    }
-
-    pub fn restart_command_blockers(&self, limit: i64) -> Result<Vec<RestartCommandBlocker>> {
+    pub fn queued_inputs(&self) -> Result<Vec<QueuedInput>> {
         let sql = format!(
-            "WITH blockers AS (
-                SELECT id, verb, state, target, generation, outcome, parent_command, link_kind, created_at
-                FROM commands WHERE {RESTART_COMMANDS_WHERE} ORDER BY created_at, id LIMIT ?1
-             )
-             SELECT b.id, b.verb, b.state, b.target,
-                    json_extract(b.outcome, '$.stage'), w.phase,
-                    json_extract(w.outcome, '$.stop_command_id')
-             FROM blockers b LEFT JOIN workspaces w ON w.agent = b.target AND (
-                (w.start_command_id = b.id AND w.target_generation = b.generation + 1)
-                OR (b.link_kind = 'send' AND w.start_command_id = b.parent_command
-                    AND w.target_generation = b.generation))
-             ORDER BY b.created_at, b.id"
+            "SELECT id, verb, target FROM commands WHERE {UNSETTLED_COMMANDS_WHERE}
+             AND state IN ('accepted','queued') AND verb IN ('send','launch','resume')
+             AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id)
+             ORDER BY created_at, id"
         );
         let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         let rows = statement
-            .query_map([limit], |row| {
-                let verb: String = row.get(1)?;
-                let state: String = row.get(2)?;
-                let stage: Option<String> = row.get(4)?;
-                let phase: Option<String> = row.get(5)?;
-                let stage = match (verb.as_str(), phase) {
-                    ("launch" | "resume", Some(phase)) => format!("workspace.{phase}"),
-                    ("send", Some(phase)) => format!("waiting for workspace.{phase}"),
-                    _ => stage
-                        .filter(|stage| {
-                            !stage.is_empty()
-                                && stage.len() <= 64
-                                && stage.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
-                                })
-                        })
-                        .unwrap_or_else(|| match state.as_str() {
-                            "accepted" => "pre_dispatch".to_owned(),
-                            "queued" => "dispatch_queue".to_owned(),
-                            _ => "dispatched".to_owned(),
-                        }),
-                };
-                Ok(RestartCommandBlocker {
+            .query_map([], |row| {
+                Ok(QueuedInput {
                     id: row.get(0)?,
-                    verb,
-                    state,
-                    stage,
-                    agent: row.get::<_, Option<i64>>(3)?.map(format_agent_id),
-                    workspace_stop: row.get(6)?,
+                    verb: row.get(1)?,
+                    agent: row.get::<_, Option<i64>>(2)?.map(format_agent_id),
                 })
             })
             .map_err(sql_error!())?;

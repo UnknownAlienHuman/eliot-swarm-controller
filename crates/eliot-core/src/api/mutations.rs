@@ -157,8 +157,7 @@ crate::wire_enum! {
     pub enum ShutdownMode {
         Drain => "drain",
         Force => "force",
-        PrepareRestart => "prepare_restart",
-        CancelRestart => "cancel_restart",
+        // Force shutdown with the supervisor restart exit code.
         Restart => "restart",
     }
     parse_error: Invalid, "invalid daemon.shutdown mode",
@@ -171,48 +170,18 @@ pub struct DaemonShutdownRequest {
     #[schemars(description = "Nonblank string; preserved without trimming or normalization.")]
     pub id: String,
     pub mode: ShutdownMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart_id: Option<String>,
-    /// Wait budget for a lossless planned restart, excluding interruption grace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drain_seconds: Option<u64>,
 }
-
-pub const MAX_UPDATE_DRAIN_SECS: u64 = 30 * 60;
 
 impl DaemonShutdownRequest {
     pub fn new(id: impl Into<String>, mode: ShutdownMode) -> Self {
         Self {
             id: id.into(),
             mode,
-            restart_id: None,
-            drain_seconds: None,
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "id must be a non-empty string")?;
-        if self.drain_seconds.is_some_and(|seconds| {
-            self.mode != ShutdownMode::PrepareRestart
-                || !(1..=MAX_UPDATE_DRAIN_SECS).contains(&seconds)
-        }) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "drain_seconds must be 1–1800 and requires prepare_restart",
-            ));
-        }
-        match (self.mode, &self.restart_id) {
-            (ShutdownMode::Restart | ShutdownMode::CancelRestart, Some(id)) => {
-                validate_identifier(id, "id must be a non-empty string")
-            }
-            (ShutdownMode::Restart | ShutdownMode::CancelRestart, None) | (_, Some(_)) => {
-                Err(Error::new(
-                    ErrorCode::Invalid,
-                    "restart_id binds restart and cancel to their prepare receipt",
-                ))
-            }
-            (_, None) => Ok(()),
-        }
+        validate_identifier(&self.id, "id must be a non-empty string")
     }
 }
 
@@ -234,23 +203,6 @@ pub struct DaemonShutdownResponse {
         deserialize_with = "present_write_faulted"
     )]
     pub store_write_faulted: Option<bool>,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonRestartStatusRequest {
-    #[serde(deserialize_with = "shutdown_id")]
-    pub restart_id: String,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DaemonRestartStatusResponse {
-    /// The current reason to wait. A ready read is advisory; restart rechecks
-    /// admission and blockers before sealing the Store.
-    pub blocker: Option<String>,
-    /// Post-interrupt readback window, covered by the prepared restart lease.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interrupt_settle_seconds: Option<u64>,
 }
 
 pub(super) fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(

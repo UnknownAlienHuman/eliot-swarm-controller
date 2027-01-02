@@ -441,7 +441,7 @@ async fn run_agent_startup(
             }));
             match message {
                 RuntimeControl::Stop { reply, .. } => { let _ = reply.send(Err(cancelled)); }
-                RuntimeControl::DaemonForce { reply, .. } => {
+                RuntimeControl::DaemonForce { reply } => {
                     let _ = reply.send(if exited {
                         Ok(())
                     } else {
@@ -979,25 +979,13 @@ pub(super) async fn run_runtime(
                     let _ = reply.send(result);
                     break;
                 }
-                RuntimeControl::DaemonForce { restart, reply } => {
+                RuntimeControl::DaemonForce { reply } => {
                     work.take();
                     drop(messages.control);
-                    if restart && child.is_detached_runtime() {
-                        let _ = reply.send(Ok(()));
-                        event_task.abort();
-                        break;
-                    }
                     let guarantee = child.guarantee();
                     // Detached roots are signalled only from the Store sweep.
                     let terminated = child.is_detached_runtime() || child.terminate().is_ok();
                     let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
-                    if restart && terminated && exited {
-                        // Preserve the generation projection and its custody reservation.
-                        // Boot recovery proves the prior generation's exit before
-                        // it decides whether this session can continue.
-                        let _ = reply.send(Ok(()));
-                        break;
-                    }
                     if !terminated || !exited {
                         drop(child_slot.take());
                         let _ = settle_owned_source_exit(

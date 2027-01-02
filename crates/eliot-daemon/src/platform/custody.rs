@@ -83,8 +83,6 @@ struct LiveAgentCustody {
     membership: Membership,
     #[cfg(windows)]
     runtime: Option<(String, super::windows::runtime::DetachedProcess)>,
-    #[cfg(target_os = "linux")]
-    detached_runtime: bool,
 }
 
 /// A daemon-local view of owned Agent generations, independent of sampled
@@ -129,18 +127,6 @@ impl AgentCustodies {
                 let (name, process) = custody.runtime.as_ref()?;
                 (name == job_name && process.identity() == identity).then(|| process.clone())
             })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn restart_groups(&self) -> Vec<super::unix::ProcessGroupIdentity> {
-        self.state
-            .lock_recover()
-            .agents
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|agent| !agent.detached_runtime)
-            .map(|agent| agent.membership)
-            .collect()
     }
 
     pub(crate) fn spawn(
@@ -196,8 +182,6 @@ impl AgentCustodies {
                 }
                 WindowsChild::Owned { .. } => None,
             },
-            #[cfg(target_os = "linux")]
-            detached_runtime: child.detached_runtime,
         });
         {
             let mut state = self.state.lock_recover();

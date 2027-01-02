@@ -87,8 +87,7 @@ pub(crate) fn project_item(
             || subject.starts_with("disk-reserve:")
             || subject.starts_with("git-integration:")
             || subject.starts_with("git:retention:")
-            || super::coordination::is_daemon_incident_subject(subject)
-            || subject.starts_with("update-stop:"))
+            || super::coordination::is_daemon_incident_subject(subject))
     {
         let mut items = Vec::new();
         project_supervisor_waits(db, now, &mut items, Some(subject))?;
@@ -560,7 +559,7 @@ fn project_supervisor_waits(
          WHERE (?1 IS NULL OR subject=?1)
            AND ((subject GLOB 'runtime-journal:*' AND subject NOT GLOB 'runtime-journal:retention:*')
                 OR subject GLOB 'runtime-adoption:*'
-                OR subject GLOB 'handoff:agent:*' OR subject GLOB 'update-stop:*'
+                OR subject GLOB 'handoff:agent:*'
                 OR subject GLOB 'daemon-restart:*' OR subject GLOB 'daemon-panic:*'
                 OR subject GLOB 'disk-reserve:*' OR subject GLOB 'store-writer:*'
                 OR subject GLOB 'turn-stall:task:*' OR subject GLOB 'turn-stall:agent:*'
@@ -679,31 +678,6 @@ fn project_supervisor_waits(
                 (true, Vec::new())
             }
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
-            ["update-stop", id] if !id.is_empty() => {
-                let restored = db
-                    .query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM commands stopped
-                           JOIN agents a ON a.id=stopped.target
-                           JOIN commands resumed ON resumed.target=stopped.target
-                           WHERE stopped.id=?1 AND stopped.verb='stop'
-                             AND stopped.generation IS NOT NULL
-                             AND resumed.verb='resume' AND resumed.state='applied'
-                             AND resumed.generation>stopped.generation
-                             AND a.generation>=resumed.generation
-                         )",
-                        [id],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error!())?;
-                if restored {
-                    continue;
-                }
-                (
-                    false,
-                    vec![action("inspect", "command.get", json!({"id": id}))],
-                )
-            }
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,

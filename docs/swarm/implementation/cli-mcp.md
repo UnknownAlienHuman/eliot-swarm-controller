@@ -16,7 +16,7 @@
 
 **Статус.** Целевой контракт этапа 1; количество методов прежнего кода не является требованием нового API.
 
-Донор: `crates/eliot-daemon/src/router/task_records.rs:827–863`, `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `update.rs:835–840` (служебный код 130), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2778`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`. Canonical CLI forms quoted here because bare `save`, `remove`, `close` and `models` collide with old-code guard symbols: `swarm settings save <FILE>` persists daemon settings from a bounded JSON file; `swarm worktree remove <AGENT>` deletes a terminal Agent's clean worktree while retaining its branch; `swarm models` reads a harness native model catalogue through its own read-only method. Agent Goal history: `crates/eliot-core/src/api/discovery.rs:1059`, `apps/swarm-desktop/src/ui/goal_ui.rs:372,424`. Owner decision recovery and expiry — `crates/eliot-daemon/src/router/recovery.rs:189`, `crates/eliot-daemon/src/router/owner_inbox_bulk.rs:20`, `crates/eliot-store/src/owner_decisions.rs:683,695,710,722`, `crates/eliot-store/src/retention.rs:1262`.
+Донор: `crates/eliot-daemon/src/router/task_records.rs:827–863`, `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2778`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`. Canonical CLI forms quoted here because bare `save`, `remove`, `close` and `models` collide with old-code guard symbols: `swarm settings save <FILE>` persists daemon settings from a bounded JSON file; `swarm worktree remove <AGENT>` deletes a terminal Agent's clean worktree while retaining its branch; `swarm models` reads a harness native model catalogue through its own read-only method. Agent Goal history: `crates/eliot-core/src/api/discovery.rs:1059`, `apps/swarm-desktop/src/ui/goal_ui.rs:372,424`. Owner decision recovery and expiry — `crates/eliot-daemon/src/router/recovery.rs:189`, `crates/eliot-daemon/src/router/owner_inbox_bulk.rs:20`, `crates/eliot-store/src/owner_decisions.rs:683,695,710,722`, `crates/eliot-store/src/retention.rs:1262`.
 
 ## Запись реестра
 
@@ -64,7 +64,7 @@ eliot-client зависит из внутренних крейтов тольк�
 
 Daemon discovery advertises the major RPC protocol version. The client checks it before sending a request and declares its version in the authenticated envelope. The daemon checks that version before dispatch. Unversioned peers use protocol 1. Releases on the same major may add optional status fields. Required shape or semantic changes need a new major or an explicitly versioned method.
 
-CLI передаёт точный путь собственного исполняемого файла; desktop — путь swarm рядом со своим бинарником. Неявного поиска другого swarm через PATH нет. Запуск: `swarm --data-dir <каталог> daemon --foreground`, остановка: `swarm --data-dir <каталог> daemon stop`. Desktop ожидает готовность до deadline, закрытие окна не останавливает демон.
+CLI передаёт точный путь собственного исполняемого файла; desktop — путь swarm рядом со своим бинарником. Неявного поиска другого swarm через PATH нет. Запуск: `swarm --data-dir <каталог> daemon --foreground`, остановка: `swarm --data-dir <каталог> daemon stop --drain` или `--force`. Desktop ожидает готовность до deadline, закрытие окна не останавливает демон.
 
 Два клиента при первом запуске могут одновременно породить демон; эксклюзивная блокировка одного data-dir оставляет один живой процесс. Клиенты ждут его готовности и не захватывают серверную блокировку. Перезапуск из UI остаётся явной операцией stop → start; desktop не выполняет серверный цикл в своём процессе.
 
@@ -109,7 +109,7 @@ CLI передаёт точный путь собственного исполн
 | 6 | Операция ещё dispatched/pending |
 | 7 | Подтверждённое interruption/cancellation ожидаемой работы либо явно прерванное локальное read-only ожидание; предмет прерывания указан в результате |
 
-Для `send --wait` и запуска с prompt код 0 требует положительно распознанного успешного исхода хода; окончание процесса само по себе успехом не считается. `launch/resume --wait` без prompt подтверждает готовность запуска. Эти значения и смысл каждого ожидания указаны в help; произвольная замена на [BSD sysexits](https://man7.org/linux/man-pages/man3/sysexits.h.3head.html) или 130 не делается. Sysexits не является требованием POSIX. Служебный `daemon update` сохраняет собственный код 130 при прерывании консолью и протокол дренажа из [operations.md](operations.md); это не подтверждение отмены Task и не новая общая семантика RPC.
+Для `send --wait` и запуска с prompt код 0 требует положительно распознанного успешного исхода хода; окончание процесса само по себе успехом не считается. `launch/resume --wait` без prompt подтверждает готовность запуска. Эти значения и смысл каждого ожидания указаны в help; произвольная замена на [BSD sysexits](https://man7.org/linux/man-pages/man3/sysexits.h.3head.html) или 130 не делается. Sysexits не является требованием POSIX.
 
 В `--json` нет prompts, pager, spinner или ANSI. `--no-input` либо отсутствие TTY у stdin/stdout отключают prompts, pager и spinner. Явный `--text-file -` при этом разрешён: чтение тела не является подтверждением. Human-цвет выбирается `--color auto|always|never`; auto учитывает TTY соответствующего потока и `NO_COLOR`, машинный режим всегда бесцветный. Отсутствие нужного решения в noninteractive режиме возвращает явный отказ в выбранном формате.
 
@@ -212,7 +212,7 @@ omit the intent field for older daemons and enforce the read restriction locally
 | cancel | Отмена Task и протокол остановки её Attempt |
 | workflow edit | Проверка и запись новой ревизии; не непосредственная правка Git-файла |
 | why / diagnose / who / doctor | Цепочка фактов, состояние, атрибуция и квалификация окружения |
-| upgrade / rollback | Контракт дренажа и восстановления из [operations.md](operations.md) |
+| upgrade / rollback | Контракт замены и отката из [operations.md](operations.md) |
 
 Stop отличается от cancel: held(blocked:owner_stop) сохраняет задачу; после рестарта она не возобновляется без resume. В случае принятого RPC timeout клиент сохраняет id и читает исход, не отправляет второй эффект под новым id.
 
@@ -329,10 +329,10 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **daemon**
 - `swarm daemon` — start the local daemon, detached unless --foreground.
-- `swarm daemon stop` — shut down the running daemon.
+- `swarm daemon stop --drain | --force` — drain admitted work or stop the daemon now.
 - `swarm daemon install` — install current-user daemon autostart.
 - `swarm daemon uninstall` — delete this data directory's verified current-user autostart.
-- `swarm daemon update [RELEASE]` — drain admitted work and start a new daemon release.
+- `swarm daemon update <binary> [--json]` — check the new build, stop the daemon, back up the Store, and start the new build or roll back to the old one.
 
 **auth**
 - `swarm auth login --harness <HARNESS>` — queue or reopen the Owner login action for one harness.

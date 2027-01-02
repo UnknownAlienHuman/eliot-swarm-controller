@@ -198,7 +198,6 @@ type AgentMcpStartup = (
 /// can supply its already-bound port without a serving task in this process.
 pub async fn run_with_agent_mcp(
     path: PathBuf,
-    attempt: Option<&str>,
     start_bridge: impl Future<Output = Result<AgentMcpStartup>>,
     #[cfg(windows)] desktop: DesktopLaunch,
 ) -> Result<bool> {
@@ -206,14 +205,6 @@ pub async fn run_with_agent_mcp(
     DESKTOP
         .set(desktop)
         .expect("one foreground daemon per process");
-    run_with_update(path, attempt, async { start_bridge.await.map(Some) }).await
-}
-
-async fn run_with_update(
-    path: PathBuf,
-    attempt: Option<&str>,
-    start_bridge: impl Future<Output = Result<Option<AgentMcpStartup>>>,
-) -> Result<bool> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
     #[cfg(windows)]
     if eliot_client::platform::windows::current_process_in_job()? {
@@ -337,33 +328,29 @@ async fn run_with_update(
             Some(&error),
         );
     }
-    let (agent_mcp_url, bridge) = if let Some((port, bridge)) = start_bridge.await? {
-        if retained_agent_mcp_port(data_dir.path()) != Some(port)
-            && let Err(error) = crate::platform::data_dir::replace_file_atomically(
-                data_dir.path(),
-                AGENT_MCP_PORT_FILE,
-                port.to_string().as_bytes(),
-                true,
-            )
-        {
-            logging::record(
-                &policy,
-                "daemon.agent_mcp_port_persist_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        (Some(format!("http://127.0.0.1:{port}/mcp")), bridge)
-    } else {
-        (None, None)
-    };
+    let (port, bridge) = start_bridge.await?;
+    if retained_agent_mcp_port(data_dir.path()) != Some(port)
+        && let Err(error) = crate::platform::data_dir::replace_file_atomically(
+            data_dir.path(),
+            AGENT_MCP_PORT_FILE,
+            port.to_string().as_bytes(),
+            true,
+        )
+    {
+        logging::record(
+            &policy,
+            "daemon.agent_mcp_port_persist_failed",
+            &[],
+            Some(&error),
+        );
+    }
+    let agent_mcp_url = Some(format!("http://127.0.0.1:{port}/mcp"));
     // Keep the supervision future out of the parent startup futures while
     // synchronous Store migrations are using the main thread's stack.
     let outcome = Box::pin(run_owned(
         &data_dir,
         &daemon_lock,
         Arc::clone(&policy),
-        attempt,
         daemon_config,
         removed,
         agent_mcp_url,
@@ -391,7 +378,6 @@ async fn run_owned(
     data_dir: &DataDir,
     daemon_lock: &DaemonLock,
     policy: Arc<SecretPolicy>,
-    attempt: Option<&str>,
     daemon_config: crate::config::DaemonConfig,
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
@@ -402,7 +388,7 @@ async fn run_owned(
         .router
         .report_acl_repairs(&runtime.policy, data_dir.path(), removed)
         .await;
-    let supervision = spawn_workers(data_dir, daemon_lock, runtime, attempt).await?;
+    let supervision = spawn_workers(data_dir, daemon_lock, runtime).await?;
     let (outcome, supervision) = supervise(supervision, data_dir.path()).await;
     drop(watchdog);
     let restart = supervision.router.is_restart_requested();
@@ -768,7 +754,6 @@ async fn spawn_workers(
     data_dir: &DataDir,
     daemon_lock: &DaemonLock,
     runtime: DaemonRuntime,
-    attempt: Option<&str>,
 ) -> Result<DaemonSupervision> {
     let DaemonRuntime {
         store,
@@ -977,16 +962,10 @@ async fn spawn_workers(
         boot_done_rx,
         probes_done,
     ));
-    let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
         let (accepted, boot) = capacity
             .router
-            .dispatch_rebuilt_commands(
-                boot_commands,
-                update_attempt.as_deref(),
-                capacity.on_restart,
-                owner_inventory,
-            )
+            .dispatch_rebuilt_commands(boot_commands, capacity.on_restart, owner_inventory)
             .await;
         let accepted_complete = accepted.is_ok();
         let accepted_retry = matches!(&accepted, Ok(Some(_)));
@@ -1534,8 +1513,6 @@ async fn shutdown_supervision(
     }
     if router.is_force_requested() {
         router.force_owned_processes().await;
-    } else if router.is_restart_requested() {
-        router.stop_for_restart().await;
     }
     recovery.abort_all();
     while recovery.join_next().await.is_some() {}
@@ -1678,11 +1655,7 @@ async fn serve_connection_with_write_timeout(
                 Ok(request) => {
                     latency_method = Router::rpc_latency_method(&request);
                     measured = request.params.get("_timing") == Some(&Value::Bool(true));
-                    let is_shutdown = request.method == "daemon.shutdown"
-                        && !matches!(
-                            request.params.get("mode").and_then(Value::as_str),
-                            Some("prepare_restart" | "cancel_restart")
-                        );
+                    let is_shutdown = request.method == "daemon.shutdown";
                     // Box the handler: its inline dispatch tree already
                     // nears the worker stack, and the disconnect select
                     // below must not grow this task's future further.

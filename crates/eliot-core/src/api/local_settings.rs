@@ -60,18 +60,12 @@ pub fn overlay(
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CliSettings {
-    /// Waiting for stopped agents to resume after an update restart.
-    update_resume_wait_secs: u64,
-    /// Waiting for the old daemon to exit after a committed restart.
+    /// Waiting for the old daemon to exit.
     update_restart_exit_wait_secs: u64,
     /// Waiting for a rollback candidate daemon to exit.
     update_candidate_exit_wait_secs: u64,
     /// A new release binary answering `--operator-release-info`.
     update_release_info_timeout_secs: u64,
-    /// One `daemon.restart_status` read during an update drain.
-    update_restart_status_timeout_secs: u64,
-    /// One drain progress report read during an update.
-    update_drain_report_timeout_secs: u64,
     /// Waiting for one agent stop during a stand/operator shutdown.
     operator_stop_wait_secs: u64,
     /// Waiting for process custody to settle after a stop.
@@ -87,12 +81,9 @@ pub struct CliSettings {
 impl Default for CliSettings {
     fn default() -> Self {
         Self {
-            update_resume_wait_secs: 120,
             update_restart_exit_wait_secs: 120,
             update_candidate_exit_wait_secs: 5,
             update_release_info_timeout_secs: 5,
-            update_restart_status_timeout_secs: 5,
-            update_drain_report_timeout_secs: 2,
             operator_stop_wait_secs: 90,
             custody_settle_secs: 10,
             external_tool_timeout_secs: 30,
@@ -103,10 +94,6 @@ impl Default for CliSettings {
 }
 
 impl CliSettings {
-    pub fn update_resume_wait(&self) -> Duration {
-        Duration::from_secs(self.update_resume_wait_secs)
-    }
-
     pub fn update_restart_exit_wait(&self) -> Duration {
         Duration::from_secs(self.update_restart_exit_wait_secs)
     }
@@ -117,14 +104,6 @@ impl CliSettings {
 
     pub fn update_release_info_timeout(&self) -> Duration {
         Duration::from_secs(self.update_release_info_timeout_secs)
-    }
-
-    pub fn update_restart_status_timeout(&self) -> Duration {
-        Duration::from_secs(self.update_restart_status_timeout_secs)
-    }
-
-    pub fn update_drain_report_timeout(&self) -> Duration {
-        Duration::from_secs(self.update_drain_report_timeout_secs)
     }
 
     pub fn operator_stop_wait(&self) -> Duration {
