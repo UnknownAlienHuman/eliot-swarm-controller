@@ -3,6 +3,7 @@ use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(
@@ -66,6 +67,29 @@ pub struct OwnerInboxItemRef {
     pub kind: OwnerInboxKind,
     pub subject: String,
     pub revision: String,
+}
+
+impl OwnerInboxItemRef {
+    /// Stable across runs and independent of selection order.
+    pub fn decision_id(&self, choice: &str, args: Option<&Value>) -> String {
+        let key = serde_json::json!(["owner.decide", self, choice, args]);
+        let digest = Sha256::digest(key.to_string());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        ulid::Ulid::from_bytes(bytes).to_string()
+    }
+}
+
+impl std::fmt::Display for OwnerInboxItemRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{}@{}",
+            self.kind.as_str(),
+            self.subject,
+            self.revision
+        )
+    }
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -230,6 +254,15 @@ pub struct OwnerDecideRequest {
 }
 
 impl OwnerDecideRequest {
+    pub fn for_item(item: OwnerInboxItemRef, choice: &str, args: Option<Value>) -> Self {
+        Self {
+            id: item.decision_id(choice, args.as_ref()),
+            item,
+            choice: choice.to_owned(),
+            args,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         crate::ids::validate_mutation_id(&self.id)?;
         if !valid_key(&self.item.subject)
@@ -253,8 +286,27 @@ pub struct OwnerDecideResponse {
     pub result: Option<Value>,
 }
 
-/// Maximum number of items one `swarm inbox apply` run decides.
-pub const MAX_APPLY_OWNER_DECISIONS: usize = 100;
+impl OwnerDecideResponse {
+    /// A successful decision RPC may still report a rejected or pending command.
+    pub fn outcome(self) -> Result<&'static str> {
+        if self.snoozed {
+            return Ok("snoozed");
+        }
+        if let Some(result) = self.result {
+            if result["pending"] == true || result["edit_disposition"] == "accepted_pending" {
+                return Ok("accepted_pending");
+            }
+            if let Ok(command) = serde_json::from_value::<super::CommandSubmitResponse>(result) {
+                let state = command.state.as_str();
+                if command.state.is_terminal() && command.state != crate::CommandState::Applied {
+                    return Err(Error::new(ErrorCode::BadState, format!("command {state}")));
+                }
+                return Ok(state);
+            }
+        }
+        Ok("applied")
+    }
+}
 
 #[derive(JsonSchema, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SwarmLiveness {

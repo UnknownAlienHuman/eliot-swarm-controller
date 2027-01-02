@@ -11,27 +11,22 @@ use super::support::{
     Failure, command_value, mutate_and_print, mutation_id, print_value, print_value_or_human,
     read_and_print, read_checked, sleep_before_deadline, validate_limit, wait_deadline,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::discovery::{Checked, IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ClaimListRequest, ClaimReleaseRequest, ClaimSetRequest, CommandChildrenRequest,
-    CommandGetRequest, CommandSubmitResponse, MAX_APPLY_OWNER_DECISIONS, MAX_VAR_VALUE_BYTES,
-    MailAckRequest, MailInboxRequest, MailMode, MailReadRequest, MailSendRequest,
-    OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
-    OwnerInboxResponse, VarGetRequest, VarListRequest, VarSetRequest, WhoRequest,
+    CommandGetRequest, MAX_VAR_VALUE_BYTES, MailAckRequest, MailInboxRequest, MailMode,
+    MailReadRequest, MailSendRequest, OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef,
+    OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse, VarGetRequest, VarListRequest,
+    VarSetRequest, WhoRequest,
 };
-use eliot_core::{CommandState, ErrorCode};
-use serde::Serialize;
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
 use tokio::time::{Instant, timeout_at};
-use ulid::Ulid;
 
 pub(crate) async fn run_cmd(
     CmdArgs { command }: CmdArgs,
@@ -92,7 +87,7 @@ pub(crate) async fn run_cmd(
             let result = command_value(response.clone())?;
             print_value_or_human(&result, json_output, || {
                 outln!(
-                    "Command {} Ã‚Â· {} Ã‚Â· {}",
+                    "Command {} · {} · {}",
                     response.id,
                     response.verb,
                     format!("{:?}", response.state).to_lowercase()
@@ -329,210 +324,153 @@ async fn apply_inbox(
     kind: Option<String>,
     items: Vec<String>,
     yes: bool,
-    page: OwnerInboxRequest,
+    mut page: OwnerInboxRequest,
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    let OwnerInboxRequest { after, limit } = page;
-    let refs = match kind {
-        Some(kind) if items.is_empty() => {
-            if !(1..=MAX_APPLY_OWNER_DECISIONS).contains(&limit.unwrap_or(100)) {
-                return Err(Failure::new(2, "--limit must be between 1 and 100"));
-            }
-            let kind = parse_owner_inbox_kind(&kind)
-                .ok_or_else(|| Failure::new(2, "unknown Owner inbox item kind"))?;
-            let mut refs = BTreeMap::new();
-            let mut cursor = after;
-            let mut seen = HashSet::new();
-            loop {
-                let request = OwnerInboxRequest {
-                    after: cursor.clone(),
-                    limit: Some(limit.unwrap_or(100)),
-                };
-                request.effective_limit().map_err(Failure::for_read)?;
-                let response: OwnerInboxResponse =
-                    crate::cli::support::call_typed(data_dir, "owner.inbox", &request)
-                        .await
-                        .map_err(Failure::for_read)?;
-                for item in response.items.into_iter().filter(|item| item.kind == kind) {
-                    if !yes
-                        && item.recommended.as_ref().is_some_and(|action| {
-                            action.method == "command.submit"
-                                && action.args["verb"].as_str() == Some("stop")
-                        })
-                    {
-                        return Err(Failure::new(
-                            2,
-                            "kind-wide apply includes Stop recommendations; pass --yes or use reviewed --item refs",
-                        ));
-                    }
-                    refs.insert(
-                        (item.kind, item.subject.clone()),
-                        OwnerInboxItemRef {
-                            kind: item.kind,
-                            subject: item.subject,
-                            revision: item.revision,
-                        },
-                    );
-                }
-                if refs.len() > MAX_APPLY_OWNER_DECISIONS {
-                    return Err(Failure::new(
-                        2,
-                        "this kind has more than 100 current items; narrow with --after or pass reviewed --item refs",
-                    ));
-                }
-                match response.next {
-                    Some(next) => {
-                        if !seen.insert(next.clone()) {
-                            return Err(Failure::new(
-                                4,
-                                "owner.inbox repeated a page cursor while collecting current items",
-                            ));
-                        }
-                        cursor = Some(next);
-                    }
-                    None => break,
-                }
-            }
-            refs.into_values().collect()
-        }
-        None if !items.is_empty() => {
-            if after.is_some() || limit.is_some() {
-                return Err(Failure::new(
-                    2,
-                    "--after and --limit apply only with --kind",
-                ));
-            }
-            items
-                .iter()
-                .map(|item| parse_owner_inbox_item_ref(item))
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        Some(_) => {
-            return Err(Failure::new(2, "choose --kind or repeat --item, not both"));
-        }
-        None => {
-            return Err(Failure::new(
-                2,
-                "inbox apply requires --kind or at least one --item",
-            ));
-        }
-    };
     if id.is_some() {
         return Err(Failure::new(
             2,
-            "inbox apply derives one decision ID per item; --id does not apply",
+            "inbox apply derives a separate id for each item",
         ));
     }
-    if !json_output {
-        outln!(
-            "Applying the recommended action to {} inbox items:",
-            refs.len()
-        );
-        for item in &refs {
-            outln!(
-                "  {}/{}@{}",
-                item.kind.as_str(),
-                item.subject,
-                item.revision
-            );
+    let kind = kind
+        .as_deref()
+        .map(|name| {
+            parse_owner_inbox_kind(name)
+                .ok_or_else(|| Failure::new(2, "unknown Owner inbox item kind"))
+        })
+        .transpose()?;
+    let by_kind = items.is_empty();
+    if by_kind && kind.is_none() {
+        return Err(Failure::new(2, "inbox apply requires --kind or ITEM"));
+    }
+    if !by_kind && (page.after.is_some() || page.limit.is_some()) {
+        return Err(Failure::new(2, "paging does not apply to explicit items"));
+    }
+    let mut plan = Vec::new();
+    for value in items {
+        let item = parse_owner_inbox_item_ref(&value)?;
+        if kind.is_some_and(|kind| kind != item.kind) {
+            return Err(Failure::new(2, format!("{item} does not match --kind")));
+        }
+        plan.push((item, "check original revision".to_owned()));
+    }
+
+    // Keep explicit references in the caller's order. Never replace a reviewed
+    // revision with a newer one from the preview.
+    page.limit.get_or_insert(OwnerInboxRequest::MAX_ROWS);
+    loop {
+        let response: OwnerInboxResponse =
+            super::support::call_typed(data_dir, "owner.inbox", &page)
+                .await
+                .map_err(Failure::for_read)?;
+        for item in response.items {
+            let choice = item
+                .recommended
+                .as_ref()
+                .map_or("no recommendation", |a| a.choice.as_str());
+            if !by_kind {
+                if let Some((_, preview)) = plan.iter_mut().find(|(r, _)| item.matches(r)) {
+                    *preview = choice.to_owned();
+                }
+            } else if Some(item.kind) == kind {
+                if !yes
+                    && item
+                        .recommended
+                        .as_ref()
+                        .is_some_and(|a| a.method == "command.submit" && a.args["verb"] == "stop")
+                {
+                    return Err(Failure::new(
+                        2,
+                        "Stop recommended; pass --yes or specify reviewed items",
+                    ));
+                }
+                plan.push((
+                    OwnerInboxItemRef {
+                        kind: item.kind,
+                        subject: item.subject,
+                        revision: item.revision,
+                    },
+                    choice.to_owned(),
+                ));
+            }
+        }
+        let Some(next) = response.next else { break };
+        page.after = Some(next);
+    }
+
+    for (item, choice) in &plan {
+        if json_output {
+            diag!("{item}: {choice}");
+        } else {
+            outln!("{item}: {choice}");
         }
     }
-    let run_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64);
-    let mut report = ApplyReport::default();
-    for item in refs {
-        let mutation_id = apply_decision_id(run_ms, &item);
-        let request = OwnerDecideRequest {
-            id: mutation_id.clone(),
-            item: item.clone(),
-            choice: "recommended".to_owned(),
-            args: None,
-        };
-        let line = match request.validate() {
-            Err(error) => ApplyLine::Failed {
-                code: error.code.as_str().to_owned(),
-                message: error.message.to_string(),
-            },
-            Ok(()) => {
-                match crate::cli::support::call_typed(data_dir, "owner.decide", &request).await {
-                    Ok(response) => apply_outcome(&response),
-                    Err(error) if error.code == ErrorCode::StaleItem => ApplyLine::Skipped {
-                        reason: "item_changed_or_removed".to_owned(),
-                    },
-                    Err(error)
-                        if error.code == ErrorCode::Invalid
-                            && error.message.as_str() == "choice is unavailable for this item" =>
-                    {
-                        ApplyLine::Skipped {
-                            reason: "no_recommendation".to_owned(),
-                        }
-                    }
-                    Err(error) => ApplyLine::Failed {
-                        code: error.code.as_str().to_owned(),
-                        message: error.message.to_string(),
-                    },
-                }
-            }
-        };
-        match line {
-            ApplyLine::Applied { outcome } => {
-                if !json_output {
-                    outln!(
-                        "  Applied {}/{}@{} Ã‚Â· {} Ã‚Â· id={}",
-                        item.kind.as_str(),
-                        item.subject,
-                        item.revision,
-                        outcome,
-                        mutation_id
-                    );
-                }
-                report.applied.push(AppliedDecision {
-                    item,
-                    mutation_id,
+
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    let mut exit = 0;
+    for (item, _) in plan {
+        let request = OwnerDecideRequest::for_item(item, "recommended", None);
+        let item = &request.item;
+        let id = &request.id;
+        let result = super::support::call_typed(data_dir, "owner.decide", &request)
+            .await
+            .and_then(OwnerDecideResponse::outcome);
+        match result {
+            Ok(outcome) => {
+                outln!("{item}: {outcome}");
+                let pending = matches!(
                     outcome,
-                });
+                    "accepted" | "queued" | "dispatched" | "accepted_pending"
+                );
+                applied.push(
+                    json!({"item":item, "mutation_id":id, "outcome":outcome, "pending":pending}),
+                );
             }
-            ApplyLine::Skipped { reason } => {
-                if !json_output {
-                    outln!(
-                        "  Skipped {}/{}@{} Ã‚Â· {} Ã‚Â· id={}",
-                        item.kind.as_str(),
-                        item.subject,
-                        item.revision,
-                        reason,
-                        mutation_id
-                    );
-                }
-                report.skipped.push(SkippedDecision {
-                    item,
-                    mutation_id,
-                    reason,
-                });
+            Err(error)
+                if error.code == ErrorCode::StaleItem
+                    || (error.code == ErrorCode::Invalid
+                        && error.message.as_str() == "choice is unavailable for this item") =>
+            {
+                let reason = if error.code == ErrorCode::StaleItem {
+                    "item_changed_or_removed"
+                } else {
+                    "no_recommendation"
+                };
+                outln!("{item}: skipped ({reason})");
+                skipped.push(json!({"item":item, "mutation_id":id, "reason":reason}));
             }
-            ApplyLine::Failed { code, message } => {
-                if !json_output {
-                    outln!(
-                        "  Failed {}/{}@{} Ã‚Â· {}: {} Ã‚Â· id={}",
-                        item.kind.as_str(),
-                        item.subject,
-                        item.revision,
-                        code,
-                        message,
-                        mutation_id
-                    );
-                }
-                report.failed.push(FailedDecision {
-                    item,
-                    mutation_id,
-                    code,
-                    message,
-                });
+            Err(error) => {
+                let failure = Failure::for_mutation(error);
+                let uncertain = failure.exit_code == 4;
+                exit = exit.max(if uncertain { 4 } else { 1 });
+                outln!(
+                    "{item}: {}: {}",
+                    if uncertain { "unknown" } else { "failed" },
+                    failure.message
+                );
+                failed.push(json!({"item":item, "mutation_id":id, "code":failure.code,
+                    "message":failure.message, "uncertain":uncertain}));
             }
         }
     }
-    print_apply_report(&report, json_output)
+    if json_output {
+        print_value(
+            &json!({"applied":applied, "skipped":skipped, "failed":failed}),
+            true,
+        );
+    } else {
+        outln!(
+            "Inbox apply: {} applied, {} skipped, {} failed.",
+            applied.len(),
+            skipped.len(),
+            failed.len()
+        );
+    }
+    Ok(exit)
 }
 
 fn parse_owner_inbox_item_ref(item: &str) -> Result<OwnerInboxItemRef, Failure> {
@@ -554,136 +492,6 @@ fn parse_owner_inbox_kind(value: &str) -> Option<OwnerInboxKind> {
         .find(|candidate| candidate.as_str() == value)
 }
 
-/// One decision ID per item and revision, as the deleted batch derived
-/// them: the run's start is the ULID timestamp, the item and its revision
-/// are the randomness. The same command twice replays the same decision.
-fn apply_decision_id(run_ms: u64, item: &OwnerInboxItemRef) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"owner.decide.apply.v1\0");
-    digest.update(item.kind.as_str().as_bytes());
-    digest.update([0]);
-    digest.update(item.subject.as_bytes());
-    digest.update([0]);
-    digest.update(item.revision.as_bytes());
-    let digest = digest.finalize();
-    let mut randomness = [0_u8; 16];
-    randomness[6..].copy_from_slice(&digest[..10]);
-    Ulid::from_parts(run_ms, u128::from_be_bytes(randomness)).to_string()
-}
-
-enum ApplyLine {
-    Applied { outcome: String },
-    Skipped { reason: String },
-    Failed { code: String, message: String },
-}
-
-fn apply_outcome(response: &OwnerDecideResponse) -> ApplyLine {
-    if response.snoozed {
-        return ApplyLine::Applied {
-            outcome: "snoozed".to_owned(),
-        };
-    }
-    let Some(result) = &response.result else {
-        return ApplyLine::Applied {
-            outcome: "applied".to_owned(),
-        };
-    };
-    if let Some(state) = result["auth_state"].as_str() {
-        if matches!(state, "failed" | "unsupported" | "unavailable" | "unknown") {
-            return ApplyLine::Failed {
-                code: format!("auth_{state}"),
-                message: format!("Harness sign-in state: {state}."),
-            };
-        }
-        return ApplyLine::Applied {
-            outcome: format!("auth_{state}"),
-        };
-    }
-    if let Ok(ack) = serde_json::from_value::<CommandSubmitResponse>(result.clone()) {
-        return match ack.state {
-            CommandState::Rejected => ApplyLine::Failed {
-                code: "command_rejected".to_owned(),
-                message: "recommended command submission was rejected".to_owned(),
-            },
-            CommandState::Failed => ApplyLine::Failed {
-                code: "command_failed".to_owned(),
-                message: "recommended command execution failed".to_owned(),
-            },
-            CommandState::Cancelled => ApplyLine::Failed {
-                code: "command_cancelled".to_owned(),
-                message: "recommended command was cancelled".to_owned(),
-            },
-            CommandState::Interrupted => ApplyLine::Failed {
-                code: "interrupted".to_owned(),
-                message: "recommended command interrupted".to_owned(),
-            },
-            state => ApplyLine::Applied {
-                outcome: state.as_str().to_owned(),
-            },
-        };
-    }
-    let outcome = if result["pending"].as_bool() == Some(true)
-        || result["edit_disposition"].as_str() == Some("accepted_pending")
-    {
-        "accepted_pending"
-    } else if result["edit_disposition"].as_str() == Some("suppressed_by_cancel") {
-        "suppressed_by_cancel"
-    } else {
-        "applied"
-    };
-    ApplyLine::Applied {
-        outcome: outcome.to_owned(),
-    }
-}
-
-#[derive(Default, Serialize)]
-struct ApplyReport {
-    applied: Vec<AppliedDecision>,
-    skipped: Vec<SkippedDecision>,
-    failed: Vec<FailedDecision>,
-}
-
-#[derive(Serialize)]
-struct AppliedDecision {
-    item: OwnerInboxItemRef,
-    mutation_id: String,
-    outcome: String,
-}
-
-#[derive(Serialize)]
-struct SkippedDecision {
-    item: OwnerInboxItemRef,
-    mutation_id: String,
-    reason: String,
-}
-
-#[derive(Serialize)]
-struct FailedDecision {
-    item: OwnerInboxItemRef,
-    mutation_id: String,
-    code: String,
-    message: String,
-}
-
-fn print_apply_report(report: &ApplyReport, json_output: bool) -> Result<u8, Failure> {
-    if json_output {
-        let value = serde_json::to_value(report)
-            .map_err(|_| Failure::new(4, "owner.decide response is invalid"))?;
-        print_value(&value, true);
-    } else {
-        outln!(
-            "Inbox apply: {} applied, {} skipped, {} failed.",
-            report.applied.len(),
-            report.skipped.len(),
-            report.failed.len()
-        );
-    }
-    if report.failed.is_empty() {
-        Ok(0)
-    } else {
-        Ok(1)
-    }
-}
 async fn run_mail_inbox(
     InboxArgs {
         agent,
@@ -782,7 +590,7 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
             } else {
                 format!("{seconds}s")
             };
-            outln!("{}@{} Ã‚Â· {age}", item.cursor(), item.revision);
+            outln!("{}@{} · {age}", item.cursor(), item.revision);
             outln!("  {}", item.reason);
             if let Some(group) = item.group.as_ref().filter(|group| group.affected > 1) {
                 outln!("  {} affected Agents", group.affected);
@@ -827,7 +635,7 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
                     continue;
                 }
                 outln!(
-                    "  Choice: {} Ã¢â€ â€™ {} {}",
+                    "  Choice: {} → {} {}",
                     action.choice,
                     action.method,
                     action.args

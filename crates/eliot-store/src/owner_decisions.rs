@@ -1,7 +1,6 @@
 use super::{
     Error, Result, Store, TransactionBehavior, canonical, command_binding, commit_transaction,
-    decode_json, encode_json, insert_write_tx, validate_external_call_id, validate_id_age,
-    write_binding,
+    decode_json, encode_json, insert_write_tx, validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
@@ -477,7 +476,14 @@ impl Store {
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(decision_id_conflict());
         }
-        validate_id_age(&request.id, now)?;
+        // Item-derived IDs have no creation time. Their fence is the exact revision below.
+        if request.id
+            != request
+                .item
+                .decision_id(&request.choice, request.args.as_ref())
+        {
+            validate_id_age(&request.id, now)?;
+        }
         let item = current_item(&tx, &request.item, now)?;
         let keep = request.choice == "keep"
             && item
@@ -575,76 +581,6 @@ impl Store {
     ) -> Result<Option<Value>> {
         self.ensure_committed_reads()?;
         super::tasks::owner_task_receipt(&self.connection, id, action)
-    }
-
-    /// Follow retained authority before checking age. None permits an automatic
-    /// same-ID retry through normal admission, never an inference of failure.
-    pub fn read_owner_decision(
-        &self,
-        request: &OwnerDecideRequest,
-        now: i64,
-    ) -> Result<Option<Value>> {
-        self.ensure_committed_reads()?;
-        let digest = canonical::digest_serializable(request)?;
-        let Some(admission) = retained_decision(&self.connection, request, &digest)? else {
-            validate_id_age(&request.id, now)?;
-            return Ok(None);
-        };
-        match admission {
-            OwnerDecisionAdmission::Snoozed => Ok(Some(json!({"snoozed":true,"result":null}))),
-            OwnerDecisionAdmission::Acknowledged => Ok(Some(json!({
-                "snoozed":false, "result":{"acknowledged":true},
-            }))),
-            OwnerDecisionAdmission::Action { id, action } => {
-                let receipt =
-                    if action.method.starts_with("task.") {
-                        self.owner_task_action_receipt(&id, &action)?
-                    } else if action.method == "command.submit" {
-                        self.get_command(&id)?.map(|command| json!({
-                        "command_id":id, "state":command.state, "agent":null,
-                        "generation":command.generation, "outcome":null, "linked_command":null,
-                    }))
-                    } else if let Some((principal, method, _, raw)) =
-                        write_binding(&self.connection, &id)?
-                    {
-                        if principal != "owner" || method != action.method {
-                            return Err(decision_id_conflict());
-                        }
-                        Some(decode_json(&raw)?)
-                    } else {
-                        None
-                    };
-                if receipt.is_none() {
-                    // The outer choice can predate its inner admission. Follow
-                    // the same fence as the action that would accept that ID.
-                    if action.method == "command.submit" {
-                        validate_external_call_id(&self.connection, &id, now)?;
-                    } else if action.method == "auth.login" {
-                        // Native sign-in has no replay key. Observe the harness
-                        // in the bound action (the subject can be a Hold).
-                        let harness = action.args["harness"].as_str().ok_or_else(|| {
-                            Error::new(ErrorCode::Corrupt, "missing sign-in harness")
-                        })?;
-                        let state: Option<String> = self
-                            .connection
-                            .query_row(
-                                "SELECT CASE WHEN resolved THEN 'signed_in' ELSE phase END
-                             FROM harness_auth WHERE harness=?1",
-                                [harness],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(sql_error!())?;
-                        return Ok(Some(json!({"snoozed":false, "result":{
-                            "auth_state":state.as_deref().unwrap_or("unavailable")
-                        }})));
-                    } else {
-                        validate_id_age(&id, now)?;
-                    }
-                }
-                Ok(receipt.map(|result| json!({"snoozed":false,"result":result})))
-            }
-        }
     }
 }
 

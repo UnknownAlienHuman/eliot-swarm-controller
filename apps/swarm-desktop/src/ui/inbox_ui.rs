@@ -31,8 +31,8 @@ pub(super) enum InboxMsg {
     Input(u64, String),
     Apply(u64),
     Close(u64),
-    /// A decision's outcome under its key.
-    Decided(String, Box<MutationResult<OwnerDecideResponse>>),
+    /// One outcome per displayed item.
+    Decided(Vec<(String, Option<String>)>),
     OpenAgent(String),
 }
 
@@ -54,9 +54,6 @@ pub(super) struct InboxState {
     error: Option<String>,
     page_read: feed::Refresh,
     sidebar_read: feed::Refresh,
-    /// One mutation id per decision, kept after an uncertain outcome so that
-    /// the same choice retries the same decision.
-    ledger: MutationLedger,
     deciding: HashSet<String>,
     /// Why the last decision on an item failed.
     failed: HashMap<String, String>,
@@ -69,17 +66,12 @@ impl InboxState {
     }
 
     pub(super) fn busy(&self, item: &OwnerInboxItemRef) -> bool {
-        self.deciding.contains(&at(item))
+        self.deciding.contains(&item.to_string())
     }
 
     pub(super) fn failure(&self, item: &OwnerInboxItemRef) -> Option<&str> {
-        self.failed.get(&at(item)).map(String::as_str)
+        self.failed.get(&item.to_string()).map(String::as_str)
     }
-}
-
-/// An item at the revision shown.
-fn at(item: &OwnerInboxItemRef) -> String {
-    format!("{}/{}@{}", item.kind.as_str(), item.subject, item.revision)
 }
 
 fn reference(item: &OwnerInboxItem) -> OwnerInboxItemRef {
@@ -489,13 +481,12 @@ impl DesktopApp {
                     self.inbox.draft = None;
                 }
             }
-            InboxMsg::Decided(key, result) => {
-                let inbox = &mut self.inbox;
-                inbox.ledger.settle(&key, &result);
-                let item = key.rsplit_once('#').map_or(key.as_str(), |(item, _)| item);
-                inbox.deciding.remove(item);
-                if let Err(error) = *result {
-                    inbox.failed.insert(item.to_owned(), error.user_message());
+            InboxMsg::Decided(results) => {
+                for (item, error) in results {
+                    self.inbox.deciding.remove(&item);
+                    if let Some(message) = error {
+                        self.inbox.failed.insert(item, message);
+                    }
                 }
                 self.refresh_owner_views(true, context);
             }
@@ -526,28 +517,42 @@ impl DesktopApp {
         } else {
             None
         };
+        let mut requests = Vec::new();
         for item in items {
-            let shown = at(&item);
+            let shown = item.to_string();
             if !self.inbox.deciding.insert(shown.clone()) {
                 continue;
             }
             self.inbox.failed.remove(&shown);
-            let key = format!("{shown}#{}", action.choice);
-            let request = OwnerDecideRequest {
-                id: self.inbox.ledger.id_for(&key),
-                item,
-                choice: action.choice.clone(),
-                args: args.clone(),
+            let choice = if self.inbox.items.iter().flatten().any(|row| {
+                row.matches(&item)
+                    && row
+                        .recommended
+                        .as_ref()
+                        .is_some_and(|a| a.choice == action.choice)
+            }) {
+                "recommended"
+            } else {
+                &action.choice
             };
-            let data_dir = data_dir.clone();
-            let _task = context.spawn_background(move |_| {
-                let result = client::block_on(async {
-                    request.validate()?;
-                    eliot_client::client_call_typed(&data_dir, "owner.decide", &request).await
-                });
-                InboxMsg::Decided(key, Box::new(result)).into()
-            });
+            requests.push(OwnerDecideRequest::for_item(item, choice, args.clone()));
         }
+        let _task = context.spawn_background(move |_| {
+            client::block_on(async {
+                let mut results = Vec::new();
+                for request in requests {
+                    let result =
+                        eliot_client::client_call_typed(&data_dir, "owner.decide", &request)
+                            .await
+                            .and_then(OwnerDecideResponse::outcome);
+                    results.push((
+                        request.item.to_string(),
+                        result.err().map(|e| e.user_message()),
+                    ));
+                }
+                InboxMsg::Decided(results).into()
+            })
+        });
     }
 
     pub(super) fn read_inbox(&mut self, context: &ComponentContext<Self>) {

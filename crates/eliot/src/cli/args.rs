@@ -1689,7 +1689,7 @@ pub(crate) enum OwnerInboxCommand {
     Apply {
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
-        #[arg(long = "item", value_name = "KIND/SUBJECT@REVISION")]
+        #[arg(value_name = "KIND/SUBJECT@REVISION")]
         items: Vec<String>,
         /// Confirm a kind-wide apply that includes Stop recommendations.
         #[arg(long)]
