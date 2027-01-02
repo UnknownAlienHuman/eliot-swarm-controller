@@ -179,7 +179,7 @@ impl PluginHost {
         }
         let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
         let _ = scope;
-        let instance_dir = match self.create_discovery_instance_dir(key) {
+        let instance_dir = match self.create_instance_dir(key) {
             Ok(dir) => dir,
             Err(error) => return ReaderOpen::failed(error, ReaderCleanup::Confirmed),
         };
@@ -315,12 +315,11 @@ impl PluginHost {
 }
 
 impl ReaderTransport {
-    pub(super) async fn create_model_catalogue_dir(&mut self, host: &PluginHost) -> Result<()> {
+    pub(super) fn create_model_catalogue_dir(&self) -> Result<()> {
         // Quota reads share the opener but never own catalogue directories.
         if matches!(&self.scope,ExecutionScope::AgentGeneration{agent_id,generation:0} if agent_id==MODEL_LIST_READER)
         {
-            let instance = host.canonical_plugin_instance_dir(&self.instance_dir)?;
-            Directory::open(&instance)?.create_directory(MODEL_READER_DIR)?;
+            Directory::open(&self.instance_dir)?.create_directory(MODEL_READER_DIR)?;
         }
         Ok(())
     }

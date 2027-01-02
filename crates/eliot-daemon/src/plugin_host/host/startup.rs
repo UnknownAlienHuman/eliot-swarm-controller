@@ -284,17 +284,8 @@ impl PluginHost {
         {
             crate::platform::data_dir::write_agent_root_locator(&root, &self.state.data_root)?;
         }
-        let (instance_dir, credential) = self.create_instance_dir(&key)?;
-        let instance_dir = match self
-            .register_plugin_instance_dir(&agent, &instance_dir)
-            .await
-        {
-            Ok(path) => path,
-            Err(error) => {
-                remove_empty_instance_dir(&instance_dir);
-                return Err(error);
-            }
-        };
+        let instance_dir = self.create_instance_dir(&key)?;
+        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         let binding = eliot_plugin::peer::journal::Binding {
             scope: key.execution_scope(),
             start_op_id: command.id.clone(),
@@ -315,7 +306,7 @@ impl PluginHost {
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
-        let mut prepared_mcp = mcp_sources::prepare(
+        let prepared_mcp = mcp_sources::prepare(
             &agent.harness,
             &agent.profile_snapshot,
             agent.workspace.as_deref().map(Path::new),
@@ -342,11 +333,6 @@ impl PluginHost {
                 eliot_client::identity_data_scope(&self.state.data_root).into(),
             );
         }
-        let mut cleanup_error = |error| {
-            drop(prepared_mcp.take());
-            remove_empty_instance_dir(&instance_dir);
-            error
-        };
         {
             let mut credentials = self.state.agent_credentials.lock_recover();
             credentials.insert((key.id.clone(), key.generation), agent_token.clone());
@@ -355,18 +341,8 @@ impl PluginHost {
                 .lock_recover()
                 .insert(agent_token.clone());
         }
-        // The generated directory is never given to the child on these paths
-        // (spawn ignores it; the path is handed over only in the later
-        // initialize RPC), so empty-only removal is safe. On Windows a failed
-        // spawn may briefly create a suspended child, but it is terminated
-        // before executing and never receives this path. Remove exactly the
-        // generated directory, never recursively.
         let monitoring_started = Instant::now();
-        self.state
-            .monitoring
-            .prepare_generation(&agent)
-            .await
-            .map_err(&mut cleanup_error)?;
+        self.state.monitoring.prepare_generation(&agent).await?;
         let spawn_started = Instant::now();
         // Per-spawn crash nonce, written as the plugin's first stdin line
         // (never argv or environment): only reports carrying it and the owned
@@ -381,14 +357,14 @@ impl PluginHost {
                 child
             }
             Err(error) => {
-                return Err(cleanup_error(match error {
+                return Err(match error {
                     AgentSpawnError::NotSpawned(error)
                     | AgentSpawnError::ProgramUnrunnable(error) => error,
                     AgentSpawnError::Uncertain(error) => {
                         *may_have_spawned = true;
                         error
                     }
-                }));
+                });
             }
         };
         let spawned_at = Instant::now();
@@ -547,38 +523,6 @@ impl PluginHost {
                 "Agent plugin ended before start readiness was established",
             ))
         });
-        #[cfg(any(windows, target_os = "linux"))]
-        if command.verb == "resume"
-            && !restart_fresh_native
-            && let Some(file) = HarnessCapabilities::of(&agent.harness).retired_instance_file
-            && let Ok(ready) = &result
-            && ready["state"] == "ready"
-            && ready["native_scope"].as_str() == agent.native_scope.as_deref()
-            && ready["native_ref"].as_str() == agent.native_ref.as_deref()
-            && let Ok(entries) = std::fs::read_dir(self.state.data_root.join("plugins"))
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some((generation, _)) = name
-                    .to_str()
-                    .and_then(|s| s.strip_prefix(&format!("{}-g", agent.id)))
-                    .and_then(|s| s.split_once('-'))
-                else {
-                    continue;
-                };
-                if let Ok(generation) = generation.parse::<i64>()
-                    && generation < agent.generation
-                    && let Ok(identity) =
-                        crate::platform::script_file::directory_identity(&entry.path())
-                {
-                    let key = AgentKey {
-                        id: agent.id.clone(),
-                        generation,
-                    };
-                    self.retire_instance_file(&key, &entry.path(), &identity, file);
-                }
-            }
-        }
         let millis =
             |duration: std::time::Duration| duration.as_millis().min(u128::from(u64::MAX)) as u64;
         crate::logging::record_debug(
@@ -696,7 +640,6 @@ async fn run_agent(
 ) {
     let credentials = Arc::clone(&actor.source_credentials);
     let key = actor.key.clone();
-    let instance_dir = PathBuf::from(actor.instance_dir.clone());
     let stderr = actor.stderr.clone();
     let mut stderr_capture = Some(stderr_capture);
     let mut failure = None;
@@ -733,7 +676,6 @@ async fn run_agent(
             let _ = reply.send(Err(error));
         }
     }
-    remove_empty_instance_dir(&instance_dir);
 }
 
 pub(super) fn initialize_params(

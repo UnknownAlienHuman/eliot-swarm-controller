@@ -891,7 +891,7 @@ impl PluginHost {
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
         let read = async {
             if HarnessCapabilities::of(&harness).models_preview_auth_integrations {
-                reader.create_model_catalogue_dir(self).await?;
+                reader.create_model_catalogue_dir()?;
             }
             let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(profile, &manifest)?;

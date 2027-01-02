@@ -111,14 +111,6 @@ impl Directory {
         fs::create_dir(&path).map_err(io)?;
         Self::open(&path)
     }
-    pub(crate) fn open_chat_child(&self, name: &str) -> Result<Option<Self>> {
-        plain(name)?;
-        let path = self.path.join(name);
-        if !path.try_exists().map_err(io)? {
-            return Ok(None);
-        }
-        Self::open(&path).map(Some)
-    }
     #[cfg(windows)]
     pub(crate) fn canonical_edit_hint(&self, hint: &str) -> Result<Option<String>> {
         if !Path::new(hint).is_relative() {
@@ -155,11 +147,6 @@ impl Directory {
             .and_then(|mut file| file.write_all(bytes))
             .map_err(io)
     }
-    pub(crate) fn remove_file(&self, name: &str, expected: &[u8]) -> Result<()> {
-        self.remove_update_file_if(name, |f| Ok(read(f)? == expected))?
-            .then_some(())
-            .ok_or_else(refused)
-    }
     pub(crate) fn remove_update_image(
         &self,
         name: &str,
@@ -188,9 +175,6 @@ impl Directory {
         })?;
         Ok(true)
     }
-}
-pub(crate) fn directory_identity(path: &Path) -> Result<String> {
-    Directory::open(path)?.identity()
 }
 pub(crate) fn read(file: &mut File) -> Result<Vec<u8>> {
     file.rewind().map_err(io)?;

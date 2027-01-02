@@ -42,10 +42,6 @@ impl Router {
             .clone()
     }
     pub(crate) async fn sweep_runtime_temp(&self) -> Result<()> {
-        let config = crate::config::load_automation_config(&self.inner.data_root)?;
-        if config.auto_cleanup_policy() != AutomaticCleanupPolicy::Enabled {
-            return Ok(());
-        }
         let policy = self.secret_policy_snapshot();
         #[cfg(windows)]
         {
@@ -54,9 +50,13 @@ impl Router {
                 .await;
         }
         let root = self.inner.data_root.clone();
-        tokio::task::spawn_blocking(move || crate::runtime_temp::sweep(&root, &policy))
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "Runtime temp cleanup stopped"))?
+        let host = self.inner.plugin_host.clone();
+        let readers = self.inner.projection_readers.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::runtime_temp::sweep(&root, &policy, &host, &readers)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Runtime temp cleanup stopped"))?
     }
 
     pub(crate) async fn auto_cleanup_worktrees(&self) -> Result<Option<i64>> {

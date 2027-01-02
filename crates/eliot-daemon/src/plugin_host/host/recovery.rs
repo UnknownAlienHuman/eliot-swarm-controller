@@ -1,4 +1,5 @@
 use super::*;
+use eliot_plugin::peer::journal::{Batch, Binding, Journal};
 
 #[cfg(any(windows, target_os = "linux"))]
 struct AdoptableAgent {
@@ -17,11 +18,11 @@ struct AdoptableAgent {
 
 pub(super) async fn open_runtime_journal(
     data_root: &Path,
-    binding: eliot_plugin::peer::journal::Binding,
+    binding: Binding,
     create: bool,
-) -> Result<Option<eliot_plugin::peer::journal::Journal>> {
+) -> Result<Option<Journal>> {
     let path = binding.path(&data_root.join("plugins"))?;
-    eliot_plugin::peer::journal::Journal::open(path, binding, create).await
+    Journal::open(path, binding, create).await
 }
 
 pub(super) enum AgentSourceReplay {
@@ -35,7 +36,6 @@ pub(super) async fn replay_agent_source(
     generation: i64,
     replay: AgentSourceReplay,
 ) -> Result<bool> {
-    use eliot_plugin::peer::journal::{Batch, Binding};
     let producer_exited = !matches!(replay, AgentSourceReplay::ProducerUnsettled);
     let start = {
         let store = host.store.readers().snapshot()?;
@@ -52,99 +52,108 @@ pub(super) async fn replay_agent_source(
         start_op_id: start.id,
         start_rev: None,
     };
-    let result = async {
-        let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await?
-        else {
-            return Ok(true);
-        };
-        let mut retained = false;
-        for (frame, digest, batch) in journal.pending().await? {
-            let (batch, refused) = match batch {
-                Batch::Agent { batch, refused } => (batch, refused),
-                Batch::Child { batch, .. } => {
-                    if producer_exited {
-                        match replay_exited_child_frame(host, (agent_id, generation), batch).await?
-                        {
-                            Some(ack) => journal.ack(frame, digest, &ack).await?,
-                            None => journal.reject(frame, digest).await?,
-                        }
-                    } else {
-                        retained = true;
-                    }
-                    continue;
-                }
-                Batch::Task(_) => {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Agent journal contains an unrelated source",
-                    ));
-                }
-            };
-            let batch = match journal.pending_source_owner(frame, digest).await? {
-                Some(true) => {
-                    if !producer_exited {
-                        retained = true;
-                        continue;
-                    }
-                    prepare_agent_source_frame(host, agent_id, batch).await?
-                }
-                Some(false) => {
-                    eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
-                }
-                None => {
-                    // A live producer may have appended more since the snapshot.
-                    retained |= !producer_exited;
-                    continue;
-                }
-            };
-            let diagnostic_only = producer_exited
-                && batch
-                    .as_batch()
-                    .events
-                    .iter()
-                    .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-            let commit = host.store.write(|s, now| s.put_batch(batch, now));
-            match commit {
-                Ok(commit) => {
-                    host.bus.publish(&commit.events);
-                    journal.ack(frame, digest, &commit.ack).await?;
-                }
-                Err(error)
-                    if diagnostic_only
-                        && error.failure_where.as_deref()
-                            == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
-                {
-                    // The Store verified the batch binding and refused new input
-                    // on the closed source. Retain the original rejected frame.
-                    journal.reject(frame, digest).await?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if retained {
-            return Ok(false);
-        }
-        host.store
-            .write(|s, now| s.sync_runtime_journal_wait(&binding.scope, false, now))?;
-        Ok(true)
-    }
-    .await;
+    let path = binding.path(&host.data_root.join("plugins"))?;
+    let result = replay_journal(host, path, &binding, producer_exited).await;
     if let Err(error) = &result
         && !error.is_persistence_failure()
-        && let Ok(path) = binding.path(&host.data_root.join("plugins"))
     {
-        set_aside(&path);
         crate::logging::record(
             &SecretPolicy::new(host.secrets.lock_recover().iter()),
             "daemon.journal_interrupted",
             &[("agent", agent_id)],
             Some(error),
         );
-        if producer_exited {
+        if producer_exited && error.code != ErrorCode::PlatformIo {
             return Ok(true);
         }
     }
+    if matches!(result, Ok(true)) {
+        host.store
+            .write(|s, now| s.sync_runtime_journal_wait(&binding.scope, false, now))?;
+    }
     result
+}
+
+async fn replay_journal(
+    host: &HostState,
+    path: PathBuf,
+    binding: &Binding,
+    producer_exited: bool,
+) -> Result<bool> {
+    let Some(journal) = Journal::open(path, binding.clone(), false).await? else {
+        return Ok(true);
+    };
+    let pending = journal.pending().await?;
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Legacy Attempt journal has unsent events",
+        ));
+    };
+    let generation = *generation;
+    let mut retained = false;
+    for (frame, digest, batch, producer_owned) in pending {
+        let (batch, refused) = match batch {
+            Batch::Agent { batch, refused } => (batch, refused),
+            Batch::Child { batch, .. } => {
+                if producer_exited {
+                    match replay_exited_child_frame(host, (agent_id, generation), batch).await? {
+                        Some(ack) => journal.ack(frame, digest, &ack).await?,
+                        None => journal.reject(frame, digest).await?,
+                    }
+                } else {
+                    retained = true;
+                }
+                continue;
+            }
+            Batch::Task(_) => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Agent journal contains an unrelated source",
+                ));
+            }
+        };
+        let batch = if producer_owned {
+            if !producer_exited {
+                retained = true;
+                continue;
+            }
+            prepare_agent_source_frame(host, agent_id, batch).await?
+        } else {
+            eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
+        };
+        let diagnostic_only = producer_exited
+            && batch
+                .as_batch()
+                .events
+                .iter()
+                .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
+        let commit = host.store.write(|s, now| s.put_batch(batch, now));
+        match commit {
+            Ok(commit) => {
+                host.bus.publish(&commit.events);
+                journal.ack(frame, digest, &commit.ack).await?;
+            }
+            Err(error)
+                if diagnostic_only
+                    && error.failure_where.as_deref()
+                        == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
+            {
+                // The Store verified the batch binding and refused new input
+                // on the closed source. Retain the original rejected frame.
+                journal.reject(frame, digest).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(!retained)
 }
 
 async fn prepare_agent_source_frame(
@@ -238,82 +247,15 @@ async fn replay_exited_child_frame(
     }
 }
 
-// A rollback can leave a journal whose start isn't in the restored database.
-// Keep its frames together, outside the paths used for replay and adoption.
-fn set_aside(path: &Path) {
-    let Some(parent) = path.parent() else { return };
-    let folder = parent.join("interrupted");
-    if let Err(error) = crate::platform::data_dir::ensure_private_root(&folder) {
-        crate::logging::record(
-            &SecretPolicy::default(),
-            "daemon.journal_move_failed",
-            &[],
-            Some(&error),
-        );
-        return;
-    }
-    for part in 0.. {
-        let file = if part == 0 {
-            path.to_owned()
-        } else {
-            path.with_added_extension(part.to_string())
-        };
-        let Some(name) = file.file_name() else { break };
-        if let Err(error) = std::fs::rename(&file, folder.join(name)) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                crate::logging::record(
-                    &SecretPolicy::default(),
-                    "daemon.journal_move_failed",
-                    &[],
-                    Some(&Error::new(ErrorCode::PlatformIo, error.to_string())),
-                );
-            }
-            break;
-        }
-    }
-}
-
-fn separate_unmatched_journals(plugins: &Path, store: &eliot_store::Store) {
-    use eliot_plugin::peer::journal::Binding;
-    let Ok(entries) = std::fs::read_dir(plugins) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("runtime-") || !name.ends_with(".journal") {
-            continue;
-        }
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let binding = Binding::read(&mut file);
-        drop(file);
-        let matches = match binding {
-            Ok(ref b) => {
-                let ExecutionScope::AgentGeneration {
-                    agent_id,
-                    generation,
-                } = &b.scope
-                else {
-                    continue;
-                };
-                let Ok(start) = store.generation_start_command(agent_id, *generation) else {
-                    continue;
-                };
-                start.is_some_and(|s| s.id == b.start_op_id)
-                    && b.path(plugins).is_ok_and(|p| p == path)
-            }
-            Err(_) => false,
-        };
-        if !matches {
-            set_aside(&path);
-        }
-    }
-}
-
 impl PluginHost {
+    pub(crate) async fn drain_finished_journal(
+        &self,
+        path: PathBuf,
+        binding: &Binding,
+    ) -> Result<bool> {
+        replay_journal(&self.state, path, binding, true).await
+    }
+
     // Read after replay: most sends already have a durable turn.started.
     async fn restart_session(
         &self,
@@ -395,14 +337,6 @@ impl PluginHost {
     /// transport. The new daemon has the writer lock, and must finish that
     /// work before the Store closes the old generation's native sources.
     pub(crate) async fn recover_agent_journals(&self) -> Result<Vec<eliot_core::Event>> {
-        let plugins = self.state.data_root.join("plugins");
-        let readers = self.state.store.readers().clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(store) = readers.snapshot() {
-                separate_unmatched_journals(&plugins, &store);
-            }
-        })
-        .await;
         let mut after = None;
         let mut sessions = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
@@ -424,14 +358,9 @@ impl PluginHost {
                 if agent.observe_only || agent.generation == 0 {
                     continue;
                 }
-                // Restart custody owns the final replay for these producers.
-                // Replaying a closed source as live can reject a pending tail.
-                #[cfg(any(windows, target_os = "linux"))]
-                if matches!(agent.state, AgentState::Lost | AgentState::Stopped)
-                    && self.state.store.read(|snapshot| {
-                        snapshot.holds_generation_capacity(&agent.id, agent.generation)
-                    })?
-                {
+                // Restart custody drains reserved producers on exit. The sweep
+                // reads released generations, including earlier ones.
+                if matches!(agent.state, AgentState::Lost | AgentState::Stopped) {
                     continue;
                 }
                 let source = replay_agent_source(
@@ -600,7 +529,6 @@ impl PluginHost {
 
     #[cfg(any(windows, target_os = "linux"))]
     async fn agent_adoption(&self, agent: &Agent) -> Result<AdoptableAgent> {
-        use eliot_plugin::peer::journal::Binding;
         let missing = || {
             Error::new(
                 ErrorCode::ProcessCustodyUnrecorded,

@@ -1,9 +1,9 @@
-//! Private Runtime scratch space and age-based cleanup.
-#[cfg(windows)]
-use crate::platform::data_dir::ensure_private_data_dir;
-use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
+//! Private scratch and journals belong to one Runtime generation.
+use crate::platform::data_dir::ensure_private_root;
+use crate::router::PluginHost;
+use eliot_core::{Error, ErrorCode, ExecutionScope, Result, SecretPolicy};
 use eliot_plugin::peer::journal::Binding;
-use eliot_store::ProjectionReaders;
+use eliot_store::{ProjectionReaders, Store};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -39,88 +39,53 @@ pub(crate) fn prepare(root: &Path, owner: &str) -> Result<Option<String>> {
     }
     #[cfg(windows)]
     {
-        let plugins = ensure_private_data_dir(root.join("plugins"))?;
-        let path = ensure_private_data_dir(plugins.join(format!("temp-{owner}")))?;
+        let path = root.join("plugins").join(format!("temp-{owner}"));
+        ensure_private_root(&path)?;
         Ok(Some(eliot_core::display_path(&path.to_string_lossy())))
     }
 }
 
-pub(crate) fn sweep(root: &Path, policy: &SecretPolicy) -> Result<()> {
-    sweep_files(root, policy, legacy_update_file);
+pub(crate) fn sweep(
+    root: &Path,
+    policy: &SecretPolicy,
+    host: &PluginHost,
+    readers: &ProjectionReaders,
+) -> Result<()> {
+    sweep_update_files(root, policy);
     let plugins = root.join("plugins");
-    if !plugins.exists() {
-        return Ok(());
-    }
-    crate::platform::data_dir::ensure_private_root(&plugins)?;
-    let interrupted = plugins.join("interrupted");
-    if interrupted.exists() && crate::platform::data_dir::ensure_private_root(&interrupted).is_ok()
-    {
-        sweep_files(&interrupted, policy, |name| journal_base(name).is_some());
-    }
-    let readers = ProjectionReaders::new(root.join("eliot.db"));
-    let Ok(entries) = fs::read_dir(&plugins) else {
-        return Ok(());
-    };
     let mut journals = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if let Some(base) = journal_base(name) {
-            let parts = journals.entry(plugins.join(base)).or_default();
-            if name != base {
-                parts.push(path);
-            }
+    let interrupted = plugins.join("interrupted");
+    for dir in [&plugins, &interrupted] {
+        if !dir.exists() {
             continue;
         }
-        let old = expired(&path, fs::Metadata::is_dir);
-        let unused = if let Some(owner) = name.strip_prefix("temp-") {
-            if !old {
-                continue;
-            }
-            readers.read(|s| s.runtime_temp_unused(owner))
-        } else if let Some((owner, tail)) = name.split_once("-g")
-            && let Some((generation, suffix)) = tail.split_once('-')
-            && let Ok(generation) = generation.parse::<i64>()
-        {
-            if suffix != "agy" {
-                // Other plugins may keep files here. Retire only Claude's launch file.
-                let rules = path.join("owner-rules.md");
-                if old
-                    && eliot_core::parse_mutation_id(suffix).is_ok()
-                    && rules.is_file()
-                    && matches!(
-                        readers.read(|s| s.runtime_generation_unused(owner, generation)),
-                        Ok(true)
-                    )
-                {
-                    if let Err(error) = fs::remove_file(rules) {
-                        log_failure(policy, &path, error);
-                    }
-                    let _ = fs::remove_dir(path);
-                }
-                continue;
-            }
-            readers.read(|s| s.runtime_session_unused(owner, generation, old))
-        } else {
+        ensure_private_root(dir)?;
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        if matches!(unused, Ok(true))
-            && let Err(error) =
-                crate::platform::script_file::cleanup::remove_dir_all(&plugins, &path)
-        {
-            log_failure(policy, &path, error);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let path = entry.path();
+            if let Some(base) = journal_base(name) {
+                let parts = journals.entry(dir.join(base)).or_default();
+                if name != base {
+                    parts.push(path);
+                }
+            } else if dir == &plugins
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && matches!(
+                    readers.read(|store| unused_directory(store, name)),
+                    Ok(true)
+                )
+                && let Err(error) =
+                    crate::platform::script_file::cleanup::remove_dir_all(dir, &path)
+            {
+                log_failure(policy, &path, error);
+            }
         }
     }
-    // Keep the binding until every segment has aged out and been removed.
     for (base, parts) in journals {
-        if !parts
-            .iter()
-            .chain([&base])
-            .all(|p| expired(p, fs::Metadata::is_file))
-        {
-            continue;
-        }
         let Ok(mut file) = fs::File::open(&base) else {
             continue;
         };
@@ -128,21 +93,83 @@ pub(crate) fn sweep(root: &Path, policy: &SecretPolicy) -> Result<()> {
             continue;
         };
         drop(file);
-        if binding.path(&plugins).is_ok_and(|p| p == base)
-            && matches!(
-                readers.read(|s| s.runtime_journal_unused(&binding.scope)),
-                Ok(true)
-            )
+        if binding.path(&plugins)?.file_name() != base.file_name() {
+            continue;
+        }
+        let unused = readers.read(|store| match &binding.scope {
+            ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => Ok(store.runtime_generation_unused(agent_id, *generation)?
+                && store
+                    .generation_start_command(agent_id, *generation)?
+                    .is_some_and(|start| start.id == binding.start_op_id)),
+            ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            } => store.task_runtime_unused(Some(task_id), Some(*r#gen), attempt_id, false),
+        })?;
+        if !unused {
+            continue;
+        }
+        match tokio::runtime::Handle::current()
+            .block_on(host.drain_finished_journal(base.clone(), &binding))
         {
-            for path in parts.iter().chain([&base]) {
-                if let Err(error) = fs::remove_file(path) {
-                    log_failure(policy, path, error);
-                    break;
-                }
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                crate::logging::record(policy, "daemon.journal_replay_failed", &[], Some(&error));
+                continue;
+            }
+        }
+        // Keep the binding until the last busy segment has gone.
+        for path in parts.iter().chain([&base]) {
+            if let Err(error) = fs::remove_file(path) {
+                log_failure(policy, path, error);
+                break;
             }
         }
     }
+    let _ = fs::remove_dir(interrupted);
     Ok(())
+}
+
+fn unused_directory(store: &Store, name: &str) -> Result<bool> {
+    if let Some(owner) = name.strip_prefix("temp-") {
+        if let Some(attempt) = owner.strip_prefix("task-") {
+            return store.task_runtime_unused(None, None, attempt, false);
+        }
+        if let Some((id, generation)) = owner.split_once('-')
+            && let Ok(generation) = generation.parse::<i64>()
+            && format!("{id}-{generation}") == owner
+        {
+            return store.runtime_generation_unused(id, generation);
+        }
+        return Ok(false);
+    }
+    let Some((owner, tail)) = name.rsplit_once("-g") else {
+        return Ok(false);
+    };
+    let Some((number, suffix)) = tail.split_once('-') else {
+        return Ok(false);
+    };
+    let Ok(generation) = number.parse::<i64>() else {
+        return Ok(false);
+    };
+    if generation.to_string() != number {
+        return Ok(false);
+    }
+    if suffix == "agy" {
+        return store.runtime_session_unused(owner, generation);
+    }
+    if eliot_core::parse_mutation_id(suffix.strip_suffix("-hooks").unwrap_or(suffix)).is_err() {
+        return Ok(false);
+    }
+    if let Some((task, attempt)) = owner.strip_prefix("task-").and_then(|s| s.rsplit_once('-')) {
+        return store.task_runtime_unused(Some(task), Some(generation), attempt, false);
+    }
+    store.runtime_generation_unused(owner, generation)
 }
 
 fn journal_base(name: &str) -> Option<&str> {
@@ -166,23 +193,23 @@ fn legacy_update_file(name: &str) -> bool {
     id.is_some_and(|id| eliot_core::parse_mutation_id(id).is_ok())
 }
 
-fn expired(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
+fn expired(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| {
-        kind(&m)
+        m.is_file()
             && !crate::platform::is_reparse_point(&m)
             && m.modified()
                 .is_ok_and(|t| t.elapsed().unwrap_or_default() >= RETENTION)
     })
 }
 
-fn sweep_files(dir: &Path, policy: &SecretPolicy, matches: impl Fn(&str) -> bool) {
+fn sweep_update_files(dir: &Path, policy: &SecretPolicy) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_name().to_str().is_some_and(&matches)
-            && expired(&path, fs::Metadata::is_file)
+        if entry.file_name().to_str().is_some_and(legacy_update_file)
+            && expired(&path)
             && let Err(error) = fs::remove_file(&path)
         {
             log_failure(policy, &path, error);
@@ -200,7 +227,7 @@ fn log_failure(policy: &SecretPolicy, path: &Path, error: std::io::Error) {
         )],
         Some(&Error::new(
             ErrorCode::PlatformIo,
-            format!("remove expired file or directory: {error}"),
+            format!("remove unused file or directory: {error}"),
         )),
     );
 }

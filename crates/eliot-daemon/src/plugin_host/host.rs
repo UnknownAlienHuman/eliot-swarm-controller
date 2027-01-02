@@ -31,7 +31,6 @@ pub(crate) use state::{AgentCredentials, PluginHost, PluginHostOptions};
 use actor::run_agent_inner;
 use dispatch::*;
 use environment::*;
-use instance_dir::*;
 use process_exit::*;
 use protocol::*;
 use recovery::*;

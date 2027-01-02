@@ -96,7 +96,7 @@ Durable-очередь имеет ограничения по числу и ба
 | Store | ProjectAssignment, Tasks, Attempt usage, scoped команды/доставки, допуски, журнал интегратора; writer | SQLite backup для обновления, журналы Runtime и сверка Git |
 | work-truth.git | Ревизии task.md, journal.md, workflow, routes, triggers и инструкций; экспортёр демона | Повтор export_pending; приватный remote — опция |
 | Репозиторий проекта | Код, ветки задач и archive-ref; агент коммитит в свой worktree, публикует forge-push | Fetch remote и сверка OID |
-| Runtime journal | Durable commands, native outcomes, deliveries and unsent events for an ExecutionScope; supervisor owns the file after process exit | Replay only against the original source binding and start intent; malformed or mismatched journal is set aside and its chat is marked interrupted |
+| Runtime journal | Durable commands, native outcomes, deliveries and unsent events for an ExecutionScope; supervisor owns the file after process exit | Replay only against the original source binding and start intent; a mismatched journal interrupts only its chat |
 | Память | Ограниченные preview и прогресс | Можно потерять при рестарте |
 
 Секреты и полные транскрипты провайдера не копируются в эти журналы. Нативная сессия остаётся у харнесса.
@@ -105,7 +105,7 @@ Durable-очередь имеет ограничения по числу и ба
 
 ### Backup and Runtime recovery
 
-Before an update, stop the old daemon and create `eliot.db.backup` with SQLite backup. Keep one copy for rollback. Runtime journals remain independent: replay only records bound to the original source and start intent. If a journal does not match the database, set it aside and show its chat as interrupted and resumable; it cannot block Store startup.
+Before an update, stop the old daemon and create `eliot.db.backup` with SQLite backup. Keep one copy for rollback. Runtime journals remain independent: replay only records bound to the original source and start intent. A mismatch does not block Store startup.
 
 ### Work-truth.git
 

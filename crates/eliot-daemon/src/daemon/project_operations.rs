@@ -58,10 +58,8 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = runtime_turn.tick(), if runtime_task.is_none() => {
-                if cleanup_config.is_some() {
-                    let router = router.clone();
-                    runtime_task = Some(tokio::spawn(async move { router.sweep_runtime_temp().await }));
-                }
+                let router = router.clone();
+                runtime_task = Some(tokio::spawn(async move { router.sweep_runtime_temp().await }));
             }
             completed = wait_for_task(&mut runtime_task) => {
                 runtime_task = None;

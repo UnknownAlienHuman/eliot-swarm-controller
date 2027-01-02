@@ -100,7 +100,6 @@ impl RunningPlugins {
 }
 
 pub(super) struct HostState {
-    pub(super) acl_notices: Arc<crate::acl_notice::AclNotices>,
     pub(super) data_root: PathBuf,
     pub(super) stand_store_root: Option<PathBuf>,
     pub(super) agent_mcp_url: Option<String>,
@@ -181,10 +180,6 @@ pub(crate) struct PluginHost {
 }
 
 impl PluginHost {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The operation's distinct inputs remain explicit at its established call boundary."
-    )]
     pub(crate) fn new(
         options: PluginHostOptions,
         store: StoreHandle,
@@ -193,7 +188,6 @@ impl PluginHost {
         agent_credentials: AgentCredentials,
         progress: watch::Sender<u64>,
         monitoring: Monitoring,
-        acl_notices: Arc<crate::acl_notice::AclNotices>,
     ) -> Self {
         let PluginHostOptions {
             data_root,
@@ -204,7 +198,6 @@ impl PluginHost {
         } = options;
         Self {
             state: Arc::new(HostState {
-                acl_notices,
                 data_root,
                 projection_readers,
                 stand_store_root,

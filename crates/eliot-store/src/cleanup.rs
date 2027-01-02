@@ -3,87 +3,51 @@ use super::*;
 use crate::coordination::retained_owner_wait;
 use eliot_core::{ErrorCode, api::*};
 impl Store {
-    pub fn runtime_journal_unused(&self, scope: &core::ExecutionScope) -> Result<bool> {
-        match scope {
-            core::ExecutionScope::AgentGeneration {
-                agent_id,
-                generation,
-            } => self.runtime_generation_unused(agent_id, *generation),
-            core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
-                self.task_runtime_unused(attempt_id)
-            }
-        }
-    }
-
-    fn task_runtime_unused(&self, id: &str) -> Result<bool> {
-        let settled: bool = db!(self.connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM task_attempts WHERE attempt_id=?1
-                AND status NOT IN ('stopped','parked'))",
-            [id],
-            |row| row.get(0)
-        ));
-        Ok(settled && self.task_writer_stopped(id)?)
-    }
-
     pub fn runtime_generation_unused(&self, id: &str, generation: i64) -> Result<bool> {
         let num = parse_agent_id(id)?;
-        let finished: bool = db!(self.connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM agents a
-             LEFT JOIN task_attempts t ON t.attempt_id=a.attempt_id
-             WHERE a.id=?1 AND (a.generation<?2 OR a.capacity_generation=?2
-                OR (a.generation=?2 AND a.state NOT IN ('stopped','failed'))
-                OR t.status NOT IN ('stopped','parked')))",
-            params![num, generation],
-            |row| row.get(0)
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=?1 AND a.observe_only=0 AND ?2 BETWEEN 1 AND a.generation
+                AND (a.generation>?2 OR a.state IN ('stopped','failed','lost'))
+                AND a.capacity_generation IS NOT ?2
+                AND NOT EXISTS(SELECT 1 FROM processes WHERE state!='exited'
+                    AND owner IN ('agent:a'||?1||'#'||?2,'workspace:a'||?1||'#'||?2)))"
         ));
-        Ok(finished
-            && crate::agent_custody::custody_blocker_tx(&self.connection, num, false, None)?
-                .is_none())
+        Ok(db!(
+            query.query_row(params![num, generation], |row| row.get(0))
+        ))
     }
 
-    pub fn runtime_session_unused(
+    // Before Task runtimes became Agents they used the Attempt as owner.
+    pub fn task_runtime_unused(
         &self,
-        owner: &str,
-        generation: i64,
-        expired: bool,
+        task: Option<&str>,
+        generation: Option<i64>,
+        attempt: &str,
+        session: bool,
     ) -> Result<bool> {
-        // Older Task runtimes named the session directory after the Attempt.
-        let attempt = if core::parse_mutation_id(owner).is_ok() {
-            if !expired {
-                return Ok(false);
-            }
-            owner.to_owned()
-        } else if let Some(scope) = self.agent_task_scope(parse_agent_id(owner)?)? {
-            scope.attempt_id
-        } else {
-            // Continue can use the original directory across several generations.
-            return Ok(expired
-                && self.runtime_generation_unused(owner, generation)?
-                && self
-                    .get_agent(owner)?
-                    .is_none_or(|a| a.native_scope.is_none()));
-        };
         let finished: bool = db!(self.connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t ON t.id=a.task_id
-             WHERE a.attempt_id=?1 AND t.status NOT IN ('done','cancelled'))",
-            [&attempt],
-            |row| row.get(0)
+            "SELECT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE a.attempt_id=?1 AND (?2 IS NULL OR a.task_id=?2) AND (?3 IS NULL OR a.gen=?3)
+               AND a.status IN ('stopped','parked') AND (NOT ?4 OR t.status IN ('done','cancelled')))",
+            params![attempt,task,generation,session], |row| row.get(0)
         ));
-        Ok(finished && self.task_runtime_unused(&attempt)?)
+        Ok(finished && self.task_writer_stopped(attempt)?)
     }
 
-    pub fn runtime_temp_unused(&self, owner: &str) -> Result<bool> {
-        if let Some(id) = owner.strip_prefix("task-") {
-            return self.task_runtime_unused(id);
+    // Antigravity's isolated native session can outlive the process across Continue.
+    pub fn runtime_session_unused(&self, owner: &str, generation: i64) -> Result<bool> {
+        if core::parse_mutation_id(owner).is_ok() {
+            return self.task_runtime_unused(None, Some(generation), owner, true);
         }
-        if let Some((id, generation)) = owner.split_once('-')
-            && let Ok(generation) = generation.parse::<i64>()
-        {
-            return self.runtime_generation_unused(id, generation);
+        if !self.runtime_generation_unused(owner, generation)? {
+            return Ok(false);
         }
-        // Legacy names do not identify their writer. Wait until all runtimes are idle.
-        Ok(owner.parse::<Ulid>().is_ok() && db!(self.connection.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM processes WHERE state!='exited') AND NOT EXISTS(SELECT 1 FROM task_attempts WHERE status IN ('starting','running','stopping'))",[],|row|row.get(0))))
+        if let Some(scope) = self.agent_task_scope(parse_agent_id(owner)?)? {
+            return self.task_runtime_unused(None, None, &scope.attempt_id, true);
+        }
+        Ok(self
+            .get_agent(owner)?
+            .is_some_and(|a| a.native_scope.is_none()))
     }
 
     pub fn generation_has_open_stop(&self, agent: &str, generation: i64) -> Result<bool> {

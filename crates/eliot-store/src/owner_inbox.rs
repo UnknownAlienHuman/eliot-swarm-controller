@@ -220,15 +220,17 @@ impl crate::Store {
     /// Historical evidence is available on demand, not on each Inbox read.
     pub fn retained_records(&self) -> eliot_core::Result<std::collections::BTreeMap<String, i64>> {
         self.ensure_committed_reads()?;
-        let mut stmt = self.connection.prepare_cached(
-            "SELECT 'worktree_closed_repository_absent', count(*) FROM workspaces w
+        let mut stmt = self
+            .connection
+            .prepare_cached(
+                "SELECT 'worktree_closed_repository_absent', count(*) FROM workspaces w
                WHERE w.phase='removed' AND w.agent IS NOT NULL
                  AND json_extract(w.outcome,'$.result.state')='removed'
                  AND json_extract(w.outcome,'$.result.branch_retained')=0
                  AND json_extract(w.outcome,'$.result.directory_absent_before_remove')=1
-                 AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL
-             UNION ALL SELECT 'retained_runtime_journals', count(*) FROM supervisor_waits WHERE subject GLOB 'runtime-journal:retention:*'"
-        ).map_err(sql_error!())?;
+                 AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL",
+            )
+            .map_err(sql_error!())?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql_error!())?;
@@ -557,7 +559,7 @@ fn project_supervisor_waits(
         .prepare_cached(
             "SELECT subject,updated_at,wait FROM supervisor_waits
          WHERE (?1 IS NULL OR subject=?1)
-           AND ((subject GLOB 'runtime-journal:*' AND subject NOT GLOB 'runtime-journal:retention:*')
+           AND (subject GLOB 'runtime-journal:*'
                 OR subject GLOB 'runtime-adoption:*'
                 OR subject GLOB 'handoff:agent:*'
                 OR subject GLOB 'daemon-restart:*' OR subject GLOB 'daemon-panic:*'

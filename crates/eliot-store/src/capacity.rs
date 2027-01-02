@@ -795,13 +795,6 @@ impl Store {
         Ok(Some(namespace))
     }
 
-    pub fn holds_generation_capacity(&self, agent: &str, generation: i64) -> Result<bool> {
-        Ok(
-            reservation_generation_tx(&self.connection, parse_agent_id(agent)?)?
-                == Some(generation),
-        )
-    }
-
     /// One page, ordered by Agent, of lost or stopped generations that still
     /// hold their reservation (a forced stop records no `session.ended`). Call it
     /// at startup before any new generation can start.

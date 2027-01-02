@@ -102,7 +102,7 @@ use command_admission::{
 };
 use events::EVENT_RESPONSE_ENTRIES_MAX_BYTES;
 use launch_queue::reject_launch_derived_keys;
-use plugin_host::PluginHost;
+pub(crate) use plugin_host::PluginHost;
 use projects::{is_auto_project_id, project_logical_name, workspace_folder_name};
 use recovery::{validate_retained_resume_agent, validate_retained_resume_subject};
 use rpc::{

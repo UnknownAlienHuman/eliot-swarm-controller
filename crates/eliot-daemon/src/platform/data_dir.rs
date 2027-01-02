@@ -842,77 +842,7 @@ pub(crate) fn remove_abandoned_mcp_temps(data: &DataDir, lock: &DaemonLock) -> R
             }
         }
     }
-    let plugins = root.join("plugins");
-    let metadata = match fs::symlink_metadata(&plugins) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error("inspect plugin directory", error)),
-    };
-    if !metadata.is_dir() || fs::canonicalize(&plugins).ok().as_ref() != Some(&plugins) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "plugin directory was redirected",
-        ));
-    }
-    let entries =
-        fs::read_dir(&plugins).map_err(|error| io_error("read plugin directory", error))?;
-    let prefixes: Vec<_> = eliot_core::api::HarnessCapabilities::declarations()
-        .iter()
-        .filter_map(|(_, caps)| caps.prepared_mcp_config)
-        .map(|layout| format!(".{}.", layout.file))
-        .collect();
-    for entry in entries {
-        let entry = entry.map_err(|error| io_error("read plugin instance", error))?;
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(is_plugin_instance_name)
-            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-        {
-            continue;
-        }
-        let instance = plugins.join(&name);
-        if fs::canonicalize(&instance).ok().as_ref() != Some(&instance) {
-            continue;
-        }
-        for file in
-            fs::read_dir(&instance).map_err(|error| io_error("read plugin instance", error))?
-        {
-            let file = file.map_err(|error| io_error("read plugin instance entry", error))?;
-            let name = file.file_name();
-            let is_mcp_temp = name.to_str().is_some_and(|name| {
-                prefixes.iter().any(|prefix| {
-                    name.strip_prefix(prefix)
-                        .and_then(|id| id.strip_suffix(".tmp"))
-                        .is_some_and(|id| ulid::Ulid::from_string(id).is_ok())
-                })
-            });
-            if is_mcp_temp && file.file_type().is_ok_and(|kind| kind.is_file()) {
-                match fs::remove_file(file.path()) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(error) => {
-                        return Err(io_error("remove abandoned MCP temporary file", error));
-                    }
-                }
-            }
-        }
-    }
     Ok(())
-}
-
-fn is_plugin_instance_name(name: &str) -> bool {
-    let Some((subject, suffix)) = name.rsplit_once('-') else {
-        return false;
-    };
-    let Some((agent, generation)) = subject.rsplit_once("-g") else {
-        return false;
-    };
-    !agent.is_empty()
-        && agent
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        && generation.bytes().all(|c| c.is_ascii_digit())
-        && generation.parse::<i64>().is_ok_and(|n| n > 0)
-        && ulid::Ulid::from_string(suffix).is_ok()
 }
 
 /// Atomically replace one existing-or-new file directly under `dir`: a new

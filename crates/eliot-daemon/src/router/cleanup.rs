@@ -211,12 +211,7 @@ impl Router {
                                 detail: refusal.map(|e| *e.message),
                             });
                         }
-                        if !matches!(agent.state, AgentState::Stopped | AgentState::Failed)
-                            || !s.runtime_temp_unused(&format!(
-                                "{}-{}",
-                                agent.id, agent.generation
-                            ))?
-                        {
+                        if !matches!(agent.state, AgentState::Stopped | AgentState::Failed) {
                             continue;
                         }
                         for generation in 1..=agent.generation {
@@ -224,7 +219,10 @@ impl Router {
                             let Ok(meta) = path.symlink_metadata() else {
                                 continue;
                             };
-                            if !meta.is_dir() || meta.is_symlink() {
+                            if !meta.is_dir()
+                                || meta.is_symlink()
+                                || !s.runtime_generation_unused(&agent.id, generation)?
+                            {
                                 continue;
                             }
                             let mut a = artifact(

@@ -34,10 +34,8 @@ pub(super) fn prepare(
     let Some(layout) = super::HarnessCapabilities::of(harness).prepared_mcp_config else {
         return Ok(None);
     };
-    prepare_config(layout, profile, workspace, environment, instance).map_err(|error| {
-        super::remove_empty_instance_dir(instance);
-        error.with_code(ErrorCode::NativeNotDispatched)
-    })
+    prepare_config(layout, profile, workspace, environment, instance)
+        .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))
 }
 
 fn prepare_config(

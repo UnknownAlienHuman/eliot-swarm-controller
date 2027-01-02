@@ -221,7 +221,7 @@ async fn publish(
                 continue;
             }
             result = async {
-                for (frame, digest, batch) in journal.pending().await? {
+                for (frame, digest, batch, _) in journal.pending().await? {
                     let journal::Batch::Task(batch) = batch else {
                         return Err(Error::new(ErrorCode::SourceIntegrity, format!("{harness} Task journal contains a non-Task frame")));
                     };

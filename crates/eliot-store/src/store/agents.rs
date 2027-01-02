@@ -840,6 +840,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         crate::task_attempts::close_terminal_analysis_tx(&tx)?;
+        db!(tx.execute(
+            "DELETE FROM supervisor_waits WHERE subject GLOB 'runtime-journal:retention:*'",
+            []
+        ));
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {

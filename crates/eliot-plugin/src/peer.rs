@@ -1606,7 +1606,7 @@ mod runtime_receipt_tests {
             }
             let pending = retained.pending().await.unwrap();
             assert_eq!(pending.len(), 1);
-            let (frame, frozen_digest, journal::Batch::Task(original)) =
+            let (frame, frozen_digest, journal::Batch::Task(original), _) =
                 pending.into_iter().next().unwrap()
             else {
                 panic!("expected the retained Task frame");

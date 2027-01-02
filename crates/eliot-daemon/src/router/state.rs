@@ -151,7 +151,6 @@ impl Router {
             Arc::clone(&agent_credentials),
             progress.clone(),
             monitoring.clone(),
-            Arc::clone(&acl_notices),
         );
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
         let router = Self {
