@@ -615,7 +615,6 @@ error_codes! {
     UnsupportedEffort => "unsupported_effort",
     UnsupportedPlatform => "unsupported_platform",
     UnsupportedProtocolVersion => "unsupported_protocol_version",
-    VersionConflict => "version_conflict",
     WakeCancelPending => "wake_cancel_pending",
     WorkerCancelled => "worker_cancelled",
     WorkerExited => "worker_exited",
@@ -652,7 +651,6 @@ impl ErrorCode {
                 | Self::StaleSubject
                 | Self::StaleTurn
                 | Self::StaleWorkspace
-                | Self::VersionConflict
         )
     }
 
@@ -684,7 +682,6 @@ impl ErrorCode {
                 | Self::StaleSubject
                 | Self::TransitionNotAllowed
                 | Self::Unsupported
-                | Self::VersionConflict
         )
     }
 }

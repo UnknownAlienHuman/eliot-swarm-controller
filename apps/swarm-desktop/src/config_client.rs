@@ -600,6 +600,7 @@ pub async fn current_tasks(
 /// Git, its commits against the base and its claims; shared checkouts.
 pub async fn who(data_dir: &Path, project: String) -> Result<eliot_core::api::WhoResponse> {
     let params = eliot_core::api::WhoRequest {
+        path: None,
         project: Some(project),
         history: None,
     };

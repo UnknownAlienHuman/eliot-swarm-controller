@@ -1,6 +1,6 @@
 //! Addressed mail, mailbox reads and shared variables (L5.1).
 //!
-//! Queueing, bounds, acknowledgement and compare-and-swap live in the Store;
+//! Queueing, bounds, acknowledgement and variables live in the Store;
 //! the Router only authenticates the caller, rejects known credentials in
 //! payloads, publishes committed events, and wakes eligible Agents through
 //! the ordinary `send` path. Task mail can steer the current turn or join the
@@ -12,7 +12,7 @@ use super::{
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::{
-    AgentState, Error, Event, Result,
+    AgentState, Error, Result,
     api::{
         MailAckRequest, MailAckResponse, MailDelivery, MailInboxRequest, MailInboxResponse,
         MailReadRequest, MailSendRequest, MailSendResponse, VarGetRequest, VarGetResponse,
@@ -20,15 +20,8 @@ use eliot_core::{
     },
 };
 use eliot_store::MailSendResult;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-
-pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
-    if event.kind != "var.changed" {
-        return None;
-    }
-    VarSetResponse::deserialize(&event.data).ok()
-}
 
 pub(super) fn decode_coordination_request<T>(
     params: &Value,
@@ -266,38 +259,19 @@ impl Router {
             )
         })?;
         let name = principal_name(principal);
-        // `after_version` waits until the version differs; an absent row
-        // reads as version 0, so only `not_found` is a waitable state.
-        let mut poll = self.long_poll(request.wait_ms);
-        let read = loop {
-            let (caller, query) = (name.clone(), request.clone());
-            let (scope, result) = self
-                .read_snapshot(move |store| {
-                    let scope = store.var_scope_encoded(&caller, query.scope.as_deref())?;
-                    Ok((scope, store.var_get(&caller, &query)))
-                })
-                .await?;
-            let read = match result {
-                Err(error) if error.code != ErrorCode::NotFound => return Err(error),
-                read => read,
-            };
-            let version = read.as_ref().map_or(0, |response| response.version);
-            if request
-                .after_version
-                .is_none_or(|baseline| version != baseline)
-                || !poll
-                    .wake(|event| {
-                        changed_var(event).is_some_and(|change| {
-                            change.scope == scope && change.key == request.key
-                        })
-                    })
-                    .await?
-            {
-                break read;
-            }
-        };
-        let response = read?;
+        let response = self
+            .read_snapshot(move |store| store.var_get(&name, &request))
+            .await?;
         RpcReply::encode_internal(response, "variable read could not be encoded")
+    }
+
+    pub(super) fn publish_service_mail(&self, mail: MailSendResult) {
+        if !mail.events.is_empty() {
+            self.publish_locked(&mail.events);
+            self.signal_progress();
+            let router = self.clone();
+            tokio::spawn(async move { router.wake_recipients(&mail.value).await });
+        }
     }
 
     pub(super) async fn wake_recipients(&self, response: &MailSendResponse) {

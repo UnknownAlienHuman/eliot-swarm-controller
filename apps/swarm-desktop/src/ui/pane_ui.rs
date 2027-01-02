@@ -285,11 +285,7 @@ pub(super) struct TaskRecordRead {
     pub(super) text: Option<Result<(String, bool), String>>,
 }
 
-/// Details › Work's read of one Agent's active claims.
-#[derive(Clone, Debug)]
-pub(super) struct WorkRecord {
-    pub(super) claims: Result<ClaimListResponse, String>,
-}
+pub(super) type WorkRecord = ClaimListResponse;
 
 /// One Details section's own read, bound to the Agent run (Agent and
 /// generation) it is of. It reads while its section is open and Details
@@ -377,6 +373,7 @@ pub(super) struct PaneState {
     flipped: HashSet<&'static str>,
     pub(super) task_record: SectionRead<TaskRecord>,
     pub(super) work_record: SectionRead<WorkRecord>,
+    pub(super) work_changed: bool,
 }
 
 impl PaneState {
@@ -800,9 +797,7 @@ impl DesktopApp {
         Some((id, generation))
     }
 
-    /// Details › Task and Work read their records while open: once per
-    /// Agent run, or now (`again`, Refresh). The shown read stays until the
-    /// next one lands.
+    /// Refresh open records on demand, and Work when Git changes.
     fn read_records(&mut self, again: bool, context: &ComponentContext<Self>) {
         let (Some(run), Ok(data_dir)) = (self.details_run(), self.data_dir.clone()) else {
             return;
@@ -822,13 +817,26 @@ impl DesktopApp {
                 Message::Pane(PaneMsg::TaskRecordLoaded(epoch, Some(Box::new(read))))
             }));
         }
-        if self.pane.section_open("work") && (again || self.pane.work_record.wants(&run)) {
+        if self.pane.section_open("work")
+            && (again
+                || self.pane.work_record.wants(&run)
+                || self.pane.work_changed && self.pane.work_record.task.is_none())
+        {
+            self.pane.work_changed = false;
+            let project = self
+                .chat
+                .detail
+                .as_ref()
+                .filter(|d| d.agent().id == run.0)
+                .map(|d| d.agent().project.clone())
+                .or_else(|| self.find_agent(&run.0).map(|a| a.project_id.clone()))
+                .filter(|id| !id.is_empty());
             let epoch = self.pane.work_record.begin(&run);
             self.pane.work_record.task = Some(context.spawn_background(move |cancel| {
                 if cancel.is_cancelled() {
                     return Message::Pane(PaneMsg::WorkRecordLoaded(epoch, None));
                 }
-                let read = client::block_on(work_record(&data_dir, &run.0));
+                let read = client::block_on(work_record(&data_dir, &run.0, project));
                 Message::Pane(PaneMsg::WorkRecordLoaded(epoch, Some(Box::new(read))))
             }));
         }
@@ -2560,19 +2568,34 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
     })
 }
 
-/// Read one Agent's active claims for Details › Work.
-async fn work_record(data_dir: &Path, agent: &str) -> Result<WorkRecord, String> {
-    Ok(WorkRecord {
-        claims: client::call(
-            data_dir,
-            &ClaimListRequest {
-                project: None,
-                agent: Some(agent.to_owned()),
-            },
-        )
-        .await
-        .map_err(|error| error.user_message()),
-    })
+/// Include peers editing the same files, not everyone sharing a broad scope.
+async fn work_record(
+    data_dir: &Path,
+    agent: &str,
+    project: Option<String>,
+) -> Result<WorkRecord, String> {
+    use eliot_core::api::ClaimSource::Changed;
+    let mut record: ClaimListResponse = client::call(
+        data_dir,
+        &ClaimListRequest {
+            agent: project.is_none().then(|| agent.to_owned()),
+            project,
+        },
+    )
+    .await
+    .map_err(|error| error.user_message())?;
+    let files: HashSet<_> = record
+        .claims
+        .iter()
+        .filter(|c| c.agent == agent && c.source == Changed)
+        .map(|c| eliot_core::workspace_path_key(&c.glob).into_owned())
+        .collect();
+    record.claims.retain(|c| {
+        c.agent == agent
+            || c.source == Changed
+                && files.contains(eliot_core::workspace_path_key(&c.glob).as_ref())
+    });
+    Ok(record)
 }
 
 /// A row of controls (`.toolbar-row`), 8 DIPs apart: `lead` at the start,

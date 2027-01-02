@@ -283,7 +283,7 @@ pub(super) async fn read_agent_patch_digest(
                     project: None,
                     agent: Some(agent.id.clone()),
                 },
-                super::now_ms(),
+                false,
             )
             .ok()
             .filter(|claims| !claims.truncated)

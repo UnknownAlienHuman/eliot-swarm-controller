@@ -11,14 +11,14 @@ use super::support::{
     Failure, command_value, mutate_and_print, mutation_id, print_value, print_value_or_human,
     read_and_print, read_checked, sleep_before_deadline, validate_limit, wait_deadline,
 };
-use eliot_core::api::discovery::{Checked, IdentityRequest, IdentityResponse};
+use eliot_core::api::discovery::{IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ClaimListRequest, ClaimReleaseRequest, ClaimSetRequest, CommandChildrenRequest,
     CommandGetRequest, MAX_BULK_OWNER_DECISIONS, MAX_VAR_VALUE_BYTES, MailAckRequest,
-    MailInboxRequest, MailMode, MailReadRequest, MailSendRequest, OwnerBulkDecideRequest,
-    OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef,
-    OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse, VarGetRequest, VarListRequest,
-    VarSetRequest, WhoRequest,
+    MailInboxRequest, MailInboxResponse, MailMode, MailReadRequest, MailSendRequest,
+    OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse,
+    OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse, VarGetRequest,
+    VarListRequest, VarSetRequest, WhoRequest,
 };
 use serde_json::Value;
 use std::{
@@ -527,32 +527,21 @@ async fn run_mail_inbox(
         thread,
         reply_to,
     };
-    let (page, exit) = wait_for_read(
-        &data_dir,
-        request,
-        wait,
-        |request, ms| request.wait_ms = ms,
-        |page| !page.deliveries.is_empty(),
-        Failure::inbox_timeout,
-    )
-    .await?;
+    let (page, exit) = wait_for_mail(&data_dir, request, wait).await?;
     render::reply(page, json_output, "mail.inbox response is invalid")?;
     Ok(exit)
 }
 
 // No --wait reads once; --wait 0 also reports an unmet condition as exit 5.
 // A positive wait bounds every RPC and sleep, retaining the last checked page.
-async fn wait_for_read<R: Checked>(
+async fn wait_for_mail(
     data_dir: &Path,
-    mut request: R,
+    mut request: MailInboxRequest,
     wait: Option<u64>,
-    set_wait: impl Fn(&mut R, u64),
-    ready: impl Fn(&R::Reply) -> bool,
-    timeout: impl FnOnce() -> Failure,
-) -> Result<(R::Reply, u8), Failure> {
+) -> Result<(MailInboxResponse, u8), Failure> {
     let Some(seconds) = wait.filter(|&seconds| seconds > 0) else {
         let page = read_checked(data_dir, &request).await?;
-        let exit = if wait.is_some() && !ready(&page) {
+        let exit = if wait.is_some() && page.deliveries.is_empty() {
             5
         } else {
             0
@@ -563,12 +552,14 @@ async fn wait_for_read<R: Checked>(
     let mut last = None;
     loop {
         let remaining = end.saturating_duration_since(Instant::now());
-        set_wait(&mut request, remaining.as_millis().min(30_000) as u64);
+        request.wait_ms = remaining.as_millis().min(30_000) as u64;
         let Ok(result) = timeout_at(end, read_checked(data_dir, &request)).await else {
-            return last.map(|page| (page, 5)).ok_or_else(timeout);
+            return last
+                .map(|page| (page, 5))
+                .ok_or_else(Failure::inbox_timeout);
         };
         let page = result?;
-        if ready(&page) {
+        if !page.deliveries.is_empty() {
             return Ok((page, 0));
         }
         if Instant::now() >= end || sleep_before_deadline(end).await.is_err() {
@@ -677,8 +668,6 @@ pub(crate) async fn run_var(
             value_file,
             scope,
             as_json,
-            expect_version,
-            note,
         }) => {
             let raw_value = match (value, value_file) {
                 (Some(value), None) => value,
@@ -701,8 +690,6 @@ pub(crate) async fn run_var(
                 scope,
                 key,
                 value,
-                expect_version,
-                note,
             };
             mutate_and_print!(&data_dir, json_output, request)
         }
@@ -725,42 +712,24 @@ pub(crate) async fn run_var(
             };
             read_and_print!(&data_dir, json_output, request)
         }
-        VarCommand::Get(VarGetArgs {
-            key,
-            scope,
-            after_version,
-            wait,
-        }) => {
-            if wait.unwrap_or(0) > 0 && after_version.is_none() {
-                return Err(Failure::new(2, "--wait needs --after-version"));
-            }
-            let request = VarGetRequest {
-                scope,
-                key,
-                after_version,
-                wait_ms: 0,
-            };
-            let (response, exit) = wait_for_read(
-                &data_dir,
-                request,
-                wait,
-                |request, ms| request.wait_ms = ms,
-                |response| after_version.is_none_or(|baseline| response.version != baseline),
-                || Failure::new(5, "variable wait timed out before a read completed"),
-            )
-            .await?;
-            render::reply(response, json_output, "var.get response is invalid")?;
-            Ok(exit)
+        VarCommand::Get(VarGetArgs { key, scope }) => {
+            let request = VarGetRequest { scope, key };
+            read_and_print!(&data_dir, json_output, request)
         }
     }
 }
 
 pub(crate) async fn run_who(
-    WhoArgs { project, history }: WhoArgs,
+    WhoArgs {
+        path,
+        project,
+        history,
+    }: WhoArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
     let request = WhoRequest {
+        path,
         project,
         history: Some(history),
     };
@@ -793,16 +762,12 @@ pub(crate) async fn run_claim(
                     agent: agent_positional,
                     legacy_agent,
                 },
-            note,
-            ttl_secs,
         }) => {
             let agent = resolve_agent_target(agent_positional, legacy_agent)?;
             let request = ClaimSetRequest {
                 id: mutation_id(id)?,
                 agent,
                 glob,
-                note,
-                ttl_secs,
             };
             mutate_and_print!(data_dir, json_output, request)
         }

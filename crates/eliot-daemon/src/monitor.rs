@@ -284,9 +284,7 @@ struct GitCache {
 
 #[derive(Default)]
 struct GitGroup {
-    base_oid: Option<String>,
-    base_ref: Option<String>,
-    common_dir: Option<String>,
+    base: Option<eliot_store::GitBase>,
     observe_upstream: bool,
     busy: bool,
     bindings: Vec<Key>,
@@ -1428,12 +1426,8 @@ impl Monitoring {
             };
             let historical = key.1 < current.generation;
             let group = groups.entry(workspace.clone()).or_default();
-            if group.bindings.is_empty()
-                && let Some(row) = store.get_workspace_by_path(&workspace)?
-            {
-                group.base_oid = Some(row.base_oid);
-                group.base_ref = row.base_ref;
-                group.common_dir = Some(row.repo_common_dir);
+            if group.bindings.is_empty() {
+                group.base = store.git_base(&workspace)?;
             }
             if historical
                 || ((current.is_terminal() || flush)
@@ -1564,8 +1558,12 @@ impl Monitoring {
         for (workspace, group) in groups {
             let target = self.inner.git_workspaces.lock_recover()[&workspace].clone();
             let live = group.closing.len() < group.bindings.len();
-            let (dirty, healthy) =
-                self.update_watcher(&target, &workspace, group.common_dir.as_deref(), live);
+            let (dirty, healthy) = self.update_watcher(
+                &target,
+                &workspace,
+                group.base.as_ref().map(|b| b.common_dir.as_str()),
+                live,
+            );
             if !flush
                 && !dirty
                 && group.closing.is_empty()
@@ -1585,15 +1583,23 @@ impl Monitoring {
                     .store
                     .read(|s| s.previous_git_head(&workspace, &group.bindings))?;
                 let mut snapshot = GitProbe::new()?
-                    .probe(&workspace, group.base_oid.as_deref(), previous, now_ms())
+                    .probe(
+                        &workspace,
+                        group.base.as_ref().map(|b| b.oid.as_str()),
+                        group.base.as_ref().and_then(|b| b.task_main.as_deref()),
+                        previous,
+                        now_ms(),
+                    )
                     .await?;
                 if group.observe_upstream
                     && !flush
                     && let Some(branch) = snapshot.branch.as_deref()
                     && branch.len() <= 256
                     && eliot_core::api::valid_diff_path(branch)
-                    && let Ok(checkout) =
-                        DiffCheckout::open(&workspace, group.common_dir.as_deref())
+                    && let Ok(checkout) = DiffCheckout::open(
+                        &workspace,
+                        group.base.as_ref().map(|b| b.common_dir.as_str()),
+                    )
                     && checkout.head().ok().as_ref() == snapshot.head.as_ref()
                     && snapshot.head.is_some()
                     && let Ok(tip) = checkout.origin_default()
@@ -1601,10 +1607,9 @@ impl Monitoring {
                     && self.check_git_value(serde_json::json!(tip)).is_ok()
                 {
                     snapshot.upstream_dependency = group
-                        .base_ref
-                        .as_deref()
-                        .zip(group.base_oid.as_deref())
-                        .and_then(|(base, oid)| checkout.base_dependency(base, oid))
+                        .base
+                        .as_ref()
+                        .and_then(|b| checkout.base_dependency(b.reference.as_deref()?, &b.oid))
                         .filter(|dependency| {
                             self.check_git_value(serde_json::json!(dependency)).is_ok()
                         });

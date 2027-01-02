@@ -1289,37 +1289,29 @@ fn work_record_views(
         }
         Some(Ok(record)) => record,
     };
-    let mut views: Vec<KeyedView> = Vec::new();
-    let mut failed: Vec<String> = Vec::new();
-    match &record.claims {
-        Err(error) => failed.push(format!("Claims not read: {error}")),
-        // No claims: nothing to show (§11.3 hides what does not apply).
-        Ok(claims) if claims.claims.is_empty() => {}
-        Ok(claims) => views.push(KeyedView::new(
-            "claims",
-            page_ui::kv_text(
-                "Claims",
-                format!(
-                    "{}{}",
-                    claims
-                        .claims
-                        .iter()
-                        .map(|claim| claim.glob.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if claims.truncated { " (partial)" } else { "" }
-                ),
-            ),
-        )),
+    if record.claims.is_empty() && !record.truncated {
+        return vec![];
     }
-    // One Retry for what this read could not read.
-    if !failed.is_empty() {
-        views.push(KeyedView::new(
-            "failed",
-            page_ui::read_failed(failed.join(" "), "Retry", true, retry.clone()),
-        ));
+    let mut lines: Vec<_> = record
+        .claims
+        .iter()
+        .map(|claim| {
+            use eliot_core::api::ClaimSource::*;
+            let label = match claim.source {
+                Changed => "editing",
+                Scope => "scope",
+                Manual => "planned",
+            };
+            format!("{} {label}: {}", claim.agent, claim.glob)
+        })
+        .collect();
+    if record.truncated {
+        lines.push("(partial)".to_owned());
     }
-    views
+    vec![KeyedView::new(
+        "claims",
+        page_ui::kv_text("Claims", lines.join("\n")),
+    )]
 }
 
 /// A monitor row as the menus, dialogs and conversation take it (the

@@ -51,7 +51,6 @@ impl Router {
                 &change.value.to,
                 &change.value.claims,
                 &change.value.claim_conflicts,
-                None,
             )
             .await;
         }

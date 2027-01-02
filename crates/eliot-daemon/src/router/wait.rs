@@ -49,8 +49,8 @@ impl WaitSnapshot {
     }
 }
 
-/// Subscribe-then-snapshot long-poll shared by `swarm.wait`, `mail.inbox`
-/// and `var.get` (see `Router::long_poll`).
+/// Subscribe-then-snapshot long-poll shared by `swarm.wait` and `mail.inbox`
+/// (see `Router::long_poll`).
 pub(crate) struct LongPoll {
     receiver: broadcast::Receiver<Event>,
     deadline: Instant,
@@ -155,7 +155,7 @@ impl Router {
         }
     }
 
-    /// Start a long-poll for `swarm.wait`, `mail.inbox` or `var.get`. It
+    /// Start a long-poll for `swarm.wait` or `mail.inbox`. It
     /// subscribes before the caller's first snapshot, so a commit racing
     /// that snapshot is either in it or buffered on the bus. The wait is
     /// clamped to `MAX_SWARM_WAIT_MS`, like `events.subscribe`.
@@ -478,7 +478,7 @@ impl Router {
                         project: None,
                         agent: Some(agent.to_owned()),
                     },
-                    super::now_ms(),
+                    false,
                 )
                 .ok();
             let exclusively_bound = !target.state.is_terminal()

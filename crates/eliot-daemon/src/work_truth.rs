@@ -14,6 +14,7 @@ pub(crate) use task_inputs::{render_task_definition, render_task_input_context};
 
 const CONTRACT_MAIL: &str = "\nBefore `swarm task done`, read your unread contract mail with `swarm msg inbox` \
     and settle any overlap with the named Task via `swarm msg send --to task:<id> --thread contract:<name>`.\n";
+const COORDINATION: &str = "See edits with `swarm who <path>`, announce plans with `swarm claim set <glob>`, share project facts with `swarm var set/get/list`.\n";
 const ROUTING: &str = "Do not ask what the architecture already decides: if a model is exhausted, use the next allowed route.\n";
 pub(crate) const COMMIT_GUIDANCE: &str = "\nCommit your changes on this branch before `swarm task done`; \
     this Task authorizes those commits, but only the integrator may push or merge. \
@@ -32,7 +33,9 @@ pub(crate) fn workspace_card_guidance(
         eliot_core::api::TaskKind::Change => COMMIT_GUIDANCE,
         eliot_core::api::TaskKind::Report => "",
     };
-    format!("\n# Task branch\nFrozen base: `{base}`\n{CONTRACT_MAIL}{commits}{ROUTING}")
+    format!(
+        "\n# Task branch\nFrozen base: `{base}`\n{CONTRACT_MAIL}{COORDINATION}{commits}{ROUTING}"
+    )
 }
 
 pub(crate) fn matches_workspace_card(
@@ -73,10 +76,12 @@ pub(crate) fn matches_workspace_card(
             {
                 let notes = notes.strip_prefix(REBASE).unwrap_or(notes);
                 let guidance = &current[branch.len()..];
+                let prior = guidance.replace(COORDINATION, "");
                 return Ok(notes.is_empty()
                     || notes == CONTRACT_MAIL
-                    || notes == guidance
-                    || Some(notes) == guidance.strip_suffix(ROUTING));
+                    || [guidance, &prior]
+                        .into_iter()
+                        .any(|g| notes == g || Some(notes) == g.strip_suffix(ROUTING)));
             }
         }
     }

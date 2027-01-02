@@ -226,14 +226,12 @@ as `task:<id>` on a `contract:<name>` thread.
 See [mailbox and wake behavior](coordination.md#mailbox).
 
 The Owner must name a variable scope. Agents default to their project;
-global variables are read-only for them. Use `expect_version` with `var.set` to
-avoid overwriting another edit (version zero means absent). On
-`version_conflict`, reread with `var.get` before deciding what to write.
+global variables are read-only for them. A write replaces the value.
 See [shared variables](coordination.md#shared-variables).
 
 ## Work attribution
 
-Use `who` to find other workers before editing. Claims are advisory;
+Use `who [path]` to find other workers before editing. Claims are advisory;
 overlap does not lock a file. A dirty workspace alone does not identify
 the author. See [claims](coordination.md#claims-and-hierarchy) and
 [Git observations](monitoring.md#git-and-filesystem-monitor).

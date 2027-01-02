@@ -251,7 +251,7 @@ pub(crate) enum CliCommand {
     /// Read or decide Owner inbox items, or read Agent mail.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox(OwnerInboxArgs),
-    /// Read or compare-and-swap shared variables.
+    /// Share project variables with their writer and time.
     Var(VarArgs),
     /// Show current workers and their file areas.
     Who(WhoArgs),
@@ -1707,6 +1707,8 @@ pub(crate) struct VarArgs {
 
 #[derive(Args)]
 pub(crate) struct WhoArgs {
+    #[arg(value_name = "PATH")]
+    pub(crate) path: Option<String>,
     #[arg(long, value_name = "PROJECT")]
     pub(crate) project: Option<String>,
     /// Include bounded recent Git history per worker.
@@ -1969,11 +1971,11 @@ pub(crate) struct MsgAckArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum VarCommand {
-    /// Write one variable, optionally guarded by its expected version.
+    /// Set a shared variable.
     Set(VarSetArgs),
-    /// Read one variable value with its version and writer.
+    /// Read a variable, its writer and time.
     Get(VarGetArgs),
-    /// Page variable keys and their versions within a readable scope.
+    /// List variable keys, writers and times.
     List(VarListArgs),
 }
 
@@ -2008,10 +2010,6 @@ pub(crate) struct VarSetArgs {
     /// Parse the value (inline or from --value-file) as JSON instead of storing it as a string.
     #[arg(long)]
     pub(crate) as_json: bool,
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) expect_version: Option<i64>,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) note: Option<String>,
 }
 
 #[derive(Args)]
@@ -2020,16 +2018,6 @@ pub(crate) struct VarGetArgs {
     pub(crate) key: String,
     #[arg(long, value_name = "SCOPE")]
     pub(crate) scope: Option<String>,
-    /// Wait until the version differs from this baseline (absent rows read
-    /// as version 0) instead of reading once.
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) after_version: Option<i64>,
-    /// Wait up to SECS for the version change (0 reads once; extreme values
-    /// are rejected). Each wait RPC long-polls the server for up to 30
-    /// seconds under one checked absolute deadline. A positive wait requires
-    /// --after-version.
-    #[arg(long, value_name = "SECS")]
-    pub(crate) wait: Option<u64>,
 }
 
 #[derive(Subcommand)]
@@ -2048,11 +2036,6 @@ pub(crate) struct ClaimSetArgs {
     pub(crate) glob: String,
     #[command(flatten)]
     pub(crate) agent: OptionalAgent,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) note: Option<String>,
-    /// Claim lifetime in seconds (1 to 86400, default 3600).
-    #[arg(long, value_name = "SECS")]
-    pub(crate) ttl_secs: Option<u64>,
 }
 
 #[derive(Args)]

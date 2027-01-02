@@ -10,9 +10,9 @@ use eliot_core::{
     AgentState,
     api::{
         ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest,
-        ClaimReleaseResponse, ClaimSetRequest, ClaimSetResponse, ClaimView, MAX_CLAIMS_PER_AGENT,
-        MAX_WHO_TASKS, MAX_WHO_WORKERS, WhoTaskCommit, claim_globs_overlap_normalized,
-        normalize_claim_glob,
+        ClaimReleaseResponse, ClaimSetRequest, ClaimSetResponse, ClaimSource, ClaimView,
+        MAX_CLAIMS_PER_AGENT, MAX_WHO_TASKS, MAX_WHO_WORKERS, WhoTaskCommit,
+        claim_globs_overlap_normalized, normalize_claim_glob,
     },
     parse_agent_id,
 };
@@ -22,7 +22,6 @@ use std::collections::HashMap;
 
 /// Conflict and list scans stop here; responses truncate honestly above it.
 const CLAIM_SCAN_ROWS: i64 = 1_001;
-const CLAIM_EXPIRY_PURGE_ROWS: i64 = 1_000;
 
 pub(super) fn delete_agent_tree_claims_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
@@ -43,12 +42,6 @@ pub struct WhoWorkerRow {
     pub chat: bool,
 }
 
-pub struct WhoAttemptRow {
-    pub attempt: eliot_core::api::WhoAttempt,
-    pub workspace: Option<String>,
-    pub base_oid: Option<String>,
-}
-
 /// Registered Git binding and retained Task scope for one bounded `who` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhoTaskAttributionRow {
@@ -65,32 +58,58 @@ pub struct WhoTaskCommitCandidate {
 }
 
 impl Store {
-    /// List live claims in scope: current generation, non-terminal holder,
-    /// unexpired. Read-only.
     pub fn claim_list(
         &self,
         principal: &str,
         request: &ClaimListRequest,
-        now: i64,
+        include_files: bool,
     ) -> Result<ClaimListResponse> {
         request.validate()?;
         let (project, agent) = self.resolve_claim_scope(principal, request)?;
-        let mut claims = Self::live_claims(
-            &self.connection,
-            project.as_deref(),
-            agent,
-            now,
-            CLAIM_SCAN_ROWS,
-            false,
-            principal == "owner",
-        )?;
-        let scan_capped = claims.len() >= CLAIM_SCAN_ROWS as usize;
-        claims.truncate((CLAIM_SCAN_ROWS - 1) as usize);
-        let before_bytes = claims.len();
+        let mut query = db!(self.connection.prepare_cached(
+            "WITH paths(id,glob,source) AS (
+                SELECT DISTINCT id,path,0 FROM working_files WHERE ?4
+                UNION ALL SELECT a.id,s.value,1 FROM working_agents a,json_each(a.scope) s
+                UNION ALL SELECT a.id,c.glob,2 FROM working_agents a JOIN claims c
+                  ON c.agent=a.id AND c.generation=a.generation
+             )
+             SELECT a.id,a.generation,a.task_id,p.glob,p.source
+             FROM working_agents a JOIN paths p ON p.id=a.id
+             WHERE (?1 IS NULL OR coalesce(a.project_scope,a.project)=?1
+                    OR (?3 AND a.project=?1 AND EXISTS(SELECT 1 FROM project_registrations WHERE id=?1)))
+               AND (?2 IS NULL OR a.id=?2)
+             ORDER BY p.source,a.id,p.glob LIMIT ?5"
+        ));
+        let rows = db!(query.query_map(
+            params![
+                project,
+                agent,
+                principal == "owner",
+                include_files,
+                CLAIM_SCAN_ROWS
+            ],
+            |r| {
+                Ok(ClaimView {
+                    agent: format!("a{}", r.get::<_, i64>(0)?),
+                    generation: r.get(1)?,
+                    task: r.get(2)?,
+                    glob: r.get(3)?,
+                    source: match r.get::<_, i64>(4)? {
+                        0 => ClaimSource::Changed,
+                        1 => ClaimSource::Scope,
+                        _ => ClaimSource::Manual,
+                    },
+                })
+            }
+        ));
+        let mut claims = db!(rows.collect::<rusqlite::Result<Vec<_>>>());
+        let before = claims.len();
+        claims.truncate(CLAIM_SCAN_ROWS as usize - 1);
         enforce_page_bytes(&mut claims)?;
-        let truncated = scan_capped || claims.len() != before_bytes;
-        let response = ClaimListResponse { claims, truncated };
-        Ok(response)
+        Ok(ClaimListResponse {
+            truncated: claims.len() != before,
+            claims,
+        })
     }
 
     /// Resolve the Attempt before using the registered-project roster and
@@ -122,14 +141,12 @@ impl Store {
         &self,
         principal: &str,
         project: Option<&str>,
-    ) -> Result<(Vec<WhoAttemptRow>, bool)> {
+    ) -> Result<(Vec<eliot_core::api::WhoAttempt>, bool)> {
         let project = self.resolve_who_scope(principal, project)?;
         let mut query = self.connection.prepare(&format!(
             "SELECT t.id,t.project_id,t.rev,t.gen,a.attempt_id,json_extract(a.route_binding_json,'$.route_id'),
-                    CASE WHEN c.workspace_state='ready' THEN json_extract(c.workspace_json,'$.worktree_path') END,
-                    json_extract(c.workspace_json,'$.base_oid'),a.role,t.status,t.held_reason
+                    g.id,a.role,t.status,t.held_reason
              {}
-             LEFT JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
              WHERE (?1 IS NULL OR t.project_id=?1)
              ORDER BY t.id LIMIT ?2", super::coordination::TASK_PEERS
         )).map_err(sql_error!())?;
@@ -140,19 +157,16 @@ impl Store {
             if !super::coordination::peer_role_matches(r)? {
                 continue;
             }
-            rows.push(WhoAttemptRow {
-                attempt: eliot_core::api::WhoAttempt {
-                    task: db!(r.get(0)),
-                    project: db!(r.get(1)),
-                    rev: db!(r.get(2)),
-                    r#gen: db!(r.get(3)),
-                    attempt_id: db!(r.get(4)),
-                    route: db!(r.get(5)),
-                    changed_paths: Vec::new(),
-                    paths_complete: false,
-                },
-                workspace: db!(r.get(6)),
-                base_oid: db!(r.get(7)),
+            rows.push(eliot_core::api::WhoAttempt {
+                agent: format!("a{}", db!(r.get::<_, i64>(6))),
+                task: db!(r.get(0)),
+                project: db!(r.get(1)),
+                rev: db!(r.get(2)),
+                r#gen: db!(r.get(3)),
+                attempt_id: db!(r.get(4)),
+                route: db!(r.get(5)),
+                changed_paths: Vec::new(),
+                paths_complete: false,
             });
         }
         let truncated = rows.len() > MAX_WHO_TASKS;
@@ -355,6 +369,16 @@ impl Store {
         principal: &str,
         agent: Option<&str>,
     ) -> Result<eliot_core::Agent> {
+        if principal.starts_with("attempt:") {
+            let current = self.attempt_agent(principal)?;
+            if agent.is_some_and(|target| target != current.id) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Attempts may only target themselves",
+                ));
+            }
+            return Ok(current);
+        }
         match parse_sender(principal, "coordination")? {
             Sender::Owner => {
                 let Some(agent) = agent else {
@@ -389,7 +413,22 @@ impl Store {
         principal: &str,
         request: &ClaimListRequest,
     ) -> Result<(Option<String>, Option<i64>)> {
-        let project = self.resolve_who_scope(principal, request.project.as_deref())?;
+        let project = if principal.starts_with("attempt:") {
+            let current = self.attempt_agent(principal)?;
+            if request
+                .project
+                .as_ref()
+                .is_some_and(|p| p != &current.project)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Attempt can only list its own project",
+                ));
+            }
+            Some(current.project_scope().to_owned())
+        } else {
+            self.resolve_who_scope(principal, request.project.as_deref())?
+        };
         let Some(name) = request.agent.as_deref() else {
             return Ok((project, None));
         };
@@ -397,10 +436,9 @@ impl Store {
         let agent = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, format!("Agent {name} was not found"))
         })?;
-        if project
-            .as_deref()
-            .is_some_and(|p| p != agent.project_scope())
-        {
+        if project.as_deref().is_some_and(|p| {
+            p != agent.project_scope() && !(principal == "owner" && p == agent.project)
+        }) {
             return Err(Error::new(
                 if principal == "owner" {
                     ErrorCode::Invalid
@@ -437,55 +475,15 @@ impl Store {
         }
     }
 
-    fn live_claims(
-        connection: &rusqlite::Connection,
-        project: Option<&str>,
-        agent: Option<i64>,
-        now: i64,
-        limit: i64,
-        include_terminal: bool,
-        include_registered_project: bool,
-    ) -> Result<Vec<ClaimView>> {
-        let mut statement = connection
-            .prepare(
-                "SELECT c.agent, c.generation, c.glob, c.note, c.expires_at, c.created_at
-                 FROM claims c JOIN agents a ON a.id = c.agent
-                 WHERE c.expires_at > ?1
-                   AND c.generation = a.generation
-                   AND (?5 OR a.state NOT IN ('stopped','failed','lost'))
-                   AND (?2 IS NULL OR COALESCE(a.project_scope, a.project) = ?2
-                        OR (?6 AND a.project = ?2 AND EXISTS (
-                            SELECT 1 FROM project_registrations r WHERE r.id = ?2)))
-                   AND (?3 IS NULL OR c.agent = ?3)
-                 ORDER BY c.agent ASC, c.glob ASC LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![
-                    now,
-                    project,
-                    agent,
-                    limit,
-                    include_terminal,
-                    include_registered_project
-                ],
-                |row| {
-                    let num: i64 = row.get(0)?;
-                    Ok(ClaimView {
-                        agent: format!("a{num}"),
-                        generation: row.get(1)?,
-                        glob: row.get(2)?,
-                        note: row.get(3)?,
-                        expires_at: row.get(4)?,
-                        created_at: row.get(5)?,
-                    })
-                },
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<ClaimView>>>()
-            .map_err(sql_error!())?;
-        Ok(rows)
+    fn manual_claims(tx: &Transaction<'_>, holder: &eliot_core::Agent) -> Result<Vec<String>> {
+        let mut q = db!(tx.prepare_cached(
+            "SELECT glob FROM claims WHERE agent=?1 AND generation=?2 ORDER BY glob"
+        ));
+        let rows = db!(q.query_map(
+            params![parse_agent_id(&holder.id)?, holder.generation],
+            |r| r.get(0)
+        ));
+        Ok(db!(rows.collect::<rusqlite::Result<_>>()))
     }
 
     pub fn claim_set(
@@ -503,17 +501,22 @@ impl Store {
                 "claims release on terminal state and cannot start there",
             ));
         }
-        let ttl_secs = request.effective_ttl_secs();
+        let target_num = parse_agent_id(&target.id)?;
         self.task_write(|tx| {
-            super::project_assignment::authorize_coordination(
-                tx,
-                principal,
-                Some(parse_agent_id(&target.id)?),
-            )?;
-            let (target_num, expires_at) =
-                Self::admit_claim_row(tx, &target, &glob, request.note.as_deref(), ttl_secs, now)?;
+            super::project_assignment::authorize_coordination(tx, principal, Some(target_num))?;
+            let held = Self::manual_claims(tx, &target)?;
+            if held.len() >= MAX_CLAIMS_PER_AGENT && !held.contains(&glob) {
+                return Err(Error::new(
+                    ErrorCode::ClaimLimit,
+                    "Agent claim limit reached",
+                ));
+            }
+            db!(tx.execute(
+                "INSERT OR IGNORE INTO claims(agent,generation,glob) VALUES(?1,?2,?3)",
+                params![target_num, target.generation, glob]
+            ));
             let (conflicts, truncated) =
-                Self::scan_claim_conflicts(tx, target.project_scope(), &target.id, &glob, now)?;
+                Self::scan_claim_conflicts(tx, &target, std::slice::from_ref(&glob))?;
             let event = insert_daemon_event(
                 tx,
                 now,
@@ -532,8 +535,6 @@ impl Store {
                 agent: target.id.clone(),
                 generation: target.generation,
                 glob,
-                note: request.note.clone(),
-                expires_at,
                 admitted_at: now,
                 conflicts,
                 truncated,
@@ -545,89 +546,44 @@ impl Store {
         })
     }
 
-    /// Insert or refresh one live claim row after purging expired rows,
-    /// dropping the holder's prior-generation rows and enforcing the
-    /// per-generation cap. Returns the holder number and the new expiry.
-    fn admit_claim_row(
-        tx: &Transaction<'_>,
-        target: &eliot_core::Agent,
-        glob: &str,
-        note: Option<&str>,
-        ttl_secs: u64,
-        now: i64,
-    ) -> Result<(i64, i64)> {
-        let target_num = parse_agent_id(&target.id)?;
-        purge_expired_claims_tx(tx, now)?;
-        db!(tx.execute(
-            "DELETE FROM claims WHERE agent = ?1 AND generation != ?2",
-            params![target_num, target.generation],
-        ));
-        let live: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM claims
-                 WHERE agent = ?1 AND generation = ?2 AND expires_at > ?3 AND glob != ?4",
-                params![target_num, target.generation, now, glob],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if live >= i64::try_from(MAX_CLAIMS_PER_AGENT).unwrap_or(i64::MAX) {
-            return Err(Error::new(
-                ErrorCode::ClaimLimit,
-                format!(
-                    "Agent {} already holds {MAX_CLAIMS_PER_AGENT} live claims",
-                    target.id
-                ),
-            ));
-        }
-        let ttl_ms = i64::try_from(ttl_secs)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1_000);
-        let expires_at = now.saturating_add(ttl_ms);
-        db!(tx.execute(
-            "INSERT INTO claims(agent, generation, glob, note, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(agent, generation, glob) DO UPDATE SET
-                 note = excluded.note, expires_at = excluded.expires_at",
-            params![target_num, target.generation, glob, note, expires_at, now],
-        ));
-        Ok((target_num, expires_at))
-    }
-
-    /// Live claims of other Agents in the project that overlap `glob`. The
-    /// scan stops at `CLAIM_SCAN_ROWS` rows and the report at
-    /// `MAX_WHO_WORKERS` entries; `truncated` tells the caller a cap
-    /// engaged instead of silently dropping holders. Both sides are already
-    /// normalized — `glob` at admission, candidates at their admission —
-    /// so the overlap check skips re-normalization per candidate.
     fn scan_claim_conflicts(
         tx: &Transaction<'_>,
-        project: &str,
-        holder: &str,
-        glob: &str,
-        now: i64,
+        holder: &eliot_core::Agent,
+        globs: &[String],
     ) -> Result<(Vec<ClaimConflict>, bool)> {
-        let candidates =
-            Self::live_claims(tx, Some(project), None, now, CLAIM_SCAN_ROWS, false, false)?;
-        let mut truncated = candidates.len() >= CLAIM_SCAN_ROWS as usize;
-        let mut conflicts = Vec::new();
-        for candidate in candidates {
-            if candidate.agent == holder {
-                continue;
-            }
-            if !claim_globs_overlap_normalized(glob, &candidate.glob) {
-                continue;
-            }
-            if conflicts.len() >= MAX_WHO_WORKERS {
-                truncated = true;
-                break;
-            }
-            conflicts.push(ClaimConflict {
-                agent: candidate.agent,
-                generation: candidate.generation,
-                glob: candidate.glob,
-            });
+        if globs.is_empty() {
+            return Ok((vec![], false));
         }
-        Ok((conflicts, truncated))
+        let mut q = db!(tx.prepare_cached(
+            "SELECT c.agent,c.generation,c.glob FROM claims c JOIN working_agents a
+             ON a.id=c.agent AND a.generation=c.generation
+             WHERE coalesce(a.project_scope,a.project)=?1 AND a.id<>?2 LIMIT ?3"
+        ));
+        let mut rows = db!(q.query(params![
+            holder.project_scope(),
+            parse_agent_id(&holder.id)?,
+            CLAIM_SCAN_ROWS
+        ]));
+        let mut conflicts = Vec::new();
+        let mut count = 0;
+        while let Some(row) = db!(rows.next()) {
+            count += 1;
+            let glob: String = db!(row.get(2));
+            if globs
+                .iter()
+                .any(|own| claim_globs_overlap_normalized(own, &glob))
+            {
+                if conflicts.len() == MAX_WHO_WORKERS {
+                    return Ok((conflicts, true));
+                }
+                conflicts.push(ClaimConflict {
+                    agent: format!("a{}", db!(row.get::<_, i64>(0))),
+                    generation: db!(row.get(1)),
+                    glob,
+                });
+            }
+        }
+        Ok((conflicts, count == CLAIM_SCAN_ROWS))
     }
 
     pub fn claim_release(
@@ -642,11 +598,6 @@ impl Store {
         let target_num = parse_agent_id(&target.id)?;
         self.task_write(|tx| {
             super::project_assignment::authorize_coordination(tx, principal, Some(target_num))?;
-            purge_expired_claims_tx(tx, now)?;
-            db!(tx.execute(
-                "DELETE FROM claims WHERE agent = ?1 AND generation != ?2",
-                params![target_num, target.generation],
-            ));
             let removed = db!(tx.execute(
                 "DELETE FROM claims WHERE agent = ?1 AND generation = ?2 AND glob = ?3",
                 params![target_num, target.generation, glob],
@@ -680,7 +631,7 @@ impl Store {
     }
 }
 
-/// Move all live exact-generation claims without renewing TTL or overwriting B.
+/// Move only explicit claims, never files or Task scopes.
 pub(super) fn transfer_claims_tx(
     tx: &Transaction<'_>,
     from: &eliot_core::Agent,
@@ -689,63 +640,33 @@ pub(super) fn transfer_claims_tx(
     now: i64,
     events: &mut Vec<eliot_core::Event>,
 ) -> Result<(Vec<String>, Vec<ClaimConflict>, bool)> {
-    purge_expired_claims_tx(tx, now)?;
     let from_num = parse_agent_id(&from.id)?;
     let to_num = parse_agent_id(&to.id)?;
-    let claims = Store::live_claims(
-        tx,
-        Some(from.project_scope()),
-        Some(from_num),
-        now,
-        MAX_CLAIMS_PER_AGENT as i64 + 1,
-        true,
-        false,
-    )?;
-    let destination = Store::live_claims(
-        tx,
-        Some(to.project_scope()),
-        Some(to_num),
-        now,
-        MAX_CLAIMS_PER_AGENT as i64 + 1,
-        false,
-        false,
-    )?;
+    let claims = Store::manual_claims(tx, from)?;
+    let destination = Store::manual_claims(tx, to)?;
     if claims.len() + destination.len() > MAX_CLAIMS_PER_AGENT {
         return Err(Error::new(
             ErrorCode::ClaimLimit,
             "handoff exceeds destination claim limit",
         ));
     }
-    let mut moved = Vec::new();
-    for claim in claims {
-        if destination
-            .iter()
-            .any(|existing| existing.glob == claim.glob)
-        {
+    for glob in &claims {
+        if destination.contains(glob) {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "destination already holds this exact claim",
             ));
         }
-        if policy.contains_text(&claim.glob) {
+        if policy.contains_text(glob) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "claim identity contains a known secret",
             ));
         }
-        tx.execute(
-            "DELETE FROM claims WHERE agent=?1 AND generation=?2 AND glob=?3",
-            params![from_num, from.generation, claim.glob],
-        )
-        .map_err(sql_error!())?;
-        // Expired destination rows with this primary key do not own a live claim.
-        tx.execute(
-            "DELETE FROM claims WHERE agent=?1 AND generation=?2 AND glob=?3 AND expires_at<=?4",
-            params![to_num, to.generation, claim.glob, now],
-        )
-        .map_err(sql_error!())?;
-        tx.execute("INSERT INTO claims(agent,generation,glob,note,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![to_num,to.generation,claim.glob,claim.note.as_deref().map(|s|policy.redact_text(s)),claim.expires_at,claim.created_at]).map_err(sql_error!())?;
+        db!(tx.execute(
+            "UPDATE claims SET agent=?1,generation=?2 WHERE agent=?3 AND generation=?4 AND glob=?5",
+            params![to_num, to.generation, from_num, from.generation, glob]
+        ));
         for (num, generation, live) in [
             (from_num, from.generation, false),
             (to_num, to.generation, true),
@@ -757,33 +678,12 @@ pub(super) fn transfer_claims_tx(
                 "coordination",
                 Some(num),
                 Some(generation),
-                json!({"glob":claim.glob,"live":live,"handoff_from":from.id,"handoff_to":to.id}),
+                json!({"glob":glob,"live":live,"handoff_from":from.id,"handoff_to":to.id}),
             )?);
         }
-        moved.push(claim.glob);
     }
-    let mut conflicts = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut truncated = false;
-    for glob in &moved {
-        let (found, capped) =
-            Store::scan_claim_conflicts(tx, to.project_scope(), &to.id, glob, now)?;
-        truncated |= capped;
-        for conflict in found {
-            if seen.insert((
-                conflict.agent.clone(),
-                conflict.generation,
-                conflict.glob.clone(),
-            )) {
-                if conflicts.len() < MAX_WHO_WORKERS {
-                    conflicts.push(conflict);
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-    }
-    Ok((moved, conflicts, truncated))
+    let (conflicts, truncated) = Store::scan_claim_conflicts(tx, to, &claims)?;
+    Ok((claims, conflicts, truncated))
 }
 
 /// Load one Agent row and prove the caller's generation is still
@@ -801,14 +701,4 @@ fn load_current_claim_agent(
                 "Agent generation is no longer current",
             )
         })
-}
-
-fn purge_expired_claims_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    db!(tx.execute(
-        "DELETE FROM claims WHERE rowid IN (
-             SELECT rowid FROM claims WHERE expires_at <= ?1 LIMIT ?2
-         )",
-        params![now, CLAIM_EXPIRY_PURGE_ROWS],
-    ));
-    Ok(())
 }

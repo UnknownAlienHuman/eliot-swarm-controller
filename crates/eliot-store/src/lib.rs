@@ -38,7 +38,7 @@ mod settings;
 pub use settings::{MAX_CONFIG_BYTES, SettingsRouteUpdate, read_definition_source};
 mod status_views;
 
-pub use attribution::{WhoAttemptRow, WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
+pub use attribution::{WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
 pub use capacity::{
     CapacityIdentity, OwnedExitProof, RecordedProcess, RetainedGeneration, account_wait,
 };
@@ -48,6 +48,7 @@ pub use context::{ContextDispatch, SendInput};
 pub use coordination::MailSendResult;
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
+pub use git::GitBase;
 pub use handoff::{AGENT_HANDED_OFF, BriefFacts, HandoffAdmission};
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
 pub use retention::{

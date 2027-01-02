@@ -429,7 +429,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm watch [AGENT]` — follow new committed events; use --after to replay retained history.
 - `swarm result <AGENT>` — read an Agent's retained turn results.
 - `swarm history --view <VIEW> <AGENT>` — read a retained observer subject.
-- `swarm who [--project <PROJECT>]` — show ordinary Agent workers and live Task `attempts`. An Attempt is confined to its Project. Each Attempt reports task, rev, gen, attempt_id, route and bounded changed_paths from the owned Workspace (dirty and committed since base). Check paths_complete before treating an empty list as clean.
+- `swarm who [PATH] [--project <PROJECT>]` — show ordinary Agent workers and live Task `attempts`. An Attempt is confined to its Project. Each Attempt reports task, rev, gen, attempt_id, route and bounded changed_paths from the owned Workspace (dirty and committed since base). Check paths_complete before treating an empty list as clean.
 - `swarm identity` — read your authenticated identity and allowed scopes.
 
 **lifecycle**
@@ -489,11 +489,9 @@ For Agents, `wake_on_mail` allows an ordinary send now or queued behind current 
 - `swarm inbox apply` — apply recommended actions for all current items of a kind or explicit reviewed refs.
 
 **variables and claims**
-- `swarm var set <KEY> [VALUE]` — write one variable, optionally guarded by its expected version.
-- `swarm var get <KEY>` — read one variable value with its version and writer.
-- `swarm var list` — page variable keys and their versions within a readable scope.
-- `swarm claim set <GLOB> [AGENT]` — claim a project-relative glob for an Agent generation.
-- `swarm claim list [AGENT]` — list live claims in scope.
+- `swarm var set <KEY> [VALUE]`, `var get <KEY>`, `var list` — share project facts with writer and time.
+- `swarm claim set <GLOB> [AGENT]` — announce plans until the Agent or Task ends.
+- `swarm claim list [AGENT]` — show changed files, Task scope and plans.
 - `swarm claim release <GLOB> [AGENT]` — release one live claim.
 
 ## Приёмка

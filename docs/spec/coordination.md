@@ -231,24 +231,10 @@ they are not deliveries. See [API](api.md#mail-and-variables).
 
 ## Shared variables
 
-Scopes encode as `global` or `project:<name>`; tree scopes need hierarchy
-membership and return `unsupported`. JSON values are at most 16 KiB encoded,
-known secrets rejected. Each write increments version; `expect_version` is CAS,
-not last-writer guess: an omitted expectation writes unconditionally, while a
-supplied one must equal the current version, where an absent row reads as 0.
-`set_by` records the current principal. Changes emit `var.changed`: one
-bodyless fact naming scope, key, version and `set_by`. It names no Agent, and an
-Agent's event filter admits it for the scopes that Agent can read. `var.get`
-takes an optional `after_version` baseline; `wait_ms` (clamped to 30,000)
-requires it. The read returns at once when the version already differs, and
-otherwise long-polls for the matching version bump; an absent row reads as
-version 0.
-`var.list` reads one authorized scope under the same read rules as `var.get`.
-It returns key and version metadata, with a cursor after the last key.
-A write commits directly in Store.
-
-The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
-`vars` schema.
+Each project key holds one JSON value (up to 16 KiB), writer and write time.
+`var.set` replaces it; `var.get` reads it and `var.list` pages keys.
+Agents and Task Attempts default to their own project. Only Owner and
+global automation write global values. `var.changed` omits the value.
 
 ## Who works on this
 
@@ -266,9 +252,15 @@ are not presented as current workers. Inject Git identity in environment, not re
 
 ## Claims and hierarchy
 
-Claims are project-relative globs with note/TTL, owned by Agent generation. Release on
-terminal state, generation change, detach, expiry or explicit request. Conflicts produce
-one coalesced notice, not a lock or a hidden work reassignment.
+`claim.list` and `who [path]` label changed files, current executor scope and
+manual plans separately. Within a project, edits to the same file in different
+worktrees of one repository trigger mail once per Agent pair and path.
+Task history excludes merges and commits already on main. Only live
+workers participate, not executors parked during review or in the queue.
+Task peers reply on a contract thread; a Task and an ordinary Agent
+can exchange a project variable without opening either mailbox.
+`claim.set` announces a glob until release, generation or Task end.
+Neither a scope nor a plan proves authorship.
 
 `agent.patch_digest` compares changed paths against the target generation's active
 claim globs when the digest is read. `outside_claims` lists paths matched by none of
@@ -287,14 +279,6 @@ On Windows, advisory matching and overlap use case-folded spelling, and path
 comparison accepts Windows separators. Task scope uses normalized project-relative
 globs. Git reads patch paths with rename detection disabled, so both the removed
 and the added path take part in the scope comparison.
-
-```sql
-CREATE TABLE claims (
-  agent INTEGER NOT NULL, generation INTEGER NOT NULL, glob TEXT NOT NULL,
-  note TEXT, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
-  PRIMARY KEY(agent,generation,glob)
-);
-```
 
 An Agent principal or the owner launches a child through the ordinary launch path
 with `args.parent`. An Agent with current `control=tree` or `control=project` can

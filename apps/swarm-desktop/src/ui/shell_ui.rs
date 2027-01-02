@@ -782,6 +782,7 @@ impl DesktopApp {
                             self.monitor.last_snapshot = None;
                         }
                         self.monitor.replaying = changes.replaying;
+                        self.pane.work_changed |= changes.work;
                         if !changes.rows.is_empty()
                             && nav::apply_changes(
                                 &mut self.nav.agents,

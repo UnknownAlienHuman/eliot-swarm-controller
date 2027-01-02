@@ -1045,25 +1045,25 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent, Attempt], false, 30, direct mail_ack(request, principal),
                 typed, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
-                true, [Owner, Agent], false, 30, direct var_set(request, principal),
-                typed, "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
+                true, [Owner, Agent, Attempt], false, 30, direct var_set(request, principal),
+                typed, "Set a shared project variable.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working"};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
-                false, [Owner, Agent], false, 30, direct var_get(request, principal),
-                typed, "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"};
+                false, [Owner, Agent, Attempt], false, 30, direct var_get(request, principal),
+                typed, "Read a shared variable, its writer and time.", {"key":"progress"};
             VarList: "var.list", $crate::api::VarListRequest => $crate::api::VarListResponse,
-                false, [Owner, Agent], false, 30, direct var_list(request, principal),
-                typed, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
+                false, [Owner, Agent, Attempt], false, 30, direct var_list(request, principal),
+                typed, "List keys, writers and times in one readable scope.", {"scope":"global","limit":10};
             Who: "who", $crate::api::WhoRequest => $crate::api::WhoResponse,
                 false, [Owner, Agent, Attempt], false, 30, direct who(request, principal),
                 typed, "List live project Agents and Task Attempts, changed paths and advisory work claims.", {};
             ClaimSet: "claim.set", $crate::api::ClaimSetRequest => $crate::api::ClaimSetResponse,
-                true, [Owner, Agent], false, 30, direct claim_set(request, principal),
-                typed, "Set an expiring advisory work claim for an Agent.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+                true, [Owner, Agent, Attempt], false, 30, direct claim_set(request, principal),
+                typed, "Announce a planned edit until the Agent or Task ends.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ClaimList: "claim.list", $crate::api::ClaimListRequest => $crate::api::ClaimListResponse,
-                false, [Owner, Agent], false, 30, direct claim_list(request, principal),
-                typed, "List bounded current work claims.", {};
+                false, [Owner, Agent, Attempt], false, 30, direct claim_list(request, principal),
+                typed, "List changed files, Task scopes and planned edits.", {};
             ClaimRelease: "claim.release", $crate::api::ClaimReleaseRequest => $crate::api::ClaimReleaseResponse,
-                true, [Owner, Agent], false, 30, direct claim_release(request, principal),
+                true, [Owner, Agent, Attempt], false, 30, direct claim_release(request, principal),
                 typed, "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ConfigGet: "config.get", $crate::api::ConfigGetRequest => $crate::api::ConfigGetResponse,
                 false, [Owner], false, 30, direct config_get(request, principal),

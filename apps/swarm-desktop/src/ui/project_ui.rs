@@ -687,11 +687,12 @@ fn who_line(worker: &eliot_core::api::WhoWorker, title: String) -> WhoLine {
         ));
     }
     for claim in &worker.claims {
-        let until = crate::config_view::local_time(claim.expires_at);
-        lines.push(match &claim.note {
-            Some(note) => format!("Claims {} · {note} · until {until}", claim.glob),
-            None => format!("Claims {} · until {until}", claim.glob),
-        });
+        use eliot_core::api::ClaimSource::*;
+        match claim.source {
+            Changed => {}
+            Scope => lines.push(format!("Task scope: {}", claim.glob)),
+            Manual => lines.push(format!("Plans: {}", claim.glob)),
+        }
     }
     if !worker.git_available {
         lines.push("Its changes could not be read".to_owned());

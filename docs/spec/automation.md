@@ -306,7 +306,7 @@ A timer `launch` uses the same literal profile or role and workspace fields; its
 text is literal and cannot use event or subject templates. Folder assignment is supported
 only by the settings-generated timer path. Timer `mail.send` and `var.set` use the same
 literal targetless coordination DTOs as event rules (no templates; bounded, secret-checked
-payloads) through the existing CAS and mailbox path with rule principal attribution and
+payloads) through the variable and mailbox path with rule principal attribution and
 rule-action limits.
 
 An interval `every` value uses the [elapsed-duration grammar](../../crates/eliot-core/src/presentation.rs)
@@ -976,7 +976,7 @@ hidden wait/acceptance state to the router.
 | Agent verb | router with generation/turn/request binding |
 | `launch` | targetless ordinary launch command at generation 0; optional nonblank text creates the normal linked `send` |
 | `mail.send` | targetless ordinary command; Store atomically commits one scoped queued-mail fanout with its Applied outcome |
-| `var.set` | targetless ordinary command; Store atomically commits one versioned variable write with its Applied outcome |
+| `var.set` | targetless ordinary command; Store atomically commits one variable write with its Applied outcome |
 | `inject` | `soonest` selects an available native point. Explicit `turn_safe_point` and `active_turn` bind the captured turn. `next_input` binds the generation. |
 | `notify` | targetless ordinary command; Store atomically commits one persisted `x.user.notify` event with its Applied outcome (local log only) |
 | `emit` | targetless ordinary command; Store atomically commits one persisted `x.user.<topic>` event with its Applied outcome (local log only) |
@@ -1021,9 +1021,7 @@ the recipient's approved profile and checkout or managed worktree binding.
 Project registration must grant each canonical verb explicitly in `actions`;
 the captured registration revision is checked at dispatch and effect commit.
 The Router decodes and validates the retained payload before taking the Store
-writer. Store rechecks its binding and reuses the existing authorization, mailbox limits,
-compare-and-swap/version semantics and
-delivery/acknowledgement semantics; a stale or unauthorized destination fails
+writer. Store rechecks its binding and reuses the existing authorization, mailbox limits and delivery semantics; a stale or unauthorized destination fails
 explicitly. Each admitted rule child commits its effect together with its
 Applied settlement in a single Store transaction without entering the public
 write-id namespace, then publishes the committed batch in order while still
@@ -1037,7 +1035,7 @@ use `rule:<ULID>/<recipient>` outside the public write namespace: the ULID's
 timestamp is the child's persisted admission time and its entropy is derived
 deterministically from the child identity. Pruned deliveries therefore retain
 the ordinary idempotent acknowledgement age semantics. Definite validation,
-authority, mailbox-capacity and CAS refusals settle Rejected with their code;
+authority and mailbox-capacity refusals settle Rejected with their code;
 uncertain persistence or commit failures remain Unknown.
 Malformed action fields report the recognized action, field path and reason
 without including rejected values or rule source excerpts.

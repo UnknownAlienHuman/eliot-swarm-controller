@@ -2,6 +2,13 @@ use super::*;
 use eliot_core::ErrorCode;
 use std::collections::BTreeSet;
 
+pub struct GitBase {
+    pub oid: String,
+    pub reference: Option<String>,
+    pub common_dir: String,
+    pub task_main: Option<String>,
+}
+
 pub(super) fn recover_ended_git_sources_tx(
     tx: &Transaction<'_>,
     now: i64,
@@ -251,6 +258,31 @@ impl Store {
             }
         }
         Ok(Some((turn, paths.into_iter().collect(), partial)))
+    }
+
+    /// Integration fetches main by OID without updating origin/main. Exclude
+    /// that history too when an executor merges or rebases during rework.
+    pub fn git_base(&self, path: &str) -> Result<Option<GitBase>> {
+        Ok(db!(self
+            .connection
+            .query_row(
+                "WITH w AS (SELECT coalesce(json_extract(outcome,'$.handoff.comparison_base'),base_oid) AS oid,
+                                  base_ref,repo_common_dir,agent,id
+                           FROM workspaces WHERE worktree_path=?1 AND phase='ready')
+                 SELECT oid,base_ref,repo_common_dir,CASE WHEN agent IS NULL THEN coalesce((
+                     SELECT s.observed_oid FROM agents g JOIN integration_steps s ON s.task_id=g.task_id
+                     WHERE g.workspace=?1 AND 'task:'||g.attempt_id=w.id AND g.task_role='executor'
+                       AND s.kind='merge_test' AND s.state='failed' AND s.observed_oid IS NOT NULL
+                     ORDER BY s.updated_at DESC,s.id DESC LIMIT 1),oid) END FROM w",
+                [path],
+                |r| Ok(GitBase {
+                    oid: r.get(0)?,
+                    reference: r.get(1)?,
+                    common_dir: r.get(2)?,
+                    task_main: r.get(3)?,
+                })
+            )
+            .optional()))
     }
 
     /// None means no observation; Some(None) means Git reported an unborn HEAD.

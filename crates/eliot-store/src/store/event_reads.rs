@@ -174,7 +174,7 @@ impl Store {
     /// checks the replay floor for the filter before reading. Agent-less
     /// `var.changed` facts whose encoded scope is in `var_scopes` ride
     /// along through the `events_kind` index, so an Agent waiting on a
-    /// variable it can read sees the version bump; the fact never carries
+    /// variable it can read sees the change; the fact never carries
     /// the value.
     #[allow(
         clippy::too_many_arguments,

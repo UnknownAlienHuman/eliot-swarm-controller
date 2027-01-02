@@ -621,7 +621,7 @@ impl Store {
                         &tx,
                         principal,
                         &var_scope,
-                        &definition,
+                        &definition.key,
                         &encoded_value,
                         Some(command_id),
                         now,

@@ -12,9 +12,9 @@ use eliot_core::{
     api::{
         MailAckRequest, MailAckResponse, MailDefinitionArgs, MailDeliveredEvent, MailDelivery,
         MailDeliverySummary, MailInboxRequest, MailInboxResponse, MailLimits, MailMode,
-        MailReadRequest, MailSendRequest, MailSendResponse, SWARM_MAIL_SENDER, VarDefinitionArgs,
-        VarGetRequest, VarGetResponse, VarListCursor, VarListEntry, VarListRequest,
-        VarListResponse, VarScope, VarSetRequest, VarSetResponse, parse_var_scope,
+        MailReadRequest, MailSendRequest, MailSendResponse, SWARM_MAIL_SENDER, VarGetRequest,
+        VarGetResponse, VarListCursor, VarListEntry, VarListRequest, VarListResponse, VarScope,
+        VarSetRequest, VarSetResponse, parse_var_scope,
     },
     fence_untrusted_text, parse_agent_id,
 };
@@ -667,8 +667,6 @@ impl Store {
         })
     }
 
-    /// Compare-and-swap one variable. Every write increments the version and
-    /// emits `var.changed`.
     pub fn var_set(
         &mut self,
         principal: &str,
@@ -681,18 +679,11 @@ impl Store {
             .encoded();
         self.task_write(|tx| {
             super::project_assignment::authorize_coordination(tx, principal, None)?;
-            let definition = VarDefinitionArgs {
-                scope: request.scope.clone(),
-                key: request.key.clone(),
-                value: request.value.clone(),
-                expect_version: request.expect_version,
-                note: request.note.clone(),
-            };
             let (value, event) = Self::var_effect_tx(
                 tx,
                 principal,
                 &scope,
-                &definition,
+                &request.key,
                 &encode_json(&request.value)?,
                 None,
                 now,
@@ -704,48 +695,27 @@ impl Store {
         })
     }
 
-    /// Encoded variable scope for a principal without reading any value.
-    /// A long-polling `var.get` matches `var.changed` wake facts against
-    /// this scope and the requested key.
-    pub fn var_scope_encoded(&self, principal: &str, scope: Option<&str>) -> Result<String> {
-        Ok(self.resolve_var_scope(principal, scope, false)?.encoded())
-    }
-
-    /// Read one variable value with its version and writer.
     pub fn var_get(&self, principal: &str, request: &VarGetRequest) -> Result<VarGetResponse> {
         request.validate()?;
-        let scope = self.resolve_var_scope(principal, request.scope.as_deref(), false)?;
-        let row: Option<(String, i64, String, Option<String>, i64)> = self
+        let scope = self
+            .resolve_var_scope(principal, request.scope.as_deref(), false)?
+            .encoded();
+        let (value, set_by, set_at): (String, String, i64) = db!(self
             .connection
             .query_row(
-                "SELECT value, version, set_by, note, set_at FROM vars
-                 WHERE scope = ?1 AND key = ?2",
-                params![scope.encoded(), request.key],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                "SELECT value,set_by,set_at FROM vars WHERE scope=?1 AND key=?2",
+                params![scope, request.key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((value, version, set_by, note, set_at)) = row else {
-            return Err(Error::new(ErrorCode::NotFound, "variable was not found"));
-        };
-        let response = VarGetResponse {
-            scope: scope.encoded(),
+            .optional())
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "variable was not found"))?;
+        Ok(VarGetResponse {
+            scope,
             key: request.key.clone(),
             value: decode_json(&value)?,
-            version,
             set_by,
-            note,
             set_at,
-        };
-        Ok(response)
+        })
     }
 
     pub fn var_list(&self, principal: &str, request: &VarListRequest) -> Result<VarListResponse> {
@@ -755,15 +725,15 @@ impl Store {
             .encoded();
         let after = request.cursor.as_ref().map_or("", |c| c.after.as_str());
         let limit = request.page_size();
-        let mut query=db!(self.connection.prepare_cached(
-            "SELECT key,version,set_by,set_at FROM vars WHERE scope=?1 AND key>?2 ORDER BY key LIMIT ?3"));
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT key,set_by,set_at FROM vars WHERE scope=?1 AND key>?2 ORDER BY key LIMIT ?3"
+        ));
         let rows = db!(
             query.query_map(params![scope, after, (limit + 1) as i64], |r| Ok(
                 VarListEntry {
                     key: r.get(0)?,
-                    version: r.get(1)?,
-                    set_by: r.get(2)?,
-                    set_at: r.get(3)?
+                    set_by: r.get(1)?,
+                    set_at: r.get(2)?
                 }
             ))
         );
@@ -832,17 +802,18 @@ impl Store {
         write: bool,
     ) -> Result<VarScope> {
         let scope = scope.map(parse_var_scope).transpose()?;
-        let Sender::Agent {
-            num, generation, ..
-        } = parse_sender(principal, "variable")?
-        else {
+        if principal == "owner" {
             return scope.ok_or_else(|| {
                 Error::new(ErrorCode::Invalid, "Owner must name the variable scope")
             });
-        };
-        let agent = load_agent_by_num(&self.connection, num)?
-            .filter(|a| a.generation == generation && (!write || !a.is_terminal()))
-            .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "Agent is no longer current"))?;
+        }
+        let agent = self.coordination_agent(principal, None)?;
+        if write && agent.is_terminal() {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "Agent is no longer current",
+            ));
+        }
         match scope {
             None => Ok(VarScope::Project(agent.project_scope().to_owned())),
             Some(VarScope::Global) if !write => Ok(VarScope::Global),
@@ -1078,90 +1049,95 @@ impl Store {
         )
     }
 
-    pub(crate) fn forget_task_paths_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-        db!(tx.execute("DELETE FROM task_paths WHERE task_id=?1", [task]));
-        Ok(())
+    pub(super) fn attempt_agent(&self, principal: &str) -> Result<Agent> {
+        let (mailbox, _) = attempt_address(&self.connection, principal)?;
+        self.task_agent(mailbox.attempt.as_deref().ok_or_else(stale_mail)?)?
+            .ok_or_else(stale_mail)
     }
 
-    pub(crate) fn checkpoint_paths_tx(
-        tx: &Transaction<'_>,
-        scope: &eliot_core::CommandScope,
-        repository: &str,
-        project: &str,
-        paths: &[String],
+    /// Only actual edits in separate worktrees count. The two deliveries are
+    /// the record of the notice, including after a commit or another edit.
+    pub fn overlap_mail(
+        &mut self,
+        agent: &str,
+        generation: i64,
         limits: MailLimits,
         now: i64,
-    ) -> Result<Change<MailSendResponse>> {
-        let mut change = Change::without_events(MailSendResponse {
-            deliveries: Vec::new(),
-        });
-        let paths = encode_json(&paths)?;
-        let mut insert = db!(tx.prepare_cached(
-            "INSERT INTO task_paths(repository,path,task_id)
-             SELECT ?1,value,?2 FROM json_each(?3) WHERE true
-             ON CONFLICT DO NOTHING RETURNING path"
-        ));
-        let fresh = db!(
-            insert.query_map(params![repository, scope.task, paths], |r| r
-                .get::<_, String>(0))
-        );
-        let fresh = encode_json(&db!(fresh.collect::<rusqlite::Result<Vec<_>>>()))?;
-        let mut peers = db!(tx.prepare_cached(
-            "SELECT t.id,t.gen,t.rev,a.attempt_id,json_group_array(p.path ORDER BY p.path)
-             FROM json_each(?4) j JOIN task_paths p ON p.repository=?1 AND p.path=j.value
-             JOIN tasks t ON t.id=p.task_id AND t.id<>?2 AND t.project_id=?3
-             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
-               AND a.role='executor' AND (a.status='parked' OR
-                   (a.attempt_id=t.current_attempt_id AND a.status IN ('starting','running')))
-             GROUP BY t.id,a.attempt_id"
-        ));
-        let author = Mailbox {
-            generation: Some(scope.r#gen),
-            attempt: Some(scope.attempt_id.clone()),
-            rev: Some(scope.rev),
-            ..Mailbox::task(format!("task:{}", scope.task))
-        };
-        let mut rows = db!(peers.query(params![repository, scope.task, project, fresh]));
-        while let Some(row) = db!(rows.next()) {
-            let task: String = db!(row.get(0));
-            let other = Mailbox {
-                generation: Some(db!(row.get(1))),
-                rev: Some(db!(row.get(2))),
-                attempt: db!(row.get(3)),
-                ..Mailbox::task(format!("task:{task}"))
-            };
-            let group: String = db!(row.get(4));
-            let shared: Vec<String> = super::decode_typed_json(&group)?;
-            let shown = shared.len().min(20);
-            let mut text = format!(
-                "Automatic overlap notice: {} and {}. Agree on who edits which parts and how to keep changes compatible. Shared paths: {:?}",
-                author.address,
-                other.address,
-                &shared[..shown]
-            );
-            if shared.len() > shown {
-                text.push_str(&format!(" +{} more", shared.len() - shown));
-            }
-            text.truncate(text.floor_char_boundary(eliot_core::api::MAX_MAIL_TEXT_BYTES));
-            let id = ulid::Ulid::generate().to_string();
-            match Self::queue_mail_tx(
-                tx,
-                [(&author, &other), (&other, &author)].into_iter(),
-                (&text, Some(&format!("contract:{id}")), None),
-                limits,
-                &id,
-                None,
-                now,
-            ) {
-                Ok((mail, events)) => {
-                    change.value.deliveries.extend(mail.deliveries);
-                    change.events.extend(events);
+    ) -> Result<MailSendResult> {
+        let num = parse_agent_id(agent)?;
+        self.task_write(|tx| {
+            let mut change = Change::without_events(MailSendResponse { deliveries: vec![] });
+            let mut peers = db!(tx.prepare_cached(
+                "WITH edits AS MATERIALIZED (
+                    SELECT f.id,f.generation,f.name,f.task_id,f.workspace,f.path
+                    FROM agents me JOIN workspaces w ON w.worktree_path=me.workspace AND w.phase='ready'
+                    JOIN workspaces v ON v.repo_common_dir=w.repo_common_dir AND v.phase='ready'
+                    JOIN working_files f ON f.workspace=v.worktree_path AND f.project=me.project
+                    WHERE me.id=?1 AND me.generation=?2
+                 )
+                 SELECT DISTINCT a.name,a.task_id,b.id,b.generation,b.name,b.task_id,a.path
+                 FROM edits a JOIN edits b ON b.workspace<>a.workspace
+                   AND b.path=a.path COLLATE NOCASE AND (?3 OR b.path=a.path)
+                 WHERE a.id=?1"
+            ));
+            let mailbox = |id, generation, task: Option<String>| -> Result<Option<Mailbox>> {
+                let Some(task) = task else {
+                    return Ok(Some(Mailbox::agent(id, Some(generation))));
+                };
+                match current_task_mailbox(tx, &task) {
+                    Ok((m, _)) => Ok(Some(m)),
+                    Err(e) if e.code == ErrorCode::StaleGeneration => Ok(None),
+                    Err(e) => Err(e),
                 }
-                Err(e) if e.code == ErrorCode::MailboxFull => {}
-                Err(e) => return Err(e),
+            };
+            let mut rows = db!(peers.query(params![num, generation, cfg!(windows)]));
+            while let Some(row) = db!(rows.next()) {
+                let peer: i64 = db!(row.get(2));
+                let other_gen: i64 = db!(row.get(3));
+                let path: String = db!(row.get(6));
+                let mut pair = [(num, generation), (peer, other_gen)];
+                pair.sort();
+                let key = format!("{pair:?}/{}", eliot_core::workspace_path_key(&path));
+                let thread = format!("contract:overlap-{:016x}", eliot_core::fnv1a64(&key));
+                if db!(tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE thread=?1)",
+                    [&thread], |r| r.get::<_, bool>(0))) {
+                    continue;
+                }
+                let Some(a) = mailbox(num, generation, db!(row.get(1)))? else { continue };
+                let Some(b) = mailbox(peer, other_gen, db!(row.get(5)))? else { continue };
+                // Only Task peers can reply on a contract thread. A mixed
+                // pair can exchange a project fact without widening mail access.
+                let mixed = a.attempt.is_some() != b.attempt.is_some();
+                let contact = |id, name: Option<String>, address: &str| {
+                    let label = name.map_or_else(|| format!("a{id}"), |n| format!("{n} (a{id})"));
+                    if mixed {
+                        format!("{label} ({address}): swarm var set {thread}-{id} <text>; read with swarm var get {thread}-{id}")
+                    } else {
+                        format!("{label}: swarm msg send --to {address} --thread {thread} <text>")
+                    }
+                };
+                let text = format!(
+                    "Both changed {path:?}. Write to the other Agent:\n{}\n{}",
+                    contact(num, db!(row.get(0)), &a.address),
+                    contact(peer, db!(row.get(4)), &b.address),
+                );
+                let service = Mailbox::task(SWARM_MAIL_SENDER.to_owned());
+                let routes = if mixed { [(&service, &b), (&service, &a)] } else { [(&a, &b), (&b, &a)] };
+                let id = ulid::Ulid::generate().to_string();
+                match Self::queue_mail_tx(
+                    tx, routes.into_iter(), (&text, Some(&thread), None),
+                    limits, &id, None, now,
+                ) {
+                    Ok((mail, events)) => {
+                        change.value.deliveries.extend(mail.deliveries);
+                        change.events.extend(events);
+                    }
+                    Err(e) if e.code == ErrorCode::MailboxFull => {}
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        Ok(change)
+            Ok(change)
+        })
     }
 
     pub(crate) fn checkpoint_finding_tx(
@@ -1345,68 +1321,24 @@ impl Store {
         }
     }
 
-    /// Shared versioned-variable row effect on the caller's transaction.
-    /// Compare-and-swap on an incrementing version; an absent row reads as
-    /// version 0. No command/write-id checks: the public path enforces those
-    /// before calling.
     pub(super) fn var_effect_tx(
         tx: &Transaction<'_>,
         principal: &str,
         encoded_scope: &str,
-        definition: &VarDefinitionArgs,
+        key: &str,
         encoded_value: &str,
         command_id: Option<&str>,
         now: i64,
     ) -> Result<(VarSetResponse, super::Event)> {
-        let key = &definition.key;
-        let expect_version = definition.expect_version;
-        let note = definition.note.as_deref();
-        let current: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT value, version FROM vars WHERE scope = ?1 AND key = ?2",
-                params![encoded_scope, key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let (current_value, current) = match current {
-            Some((value, version)) => (Some(value), version),
-            None => (None, 0),
-        };
-        if expect_version.is_some_and(|expected| expected != current) {
-            let mut message = format!(
-                "variable version does not match the expectation (current version: {current}"
-            );
-            if let Some(value) = current_value.as_deref()
-                && value.len() <= eliot_core::api::MAX_VAR_VALUE_BYTES
-            {
-                message.push_str(", value: ");
-                message.push_str(value);
-            }
-            message.push(')');
-            return Err(Error::new(ErrorCode::VersionConflict, message));
-        }
-        let version = current + 1;
         db!(tx.execute(
-            "INSERT INTO vars(scope, key, value, version, set_by, note, set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(scope, key) DO UPDATE SET
-                 value = excluded.value, version = excluded.version,
-                 set_by = excluded.set_by, note = excluded.note, set_at = excluded.set_at",
-            params![
-                encoded_scope,
-                key,
-                encoded_value,
-                version,
-                principal,
-                note,
-                now
-            ],
+            "INSERT INTO vars(scope,key,value,set_by,set_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value,set_by=excluded.set_by,set_at=excluded.set_at",
+            params![encoded_scope,key,encoded_value,principal,now],
         ));
         let response = VarSetResponse {
             scope: encoded_scope.to_owned(),
             key: key.to_owned(),
-            version,
+            set_at: now,
             set_by: principal.to_owned(),
         };
         let data = serde_json::to_value(&response)

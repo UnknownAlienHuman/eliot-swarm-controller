@@ -278,7 +278,7 @@ impl Router {
                 agent_id: None,
                 generation: None,
                 allowed_scopes: vec![format!("task:{}", scope.task)],
-                limits: "Use who for this project. Exchange queued mail with task:<id> on contract:<name> threads. Task submissions and mail require the active Attempt and revision.".to_owned(),
+                limits: "Use who and claim for project work, var for shared project facts. Address task:<id> on contract:<name> threads. Use the active Attempt and revision.".to_owned(),
             }),
             _ => Err(Error::new(ErrorCode::NotAllowed, "principal has no discovery authority")),
         }
@@ -790,10 +790,10 @@ fn method_limits(name: &str) -> &'static str {
             "Owner must supply agent, Agents may omit for self. Acknowledge at most 100 distinct exact delivery ids."
         }
         "var.set" | "var.get" => {
-            "Scopes: global or project:<name>; Owner must specify scope, Agent omission selects its actual project. Only Owner writes global; Agents can read global. Key: 256 bytes; value: 16384 encoded JSON bytes; note: 1024 bytes. CAS uses expect_version; an absent key has version zero."
+            "Scopes: global or project:<name>; Owner must specify scope, Agent omission selects its actual project. Only Owner writes global; Agents can read global. Key: 256 bytes; value: 16384 encoded JSON bytes."
         }
         "var.list" => {
-            "One readable global or project scope. Page up to 100 keys with versions and writers, without values. Continue after the last returned key."
+            "One readable global or project scope. Page up to 100 keys with writers and times, without values. Continue after the last returned key."
         }
         "agent.discover" | "agent.history" => {
             "Metadata/history only; native support and view availability are capability-dependent. History views are subject, turns or items. No Agent is created; hook callbacks are private plugin traffic."

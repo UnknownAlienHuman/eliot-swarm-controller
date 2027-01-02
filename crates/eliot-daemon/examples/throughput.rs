@@ -179,8 +179,6 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
                     scope: Some("project:throughput".to_owned()),
                     key: key.clone(),
                     value: json!(counter),
-                    expect_version: None,
-                    note: None,
                 };
                 let call_started = Instant::now();
                 let params = serde_json::to_value(&request).expect("variable request serializes");

@@ -188,38 +188,17 @@ impl Router {
         let old = git.branch_tip(&step.input.workspace.head_ref).await?;
         self.checkpoint_fast_forward(step, &git, old.as_deref())
             .await?;
-        let base = &step.input.workspace.comparison_base;
-        let main = git.checkpoint_main(base, old.is_none()).await?;
-        let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
-        let policy = self.secret_policy_snapshot();
-        paths.retain(|path| !policy.contains_sensitive_output(path));
-        let mail = self.inner.store.admission().await.write(|s, now| {
-            s.prepare_task_checkpoint_send(
-                id,
-                old.as_deref(),
-                &paths,
-                self.inner.mail.limits(),
-                now,
-            )
-        })?;
-        if let Some(mail) = mail {
-            self.publish_checkpoint_mail(mail);
+        if self
+            .inner
+            .store
+            .admission()
+            .await
+            .write(|s, now| s.prepare_task_checkpoint_send(id, old.as_deref(), now))?
+        {
             return Ok(CheckpointProgress::Advanced);
         }
         self.retain_checkpoint(step, None, TaskCheckpointDisposition::SendAdmissionChanged)
             .await
-    }
-
-    fn publish_checkpoint_mail(
-        &self,
-        mail: eliot_store::Change<eliot_core::api::MailSendResponse>,
-    ) {
-        if !mail.events.is_empty() {
-            self.publish_locked(&mail.events);
-            self.signal_progress();
-            let router = self.clone();
-            tokio::spawn(async move { router.wake_recipients(&mail.value).await });
-        }
     }
 
     async fn send_prepared_checkpoint(
@@ -273,7 +252,7 @@ impl Router {
             let mail = self.inner.store.admission().await.write(|s, now| {
                 s.reject_task_checkpoint(step, &error.message, self.inner.mail.limits(), now)
             })?;
-            self.publish_checkpoint_mail(mail);
+            self.publish_service_mail(mail);
             return Ok(CheckpointProgress::Terminal);
         }
         let scope = &step.input.scope;

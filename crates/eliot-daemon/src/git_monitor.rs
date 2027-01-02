@@ -344,47 +344,80 @@ impl GitProbe {
         &self,
         workspace: &str,
         base_oid: Option<&str>,
+        task_main: Option<&str>,
         previous: Option<Option<String>>,
         now: i64,
     ) -> Result<GitSnapshot> {
         let root = canonical_root(workspace)?;
-        self.require_exact_root(&root).await?;
-        let status = self
-            .read(
+        // Task worktrees have their own .git file. Pin status there instead of
+        // running rev-parse, leaving the same process budget for Task history.
+        let args = status_args("--untracked-files=all");
+        let status = if task_main.is_some() {
+            self.read(
                 &root,
-                &status_args("--untracked-files=all"),
+                &[&["--git-dir=.git"][..], &args].concat(),
                 parse_status_stream,
             )
-            .await?;
-        let base = base_oid;
-        let (ahead, commits, committed_paths, base_complete) = match (base, status.head.as_deref())
-        {
-            (Some(base), Some(head)) if base == head => (0, vec![], vec![], true),
-            (Some(base), Some(head)) => {
-                let range = format!("{base}..{head}");
-                let (ahead, commits) = self
-                    .read(
-                        &root,
-                        &[
-                            "log",
-                            "--format=%x00%H",
-                            "--no-show-signature",
-                            "--no-notes",
-                            "--name-only",
-                            "--no-renames",
-                            "--diff-merges=first-parent",
-                            "-z",
-                            &range,
-                            "--",
-                        ],
-                        read_commits,
-                    )
-                    .await?;
-                let paths = self.scope_committed(&root, base, head).await?;
-                (ahead, commits, paths, true)
-            }
-            _ => (0, vec![], vec![], false),
+            .await?
+        } else {
+            self.require_exact_root(&root).await?;
+            self.read(&root, &args, parse_status_stream).await?
         };
+        let base = base_oid;
+        let (ahead, commits, committed_paths, base_complete) =
+            match (base, status.head.as_deref(), task_main) {
+                (Some(base), Some(head), _) if base == head => (0, vec![], vec![], true),
+                (Some(base), Some(head), Some(main)) => {
+                    // Exact globs also work when either local main ref is absent.
+                    let paths = self
+                        .output(
+                            &root,
+                            &[
+                                "log",
+                                "--format=",
+                                "--no-show-signature",
+                                "--no-notes",
+                                "--no-merges",
+                                "--name-only",
+                                "--no-renames",
+                                "-z",
+                                head,
+                                "--not",
+                                base,
+                                main,
+                                "--glob=refs/heads/mai[n]",
+                                "--glob=refs/remotes/origin/mai[n]",
+                                "--",
+                            ],
+                        )
+                        .await?;
+                    (0, vec![], sorted_unique_paths(parse_paths(&paths)?), true)
+                }
+                (Some(base), Some(head), None) => {
+                    let range = format!("{base}..{head}");
+                    let (ahead, commits) = self
+                        .read(
+                            &root,
+                            &[
+                                "log",
+                                "--format=%x00%H",
+                                "--no-show-signature",
+                                "--no-notes",
+                                "--name-only",
+                                "--no-renames",
+                                "--diff-merges=first-parent",
+                                "-z",
+                                &range,
+                                "--",
+                            ],
+                            read_commits,
+                        )
+                        .await?;
+                    let paths = self.scope_committed(&root, base, head).await?;
+                    (ahead, commits, paths, true)
+                }
+                _ => (0, vec![], vec![], false),
+            };
         let new_commits = match (previous, status.head.as_deref()) {
             (Some(old), Some(head)) if old.as_deref() != Some(head) => {
                 let range = old.map_or_else(|| head.to_owned(), |oid| format!("{oid}..{head}"));
@@ -401,7 +434,9 @@ impl GitProbe {
             }
             _ => Vec::new(),
         };
-        let work = self.work_probe(&root, base, &status, ahead).await;
+        let work = self
+            .work_probe(&root, base.filter(|_| task_main.is_none()), &status, ahead)
+            .await;
         Ok(GitSnapshot {
             workspace: workspace.to_owned(),
             base_oid: base.map(str::to_owned),
