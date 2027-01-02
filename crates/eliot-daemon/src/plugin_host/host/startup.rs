@@ -337,9 +337,11 @@ impl PluginHost {
                 .is_some_and(|a| a.id == scope.attempt_id && a.role.requires_reading())
         {
             let secret = crate::common::task_stop_secret(&self.state.owner_token, scope)?;
-            target_environment["ELIOT_TASK_STOP_SECRET"] = Value::String(secret);
-            target_environment[eliot_client::AGENT_DATA_SCOPE_ENV] =
-                Value::String(eliot_client::identity_data_scope(&self.state.data_root));
+            target_environment.insert("ELIOT_TASK_STOP_SECRET".to_owned(), secret.into());
+            target_environment.insert(
+                eliot_client::AGENT_DATA_SCOPE_ENV.to_owned(),
+                eliot_client::identity_data_scope(&self.state.data_root).into(),
+            );
         }
         let mut cleanup_error = |error| {
             drop(prepared_mcp.take());
