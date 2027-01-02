@@ -384,12 +384,6 @@ impl DesktopApp {
         let busy = self.settings.busy() || self.prefs_saving;
         let dirty = policy.dirty();
         let saving = policy.saving && busy;
-        let number = |text: &str| {
-            controls::field()
-                .text(text)
-                .width(tokens::layout::NUMBER_WIDTH)
-                .horizontal_alignment(HorizontalAlignment::Left)
-        };
         let note: Option<View> = match &policy.note {
             Some(note) => {
                 let text = controls::secondary(note.text.clone())
@@ -443,124 +437,106 @@ impl DesktopApp {
             })
             .collect();
         let field_row = |label: &str, control: View| controls::form_row(label, control, None);
-        Some(StackPanel::new()
-            .spacing(tokens::spacing::XS)
-            .margin(Thickness::new(0.0, tokens::spacing::SM, 0.0, 0.0))
-            .children((
-                controls::section_heading(
-                    "Launch policy",
-                    "Managed Tasks use these checks and limits. Ordinary chats run no automatic checks.",
-                    None,
-                ),
-                field_row(
-                    "Check command",
-                    policy_list(
-                        fields,
-                        model::PolicyList::Argv,
-                        ("Argument", "Add an argument"),
-                        &format!("Policy check command of {name}"),
-                        context,
+        Some(
+            StackPanel::new()
+                .spacing(tokens::spacing::XS)
+                .margin(Thickness::new(0.0, tokens::spacing::SM, 0.0, 0.0))
+                .children((
+                    controls::section_heading(
+                        "Launch policy",
+                        "Managed Tasks use these checks. Ordinary chats run no automatic checks.",
+                        None,
                     ),
-                ),
-                field_row(
-                    "Rounds",
-                    number(&fields.max_rounds)
-                        .automation_name(format!("Policy rounds of {name}"))
-                        .on_text_changed(crate::views::text_edits(context.callback(|text| edit(PolicyEdit::Rounds(text)))))
-                        .into(),
-                ),
-                field_row(
-                    "Cost limit",
+                    field_row(
+                        "Check command",
+                        policy_list(
+                            fields,
+                            model::PolicyList::Argv,
+                            ("Argument", "Add an argument"),
+                            &format!("Policy check command of {name}"),
+                            context,
+                        ),
+                    ),
+                    field_row(
+                        "Scope",
+                        policy_list(
+                            fields,
+                            model::PolicyList::Scope,
+                            ("Glob", "Add a project-relative glob"),
+                            &format!("Policy scope of {name}"),
+                            context,
+                        ),
+                    ),
+                    field_row(
+                        "Check inputs",
+                        policy_list(
+                            fields,
+                            model::PolicyList::CheckInputs,
+                            ("Glob", "Add a protected glob"),
+                            &format!("Policy check inputs of {name}"),
+                            context,
+                        ),
+                    ),
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(tokens::spacing::SM)
+                        .margin(Thickness::new(
+                            tokens::layout::FIELD_INDENT,
+                            tokens::spacing::XS,
+                            0.0,
+                            0.0,
+                        ))
                         .children((
-                            number(&fields.cost_amount)
-                                .placeholder_text("Amount")
-                                .automation_name(format!("Policy cost limit of {name}"))
-                                .on_text_changed(
-                                    crate::views::text_edits(context.callback(|text| edit(PolicyEdit::CostAmount(text)))),
-                                ),
-                            number(&fields.cost_unit)
-                                .placeholder_text("Unit")
-                                .automation_name(format!("Policy cost unit of {name}"))
-                                .on_text_changed(
-                                    crate::views::text_edits(context.callback(|text| edit(PolicyEdit::CostUnit(text)))),
-                                ),
-                        )).into(),
-                ),
-                field_row(
-                    "Scope",
-                    policy_list(
-                        fields,
-                        model::PolicyList::Scope,
-                        ("Glob", "Add a project-relative glob"),
-                        &format!("Policy scope of {name}"),
-                        context,
-                    ),
-                ),
-                field_row(
-                    "Check inputs",
-                    policy_list(
-                        fields,
-                        model::PolicyList::CheckInputs,
-                        ("Glob", "Add a protected glob"),
-                        &format!("Policy check inputs of {name}"),
-                        context,
-                    ),
-                ),
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(tokens::spacing::SM)
-                    .margin(Thickness::new(
-                        tokens::layout::FIELD_INDENT,
-                        tokens::spacing::XS,
-                        0.0,
-                        0.0,
-                    ))
-                    .children((
-                        controls::filled()
-                            .is_enabled(dirty && !busy)
-                            .automation_name(format!("Save the launch policy of {name}"))
-                            .on_click(
-                                context.message(Message::Settings(SettingsMsg::PolicySave(false))),
-                            )
-                            .content(controls::label(if saving { "Saving…" } else { "Save policy" })),
-                        controls::outlined()
-                            .is_enabled(!busy)
-                            .automation_name(format!("Validate the launch policy of {name}"))
-                            .on_click(
-                                context.message(Message::Settings(SettingsMsg::PolicySave(true))),
-                            )
-                            .content(controls::label("Validate")),
-                        controls::text_button()
-                            .is_enabled(dirty && !busy)
-                            .automation_name(format!("Discard policy changes of {name}"))
-                            .on_click(
-                                context.message(Message::Settings(SettingsMsg::PolicyDiscard)),
-                            )
-                            .content(controls::label("Discard")),
-                    )),
-                Border::new()
-                    .margin(Thickness::new(tokens::layout::FIELD_INDENT, 0.0, 0.0, 0.0))
-                    .maybe_content(note),
-                Border::new()
-                    .margin(Thickness::new(
-                        tokens::layout::FIELD_INDENT,
-                        tokens::spacing::SM,
-                        0.0,
-                        0.0,
-                    ))
-                    .content(
-                        StackPanel::new().spacing(tokens::spacing::XS).children((
-                            controls::body(counter.clone())
-                                .text_wrapping(TextWrapping::Wrap)
-                                .automation_name(format!("Policy use: {counter}")),
-                            StackPanel::new()
-                                .spacing(tokens::spacing::XS)
-                                .keyed_children(opt_outs),
+                            controls::filled()
+                                .is_enabled(dirty && !busy)
+                                .automation_name(format!("Save the launch policy of {name}"))
+                                .on_click(
+                                    context
+                                        .message(Message::Settings(SettingsMsg::PolicySave(false))),
+                                )
+                                .content(controls::label(if saving {
+                                    "Saving…"
+                                } else {
+                                    "Save policy"
+                                })),
+                            controls::outlined()
+                                .is_enabled(!busy)
+                                .automation_name(format!("Validate the launch policy of {name}"))
+                                .on_click(
+                                    context
+                                        .message(Message::Settings(SettingsMsg::PolicySave(true))),
+                                )
+                                .content(controls::label("Validate")),
+                            controls::text_button()
+                                .is_enabled(dirty && !busy)
+                                .automation_name(format!("Discard policy changes of {name}"))
+                                .on_click(
+                                    context.message(Message::Settings(SettingsMsg::PolicyDiscard)),
+                                )
+                                .content(controls::label("Discard")),
                         )),
-                    ),
-            )).into())
+                    Border::new()
+                        .margin(Thickness::new(tokens::layout::FIELD_INDENT, 0.0, 0.0, 0.0))
+                        .maybe_content(note),
+                    Border::new()
+                        .margin(Thickness::new(
+                            tokens::layout::FIELD_INDENT,
+                            tokens::spacing::SM,
+                            0.0,
+                            0.0,
+                        ))
+                        .content(
+                            StackPanel::new().spacing(tokens::spacing::XS).children((
+                                controls::body(counter.clone())
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .automation_name(format!("Policy use: {counter}")),
+                                StackPanel::new()
+                                    .spacing(tokens::spacing::XS)
+                                    .keyed_children(opt_outs),
+                            )),
+                        ),
+                ))
+                .into(),
+        )
     }
 }

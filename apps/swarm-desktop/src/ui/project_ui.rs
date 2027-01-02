@@ -503,7 +503,7 @@ impl DesktopApp {
         let fields = self.settings.policy_of(&state.id);
         let check = (!fields.argv.is_empty()).then(|| CheckView {
             command: fields.argv.join(" "),
-            runs: format!("Task verification · {} rounds", fields.rounds()),
+            runs: "Task verification".to_owned(),
             scope: if fields.scope.is_empty() {
                 "Whole folder".to_owned()
             } else {

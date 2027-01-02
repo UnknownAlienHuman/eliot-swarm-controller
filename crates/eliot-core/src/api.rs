@@ -105,13 +105,13 @@ pub use config_views::{
     CONFIG_REVISION_HEX_LEN, DEFAULT_CHATS_ROOT, DESKTOP_WINDOW_MIN, MAX_LISTED_PROFILES,
     MAX_OWNER_RULES_BYTES, MAX_PROFILES_SOURCE_BYTES, OWNER_RULES_WARNING_BYTES,
     PROJECT_RULES_WARNING_BYTES, ProfileListRequest, ProfileListResponse, ProfileSummary,
-    ProjectPolicyBudget, ProjectPolicyCheck, ProjectPolicyConfig, REDACTION_MARKER,
-    RoutingPreviewRequest, RoutingPreviewResponse, SettingsClientSource, SettingsHistoryEntry,
-    SettingsHistoryStatus, SettingsReadIssue, SettingsReadRequest, SettingsReadResponse,
-    SettingsReadWarning, SettingsSaveRequest, SettingsSaveResponse, SettingsSection,
-    config_error_at, default_attention_suspicion_secs, desktop_window_in_bounds,
-    normalize_project_command_argv, normalize_project_policy, section_name, section_source,
-    section_value, source_location, stored_settings_section, validate_absolute_setting_path,
+    ProjectPolicyCheck, ProjectPolicyConfig, REDACTION_MARKER, RoutingPreviewRequest,
+    RoutingPreviewResponse, SettingsClientSource, SettingsHistoryEntry, SettingsHistoryStatus,
+    SettingsReadIssue, SettingsReadRequest, SettingsReadResponse, SettingsReadWarning,
+    SettingsSaveRequest, SettingsSaveResponse, SettingsSection, config_error_at,
+    default_attention_suspicion_secs, desktop_window_in_bounds, normalize_project_command_argv,
+    normalize_project_policy, section_name, section_source, section_value, source_location,
+    stored_settings_section, validate_absolute_setting_path,
 };
 pub use coordination::{
     ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimReleaseResponse,
@@ -149,8 +149,8 @@ pub use update_health::{
 };
 
 pub use goals::{
-    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource, GoalCheckDeadlineStatus, GoalCostLimit,
-    GoalCounters, GoalDefinition, GoalGetRequest, GoalMode, GoalScopeBase, GoalScopeCheckFile,
+    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource, GoalCheckDeadlineStatus, GoalCounters,
+    GoalDefinition, GoalGetRequest, GoalMode, GoalScopeBase, GoalScopeCheckFile,
     GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalStatus, GoalView,
     MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS, MAX_GOAL_CHECK_DEADLINE_STATUS,
     MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_GLOBS,

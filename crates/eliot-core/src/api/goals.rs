@@ -23,10 +23,6 @@ pub const MAX_GOAL_CHECK_TIMEOUT_MS: i64 = 600_000;
 pub const DEFAULT_GOAL_CHECK_TIMEOUT_MS: i64 = 60_000;
 /// Upper bound for the internal status view of known Goal checks.
 pub const MAX_GOAL_CHECK_DEADLINE_STATUS: usize = 256;
-/// Largest Goal money budget, in millionths of its unit.
-pub const MAX_GOAL_COST_MICROS: i64 = 1_000_000_000_000_000;
-/// Longest native cost unit name.
-const MAX_GOAL_COST_UNIT_BYTES: usize = 64;
 /// Most `scope` or `check_inputs` globs of one Goal.
 pub const MAX_GOAL_SCOPE_GLOBS: usize = 32;
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,39 +82,6 @@ pub struct GoalDefinition {
     /// Protected check inputs, expressed as project-relative globs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_inputs: Vec<String>,
-}
-
-/// A Goal's money budget: millionths of one verbatim native cost unit, such
-/// as Claude's `usd_estimate`.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalCostLimit {
-    pub unit: String,
-    pub amount_micros: i64,
-}
-
-impl GoalCostLimit {
-    pub fn validate(&self) -> Result<()> {
-        if self.unit.is_empty()
-            || self.unit.len() > MAX_GOAL_COST_UNIT_BYTES
-            || self
-                .unit
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cost unit must be a nonempty native unit name of at most 64 bytes",
-            ));
-        }
-        if !(1..=MAX_GOAL_COST_MICROS).contains(&self.amount_micros) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cost limit must be positive and at most 1e9 units",
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl GoalDefinition {
