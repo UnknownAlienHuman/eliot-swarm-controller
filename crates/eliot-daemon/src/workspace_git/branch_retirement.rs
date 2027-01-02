@@ -60,7 +60,13 @@ pub(crate) async fn retire_pin(
     let probe = crate::git_monitor::GitProbe::new()?;
     let common = Path::new(&row.common);
     let read = |name| cleanup_ref_oid(&probe, &row.repo, common, name, None);
-    let Some(observed) = read(reference).await? else {
+    // The pin went away with its repository.
+    let observed = if super::repository::absent(common)? {
+        None
+    } else {
+        read(reference).await?
+    };
+    let Some(observed) = observed else {
         // Only a committed removal can explain absence. Losing an archive
         // before dispatch may mean losing the only copy of an unmerged tip.
         return if row.removal.is_some() {
