@@ -12,6 +12,7 @@ const HARNESS_NAMES: &[&str] = &[
     "muse-agent",
     "antigravity",
     "qwen-code",
+    "grok-build",
 ];
 // Exact allowances for remaining configuration identity and display vocabulary.
 const EXISTING: &[(&str, usize)] = &[

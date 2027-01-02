@@ -155,6 +155,7 @@ fn main() -> ExitCode {
         eliot_plugin_opencode::install::discovery(),
         eliot_plugin_antigravity::install::discovery(),
         eliot_plugin_qwen_code::install::discovery(),
+        eliot_plugin_grok_build::install::discovery(),
     ]) {
         return report_failure(Failure::new(1, error.to_string()));
     }
@@ -507,6 +508,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                     )
                     .await
                 }
+                PluginCommand::GrokBuild => {
+                    eliot_daemon::run_detached_runtime(
+                        eliot_plugin_grok_build::run_attached_grok_build,
+                    )
+                    .await
+                }
                 _ => return Err(Failure::new(1, "This harness has no detached Runtime")),
             };
             return result
@@ -556,6 +563,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         }
         PluginCommand::QwenCode => {
             eliot_plugin_qwen_code::run()
+                .await
+                .map_err(|error| Failure::new(1, error.to_string()))?;
+            Ok(0)
+        }
+        PluginCommand::GrokBuild => {
+            eliot_plugin_grok_build::run()
                 .await
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)

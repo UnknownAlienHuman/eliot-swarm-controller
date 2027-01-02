@@ -58,7 +58,8 @@ fn quota_warning_error() -> Value {
 pub(crate) fn steer_mechanism() -> &'static str {
     super::vendor::settings()
         .steer_mechanism
-        .as_deref()
+        .as_ref()
+        .map(|s| s.method.as_str())
         .unwrap_or("")
 }
 
@@ -858,17 +859,15 @@ impl State {
             AcpFrame::SteerResponse(turn, reply, result) => {
                 // Consume in order with the terminal fence. A plain RPC reply
                 // can overtake the terminal on the event queue.
-                let applied = match result.as_ref().ok().and_then(|v| v["outcome"].as_str()) {
-                    Some("injected")
-                        if self.active_turn() == Some(&turn)
+                let applied = super::vendor::settings()
+                    .steer_mechanism
+                    .as_ref()
+                    .and_then(|s| (s.accepted)(result.as_ref().ok()?))
+                    .filter(|&ok| {
+                        !ok || (self.active_turn() == Some(&turn)
                             && !self.source_unknown
-                            && !self.batch_unknown =>
-                    {
-                        Some(true)
-                    }
-                    Some("promptRequired") => Some(false),
-                    _ => None,
-                };
+                            && !self.batch_unknown)
+                    });
                 let _ = reply.send(applied);
                 Ok(())
             }

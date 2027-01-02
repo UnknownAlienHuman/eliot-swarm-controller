@@ -519,7 +519,7 @@ impl DesktopApp {
     /// Accounts & proxies: what the settings hold, by name; they are
     /// edited in the settings file.
     pub(super) fn accounts_page(&self, context: &mut ViewContext<Self>) -> View {
-        let list = |section: Section, what: &str| -> Vec<KeyedView> {
+        let list = |section: Section, what: &str, mut rows: Vec<KeyedView>| -> Vec<KeyedView> {
             let value = self.settings.base(section);
             let entries: Vec<(String, String)> = value
                 .as_object()
@@ -557,26 +557,46 @@ impl DesktopApp {
                         .collect()
                 })
                 .unwrap_or_default();
-            if entries.is_empty() {
+            if entries.is_empty() && rows.is_empty() {
                 return vec![KeyedView::new(
                     "none",
                     controls::setting_row(&format!("No {what}"), "None is configured.", None),
                 )];
             }
-            entries
-                .into_iter()
-                .map(|(name, words)| {
-                    KeyedView::new(name.clone(), controls::setting_row(&name, &words, None))
-                })
-                .collect()
+            rows.extend(entries.into_iter().map(|(name, words)| {
+                KeyedView::new(name.clone(), controls::setting_row(&name, &words, None))
+            }));
+            rows
         };
+        let mut accounts = Vec::new();
+        if let Some(inventory) = self.harness_ui() {
+            for entry in &inventory.harnesses {
+                if entry.installed && entry.ui.as_ref().is_some_and(|ui| ui.native_login) {
+                    let name = crate::picker::harness_label(&entry.harness);
+                    let button = controls::tonal()
+                        .automation_name(format!("Sign in to {name}"))
+                        .on_click(context.message(Message::Settings(SettingsMsg::SignIn(
+                            entry.harness.clone(),
+                        ))))
+                        .content(controls::label("Sign in"));
+                    accounts.push(KeyedView::new(
+                        format!("login:{}", entry.harness),
+                        controls::setting_row(
+                            name,
+                            "Use the app’s own sign-in for Swarm.",
+                            View::from(button),
+                        ),
+                    ));
+                }
+            }
+        }
         StackPanel::new()
             .spacing(tokens::spacing::SM)
             .children((
                 controls::card_title("Accounts"),
-                controls::settings_card(list(Section::Accounts, "accounts")),
+                controls::settings_card(list(Section::Accounts, "accounts", accounts)),
                 controls::card_title("Proxies"),
-                controls::settings_card(list(Section::Proxies, "proxies")),
+                controls::settings_card(list(Section::Proxies, "proxies", Vec::new())),
                 controls::text_button()
                     .horizontal_alignment(HorizontalAlignment::Left)
                     .automation_name("Edit in Settings file & history")

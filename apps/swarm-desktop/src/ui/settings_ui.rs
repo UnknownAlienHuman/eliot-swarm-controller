@@ -288,6 +288,8 @@ fn search_settings(query: &str) -> Vec<(Page, &'static str)> {
 
 #[derive(Clone, Debug)]
 pub(super) enum SettingsMsg {
+    SignIn(String),
+    SignInFinished(Note),
     /// Clean up finished work: read a plan (nothing is removed).
     CleanupPlan,
     CleanupPlanned(
@@ -942,6 +944,18 @@ impl DesktopApp {
         let repairing = self.repairing_settings();
         let s = &mut self.settings;
         match msg {
+            SettingsMsg::SignIn(harness) => {
+                let data_dir = self.data_dir.clone();
+                let _task = context.spawn_background(move |_| {
+                    let result = data_dir.and_then(|dir| request_sign_in(&dir, &harness));
+                    Message::Settings(SettingsMsg::SignInFinished(
+                        result.map_or_else(Note::error, Note::info),
+                    ))
+                });
+            }
+            SettingsMsg::SignInFinished(note) => {
+                s.notes.insert(Page::Accounts, note);
+            }
             SettingsMsg::Logon(set) => {
                 if s.logon_busy || set.is_some() && (s.logon.is_none() || set == s.logon) {
                     return;
@@ -2010,6 +2024,7 @@ impl DesktopApp {
                 self.load_today(context);
             }
             Page::Worktrees => self.load_worktrees(context),
+            Page::Accounts => self.load_harness_ui(context),
             Page::ExternalSessions => {
                 self.load_profile_list(context);
                 self.load_harness_ui(context);

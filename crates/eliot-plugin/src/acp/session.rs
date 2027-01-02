@@ -376,7 +376,10 @@ impl Session {
                 deadline,
             )
             .await?;
-        self.steering = init_value.pointer("/_meta/steering/supported") == Some(&Value::Bool(true));
+        self.steering = settings()
+            .steer_mechanism
+            .as_ref()
+            .is_some_and(|s| (s.supported)(&init_value));
         let init: InitializeResult = serde_json::from_value(init_value).map_err(|_| {
             fail(
                 ErrorCode::Unknown,
@@ -1089,7 +1092,7 @@ impl Session {
     }
 
     async fn begin_steer(&mut self, params: AgentCommandParams) -> Result<DispatchOutcome> {
-        if vendor().hooks.is_none() && !(self.steering && settings().steer_mechanism.is_some()) {
+        if vendor().hooks.is_none() && !self.steering {
             return Err(fail(ErrorCode::Unsupported, "does not support steer"));
         }
         if params.request_id.is_some() || params.args.as_object().is_none_or(|args| args.len() != 1)
@@ -1147,10 +1150,11 @@ impl Session {
             ));
         }
         if vendor().hooks.is_none() {
-            let steer_method = settings()
+            let steer = settings()
                 .steer_mechanism
-                .as_deref()
+                .as_ref()
                 .ok_or_else(|| fail(ErrorCode::Unsupported, "does not support steer"))?;
+            let steer_method = steer.method.as_str();
             {
                 let state = self.state.lock().await;
                 if state.source_unknown
@@ -1167,7 +1171,7 @@ impl Session {
             let deadline = Instant::now() + TIMEOUT;
             let (request, _guard) = self.client.prepare_fenced(
                 steer_method,
-                prompt_params(&self.conversation, text, self.image_prompts),
+                (steer.params)(&self.conversation, text, self.image_prompts),
                 FencedKind::Steer(turn_id.into(), reply),
             )?;
             let outcome = match self.client.dispatch_fenced_write(request, deadline).await {

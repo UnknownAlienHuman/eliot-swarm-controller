@@ -259,6 +259,30 @@ pub struct HookVendor {
     pub stop: fn(&super::hooks::HookInput, &SecretPolicy) -> HookStop,
 }
 
+/// Standard prompt-shaped steering or a vendor's mid-turn RPC.
+#[derive(Debug)]
+pub struct Steer {
+    pub method: String,
+    pub supported: fn(&Value) -> bool,
+    pub params: fn(&str, &str, bool) -> Value,
+    pub accepted: fn(&Value) -> Option<bool>,
+}
+
+impl Steer {
+    pub fn standard(method: String) -> Self {
+        Self {
+            method,
+            supported: |init| init.pointer("/_meta/steering/supported") == Some(&Value::Bool(true)),
+            params: super::prompt_params,
+            accepted: |reply| match reply["outcome"].as_str() {
+                Some("injected") => Some(true),
+                Some("promptRequired") => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Native vocabulary the shared ACP driver reads from the plugin settings.
 #[derive(Debug)]
 pub struct AcpSettings {
@@ -273,7 +297,7 @@ pub struct AcpSettings {
     pub file_edit_tools: Vec<String>,
     /// The native steer mechanism named in receipts and used as the request
     /// method when ACP steering is enabled.
-    pub steer_mechanism: Option<String>,
+    pub steer_mechanism: Option<Steer>,
     /// The refusal for a steer that does not match the live prompt.
     pub steer_turn_refusal: Option<String>,
 }

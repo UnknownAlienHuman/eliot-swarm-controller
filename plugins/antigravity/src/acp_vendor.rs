@@ -75,7 +75,9 @@ fn driver_settings() -> Result<AcpSettings> {
         always_checked_efforts: protocol.always_checked_efforts,
         compact_command: Some(protocol.compact_command),
         file_edit_tools: protocol.file_edit_tools,
-        steer_mechanism: Some(protocol.steer_mechanism),
+        steer_mechanism: Some(eliot_plugin::acp::vendor::Steer::standard(
+            protocol.steer_mechanism,
+        )),
         steer_turn_refusal: Some(protocol.steer_turn_refusal),
     })
 }

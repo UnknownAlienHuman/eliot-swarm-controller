@@ -497,7 +497,7 @@ impl PluginHost {
         else {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "harness.models needs a codex, claude, muse, opencode or antigravity profile",
+                "harness.models needs a supported harness profile",
             ));
         };
         let options = HarnessCapabilities::of(harness).model_reader;

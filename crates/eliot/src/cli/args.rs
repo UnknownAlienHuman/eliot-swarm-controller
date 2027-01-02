@@ -535,7 +535,7 @@ pub(crate) struct DiscoverArgs {
 
 #[derive(Args)]
 pub(crate) struct ModelsArgs {
-    /// Harness code: codex|claude|muse|muse-agent|opencode|antigravity|qwen-code. Omitted lists
+    /// Harness code: codex|claude|muse|muse-agent|opencode|antigravity|qwen-code|grok-build. Omitted lists
     /// every harness through the unified catalogue.
     #[arg(long, value_name = "HARNESS")]
     pub(crate) harness: Option<String>,
@@ -568,7 +568,7 @@ pub(crate) struct ModelsArgs {
 
 #[derive(Args)]
 pub(crate) struct QuotaArgs {
-    /// Harness code: codex|claude|muse|opencode|antigravity|qwen-code.
+    /// Harness code: codex|claude|muse|opencode|antigravity|qwen-code|grok-build.
     #[arg(long, value_name = "HARNESS")]
     pub(crate) harness: String,
     /// Optional named profile selecting the native route/account. Omitted
@@ -604,7 +604,7 @@ pub(crate) struct LaunchArgs {
     /// role is the default role; the CLI preserves omission for replay identity.
     #[arg(long, value_name = "ROLE", conflicts_with_all = ["profile", "harness"])]
     pub(crate) role: Option<String>,
-    /// Ad-hoc Owner launch harness (codex|claude|muse|opencode|antigravity|qwen-code).
+    /// Ad-hoc Owner launch harness (codex|claude|muse|opencode|antigravity|qwen-code|grok-build).
     /// The daemon freezes a profile-equivalent snapshot from built-in
     /// per-harness defaults plus --model/--effort/--auth. Owner-only.
     #[arg(long, value_name = "HARNESS")]
@@ -2298,6 +2298,9 @@ pub(crate) enum PluginCommand {
     /// Internal Qwen Code plugin entry point (hidden).
     #[command(name = "qwen-code", hide = true)]
     QwenCode,
+    /// Internal Grok Build plugin entry point (hidden).
+    #[command(name = "grok-build", hide = true)]
+    GrokBuild,
     /// Internal Antigravity command-hook entry point (hidden).
     #[command(name = "antigravity-hook", hide = true)]
     AntigravityHook,

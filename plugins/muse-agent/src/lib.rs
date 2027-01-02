@@ -156,7 +156,9 @@ pub static VENDOR: AcpVendor = AcpVendor {
             always_checked_efforts: vec![],
             compact_command: None,
             file_edit_tools: vec![],
-            steer_mechanism: Some(settings()?.steer_mechanism),
+            steer_mechanism: Some(eliot_plugin::acp::vendor::Steer::standard(
+                settings()?.steer_mechanism,
+            )),
             steer_turn_refusal: None,
         })
     },

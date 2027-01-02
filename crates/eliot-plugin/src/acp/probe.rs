@@ -90,7 +90,7 @@ pub async fn connect(
     launch: crate::native_transport::NativeLaunch,
     policy: core::SecretPolicy,
     until: tokio::time::Instant,
-) -> core::Result<(Reader, bool)> {
+) -> core::Result<(Reader, InitializeResponse)> {
     let mut process = super::native::AcpProcess::spawn(launch, policy).await?;
     let mut frames = process.take_frames()?;
     tokio::spawn(async move { while frames.recv().await.is_some() {} });
@@ -103,10 +103,7 @@ pub async fn connect(
     if init.protocol_version != ProtocolVersion::V1 {
         return Err(unavailable());
     }
-    Ok((
-        reader,
-        init.agent_capabilities.session_capabilities.list.is_some(),
-    ))
+    Ok((reader, init))
 }
 impl Reader {
     pub async fn call(

@@ -6,6 +6,8 @@ in L6. A catalogue entry is not a requirement to build that adapter before L2 wo
 
 Provider services are separate: [OpenCodex](opencodex.md), [local models](local-models.md).
 
+[Grok Build](../swarm/implementation/plugins/grok-build.md) — xAI via ACP v1, with its own Swarm sign-in and MCP policy.
+
 ## Common plugin contract
 
 The owning [plugin protocol](../spec/plugin-protocol.md) defines generation, source

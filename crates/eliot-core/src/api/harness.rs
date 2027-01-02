@@ -37,6 +37,7 @@ pub const SUPPORTED_HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "qwen-code",
+    "grok-build",
 ];
 
 /// How `configure` switches the live native session before Store records an overlay.
@@ -395,7 +396,7 @@ pub enum NativeAuthState {
     Unknown,
 }
 
-pub type NativeAuthInvocation = (std::path::PathBuf, Vec<std::ffi::OsString>);
+pub use super::auth_login::NativeAuthInvocationData as NativeAuthInvocation;
 
 /// Resolve the current Owner installation and its fixed vendor argv in the caller's session.
 #[derive(Clone, Copy, Debug)]
@@ -990,7 +991,7 @@ fn decode_ui_capabilities<'de, D: serde::Deserializer<'de>>(
 /// One harness installation fact.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessEntry {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// True when the installed native executable was found.
     pub installed: bool,
@@ -1053,7 +1054,7 @@ impl HarnessListResponse {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessModelsRequest {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Optional named profile selecting the native route/account. Omitted or
     /// null means ad-hoc daemon defaults for the harness. A supplied profile
@@ -1364,7 +1365,7 @@ impl HarnessModelsResponse {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessQuotaRequest {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Optional named profile selecting the native route/account. Omitted or
     /// null means ad-hoc daemon defaults for the harness. A supplied profile
@@ -1648,7 +1649,7 @@ impl ModelsCatalogRequest {
 /// One unified catalogue model.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsCatalogEntry {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Native model id verbatim (`provider/model` for OpenCode).
     pub id: String,
@@ -1802,7 +1803,7 @@ pub const MAX_CATALOG_FAILURE_MESSAGE_BYTES: usize = 512;
 /// error of its `harness.models` read.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsCatalogFailure {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// The read's error code (`busy`, `unavailable`, `native_failure`, ...).
     pub code: String,
@@ -1956,7 +1957,11 @@ pub fn model_family(id: &str) -> Option<String> {
     if family.is_empty() || matches!(family.as_str(), "auto" | "default") {
         return None;
     }
-    Some(family)
+    Some(if family == "grok" {
+        "xai".into()
+    } else {
+        family
+    })
 }
 
 /// Case-insensitive substring match over model id, display name, provider

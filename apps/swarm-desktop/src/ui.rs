@@ -104,7 +104,14 @@ use crate::views::{self, RenderCache, RenderedItem, RowCallbacks};
 /// Agent rows per `agent.list` page in the navigation list.
 const AGENT_PAGE: usize = 100;
 /// Harnesses an Owner ad-hoc launch accepts (the daemon validates again).
-const ADHOC_HARNESSES: [&str; 5] = ["codex", "claude", "muse", "opencode", "antigravity"];
+const ADHOC_HARNESSES: [&str; 6] = [
+    "codex",
+    "claude",
+    "muse",
+    "opencode",
+    "antigravity",
+    "grok-build",
+];
 /// Where a project's Git data shows while `project.list` marks it
 /// `git_refreshing`.
 const GIT_REFRESHING: &str = "Refreshing Git metadata…";
@@ -256,6 +263,22 @@ struct Submitted {
 
 type Fallible<T> = Result<T, String>;
 type MutationResult<T> = Result<T, eliot_core::Error>;
+
+fn request_sign_in(data_dir: &Path, harness: &str) -> Fallible<String> {
+    use eliot_core::api::auth_login::{AuthLoginRequest, AuthLoginResponse};
+    let name = crate::picker::harness_label(harness);
+    client::block_on(eliot_client::client_call_typed(
+        data_dir,
+        "auth.login",
+        &AuthLoginRequest {
+            harness: harness.into(),
+            revision: None,
+        },
+    ))
+    .map(|reply: AuthLoginResponse| format!("{name} sign-in: {}.", reply.status.as_str()))
+    .map_err(|error| format!("{name} sign-in was not confirmed: {}", error.user_message()))
+}
+
 /// A control the desktop moves keyboard focus to on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTarget {

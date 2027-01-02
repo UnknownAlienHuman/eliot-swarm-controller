@@ -180,15 +180,16 @@ fn auth_command() -> Option<NativeAuthInvocation> {
         .ok()?
         .into_iter()
         .find(|path| path.is_absolute())?;
-    Some((
-        exe,
-        settings
+    Some(NativeAuthInvocation {
+        executable: exe,
+        args: settings
             .auth
             .args
             .iter()
             .map(|arg| arg.as_str().into())
             .collect(),
-    ))
+        environment: Vec::new(),
+    })
 }
 
 fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAuthState {

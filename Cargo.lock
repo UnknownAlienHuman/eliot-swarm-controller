@@ -529,6 +529,7 @@ dependencies = [
  "eliot-plugin-antigravity",
  "eliot-plugin-claude",
  "eliot-plugin-codex",
+ "eliot-plugin-grok-build",
  "eliot-plugin-muse",
  "eliot-plugin-muse-agent",
  "eliot-plugin-opencode",
@@ -672,6 +673,18 @@ dependencies = [
  "tokio",
  "toml",
  "ulid",
+]
+
+[[package]]
+name = "eliot-plugin-grok-build"
+version = "0.2.0-dev"
+dependencies = [
+ "eliot-core",
+ "eliot-plugin",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

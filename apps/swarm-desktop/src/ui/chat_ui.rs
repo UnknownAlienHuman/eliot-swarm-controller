@@ -25,7 +25,6 @@ use super::*;
 use crate::state::ConversationTarget;
 pub(super) use decision::QUESTION_ID;
 use eliot_core::api::CommandSubmitRequest;
-use eliot_core::api::auth_login::{AuthLoginRequest, AuthLoginResponse};
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
@@ -980,16 +979,7 @@ impl DesktopApp {
                 self.chat.sign_in_status =
                     Some((epoch, format!("Requesting a {harness} sign-in…")));
                 let _task = context.spawn_background(move |_| {
-                    let result = client::block_on(eliot_client::client_call_typed(
-                        &data_dir,
-                        "auth.login",
-                        &AuthLoginRequest {
-                            harness: harness.clone(),
-                            revision: None,
-                        },
-                    ))
-                    .map(|reply: AuthLoginResponse| format!("{:?}", reply.status).to_lowercase())
-                    .map_err(|error| error.user_message());
+                    let result = request_sign_in(&data_dir, &harness);
                     Message::Chat(ChatMsg::SignInFinished(epoch, harness, result))
                 });
             }
@@ -1001,11 +991,7 @@ impl DesktopApp {
                 {
                     return;
                 }
-                let note = match result {
-                    Ok(status) => format!("{harness} sign-in: {status}."),
-                    Err(error) => format!("{harness} sign-in was not confirmed: {error}"),
-                };
-                self.chat.sign_in_status = Some((epoch, note));
+                self.chat.sign_in_status = Some((epoch, result.unwrap_or_else(|error| error)));
                 self.refresh_chat(context);
             }
             ChatMsg::LiveRetry => self.start_snapshot(context),

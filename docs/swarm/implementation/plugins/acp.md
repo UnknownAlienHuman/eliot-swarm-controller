@@ -1,7 +1,7 @@
 # Общий ACP-адаптер
 
 `eliot_plugin::acp` связывает [Runtime](../runtime.md) с [ACP v1](https://agentclientprotocol.com/protocol/v1/prompt-turn).
-Antigravity, Muse Code, Muse Agent, Qwen Code и OpenCode задают через `AcpVendor` запуск, параметры модели, режимы, расширения и чтение квоты.
+Харнессы задают через `AcpVendor` запуск, параметры модели, режимы, расширения и чтение квоты.
 
 ## Сессия
 
