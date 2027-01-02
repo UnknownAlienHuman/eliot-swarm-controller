@@ -18,65 +18,11 @@ pub(crate) use models::launch_model_default;
 pub(crate) use quota::*;
 
 use crate::router::Router;
-use eliot_core::{Error, ErrorCode, Result};
+use eliot_core::Result;
 use serde_json::Value;
 use std::time::Instant;
 
 impl Router {
-    async fn check_cyber_access_program(
-        &self,
-        mut profile: Value,
-        deadline: Instant,
-    ) -> Result<()> {
-        crate::config::capture_native_store_inputs(
-            &mut profile,
-            self.inner.stand_store_root.as_deref(),
-        )?;
-        let route = crate::config::metadata_route(&profile)?;
-        if route.identity.is_none() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Codex model catalogue credential scope could not be verified",
-            ));
-        }
-        self.inner
-            .plugin_host
-            .qualify_cyber_access_program(profile, route.environment, deadline.into())
-            .await
-    }
-
-    pub(in crate::router) async fn doctor_cyber_access_program_issues(
-        &self,
-    ) -> std::collections::BTreeMap<String, String> {
-        let deadline = Instant::now() + crate::adhoc::discovery_budget();
-        let mut issues = std::collections::BTreeMap::new();
-        for name in crate::config::profiles_with_cyber_access_program(&self.inner.data_root) {
-            let result = async {
-                let mut profile = self.resolve_profile_cached(&name)?;
-                let harness = profile["harness"].as_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "the selected profile has no harness",
-                    )
-                })?;
-                let candidate = self
-                    .catalog_profile_command(&name, harness, profile["cmd"].as_str(), deadline)
-                    .await?;
-                crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
-                self.check_cyber_access_program(profile, deadline).await
-            }
-            .await;
-            if let Err(error) = result {
-                issues.insert(
-                    name,
-                    self.secret_policy_snapshot()
-                        .redact_bounded(&error.message, 512),
-                );
-            }
-        }
-        issues
-    }
-
     pub(in crate::router) fn route_profile_snapshot(
         &self,
         harness: &str,

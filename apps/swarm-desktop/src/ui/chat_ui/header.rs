@@ -411,7 +411,7 @@ impl State {
             | Self::Idle(word)
             | Self::Stopped(word)
             | Self::Failed(word) => word,
-            Self::Hold => "Provider hold",
+            Self::Hold => "On hold",
         }
     }
 

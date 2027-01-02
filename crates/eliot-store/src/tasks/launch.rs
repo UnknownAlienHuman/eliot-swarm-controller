@@ -13,6 +13,8 @@ pub struct TaskLaunchBinding {
     pub route: Option<core::AcceptedRouteBinding>,
     pub base_oid: Option<String>,
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_from: Option<core::TaskNativeSession>,
 }
 
 impl TaskLaunchBinding {
@@ -126,16 +128,81 @@ pub(crate) fn task_launch_binding_on(
     receipt
         .map(|raw| {
             let receipt: LaunchTaskReceipt = decode(&raw)?;
-            let binding = receipt
+            let mut binding = receipt
                 .binding
                 .ok_or_else(|| receipt_error("Task launch binding is missing"))?;
             binding.validate()?;
+            // A refused start consumes a generation, not the external session.
+            if let Some(session) = &binding.resume_from
+                && db!(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_attempts a
+                     LEFT JOIN agents g ON g.attempt_id=a.attempt_id
+                     WHERE a.task_id=?1 AND a.role='executor'
+                       AND COALESCE(g.native_ref,a.history->>'native_ref')=?2)",
+                    params![task, session.native_ref],
+                    |row| row.get::<_, bool>(0)
+                ))
+            {
+                binding.resume_from = None;
+            }
             Ok(binding)
         })
         .transpose()
 }
 
+fn session_task(conn: &Connection, session: &str) -> Result<Option<TaskMutationResponse>> {
+    let receipt: Option<String> = db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions WHERE method=?1
+            AND json_extract(receipt,'$.binding.resume_from.native_ref')=?2",
+            params![BOUND_LAUNCH_TASK_CREATE_METHOD, session],
+            |row| row.get(0)
+        )
+        .optional());
+    receipt
+        .map(|raw| decode::<LaunchTaskReceipt>(&raw).map(|r| r.response))
+        .transpose()
+}
+
 impl Store {
+    pub fn session_launch(
+        &self,
+        request: &core::api::TaskAdoptRequest,
+    ) -> Result<Option<core::api::TaskAdoptResponse>> {
+        use eliot_core::api::TaskAdoptResponse;
+        if let Some(task) = session_task(&self.connection, &request.session)? {
+            if !request.chat {
+                return Ok(Some(TaskAdoptResponse::Task {
+                    task_id: task.task_id,
+                }));
+            }
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Session already belongs to a Task",
+            ));
+        }
+        let managed = db!(self
+            .connection
+            .query_row(
+                "SELECT id, chat FROM agents WHERE native_ref=?1 OR id IN (
+                SELECT target FROM commands WHERE verb='launch'
+                AND json_extract(args,'$.resume_from.native_ref')=?1)",
+                [&request.session],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional());
+        match managed {
+            Some((id, true)) if request.chat => Ok(Some(TaskAdoptResponse::Chat {
+                agent: format!("a{id}"),
+            })),
+            Some(_) => Err(Error::new(
+                ErrorCode::Conflict,
+                "Session already belongs to a Swarm Agent",
+            )),
+            None => Ok(None),
+        }
+    }
+
     pub fn launch_task_receipt(
         &self,
         launch: &SubmitCommand,
@@ -215,6 +282,14 @@ impl Store {
             definition: launch_request.definition,
         };
         self.task_write(|tx| {
+            if let Some(session) = launch_request
+                .binding
+                .as_ref()
+                .and_then(|b| b.resume_from.as_ref())
+                && let Some(existing) = session_task(tx, &session.native_ref)?
+            {
+                return Ok(Change::without_events(existing));
+            }
             admission.commit_with(tx, |tx, _| {
                 let (workflow_rev, _) = accepted_task_workflow(tx)?;
                 let registration =

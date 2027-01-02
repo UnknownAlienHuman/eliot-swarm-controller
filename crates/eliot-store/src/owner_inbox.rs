@@ -34,7 +34,7 @@ pub(crate) fn project(db: &Connection, now: i64) -> eliot_core::Result<Items> {
     let mut items = Vec::new();
     project_requests(db, now, &mut items, &[])?;
     project_holds(db, now, &mut items, &[])?;
-    project_harness_checks(db, now, &mut items, &[])?;
+    project_harness_checks(db, now, &mut items, None)?;
     project_harness_auth(db, now, &mut items, &[])?;
     project_resume_failures(db, now, &mut items, &[])?;
     project_task_owner_waits(db, now, &mut items, None)?;
@@ -70,7 +70,7 @@ pub(crate) fn project_item(
         }
         TriggerWait => project_trigger_waits(db, now, &mut items, Some(subject))?,
         Hold => project_holds(db, now, &mut items, &[&subject])?,
-        HarnessCheck => project_harness_checks(db, now, &mut items, &[&subject])?,
+        HarnessCheck => project_harness_checks(db, now, &mut items, Some(subject))?,
         HarnessAuth => project_harness_auth(db, now, &mut items, &[&subject])?,
         Handoff => project_handoffs(db, now, &mut items, &[&subject])?,
         Agent => {
@@ -106,26 +106,6 @@ pub(crate) fn project_item(
 }
 
 impl crate::Store {
-    /// Historical evidence is available on demand, not on each Inbox read.
-    pub fn retained_records(&self) -> eliot_core::Result<std::collections::BTreeMap<String, i64>> {
-        self.ensure_committed_reads()?;
-        let mut stmt = self
-            .connection
-            .prepare_cached(
-                "SELECT 'worktree_closed_repository_absent', count(*) FROM workspaces w
-               WHERE w.phase='removed' AND w.agent IS NOT NULL
-                 AND json_extract(w.outcome,'$.result.state')='removed'
-                 AND json_extract(w.outcome,'$.result.branch_retained')=0
-                 AND json_extract(w.outcome,'$.result.directory_absent_before_remove')=1
-                 AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL",
-            )
-            .map_err(sql_error!())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_error!())?;
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
-    }
-
     pub fn task_decisions(
         &self,
         task_id: &str,
@@ -1223,52 +1203,27 @@ pub(super) fn project_harness_auth(
     Ok(())
 }
 
-/// One confirmed failure per blocked harness. A pending newer check keeps
-/// the last confirmed failure visible until a pass restores routing.
 fn project_harness_checks(
     db: &Connection,
     now: i64,
     items: &mut Items,
-    bindings: &[&dyn ToSql],
+    subject: Option<&str>,
 ) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(
-        db,
-        "SELECT h.harness,
-                COALESCE(f.checked_version, h.checked_version),
-                COALESCE(f.checked_at, h.checked_at),
-                COALESCE(f.check_profile, h.check_profile, ''),
-                COALESCE(f.failure_step, h.failure_step),
-                COALESCE(f.failure_error, h.failure_error)
-         FROM harness_checks h
-         LEFT JOIN harness_check_history f
-           ON h.outcome <> 'failed' AND f.harness=h.harness AND f.version_key=(
-               SELECT old.version_key FROM harness_check_history old
-               WHERE old.harness=h.harness AND old.outcome='failed'
-               ORDER BY old.checked_at DESC, old.version_key LIMIT 1
-           )
-         WHERE h.automatic_blocked=1 AND NOT EXISTS(SELECT 1 FROM harness_auth a WHERE a.harness=h.harness AND a.resolved=0)
-           AND (h.outcome='failed' OR f.version_key IS NOT NULL)",
-        "('harness:' || h.harness)=?1",
-        bindings,
-    )?;
-    let mut rows = db!(stmt.query(bindings));
-    while let Some(row) = db!(rows.next()) {
-        let harness: String = db!(row.get(0));
-        let checked: String = db!(row.get(1));
-        let checked_at: i64 = db!(row.get(2));
-        let profile: String = db!(row.get(3));
-        let step: String = db!(row.get(4));
-        let error: String = db!(row.get(5));
-        items.push(item(
-            OwnerInboxKind::HarnessCheck,
-            format!("harness:{harness}"),
-            format!("checked:{checked}:profile:{profile}:step:{step}"),
-            now,
-            checked_at,
-            &format!("harness {harness} {checked} self-check failed at {step}: {error}. Fix the installation and run the check again."),
-            None,
-            Vec::new(),
-        ));
+    for &harness in eliot_core::api::SUPPORTED_HARNESSES {
+        let key = format!("harness:{harness}");
+        if subject.is_some_and(|s| s != key) {
+            continue;
+        }
+        if let Some(status) = super::harness_checks::health(db, harness, None)?
+            && let (Some(error), Some(at)) = (status.failure_error, status.checked_at)
+        {
+            let version = status.version;
+            items.push(item(
+                OwnerInboxKind::HarnessCheck, key, format!("start:{version}:{at}"), now, at,
+                &format!("{harness} {version} starts fail: {error}. Repair or update it in Settings > Models and run an Agent explicitly."),
+                None, Vec::new(),
+            ));
+        }
     }
     Ok(())
 }

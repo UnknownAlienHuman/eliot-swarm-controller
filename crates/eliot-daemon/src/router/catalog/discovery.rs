@@ -30,50 +30,55 @@ impl Router {
         RpcReply::encode_internal(response, "harness list could not be encoded")
     }
 
-    pub(super) async fn harness_inventory(&self, deadline: Instant) -> Result<HarnessListResponse> {
+    pub(in crate::router) async fn harness_inventory(
+        &self,
+        deadline: Instant,
+    ) -> Result<HarnessListResponse> {
         // Filesystem presence plus bounded `--version` probes is blocking
         // work: run it on the blocking pool so slow native CLIs never stall
         // async command/event service. Ranked candidates are enumerated once
         // and reused for both the entry and candidate list.
-        let harnesses: Vec<HarnessEntry> = crate::adhoc::blocking_discovery(deadline, move || {
-            let mut harnesses = Vec::new();
-            for harness in SUPPORTED_HARNESSES {
-                let ranked = crate::adhoc::has_ranked_install_candidates(harness);
-                let ranked_candidates = if ranked {
-                    crate::adhoc::discover_ranked_candidates(harness, deadline)
-                } else {
-                    Vec::new()
-                };
-                let entry = if ranked {
-                    crate::adhoc::ranked_installation(harness, &ranked_candidates)
-                } else {
-                    crate::adhoc::harness_installation(harness, deadline)
-                };
-                let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
-                harnesses.push(HarnessEntry {
-                    harness: (*harness).to_owned(),
-                    installed: entry
-                        .get("installed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
-                    version: entry
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
-                    error: entry
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    candidates,
-                    ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
-                });
-            }
-            harnesses
-        })
-        .await?;
+        let harnesses =
+            crate::adhoc::blocking_discovery(deadline, move || Self::installed_harnesses(deadline))
+                .await?;
         Ok(HarnessListResponse { harnesses })
+    }
+
+    pub(in crate::router) fn installed_harnesses(deadline: Instant) -> Vec<HarnessEntry> {
+        let mut harnesses = Vec::new();
+        for harness in SUPPORTED_HARNESSES {
+            let (entry, ranked_candidates) = if crate::adhoc::has_ranked_install_candidates(harness)
+            {
+                crate::adhoc::ranked_installation(harness, deadline)
+            } else {
+                (
+                    crate::adhoc::harness_installation(harness, deadline),
+                    Vec::new(),
+                )
+            };
+            let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
+            harnesses.push(HarnessEntry {
+                harness: (*harness).to_owned(),
+                installed: entry
+                    .get("installed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
+                version: entry
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
+                error: entry
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                candidates,
+                health: None,
+                ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
+            });
+        }
+        harnesses
     }
 
     /// Resolve a named profile or an ad-hoc snapshot.
@@ -243,7 +248,7 @@ fn harness_ui(capabilities: HarnessCapabilities) -> HarnessUiCapabilities {
         signed_in_probe: capabilities
             .native_auth
             .is_some_and(|auth| auth.signed_in_check.is_some()),
-        native_discovery: capabilities.native_discovery,
+        native_discovery: capabilities.discovery_store.is_some(),
     }
 }
 

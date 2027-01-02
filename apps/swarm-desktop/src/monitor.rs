@@ -967,6 +967,7 @@ impl AttentionReport {
 #[derive(Clone, Debug, Default)]
 pub struct FleetChanges {
     pub rows: Vec<eliot_core::api::OrgRowChange>,
+    pub work: bool,
     pub replaying: bool,
     pub tasks: bool,
     pub projects: bool,
@@ -978,6 +979,10 @@ impl FleetChanges {
         use eliot_core::api::{ORGANIZATION_CHANGED_KIND, OrganizationChangedEvent, discovery};
         let mut changes = Self::default();
         for event in events {
+            changes.work |= matches!(
+                event.kind.as_str(),
+                "git.changed" | "claim.changed" | "agent.stopped" | "agent.failed" | "agent.lost"
+            );
             if event.kind == ORGANIZATION_CHANGED_KIND {
                 let change: OrganizationChangedEvent =
                     discovery::decode_reply_payload(&mut event.data).map_err(|_| {

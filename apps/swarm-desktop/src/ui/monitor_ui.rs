@@ -10,8 +10,6 @@ use crate::ui::chat_ui::DraftAction;
 #[derive(Clone, Debug)]
 pub(super) enum MonitorMsg {
     MonitorLoaded(u64, Option<Box<MonitorSnapshot>>),
-    /// A monitor row: open its conversation and its details.
-    RowOpened(String),
     /// A lost or failed row's Resume, bound to the generation shown: open
     /// its conversation and resume it there.
     ResumeRequested(String, i64),
@@ -80,32 +78,11 @@ impl DesktopApp {
                     self.read_monitor(delay, context);
                 }
             }
-            MonitorMsg::RowOpened(id) => {
-                let agent = self
-                    .nav
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == id)
-                    .cloned()
-                    .or_else(|| {
-                        // A live row, or a Recently stopped one.
-                        let data = &self.monitor.data;
-                        data.tree
-                            .rows
-                            .iter()
-                            .find(|row| row.id == id)
-                            .map(row_agent)
-                    });
-                if let Some(agent) = agent {
-                    self.shell_update(ShellMsg::AgentOpened(agent.clone()), context);
-                    self.show_details(&agent.id, context);
-                }
-            }
             MonitorMsg::ResumeRequested(id, generation) => {
                 if self.submitting() {
                     return;
                 }
-                self.monitor_update(MonitorMsg::RowOpened(id.clone()), context);
+                self.open_agent(&id, context);
                 self.chat_update(
                     ChatMsg::DraftRequested(DraftAction::Resume {
                         agent: id,
@@ -118,6 +95,21 @@ impl DesktopApp {
                 self.stop_agent(&id, generation, context);
             }
             MonitorMsg::PanelChosen(panel) => self.choose_panel(panel, context),
+        }
+    }
+
+    /// Open an Agent's conversation by its id.
+    pub(super) fn open_agent(&mut self, id: &str, context: &ComponentContext<Self>) {
+        let rows = &self.monitor.data.tree.rows;
+        let agent = self
+            .nav
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .cloned()
+            .or_else(|| rows.iter().find(|row| row.id == id).map(row_agent));
+        if let Some(agent) = agent {
+            self.shell_update(ShellMsg::AgentOpened(agent), context);
         }
     }
 
@@ -1297,37 +1289,29 @@ fn work_record_views(
         }
         Some(Ok(record)) => record,
     };
-    let mut views: Vec<KeyedView> = Vec::new();
-    let mut failed: Vec<String> = Vec::new();
-    match &record.claims {
-        Err(error) => failed.push(format!("Claims not read: {error}")),
-        // No claims: nothing to show (§11.3 hides what does not apply).
-        Ok(claims) if claims.claims.is_empty() => {}
-        Ok(claims) => views.push(KeyedView::new(
-            "claims",
-            page_ui::kv_text(
-                "Claims",
-                format!(
-                    "{}{}",
-                    claims
-                        .claims
-                        .iter()
-                        .map(|claim| claim.glob.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if claims.truncated { " (partial)" } else { "" }
-                ),
-            ),
-        )),
+    if record.claims.is_empty() && !record.truncated {
+        return vec![];
     }
-    // One Retry for what this read could not read.
-    if !failed.is_empty() {
-        views.push(KeyedView::new(
-            "failed",
-            page_ui::read_failed(failed.join(" "), "Retry", true, retry.clone()),
-        ));
+    let mut lines: Vec<_> = record
+        .claims
+        .iter()
+        .map(|claim| {
+            use eliot_core::api::ClaimSource::*;
+            let label = match claim.source {
+                Changed => "editing",
+                Scope => "scope",
+                Manual => "planned",
+            };
+            format!("{} {label}: {}", claim.agent, claim.glob)
+        })
+        .collect();
+    if record.truncated {
+        lines.push("(partial)".to_owned());
     }
-    views
+    vec![KeyedView::new(
+        "claims",
+        page_ui::kv_text("Claims", lines.join("\n")),
+    )]
 }
 
 /// A monitor row as the menus, dialogs and conversation take it (the
@@ -1339,6 +1323,7 @@ pub(super) fn row_agent(row: &MonitorRow) -> UiAgent {
         harness: row.harness.clone(),
         state: row.state,
         status_line: row.status_line.clone(),
+        unanswered: false,
         project_id: row.project.clone(),
         project_scope: row.project_scope.clone(),
         repo_common_dir: None,

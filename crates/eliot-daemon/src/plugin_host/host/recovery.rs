@@ -644,10 +644,7 @@ impl PluginHost {
             .agent_custodies
             .register(&agent.id, child)
             .map_err(AgentSpawnError::into_error)?;
-        self.state
-            .monitoring
-            .attach(&agent, child.observer()?)
-            .await?;
+        self.state.monitoring.attach(&agent, child.observer()?)?;
         // As at launch, keep passed environment values local to this source.
         // A native store path is also metadata for the next Agent.
         self.state

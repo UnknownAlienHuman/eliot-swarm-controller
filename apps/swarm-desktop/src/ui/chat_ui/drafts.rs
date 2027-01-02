@@ -155,9 +155,6 @@ impl DesktopApp {
         };
         let current =
             self.chat.epoch == epoch && self.nav.selection.agent.as_deref() == Some(agent);
-        if current && self.main == Main::Conversation {
-            self.take_focus(FocusTarget::Composer);
-        }
         self.settle_mutation(settles(&outcome));
         match outcome {
             Ok(outcome) => {

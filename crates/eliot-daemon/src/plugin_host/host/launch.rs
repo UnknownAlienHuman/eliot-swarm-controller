@@ -27,16 +27,6 @@ impl StartingPlugin {
         }
     }
 
-    pub(super) fn is_detached(&self) -> bool {
-        match self {
-            Self::Owned(_) => false,
-            #[cfg(windows)]
-            Self::Detached { .. } => true,
-            #[cfg(target_os = "linux")]
-            Self::Supervised { .. } => true,
-        }
-    }
-
     pub(super) fn identity(&self) -> Result<ProcessIdentity> {
         match self {
             Self::Owned(child) => child.root_process_identity(),

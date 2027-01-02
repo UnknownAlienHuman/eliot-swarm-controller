@@ -154,19 +154,6 @@ impl Router {
             disk_usage.snapshot_end_age_ms = None;
         }
         let mode = self.mode_name();
-        let harness_checks = harness_checks
-            .into_iter()
-            .filter_map(|row| {
-                let outcome = row.checked_outcome();
-                let checked_at = row.version_checked().then_some(row.checked_at);
-                Some(eliot_core::api::HarnessCheckStatus {
-                    harness: row.harness,
-                    version: row.installed_version?,
-                    outcome,
-                    checked_at,
-                })
-            })
-            .collect();
         let unsettled_total = usize::try_from(unsettled_total.max(0)).unwrap_or(usize::MAX);
         let unsettled_commands_truncated = unsettled_commands.len() < unsettled_total;
         let unsettled_command_details = unsettled_commands
@@ -491,7 +478,7 @@ fn retention_view_of(
         commands_days: retention.commands_days,
         mail_days: retention.mail_days,
         events_seconds,
-        processes_seconds: retention.processes_seconds,
+        processes_seconds: None,
         maintenance_interval_seconds,
         compact_on_start,
         auto_vacuum_mode: space.auto_vacuum_mode,

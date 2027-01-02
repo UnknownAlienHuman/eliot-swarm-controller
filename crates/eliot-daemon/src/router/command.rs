@@ -1954,12 +1954,12 @@ fn capture_dispatch_seq(command: &Command, events: &[Event]) -> Option<i64> {
 }
 
 // These local Store helpers roll back their transaction on a validation or
-// capacity/CAS refusal. Persistence errors remain uncertain; this classification
+// capacity refusal. Persistence errors remain uncertain; this classification
 // is deliberately separate from errors returned by a native adapter after I/O.
 pub(super) fn coordination_commit_error_state(code: &str) -> CommandState {
     match code {
         "invalid" | "not_allowed" | "not_found" | "stale_generation" | "secret_in_payload"
-        | "history_gap" | "version_conflict" | "mailbox_full" => CommandState::Rejected,
+        | "history_gap" | "mailbox_full" => CommandState::Rejected,
         _ => CommandState::Interrupted,
     }
 }

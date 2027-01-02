@@ -384,13 +384,6 @@ impl Store {
                 (fallback, scope)
             }
         };
-        let heavy = if facts.heavy_count > 0 {
-            let episodes: Vec<HeavyRollupEpisode> =
-                serde_json::from_str(&facts.heavy_episodes).map_err(heavy_rollup_error)?;
-            project_heavy_rollup(facts.heavy_count, episodes.into_iter().map(Ok))?
-        } else {
-            None
-        };
         let work = Some(git::project_work_summary(
             record.workspace.is_some(),
             facts.git_source,
@@ -447,7 +440,6 @@ impl Store {
             // The authorization scope the server compares for moves and
             // handoffs; the UI falls back to `project` when absent.
             project_scope: record.project_scope,
-            heavy,
             organization: facts.organization,
             tags,
             organization_revision: facts.organization_revision,
@@ -485,14 +477,7 @@ impl Store {
                 native_children::native_open_turn_select!("a.id", "a.generation"),
                 ") ELSE 0 END AS native_open_turn,
                     {} AS organization, o.tags, o.revision AS organization_revision,
-                    {} AS preview,
-                    (SELECT COUNT(*) FROM events WHERE kind = 'activity.heavy'
-                     AND agent = a.id AND generation = a.generation) AS heavy_count,
-                    (SELECT json_group_array(json(data) ORDER BY seq DESC) FROM (
-                         SELECT seq, data FROM events WHERE kind = 'activity.heavy'
-                         AND agent = a.id AND generation = a.generation
-                         ORDER BY seq DESC LIMIT ?3
-                     )) AS heavy_episodes
+                    {} AS preview
              FROM json_each(?1) AS page
              CROSS JOIN agents a ON a.id = json_extract(page.value, '$[0]')
                                 AND a.generation = json_extract(page.value, '$[1]')
@@ -521,11 +506,7 @@ impl Store {
         let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         statement
             .query_map(
-                params![
-                    encode_json(&keys)?,
-                    core::api::AGENT_PREVIEW_CHARS as i64,
-                    HEAVY_ROLLUP_EPISODES
-                ],
+                params![encode_json(&keys)?, core::api::AGENT_PREVIEW_CHARS as i64,],
                 |row| {
                     Ok((
                         (row.get("agent_id")?, row.get("agent_generation")?),
@@ -547,8 +528,6 @@ struct FleetPageFacts {
     repo_common_dir: Option<String>,
     preview: Option<String>,
     task_id: Option<String>,
-    heavy_count: i64,
-    heavy_episodes: String,
     turn_counts: Option<(i64, i64)>,
     git_source: Option<(String, Option<i64>)>,
     git_work: Option<git::GitWorkStateRow>,
@@ -585,8 +564,6 @@ impl FleetPageFacts {
             repo_common_dir: row.get("repo_common_dir")?,
             preview: row.get("preview")?,
             task_id: row.get("task_id")?,
-            heavy_count: row.get("heavy_count")?,
-            heavy_episodes: row.get("heavy_episodes")?,
             turn_counts,
             git_source,
             git_work,

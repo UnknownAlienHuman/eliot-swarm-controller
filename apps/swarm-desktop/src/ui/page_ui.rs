@@ -196,19 +196,14 @@ pub(super) fn age(value: impl Into<String>) -> TextBlock {
 /// Whether an Agent's status line says its provider holds it (the
 /// sidebar's test): it then waits, whatever its state.
 pub(crate) fn held(status_line: Option<&str>) -> bool {
-    status_line.is_some_and(|line| {
-        line.starts_with("Provider hold") || line.starts_with("Waiting for the provider")
-    })
+    status_line.is_some_and(|line| line.starts_with("On hold: ") || line.starts_with("Waiting: "))
 }
 
 /// An Agent's mark in a page row: a provider hold waits (the waiting dot),
 /// else its state's mark ([`state_mark`]).
 pub(crate) fn agent_mark(state: AgentState, status_line: Option<&str>) -> Option<View> {
     if held(status_line) {
-        Some(controls::row_mark(
-            controls::RowMark::Waiting,
-            "Provider hold",
-        ))
+        Some(controls::row_mark(controls::RowMark::Waiting, "On hold"))
     } else {
         state_mark(state)
     }

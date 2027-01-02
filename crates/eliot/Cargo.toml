@@ -35,6 +35,7 @@ eliot-plugin-claude.workspace = true
 eliot-plugin-opencode.workspace = true
 eliot-plugin-antigravity.workspace = true
 eliot-plugin-qwen-code.workspace = true
+eliot-plugin-grok-build.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

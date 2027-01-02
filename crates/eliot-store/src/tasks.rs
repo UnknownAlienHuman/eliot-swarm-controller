@@ -6,7 +6,7 @@ use eliot_core::api::{
     TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateState,
     TaskGateSubject, TaskGateView, TaskKind, TaskListRequest, TaskListResponse, TaskMode,
     TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskReportScope,
-    TaskResult, TaskStatus, TaskSummary, WorkflowDefinition, is_git_oid,
+    TaskResult, TaskStatus, TaskSummary, WorkflowDefinition,
 };
 
 mod admission;

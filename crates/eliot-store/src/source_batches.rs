@@ -679,9 +679,9 @@ impl Store {
         mut prepared: PreparedSourceBatch,
         now: i64,
     ) -> Result<Change<BatchAck>> {
-        let batch = &mut prepared.batch;
+        let batch = &prepared.batch;
         let observed = producer.0 != batch.agent_id;
-        let (agent_num, mut projection) = source_agent(
+        let (agent_num, projection) = source_agent(
             tx,
             producer,
             &batch.agent_id,
@@ -703,17 +703,6 @@ impl Store {
                 .filter(|c| projection.active_turn.as_ref() == Some(&c.turn_id));
             return Ok(Change::without_events(ack));
         }
-        if source.state != "open" {
-            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
-                .with_where(CLOSED_SOURCE_BATCH_LOCATION));
-        }
-        if projection.is_terminal() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "native events target a terminal Agent",
-            ));
-        }
-        require_nonempty(&batch.batch_id, "batch_id")?;
         // Older Runtime journals have no stream cursor. New producers number
         // batches independently for each Agent, including observed children.
         let expected = source
@@ -722,18 +711,50 @@ impl Store {
             .unwrap_or("0")
             .parse::<u64>()
             .ok()
-            .and_then(|n| n.checked_add(1));
-        if source.last_batch_id.as_ref() == Some(&batch.batch_id)
+            .and_then(|n| n.checked_add(1))
+            .map(|n| n.to_string());
+        let result = if source.state != "open" {
+            Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
+                .with_where(CLOSED_SOURCE_BATCH_LOCATION))
+        } else if projection.is_terminal() {
+            Err(Error::new(
+                ErrorCode::BadState,
+                "native events target a terminal Agent",
+            ))
+        } else if source.last_batch_id.as_ref() == Some(&batch.batch_id)
             || match &batch.cursor {
                 None => source.cursor.is_some(),
-                Some(cursor) => expected.is_none_or(|n| cursor != &n.to_string()),
+                Some(_) => batch.cursor != expected,
             }
         {
-            return Err(Error::new(
+            Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "source batch is not next",
-            ));
-        }
+            ))
+        } else {
+            Self::apply_batch_tx(tx, agent_num, projection, observed, &mut prepared, now)
+        };
+        result.map_err(|mut error| {
+            let expected = expected.as_deref().unwrap_or("none");
+            let received = prepared.batch.cursor.as_deref().unwrap_or("none");
+            error.message.insert_str(
+                0,
+                &format!("source cursor expected {expected}, received {received:.64}: "),
+            );
+            error
+        })
+    }
+
+    fn apply_batch_tx(
+        tx: &Transaction<'_>,
+        agent_num: i64,
+        mut projection: Agent,
+        observed: bool,
+        prepared: &mut PreparedSourceBatch,
+        now: i64,
+    ) -> Result<Change<BatchAck>> {
+        let batch = &mut prepared.batch;
+        require_nonempty(&batch.batch_id, "batch_id")?;
         let event_count = batch.events.len();
         if event_count == 0 {
             return Err(Error::new(
@@ -1031,7 +1052,7 @@ impl Store {
         source_state::commit_batch_receipt(
             tx,
             agent_num,
-            &prepared,
+            prepared,
             &ack,
             projection.is_terminal(),
             now,

@@ -18,6 +18,7 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     }
     for reserved in [
         "registered_project",
+        "resume_from",
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",

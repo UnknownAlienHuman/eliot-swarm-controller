@@ -25,7 +25,6 @@ pub(crate) use data_dir::repair_managed_dir_acl;
 pub(crate) use eliot_client::ForeignDataDirAce;
 pub(crate) use eliot_client::platform::is_reparse_point;
 pub use ipc::{IpcListener, IpcStream};
-pub(crate) use process_observation::CommandClass;
 pub use process_observation::CustodyObserver;
 
 #[cfg(windows)]
@@ -122,6 +121,34 @@ pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     }
 }
 
+// A CLI can be idle while its session is still open via --resume ID.
+fn names_session(argv: &[String], session: &str) -> bool {
+    argv.iter()
+        .any(|arg| arg == session || arg.split_once('=').is_some_and(|(_, id)| id == session))
+}
+
+pub(crate) fn session_open(command: &str, session: &str) -> bool {
+    let Some(image) = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        windows::session_open(image, session)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unix::session_open(image, session)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (image, session);
+        false
+    }
+}
+
 /// Bounded live metadata for one inspected process node.
 #[derive(Clone, Debug)]
 pub(crate) struct ProcessNodeInfo {
@@ -193,6 +220,26 @@ pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Res
         Err(Error::new(
             ErrorCode::Unsupported,
             "process liveness is unavailable",
+        ))
+    }
+}
+
+/// Wait until the exact process identity ends, using the OS exit event.
+pub(crate) async fn wait_process_exit(identity: &eliot_core::ProcessIdentity) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::wait_process_exit(identity).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unix::wait_process_exit(identity).await
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = identity;
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "process exit wait is unavailable",
         ))
     }
 }

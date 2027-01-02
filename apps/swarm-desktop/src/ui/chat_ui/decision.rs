@@ -10,9 +10,12 @@ use eliot_core::api::{
 };
 use eliot_core::requests::{ApprovalDecision, QuestionKind};
 
+/// The automation id of the agent's question.
+pub(in crate::ui) const QUESTION_ID: &str = "eliot-question";
+
 impl DesktopApp {
     /// Pending requests and their inbox items (for Snooze).
-    fn decisions(&self) -> Vec<(&UiPending, Option<&OwnerInboxItem>)> {
+    pub(in crate::ui) fn decisions(&self) -> Vec<(&UiPending, Option<&OwnerInboxItem>)> {
         let (Some(agent), Some(detail)) = (self.selected_agent_id(), self.bound_detail().ok())
         else {
             return Vec::new();
@@ -134,6 +137,7 @@ impl DesktopApp {
             return;
         }
         let target = target.clone();
+        self.take_focus(FocusTarget::Composer);
         let key = format!(
             "decide:{}/{}@{}:{choice}",
             item.kind.as_str(),
@@ -555,7 +559,22 @@ impl DesktopApp {
                     .into(),
             )
         };
+        // The words and the fields scroll in what the buttons leave.
+        let words = StackPanel::new()
+            .spacing(tokens::spacing::SM)
+            .keyed_children(crate::views::slots([
+                Some(
+                    controls::body(question)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true)
+                        .into(),
+                ),
+                subject,
+                body,
+            ]));
+        let request = items[at].0.binding.request.as_deref().unwrap_or_default();
         let card = Border::new()
+            .max_height(f64::from(self.layout.question_height))
             .background(ThemeBrush::CardBackground)
             .border_brush(ThemeBrush::Accent)
             .border_thickness(Thickness::uniform(tokens::layout::DECISION_OUTLINE))
@@ -568,20 +587,22 @@ impl DesktopApp {
             ))
             .automation_name(kind)
             .content(
-                StackPanel::new()
-                    .spacing(tokens::spacing::SM)
-                    .keyed_children(crate::views::slots([
-                        Some(kind_line.into()),
-                        Some(
-                            controls::body(question)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .is_text_selection_enabled(true)
-                                .into(),
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .row_spacing(tokens::spacing::SM)
+                    .keyed_children([
+                        KeyedView::new("kind", kind_line),
+                        KeyedView::new(
+                            format!("words:{request}"),
+                            ScrollViewer::new()
+                                .grid_row(1)
+                                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                                .content(words),
                         ),
-                        subject,
-                        body,
-                        Some(
+                        KeyedView::new(
+                            "actions",
                             Grid::new()
+                                .grid_row(2)
                                 .columns([
                                     GridLength::Auto,
                                     GridLength::STAR,
@@ -590,13 +611,17 @@ impl DesktopApp {
                                     GridLength::Auto,
                                 ])
                                 .column_spacing(tokens::spacing::SM)
-                                .keyed_children(actions)
-                                .into(),
+                                .keyed_children(actions),
                         ),
-                    ])),
+                    ]),
             );
         Some(
             Border::new()
+                .element_ref(&self.decision_ref)
+                .is_tab_stop(true)
+                .allow_focus_on_interaction(false)
+                .automation_id(QUESTION_ID)
+                .automation_name("The agent asks")
                 .grid_row(5)
                 .column(
                     tokens::layout::READING_WIDTH,

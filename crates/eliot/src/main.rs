@@ -155,6 +155,7 @@ fn main() -> ExitCode {
         eliot_plugin_opencode::install::discovery(),
         eliot_plugin_antigravity::install::discovery(),
         eliot_plugin_qwen_code::install::discovery(),
+        eliot_plugin_grok_build::install::discovery(),
     ]) {
         return report_failure(Failure::new(1, error.to_string()));
     }
@@ -300,7 +301,10 @@ async fn run_inner(cli: Cli) -> ExitCode {
     let is_plugin = matches!(&cli.command, Some(CliCommand::Plugin(_)));
     let data_dir = if matches!(&cli.command, Some(CliCommand::Stand(_))) {
         if cli.data_dir.is_some() || cli.id.is_some() {
-            return report_failure(Failure::new(2, "stand uses its own path and mutation IDs"));
+            return report_failure(Failure::new(
+                2,
+                "stand takes its folder as its argument: call swarm stand down <PATH>, without --data-dir or --id",
+            ));
         }
         PathBuf::new()
     } else {
@@ -381,19 +385,41 @@ async fn run_inner(cli: Cli) -> ExitCode {
                     Ok(path) => path,
                     Err(error) => return report_failure(Failure::new(1, error.to_string())),
                 };
-                let root_acl_repaired =
-                    match eliot_client::startup::ensure_running(&data_dir, &executable).await {
-                        Ok(repaired) => repaired,
-                        Err(error) => {
-                            if matches!(&command, CliCommand::Doctor)
-                                && eliot_client::startup::repairable_data_dir_acl(&error)
-                                && let Some(report) = doctor_acl_report.as_ref()
-                            {
-                                cli::report_doctor_acl(report, json_output);
-                            }
-                            return report_failure(Failure::from_core(error, false));
+                let root_acl_repaired = match eliot_client::startup::ensure_running(
+                    &data_dir,
+                    &executable,
+                )
+                .await
+                {
+                    Ok(repaired) => repaired,
+                    // Broken TOML also invalidates discovery. Do not report
+                    // installed programs as missing or echo the file's contents.
+                    Err(error)
+                        if matches!(&command, CliCommand::Doctor)
+                            && error.code == eliot_core::ErrorCode::ProfileError =>
+                    {
+                        let reason = error
+                            .message
+                            .lines()
+                            .next()
+                            .unwrap_or("Invalid configuration");
+                        return report_failure(Failure::new(
+                            1,
+                            format!(
+                                "{reason}. Repair config.toml or restore it from backup, then run swarm doctor."
+                            ),
+                        ));
+                    }
+                    Err(error) => {
+                        if matches!(&command, CliCommand::Doctor)
+                            && eliot_client::startup::repairable_data_dir_acl(&error)
+                            && let Some(report) = doctor_acl_report.as_ref()
+                        {
+                            cli::report_doctor_acl(report, json_output);
                         }
-                    };
+                        return report_failure(Failure::from_core(error, false));
+                    }
+                };
                 if root_acl_repaired {
                     render::diagnostic(format_args!("data directory ACL repaired during startup"));
                 }
@@ -482,6 +508,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                     )
                     .await
                 }
+                PluginCommand::GrokBuild => {
+                    eliot_daemon::run_detached_runtime(
+                        eliot_plugin_grok_build::run_attached_grok_build,
+                    )
+                    .await
+                }
                 _ => return Err(Failure::new(1, "This harness has no detached Runtime")),
             };
             return result
@@ -531,6 +563,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         }
         PluginCommand::QwenCode => {
             eliot_plugin_qwen_code::run()
+                .await
+                .map_err(|error| Failure::new(1, error.to_string()))?;
+            Ok(0)
+        }
+        PluginCommand::GrokBuild => {
+            eliot_plugin_grok_build::run()
                 .await
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)

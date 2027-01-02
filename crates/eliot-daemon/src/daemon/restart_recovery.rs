@@ -99,7 +99,16 @@ async fn follow_generation(
     let mut first = Some(first);
     loop {
         let custody = reconcile(&context, row.clone()).await;
-        let custody = commit_custody(&context, &row, custody).await;
+        // A dead family cannot signal another exit. Retry the release once;
+        // a faulted writer wakes custody when it recovers.
+        let custody = match commit_custody(&context, &row, custody).await {
+            Retained {
+                missing: "commit_failed",
+            } if matches!(custody, Closed { .. }) && !context.store.last_write_faulted() => {
+                commit_custody(&context, &row, custody).await
+            }
+            settled => settled,
+        };
         let initial = first.is_some();
         if initial {
             context.router.settle_boot_custody(
@@ -190,15 +199,21 @@ pub(super) async fn follow(
             _ = probes.recv(), if probes_done.is_some() => {
                 logging::record(&context.policy, "daemon.capacity_reconciled", &[], None);
                 let _ = probes_done.take().unwrap().send(());
+                continue;
             }
             result = &mut boot_done, if !boot_finished => {
                 boot_finished = true;
-                pending |= result.unwrap_or(true);
+                // A failed pass needs a wake, not an immediate rerun.
+                if !pending {
+                    pending = result.unwrap_or(true);
+                    continue;
+                }
             }
             Some(result) = workers.join_next(), if !workers.is_empty() => match result {
                 Ok((key, released)) => {
                     wakes.remove(&key);
-                    pending |= released;
+                    if !released { continue; }
+                    pending = true;
                 }
                 Err(error) => context.failure("daemon.restart_capacity_failed",
                     &crate::maintenance::maintenance_join_error("restart reconciliation", &error)),
@@ -217,22 +232,29 @@ pub(super) async fn follow(
                         && let Some(wake) = wakes.get(&key) {
                             wake.send_replace(());
                         }
-                    if !matches!(kind, "capacity.released" | "provider.hold_cleared") { continue; }
-                    pending |= !scan.is_empty();
+                    if !matches!(kind, "capacity.released" | "provider.hold_cleared" | "agent.restart_resume_blocked" |
+                        "command.applied" | "command.failed" | "command.rejected" |
+                        "command.interrupted" | "command.cancelled") { continue; }
+                    pending |= !boot_finished || !scan.is_empty();
                 }
             },
             () = context.router.custody_wake().notified() => {
                 for wake in wakes.values() { wake.send_replace(()); }
+                pending |= !boot_finished || !scan.is_empty();
             }
             Some(result) = scan.join_next(), if !scan.is_empty() => {
-                match result.unwrap_or_else(|e| Err(crate::maintenance::maintenance_join_error("restart agent recovery", &e))) {
-                    Ok(retry) => pending |= retry.is_some(),
+                let retry = match result.unwrap_or_else(|e| Err(crate::maintenance::maintenance_join_error("restart agent recovery", &e))) {
+                    Ok(retry) => retry.is_some(),
                     Err(error) => {
                         context.failure("daemon.restart_agent_recovery_failed", &error);
-                        pending = true;
+                        true
                     }
+                };
+                // A release during the scan already supplied the wake.
+                if !pending {
+                    pending = retry;
+                    continue;
                 }
-                continue;
             }
         }
         if boot_finished && pending && scan.is_empty() {

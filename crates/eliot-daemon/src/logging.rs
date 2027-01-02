@@ -46,17 +46,6 @@ pub(crate) enum LogLevel {
     Debug = 1,
 }
 
-pub(crate) fn record_process_stall(fields: &[(&str, u64)]) {
-    write_record(
-        &SecretPolicy::default(),
-        "process.stalled",
-        &[],
-        None,
-        Some(debug_detail(fields)),
-        None,
-    );
-}
-
 impl LogLevel {
     pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {
@@ -276,7 +265,6 @@ pub(crate) struct Counts {
     pub(crate) commands: u64,
     pub(crate) writes: u64,
     pub(crate) mail: u64,
-    pub(crate) processes: u64,
     pub(crate) sweep_incomplete: u64,
     pub(crate) pages_reclaimed: u64,
     pub(crate) freelist_pages: u64,
@@ -469,7 +457,6 @@ fn encode_record(
             "commands": counts.commands,
             "writes": counts.writes,
             "mail": counts.mail,
-            "processes": counts.processes,
             "sweep_incomplete": counts.sweep_incomplete,
             "pages_reclaimed": counts.pages_reclaimed,
             "freelist_pages": counts.freelist_pages,

@@ -369,22 +369,10 @@ pub(crate) async fn terminate_retained(
         Err(error) if error.code != ErrorCode::ProcessGone => return Err(error),
         Err(_) => {}
     }
-    loop {
-        if retained_runtime_exited(identity, job_name)? {
-            return Ok(());
-        }
-        if Instant::now() >= until {
-            return Err(retained_exit_unproven());
-        }
-        tokio::time::sleep_until((Instant::now() + POLL).min(until)).await;
-    }
-}
-
-fn retained_runtime_exited(identity: &ProcessIdentity, job_name: &str) -> Result<bool> {
-    Ok(
-        !super::process_snapshot_contains_identity(identity.pid, identity.start_time)?
-            && !super::named_job_exists(job_name)?,
-    )
+    let job = super::JobMembership::runtime(job_name.to_owned());
+    timeout_at(until, job.wait_empty())
+        .await
+        .map_err(|_| retained_exit_unproven())?
 }
 
 fn retained_exit_unproven() -> Error {

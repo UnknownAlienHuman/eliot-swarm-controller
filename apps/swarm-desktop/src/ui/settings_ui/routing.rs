@@ -6,13 +6,13 @@ impl DesktopApp {
         // What Auto picks right now, from the saved policy.
         if let Some(Ok(decision)) = &self.launch.preview {
             let (headline, skipped) = model::decision_lines(decision);
-            // "Right now Auto picks qwen-dev: …" or "Right now no profile
+            // "Right now Auto picks qwen-dev: …" or "Right now no preset
             // is available."
             let now = std::iter::once(match headline.strip_prefix("Routing picks ") {
                 Some(pick) => format!("Right now Auto picks {pick}."),
                 // On this page: point at the roles below, not at the page.
                 None if decision.profile.is_none() && decision.skipped.is_empty() => {
-                    "Add a profile to Default to use Auto.".to_owned()
+                    "Add a preset to Default to use Auto.".to_owned()
                 }
                 None => {
                     let mut chars = headline.chars();
@@ -44,11 +44,11 @@ impl DesktopApp {
             };
             let configured = self.settings.routing.get(&role).is_some();
             let supporting = match (role.as_str(), list.is_empty()) {
-                ("default", true) => "No profiles: Auto cannot start tasks.",
-                ("default", false) => "Auto launches and tasks without a class.",
-                ("simple", _) => "Runs tasks marked simple.",
-                ("heavy", _) => "Runs tasks marked heavy.",
-                ("manager" | "review", true) if configured => "Tasks wait until you add a profile.",
+                ("default", true) => "No presets: Auto cannot start tasks.",
+                ("default", false) => "Everything that has no other role.",
+                ("simple", _) => "Small, well explained tasks.",
+                ("heavy", _) => "Hard tasks.",
+                ("manager" | "review", true) if configured => "Tasks wait until you add a preset.",
                 ("manager", true) => {
                     "Plans work and assigns subtasks. Not set: any model of the project may do it."
                 }
@@ -59,7 +59,7 @@ impl DesktopApp {
                 ("review", false) => {
                     "Reviews, analyzes and accepts work. Tries another model family first."
                 }
-                (_, true) => "Add a profile to use this role.",
+                (_, true) => "Add a preset to use this role.",
                 (_, false) => "Launches that ask for this role.",
             };
             let reset = (configured && matches!(role.as_str(), "manager" | "review")).then(|| {
@@ -117,8 +117,8 @@ impl DesktopApp {
                             controls::enum_width(ComboBox::new())
                                 .items_source(addable)
                                 .selected_index(None)
-                                .placeholder_text("Add a profile")
-                                .automation_name(format!("Add a profile to {role}"))
+                                .placeholder_text("Add a preset")
+                                .automation_name(format!("Add a preset to {role}"))
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .on_selection_changed(context.callback(move |index| {
                                     Message::Settings(SettingsMsg::RoutingAdded(

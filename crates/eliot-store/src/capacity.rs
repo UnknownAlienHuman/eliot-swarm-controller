@@ -6,9 +6,10 @@ use eliot_core::api::AccountDefinition;
 
 /// Loss labels of one physical event: the plugin process family exited
 /// without a native session terminal. The actor records whichever of root
-/// exit, reader EOF or its closed routing channel it observes first.
-const PROCESS_LOSS_REASONS: [&str; 3] = [
+/// exit, reader failure, EOF or its closed routing channel it observes first.
+const PROCESS_LOSS_REASONS: [&str; 4] = [
     core::PLUGIN_ROOT_EXITED_REASON,
+    "stream_task_failed",
     "stream_eof_without_session_terminal",
     "plugin_owner_closed_without_session_terminal",
 ];
@@ -205,21 +206,16 @@ pub(super) fn owner_stop_fences_resume_tx(
 
 const PARENT_WAIT: &str = "Waiting for a parent Agent to resume";
 
-// A child cannot overtake a lost parent, including a Resume which was
-// already accepted when the previous daemon died.
+// Boot tries parents first. Only an outstanding Resume can still finish.
 pub(super) fn restart_ancestor_fences_resume_tx(db: &Connection, agent: i64) -> Result<bool> {
-    let sql = format!(
-        "WITH RECURSIVE parents(id) AS (
+    let sql = "WITH RECURSIVE parents(id) AS (
             SELECT parent FROM agents WHERE id=?1
             UNION ALL SELECT a.parent FROM parents p JOIN agents a ON a.id=p.id)
-         SELECT EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id {LOSS}
-             WHERE a.archived=0 AND a.state IN ('lost','stopped'))
-           OR EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id
+         SELECT EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id
              JOIN commands c ON c.target=a.id AND c.generation=a.generation
              JOIN restart_resume_intents i ON i.command_id=c.id
-             WHERE a.archived=0 AND c.state IN ('accepted','queued','dispatched','interrupted','failed','rejected'))"
-    );
-    db!(db.prepare_cached(&sql))
+             WHERE a.archived=0 AND c.state IN ('accepted','queued','dispatched'))";
+    db!(db.prepare_cached(sql))
         .query_row([agent], |r| r.get(0))
         .map_err(sql_error!())
 }
@@ -233,7 +229,7 @@ pub(super) fn restart_initial_launch_input(
     db.query_row(
         "SELECT json_extract(s.args,'$.text') FROM commands s JOIN commands l ON l.id=s.parent_command
          WHERE s.target=?1 AND s.generation=?2 AND s.id=l.id||'/send' AND s.verb='send'
-           AND l.target=?1 AND l.generation=?2 AND l.verb='launch' AND l.state='applied'
+           AND l.target=?1 AND l.generation=?2 AND l.verb='launch'
            AND s.state='cancelled' AND json_extract(s.outcome,'$.reason')='generation_lost'
            AND NOT EXISTS(SELECT 1 FROM turns WHERE agent=?1)",
         params![agent,generation], |r|r.get(0)
@@ -443,29 +439,6 @@ impl Store {
     pub fn owned_exit_proof(&self, agent: &str, generation: i64) -> Result<OwnedExitProof> {
         let agent_num = parse_agent_id(agent)?;
         owned_exit_proof_tx(&self.connection, agent_num, generation)
-    }
-
-    /// Bind recorded process exit to this Store's exact local Windows Job.
-    /// The caller still has to verify the named Job and close the OS source.
-    #[cfg(windows)]
-    pub fn exited_agent_job_namespace(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        let Some(namespace) = self.process_custody_namespace(agent, generation)? else {
-            return Ok(None);
-        };
-        if namespace != self.custody_namespace()?
-            || !recorded_process_family_exited(
-                &self.connection,
-                parse_agent_id(agent)?,
-                generation,
-            )?
-        {
-            return Ok(None);
-        }
-        Ok(Some(namespace))
     }
 
     /// One page, ordered by Agent, of lost or stopped generations that still
@@ -1103,6 +1076,10 @@ pub(super) fn release_proven_generation_tx(
     agent: i64,
     generation: i64,
 ) -> Result<bool> {
+    db!(tx.execute(
+        "DELETE FROM processes WHERE owner=?1 AND state='exited'",
+        [format!("agent:{}#{generation}", format_agent_id(agent))]
+    ));
     if reservation_generation_tx(tx, agent)? != Some(generation) {
         return Ok(false);
     }
@@ -1241,32 +1218,15 @@ pub(super) fn has_process_custody_exit_tx(
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM source_state
-                 WHERE agent = ?1 AND generation = ?2 AND source = 'os' AND state = 'closed'
+                 WHERE agent = ?1 AND generation = ?2 AND source = 'os' AND state = 'closed' AND health <> 'error'
              )",
             params![agent, generation],
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
-    Ok(os_closed && recorded_process_family_exited(connection, agent, generation)?)
-}
-
-fn recorded_process_family_exited(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-) -> Result<bool> {
-    let owner = format!("agent:{}#{}", format_agent_id(agent), generation);
-    let (processes, exited_processes, exited_plugins): (i64, i64, i64) = connection
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(state = 'exited'), 0),
-                    COALESCE(SUM(role IN ('plugin', 'harness') AND state = 'exited'), 0)
-             FROM processes WHERE owner = ?1",
-            [&owner],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(sql_error!())?;
-
-    Ok(processes > 0 && processes == exited_processes && exited_plugins > 0)
+    // Closing the OS source requires verified family exit; the reader may
+    // finish later. The exited identities are no longer needed after release.
+    Ok(os_closed)
 }
 
 fn has_native_source_drain_tx(db: &Connection, agent: i64, generation: i64) -> Result<bool> {

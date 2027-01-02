@@ -62,10 +62,6 @@ impl AgentGetRequest {
                 .as_ref()
                 .is_some_and(|config| config.validate().is_err())
             || reply
-                .heavy
-                .as_ref()
-                .is_some_and(|heavy| heavy.validate().is_err())
-            || reply
                 .work
                 .as_ref()
                 .is_some_and(|work| work.validate().is_err())
@@ -663,10 +659,6 @@ impl AgentStatsRequest {
                 .session_usage
                 .as_ref()
                 .is_some_and(|usage| usage.validate().is_err())
-            || reply
-                .heavy
-                .as_ref()
-                .is_some_and(|heavy| heavy.validate().is_err())
             || reply
                 .work
                 .as_ref()

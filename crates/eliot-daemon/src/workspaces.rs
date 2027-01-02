@@ -14,9 +14,8 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 use eliot_core::{
-    Agent, Command as CoreCommand, CommandState, Error, ProcessSample, ProcessSnapshot,
-    ProcessState, Result, SecretPolicy, WorkspacePhase, WorkspacePreparation,
-    WorkspacePreparationInput, WorkspaceRemovalOutcome,
+    Agent, Command as CoreCommand, CommandState, Error, ProcessState, Result, SecretPolicy,
+    WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput, WorkspaceRemovalOutcome,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -571,40 +570,30 @@ impl WorkspaceManager {
                     return Ok(false);
                 }
                 record.state = ProcessState::Exited;
-                exits.push(ProcessSample {
-                    record,
-                    cpu_time_ns: None,
-                    rss_bytes: None,
-                });
+                exits.push(record);
             }
         }
         if exits.is_empty() || !cfg!(any(windows, target_os = "linux")) {
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
-        if exits.iter().all(|sample| sample.record.role == "child") {
+        if exits.iter().all(|sample| sample.role == "child") {
             return Ok(false);
         }
         require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
         // Leave the group leader until the last page if recovery is interrupted.
         #[cfg(target_os = "linux")]
-        exits.sort_unstable_by_key(|sample| sample.record.role != "child");
+        exits.sort_unstable_by_key(|sample| sample.role != "child");
         let mut store = self.inner.store.admission().await;
         if store.read()?.get_workspace(agent)?.as_ref() != Some(preparation) {
             return Ok(false);
         }
         for samples in exits.chunks(PAGE_SIZE) {
-            self.publish(&store.write(|s, now| {
-                s.observe_workspace_processes(
-                    agent,
-                    generation,
-                    &ProcessSnapshot {
-                        samples: samples.to_vec(),
-                        complete: false,
-                    },
-                    now,
-                )
-            })?);
+            self.publish(
+                &store.write(|s, now| {
+                    s.observe_workspace_processes(agent, generation, samples, now)
+                })?,
+            );
         }
         Ok(true)
     }
@@ -874,23 +863,27 @@ impl WorkspaceManager {
                 return Err(error);
             }
         };
-        let observation = match child.observer.as_ref() {
-            Some(observer) => self
-                .inner
-                .monitoring
-                .attach_workspace_process(context.clone(), observer.clone())
-                .await
-                .ok(),
-            None => None,
-        };
+        let observation = child
+            .observation()
+            .and_then(|root| {
+                self.inner
+                    .monitoring
+                    .attach_workspace_process(context.clone(), root)
+            })
+            .ok();
         let capture = child
             .workspace(Instant::now() + timeout, Some(&mut cancellation))
             .await;
         if let Some(observation) = observation {
-            self.inner
-                .monitoring
-                .finish_workspace_process(&observation)
-                .await?;
+            self.inner.monitoring.finish_workspace_process(
+                observation,
+                capture.quiescence_class.is_none(),
+                capture
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|(status, _, _)| status.code()),
+            )?;
         } else {
             self.inner
                 .monitoring

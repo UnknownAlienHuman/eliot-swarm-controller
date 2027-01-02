@@ -198,7 +198,7 @@ pub(super) fn retention_lines(view: Option<&eliot_core::api::RetentionView>) -> 
         // The daemon's size advisory says the unbounded store has grown
         // large; the size itself is shown beside this line.
         let advisory = if view.size_advisory.is_some() {
-            " Set retention windows to keep the store smaller (configuration.md)."
+            " Set a limit above to keep it smaller."
         } else {
             ""
         };
@@ -213,18 +213,17 @@ pub(super) fn retention_lines(view: Option<&eliot_core::api::RetentionView>) -> 
             |days| format!("{days} {}", if days == 1 { "day" } else { "days" }),
         )
     };
+    let span = |seconds: i64| monitor::elapsed_label(seconds.saturating_mul(1000));
     (
         size,
         format!(
             "History kept: events {}, child processes {}, commands {}, mail {}.",
             view.events_days.map_or_else(
-                || view
-                    .events_seconds
-                    .map_or_else(|| "kept".to_owned(), |seconds| format!("{seconds}s")),
+                || view.events_seconds.map_or_else(|| "kept".to_owned(), span),
                 |days| window(Some(days)),
             ),
             view.processes_seconds
-                .map_or_else(|| "kept".to_owned(), |seconds| format!("{seconds}s")),
+                .map_or_else(|| "kept".to_owned(), span),
             window(view.commands_days),
             window(view.mail_days)
         ),

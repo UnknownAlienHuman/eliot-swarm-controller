@@ -689,7 +689,7 @@ macro_rules! swarm_methods {
                 checked, "Commit a new Task under a registered Project. Optional definition.class selects the executor routing list (default, heavy or simple). Omission uses default. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change","class":"simple"}};
             TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
                 true, [Owner], false, 60, direct task_adopt(request, principal),
-                checked, "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
+                checked, "Continue a discovered native session as a Task or chat.", {"session":"019b070f-0000-7000-8000-000000000001"};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager, Agent], true, 30, direct task_edit(request, principal),
                 checked, "Replace a ready, claimed, running, or held Task definition at its expected revision. The definition is complete and keeps its Project.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
@@ -854,7 +854,7 @@ macro_rules! swarm_methods {
                 checked, "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
-                checked, "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
+                checked, "Discover native sessions for a profile.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
             HarnessList: "harness.list", $crate::api::HarnessListRequest => $crate::api::HarnessListResponse,
                 false, [Owner], false, 95, direct harness_list(request, principal),
                 checked, "List installed harness executables with versions.", {};
@@ -885,12 +885,9 @@ macro_rules! swarm_methods {
             AgentStats: "agent.stats", $crate::api::AgentStatsRequest => $crate::api::AgentStatsResponse,
                 false, [Owner, Agent], false, 30, direct agent_stats(request, principal),
                 checked, "Read sampled Agent statistics with freshness metadata.", {"id":"a1"};
-            ObserveHeavy: "observe.heavy", $crate::api::ObserveHeavyRequest => $crate::api::ObserveHeavyResponse,
-                false, [Owner, Agent], false, 30, direct observe_heavy(request, principal),
-                checked, "Read the windowed heavy-work episode rollup per Agent generation.", {};
             HarnessDoctor: "harness.doctor", $crate::api::HarnessDoctorRequest => $crate::api::HarnessDoctorResponse,
                 false, [Owner], false, 30, direct harness_doctor(request, principal),
-                "Read installed-vs-verified harness versions, contract markers and missing profile executables.", {};
+                "Read harness versions, sign-in, quota, real Agent outcomes and current repairs.", {};
             UsageSummary: "usage.summary", $crate::api::UsageSummaryRequest => $crate::api::UsageSummaryResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct usage_summary(request, principal),
                 checked, "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"};
@@ -1042,25 +1039,25 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent, Attempt], false, 30, direct mail_ack(request, principal),
                 typed, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
-                true, [Owner, Agent], false, 30, direct var_set(request, principal),
-                typed, "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
+                true, [Owner, Agent, Attempt], false, 30, direct var_set(request, principal),
+                typed, "Set a shared project variable.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working"};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
-                false, [Owner, Agent], false, 30, direct var_get(request, principal),
-                typed, "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"};
+                false, [Owner, Agent, Attempt], false, 30, direct var_get(request, principal),
+                typed, "Read a shared variable, its writer and time.", {"key":"progress"};
             VarList: "var.list", $crate::api::VarListRequest => $crate::api::VarListResponse,
-                false, [Owner, Agent], false, 30, direct var_list(request, principal),
-                typed, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
+                false, [Owner, Agent, Attempt], false, 30, direct var_list(request, principal),
+                typed, "List keys, writers and times in one readable scope.", {"scope":"global","limit":10};
             Who: "who", $crate::api::WhoRequest => $crate::api::WhoResponse,
                 false, [Owner, Agent, Attempt], false, 30, direct who(request, principal),
                 typed, "List live project Agents and Task Attempts, changed paths and advisory work claims.", {};
             ClaimSet: "claim.set", $crate::api::ClaimSetRequest => $crate::api::ClaimSetResponse,
-                true, [Owner, Agent], false, 30, direct claim_set(request, principal),
-                typed, "Set an expiring advisory work claim for an Agent.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+                true, [Owner, Agent, Attempt], false, 30, direct claim_set(request, principal),
+                typed, "Announce a planned edit until the Agent or Task ends.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ClaimList: "claim.list", $crate::api::ClaimListRequest => $crate::api::ClaimListResponse,
-                false, [Owner, Agent], false, 30, direct claim_list(request, principal),
-                typed, "List bounded current work claims.", {};
+                false, [Owner, Agent, Attempt], false, 30, direct claim_list(request, principal),
+                typed, "List changed files, Task scopes and planned edits.", {};
             ClaimRelease: "claim.release", $crate::api::ClaimReleaseRequest => $crate::api::ClaimReleaseResponse,
-                true, [Owner, Agent], false, 30, direct claim_release(request, principal),
+                true, [Owner, Agent, Attempt], false, 30, direct claim_release(request, principal),
                 typed, "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ConfigGet: "config.get", $crate::api::ConfigGetRequest => $crate::api::ConfigGetResponse,
                 false, [Owner], false, 30, direct config_get(request, principal),

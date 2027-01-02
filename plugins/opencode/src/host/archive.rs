@@ -111,8 +111,8 @@ pub(crate) async fn archive(
         cwd: eliot_plugin::acp::env::without_verbatim_prefix(&workspace),
         environment: variables,
     };
-    let (mut reader, list) = eliot_plugin::acp::probe::connect(launch, policy, envelope).await?;
-    if !list {
+    let (mut reader, init) = eliot_plugin::acp::probe::connect(launch, policy, envelope).await?;
+    if init.agent_capabilities.session_capabilities.list.is_none() {
         return Err(Error::new(
             ErrorCode::Unsupported,
             "ACP session inventory unavailable",

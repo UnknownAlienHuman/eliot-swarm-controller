@@ -34,6 +34,11 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     plan,
     resolve_configure_target,
     model_list,
+    inventory: Some(|env| {
+        let launch = crate::settings::load()?.launch;
+        let scope = crate::profile::config_scope(&env.variables, &launch)?;
+        Ok((launch.args, scope))
+    }),
     native_delete,
     quota_read: Some(quota_read),
     hooks: Some(HookVendor {
@@ -70,7 +75,9 @@ fn driver_settings() -> Result<AcpSettings> {
         always_checked_efforts: protocol.always_checked_efforts,
         compact_command: Some(protocol.compact_command),
         file_edit_tools: protocol.file_edit_tools,
-        steer_mechanism: Some(protocol.steer_mechanism),
+        steer_mechanism: Some(eliot_plugin::acp::vendor::Steer::standard(
+            protocol.steer_mechanism,
+        )),
         steer_turn_refusal: Some(protocol.steer_turn_refusal),
     })
 }

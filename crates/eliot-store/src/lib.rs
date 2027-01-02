@@ -38,7 +38,7 @@ mod settings;
 pub use settings::{MAX_CONFIG_BYTES, SettingsRouteUpdate, read_definition_source};
 mod status_views;
 
-pub use attribution::{WhoAttemptRow, WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
+pub use attribution::{WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
 pub use capacity::{
     CapacityIdentity, OwnedExitProof, RecordedProcess, RetainedGeneration, account_wait,
 };
@@ -48,6 +48,7 @@ pub use context::{ContextDispatch, SendInput};
 pub use coordination::MailSendResult;
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
+pub use git::GitBase;
 pub use handoff::{AGENT_HANDED_OFF, BriefFacts, HandoffAdmission};
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
 pub use retention::{
@@ -57,17 +58,17 @@ pub use retention::{
 pub use turn_recovery::{ActiveTurnRecovery, RecoveredTurn};
 
 use eliot_core::api::{
-    HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
-    agent_state_name, is_git_oid,
+    InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView, agent_state_name,
+    is_git_oid,
 };
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
     self as core, Agent, AgentControl, AgentEdit, AgentState, BatchAck, Command, CommandState,
     Effect, Event, EventSubject, FrozenSetupFile, GitSnapshot, InjectPoint, NativeEvent,
-    NativeStoreBinding, PendingRequest, ProcessIdentity, ProcessRecord, ProcessSnapshot,
-    ProcessState, SessionUsage, SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn,
-    TurnOutcome, TurnState, TurnUsage, WorkspacePhase, WorkspacePreparation,
-    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupArg, parse_agent_id,
+    NativeStoreBinding, PendingRequest, ProcessIdentity, ProcessRecord, ProcessState, SessionUsage,
+    SourceBatch, SourceGap, SourceGapAck, SubmitCommand, Turn, TurnOutcome, TurnState, TurnUsage,
+    WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput, WorkspaceRemovalOutcome,
+    WorkspaceSetupArg, parse_agent_id,
 };
 pub use eliot_core::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -97,7 +98,6 @@ mod git;
 mod goals;
 mod handoff;
 mod harness_checks;
-pub use harness_checks::{HarnessCheckFailure, HarnessCheckRow};
 mod hierarchy;
 mod lifecycle;
 pub use lifecycle::{PreparedRuleCoordination, RuleCoordinationDispatch, UserEventDispatch};
@@ -147,10 +147,10 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch,
-    TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
-    TaskControllerAction, TaskIntegrationRework, TaskStopProof, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch, TaskClaimBlockerTransition,
+    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskControllerAction,
+    TaskIntegrationRework, TaskStopProof, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
@@ -161,7 +161,7 @@ pub use task_integration::{
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
-    TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice, TaskLaunchBinding,
+    TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportFile, TaskLaunchBinding,
     TaskLaunchCheckBinding, TaskRequestHistory,
 };
 mod background_wakes;

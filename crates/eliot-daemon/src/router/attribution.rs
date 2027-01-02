@@ -14,14 +14,14 @@ use super::{
     principal_name,
 };
 use super::{RpcParams, RpcReply};
-use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Error, GitPathStatus, Result,
     api::{
         ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimSetRequest,
-        ClaimView, GitView, MAX_WHO_PATHS, MAX_WHO_TASKS, WhoRequest, WhoResponse,
-        WhoSharedWorkspace, WhoTaskCommitEvidence, WhoWorker, claim_globs_overlap_normalized,
+        ClaimSource, ClaimView, GitView, MAX_WHO_PATHS, MAX_WHO_TASKS, WhoAttempt, WhoRequest,
+        WhoResponse, WhoSharedWorkspace, WhoTaskCommitEvidence, WhoWorker, advisory_claim_matches,
+        claim_globs_overlap_normalized,
     },
 };
 use eliot_store::{WhoTaskAttributionRow, WhoWorkerRow};
@@ -50,7 +50,7 @@ fn dirty_path_set(dirty: &[GitPathStatus]) -> HashSet<&str> {
 /// claims, workspace ownership counts and the worker Agents.
 struct WhoInputs {
     rows: Vec<WhoWorkerRow>,
-    attempts: Vec<eliot_store::WhoAttemptRow>,
+    attempts: Vec<WhoAttempt>,
     truncated: bool,
     claims: ClaimListResponse,
     counts: HashMap<String, i64>,
@@ -91,7 +91,6 @@ impl Router {
                 &change.value.agent,
                 std::slice::from_ref(&change.value.glob),
                 &change.value.conflicts,
-                Some(change.value.expires_at),
             )
             .await;
         }
@@ -114,7 +113,7 @@ impl Router {
         let name = principal_name(principal);
         // The Store proves the response binding before returning it.
         let response: ClaimListResponse = self
-            .read_snapshot(move |store| store.claim_list(&name, &request, now_ms()))
+            .read_snapshot(move |store| store.claim_list(&name, &request, true))
             .await?;
         RpcReply::encode_internal(response, "claim list could not be encoded")
     }
@@ -156,9 +155,10 @@ impl Router {
         })?;
         let caller = principal.clone();
         let project = request.project.clone();
+        let filter = request.path.is_some();
         let inputs = self
             .read_snapshot(move |store| {
-                Self::gather_who_inputs(store, &caller, project.as_deref(), now_ms())
+                Self::gather_who_inputs(store, &caller, project.as_deref(), filter)
             })
             .await?;
         let WhoInputs {
@@ -171,9 +171,16 @@ impl Router {
             task_attributions,
             task_attributions_truncated,
         } = inputs;
+        let path = request.path.as_deref().map(eliot_core::workspace_path_key);
+        let path = path.as_deref().map(|p| p.trim_start_matches("./"));
         let mut by_agent: HashMap<String, Vec<ClaimView>> = HashMap::new();
         for claim in claims.claims {
-            by_agent.entry(claim.agent.clone()).or_default().push(claim);
+            if path.is_none_or(|path| match claim.source {
+                ClaimSource::Changed => eliot_core::workspace_path_key(&claim.glob) == path,
+                _ => advisory_claim_matches(&claim.glob, path),
+            }) {
+                by_agent.entry(claim.agent.clone()).or_default().push(claim);
+            }
         }
         let mut truncated = roster_truncated || claims.truncated || task_attributions_truncated;
         // The caller's own row carries the self mark, so an Agent can
@@ -181,6 +188,10 @@ impl Router {
         // authenticate without an Agent row and mark nothing.
         let caller = match principal {
             Principal::Agent { id, .. } => Some(id.as_str()),
+            Principal::Attempt(scope, _) => attempts
+                .iter()
+                .find(|a| a.attempt_id == scope.attempt_id)
+                .map(|a| a.agent.as_str()),
             _ => None,
         };
 
@@ -188,6 +199,13 @@ impl Router {
         let mut encoded_bytes = 0_usize;
         let mut workspace_dirty: HashMap<String, Vec<String>> = HashMap::new();
         for row in &rows {
+            if filter
+                && !by_agent
+                    .get(&row.id)
+                    .is_some_and(|claims| claims.iter().any(|c| c.source != ClaimSource::Scope))
+            {
+                continue;
+            }
             let Some(agent) = agents.get(&row.id) else {
                 continue;
             };
@@ -195,7 +213,9 @@ impl Router {
                 Ok(value) => value,
                 Err(error) => GitView::unavailable(error.code.as_str().to_owned()),
             };
-            record_workspace_dirty(&mut workspace_dirty, row.workspace.as_deref(), &git);
+            if !filter {
+                record_workspace_dirty(&mut workspace_dirty, row.workspace.as_deref(), &git);
+            }
             let mut worker = build_who_worker(
                 row,
                 &git,
@@ -204,6 +224,15 @@ impl Router {
                 request.want_history(),
             )?;
             worker.is_self = caller == Some(worker.agent.as_str());
+            if let Some(path) = path {
+                for files in [
+                    &mut worker.dirty,
+                    &mut worker.attributed_edits,
+                    &mut worker.committed_paths,
+                ] {
+                    files.retain(|file| eliot_core::workspace_path_key(file) == path);
+                }
+            }
             let row_bytes = serde_json::to_vec(&worker)
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode who worker"))?
                 .len();
@@ -225,7 +254,13 @@ impl Router {
             build_shared_workspaces(&workers, &counts, &mut workspace_dirty, &mut encoded_bytes)?;
         truncated = truncated || shared_truncated;
 
-        let attempts = attempt_paths(attempts, &mut encoded_bytes, &mut truncated).await;
+        let attempts = attempt_paths(
+            attempts,
+            &workers,
+            filter,
+            &mut encoded_bytes,
+            &mut truncated,
+        );
         let (task_commits, task_commits_truncated) = verified_task_commits(
             task_attributions,
             EVENT_RESPONSE_ENTRIES_MAX_BYTES - encoded_bytes,
@@ -249,7 +284,7 @@ impl Router {
         store: &eliot_store::Store,
         caller: &Principal,
         project: Option<&str>,
-        now: i64,
+        filter: bool,
     ) -> Result<WhoInputs> {
         let name = principal_name(caller);
         let bound;
@@ -262,15 +297,18 @@ impl Router {
         };
         let (rows, truncated) = store.who_workers(principal, project)?;
         let (attempts, attempts_truncated) = store.who_attempts(principal, project)?;
-        let (task_attributions, task_attributions_truncated) =
-            store.who_task_attributions(principal, project)?;
+        let (task_attributions, task_attributions_truncated) = if filter {
+            (Vec::new(), false)
+        } else {
+            store.who_task_attributions(principal, project)?
+        };
         let claims = store.claim_list(
             principal,
             &ClaimListRequest {
                 project: project.map(str::to_owned),
                 agent: None,
             },
-            now,
+            true,
         )?;
         let counts = store.workspace_owner_counts()?;
         let mut agents = HashMap::new();
@@ -299,7 +337,6 @@ impl Router {
         claimant: &str,
         claimed_globs: &[String],
         conflicts: &[ClaimConflict],
-        expires_at_ms: Option<i64>,
     ) {
         const MAX_DETAILS_BYTES: usize = 8 * 1024;
         let mut holders: BTreeMap<(&str, i64), String> = BTreeMap::new();
@@ -330,7 +367,6 @@ impl Router {
                 "args": {
                     "point": "next_input",
                     "text": text,
-                    "expires_at_ms": expires_at_ms,
                 },
             });
             let _ = self
@@ -340,51 +376,33 @@ impl Router {
     }
 }
 
-async fn attempt_paths(
-    mut rows: Vec<eliot_store::WhoAttemptRow>,
+fn attempt_paths(
+    rows: Vec<WhoAttempt>,
+    workers: &[WhoWorker],
+    filter: bool,
     bytes: &mut usize,
     truncated: &mut bool,
-) -> Vec<eliot_core::api::WhoAttempt> {
-    // Git runs outside the writer lock. A missing or slow checkout must
-    // never make the Attempt invisible or look like a clean workspace.
-    if !rows.is_empty()
-        && let Ok(git) = crate::git_monitor::GitProbe::new()
-    {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for chunk in rows.chunks_mut(6) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let mut reads = tokio::task::JoinSet::new();
-            for (index, row) in chunk.iter_mut().enumerate() {
-                let (Some(path), Some(base)) = (row.workspace.take(), row.base_oid.take()) else {
-                    continue;
-                };
-                let git = git.clone();
-                reads.spawn(async move {
-                    let state = git.scope_state(&path).await.ok()?;
-                    let mut paths = state.changed;
-                    let head = state.head?;
-                    if base != head {
-                        paths.extend(git.scope_committed(&state.root, &base, &head).await.ok()?);
-                    }
-                    paths.remove(".swarm/task.md");
-                    Some((index, paths))
-                });
-            }
-            while let Ok(Some(result)) = tokio::time::timeout_at(deadline, reads.join_next()).await
-            {
-                if let Ok(Some((index, paths))) = result {
-                    let attempt = &mut chunk[index].attempt;
-                    attempt.paths_complete = paths.len() <= MAX_WHO_PATHS;
-                    attempt.changed_paths = paths.into_iter().take(MAX_WHO_PATHS).collect();
-                }
-            }
-        }
-    }
+) -> Vec<WhoAttempt> {
     let mut attempts = Vec::new();
-    for row in rows {
-        let mut attempt = row.attempt;
+    for mut attempt in rows {
+        if let Some(worker) = workers.iter().find(|w| w.agent == attempt.agent) {
+            let mut paths = worker
+                .claims
+                .iter()
+                .filter(|c| c.source == ClaimSource::Changed);
+            attempt.changed_paths = paths
+                .by_ref()
+                .take(MAX_WHO_PATHS)
+                .map(|c| c.glob.clone())
+                .collect();
+            attempt.paths_complete = !filter
+                && !*truncated
+                && worker.attribution_complete
+                && worker.singly_owned
+                && paths.next().is_none();
+        } else if filter {
+            continue;
+        }
         let size = |a: &eliot_core::api::WhoAttempt| {
             serde_json::to_vec(a).map_or(usize::MAX, |v| v.len() + 1)
         };
@@ -411,6 +429,9 @@ async fn verified_task_commits(
 ) -> (Vec<eliot_core::api::WhoTaskCommit>, bool) {
     const MAX_COMMIT_PROBES: usize = MAX_WHO_TASKS;
     const READ_BUDGET: Duration = Duration::from_secs(2);
+    if rows.is_empty() {
+        return (vec![], false);
+    }
     let Ok(git) = crate::git_monitor::GitProbe::new() else {
         return bounded_task_rows(rows.into_iter().map(|row| row.attribution), byte_budget);
     };
@@ -492,7 +513,10 @@ fn build_who_worker(
         GitView::Data(observation) => (
             observation.available,
             observation.dirty.as_ref().map(|dirty| dirty_paths(dirty)),
-            observation.complete,
+            Some(
+                observation.complete == Some(true)
+                    && (observation.base_oid.is_none() || observation.base_complete == Some(true)),
+            ),
             observation.committed_paths.clone().unwrap_or_default(),
             observation.base_oid.clone(),
             observation.commits.clone().unwrap_or_default(),
@@ -524,7 +548,11 @@ fn build_who_worker(
         } else {
             Vec::new()
         },
-        committed_paths: truncate_paths(committed),
+        committed_paths: if singly_owned {
+            truncate_paths(committed)
+        } else {
+            Vec::new()
+        },
         base_oid,
         claims,
         recent_history: if want_history { commits } else { Vec::new() },

@@ -1,6 +1,5 @@
 use super::*;
 
-// Stored adoption claims can include extra metadata from older releases.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaimInput {
     pub task_id: String,
@@ -104,13 +103,6 @@ impl Store {
             )
         })?;
         let selected = input.route_binding.as_ref();
-        let mismatched_adoption_route = if let Some(route) = selected {
-            Self::pending_adoption_claim_on(tx, &input.task_id)?
-                .filter(|retained| Self::adoption_route_mismatch(retained, route))
-                .map(|_| &route.route_id)
-        } else {
-            None
-        };
         let blocker = |reason, id: &str, detail: &str| ClaimBlocker {
             reason,
             blocking_ids: vec![id.to_owned()],
@@ -132,13 +124,6 @@ impl Store {
                 ));
             }
         }
-        if let Some(route) = mismatched_adoption_route {
-            blockers.push(blocker(
-                ClaimBlockerReason::Definition,
-                route,
-                "The adopted session belongs to a different harness or account than the selected route.",
-            ));
-        }
         blockers.extend(
             input
                 .external_blockers
@@ -150,30 +135,6 @@ impl Store {
                 })
                 .cloned(),
         );
-        let adoption_not_owned: bool = tx
-            .query_row(
-                "SELECT EXISTS(
-         SELECT 1 FROM task_adoption_receipts ar
-         WHERE ar.task_id=?1 AND (
-             ar.state='refused'
-             OR NOT EXISTS (
-                 SELECT 1 FROM agents a
-                 WHERE a.task_id=ar.task_id AND a.attempt_id=ar.attempt_id
-                   AND a.native_scope=ar.native_scope AND a.native_ref=ar.native_ref
-             )
-         )
-     )",
-                [&input.task_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if adoption_not_owned {
-            blockers.push(blocker(
-                ClaimBlockerReason::Definition,
-                &input.task_id,
-                "The adopted native session has no settled Swarm-owned binding; the Owner must reconcile the original start/readback or cancel this Task",
-            ));
-        }
         if definition.mode != TaskMode::Direct {
             blockers.push(blocker(
                 ClaimBlockerReason::Definition,
@@ -233,7 +194,18 @@ impl Store {
                 .as_ref()
                 .filter(|_| state.r#gen == 0)
                 .map_or(Ok(true), |launch| launch.matches_route(route))?;
-            if !matches_launch || !definitions::route_current(tx, route)? {
+            if let Some(owner) = launch
+                .as_ref()
+                .filter(|b| b.resume_from.is_some())
+                .and_then(|b| b.route.as_ref())
+                && !owner.same_session_owner(route)
+            {
+                blockers.push(blocker(
+                    ClaimBlockerReason::Definition,
+                    &route.route_id,
+                    "This route cannot resume the external session. Select an executor with the original harness and account.",
+                ));
+            } else if !matches_launch || !definitions::route_current(tx, route)? {
                 let changed = blocker(
                     ClaimBlockerReason::Definition,
                     &route.route_id,
@@ -329,27 +301,20 @@ impl Store {
             .min_by_key(|b| b.reason == ClaimBlockerReason::Definition);
         let prior = latest_claim_blocker(tx, &transition.state)?
             .filter(|previous| primary.is_some_and(|blocker| same_blocker(previous, blocker)));
-        let blocker_transition = primary.map(|blocker| {
-            let (next_step, owner_action) = if mismatched_adoption_route.is_some() {
-                (
-                    "Swarm needs a route that can resume the adopted session before claiming.".into(),
-                    Some("Restore a route for the original harness and account, or cancel the Task and adopt again.".into()),
-                )
-            } else {
-                (blocker_next_step(blocker), blocker_owner_action(blocker.reason))
-            };
-            TaskClaimBlockerTransition {
-                task_id: input.task_id.clone(),
-                project_id: summary.project_id.clone(),
-                transition_key: prior.as_ref().map_or(&input.op_id, |v| &v.transition_key).clone(),
-                reason: blocker.reason,
-                blocking_ids: blocker.blocking_ids.clone(),
-                detail: blocker.detail.clone(),
-                retry_at_ms: blocker.retry_at_ms,
-                changed_at_ms: prior.as_ref().map_or(now, |v| v.changed_at_ms),
-                next_step,
-                owner_action,
-            }
+        let blocker_transition = primary.map(|blocker| TaskClaimBlockerTransition {
+            task_id: input.task_id.clone(),
+            project_id: summary.project_id.clone(),
+            transition_key: prior
+                .as_ref()
+                .map_or(&input.op_id, |v| &v.transition_key)
+                .clone(),
+            reason: blocker.reason,
+            blocking_ids: blocker.blocking_ids.clone(),
+            detail: blocker.detail.clone(),
+            retry_at_ms: blocker.retry_at_ms,
+            changed_at_ms: prior.as_ref().map_or(now, |v| v.changed_at_ms),
+            next_step: blocker_next_step(blocker),
+            owner_action: blocker_owner_action(blocker.reason),
         });
         let mut events = if transition.state != current {
             if let Some(workflow_rev) = workflow_rev {
@@ -362,7 +327,6 @@ impl Store {
         if transition.state.status == TaskStatus::Claimed
             && let Some(attempt) = transition.state.current_attempt.as_ref()
         {
-            Self::admit_pending_task_adoption_tx(tx, input, attempt.r#gen, now)?;
             // A successful fallback has no claim blocker to carry the skipped route's reason.
             if let Some(skipped) = input
                 .external_blockers

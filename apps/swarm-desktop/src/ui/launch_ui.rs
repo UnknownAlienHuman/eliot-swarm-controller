@@ -1665,7 +1665,9 @@ impl DesktopApp {
             .is_some_and(|(epoch, _)| *epoch == self.chat.epoch)
             && self.main == Main::Conversation
             && self.selected_agent_id().is_none();
-        if current {
+        // Meanwhile the person may have gone to the search.
+        self.keeps_keyboard = crate::elements::has_focus(sidebar_ui::SEARCH_ID);
+        if current && !self.keeps_keyboard {
             self.take_focus(FocusTarget::Composer);
         }
         self.settle_mutation(
@@ -2150,6 +2152,7 @@ impl LaunchOutcome {
             harness: self.submitted.harness.clone().unwrap_or_default(),
             state: eliot_core::AgentState::Created,
             status_line: None,
+            unanswered: false,
             project_id: if self.submitted.chat {
                 String::new()
             } else {

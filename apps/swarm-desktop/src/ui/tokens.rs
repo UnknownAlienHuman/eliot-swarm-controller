@@ -269,8 +269,6 @@ pub mod page {
     pub const SETTINGS_CONTROL: f64 = 220.0;
     /// The key column of a key-value line in a card.
     pub const KEY_COLUMN: f64 = 120.0;
-    /// A branch's preparation state on the project page.
-    pub const BRANCH_STATE: f64 = 96.0;
 
     /// Type roles of a page: its title, a section heading, a stat's
     /// number, an age.

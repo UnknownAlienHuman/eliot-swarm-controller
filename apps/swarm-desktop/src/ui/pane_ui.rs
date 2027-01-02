@@ -285,11 +285,7 @@ pub(super) struct TaskRecordRead {
     pub(super) text: Option<Result<(String, bool), String>>,
 }
 
-/// Details › Work's read of one Agent's active claims.
-#[derive(Clone, Debug)]
-pub(super) struct WorkRecord {
-    pub(super) claims: Result<ClaimListResponse, String>,
-}
+pub(super) type WorkRecord = ClaimListResponse;
 
 /// One Details section's own read, bound to the Agent run (Agent and
 /// generation) it is of. It reads while its section is open and Details
@@ -377,6 +373,7 @@ pub(super) struct PaneState {
     flipped: HashSet<&'static str>,
     pub(super) task_record: SectionRead<TaskRecord>,
     pub(super) work_record: SectionRead<WorkRecord>,
+    pub(super) work_changed: bool,
 }
 
 impl PaneState {
@@ -800,9 +797,7 @@ impl DesktopApp {
         Some((id, generation))
     }
 
-    /// Details › Task and Work read their records while open: once per
-    /// Agent run, or now (`again`, Refresh). The shown read stays until the
-    /// next one lands.
+    /// Refresh open records on demand, and Work when Git changes.
     fn read_records(&mut self, again: bool, context: &ComponentContext<Self>) {
         let (Some(run), Ok(data_dir)) = (self.details_run(), self.data_dir.clone()) else {
             return;
@@ -822,13 +817,26 @@ impl DesktopApp {
                 Message::Pane(PaneMsg::TaskRecordLoaded(epoch, Some(Box::new(read))))
             }));
         }
-        if self.pane.section_open("work") && (again || self.pane.work_record.wants(&run)) {
+        if self.pane.section_open("work")
+            && (again
+                || self.pane.work_record.wants(&run)
+                || self.pane.work_changed && self.pane.work_record.task.is_none())
+        {
+            self.pane.work_changed = false;
+            let project = self
+                .chat
+                .detail
+                .as_ref()
+                .filter(|d| d.agent().id == run.0)
+                .map(|d| d.agent().project.clone())
+                .or_else(|| self.find_agent(&run.0).map(|a| a.project_id.clone()))
+                .filter(|id| !id.is_empty());
             let epoch = self.pane.work_record.begin(&run);
             self.pane.work_record.task = Some(context.spawn_background(move |cancel| {
                 if cancel.is_cancelled() {
                     return Message::Pane(PaneMsg::WorkRecordLoaded(epoch, None));
                 }
-                let read = client::block_on(work_record(&data_dir, &run.0));
+                let read = client::block_on(work_record(&data_dir, &run.0, project));
                 Message::Pane(PaneMsg::WorkRecordLoaded(epoch, Some(Box::new(read))))
             }));
         }
@@ -1263,6 +1271,7 @@ impl DesktopApp {
                 })
         });
         let close: View = controls::bar_button(false)
+            .element_ref(&self.pane_ref)
             .grid_column(3)
             .vertical_alignment(VerticalAlignment::Center)
             .automation_name(format!("Close {title}"))
@@ -1471,29 +1480,17 @@ impl DesktopApp {
         let digest = read.digest.as_ref().ok();
         // The shown read is of another source until the chosen one lands.
         let diff = (read.source == changes.source).then_some(&read.diff);
-        if git.is_none()
-            && digest.is_none()
+        // The folder of a chat without a project is no Git checkout.
+        let chat = open.as_ref().and_then(|id| self.find_agent(id));
+        if chat.is_some_and(|agent| agent.chat && agent.project_id.is_empty())
             && let Some(Err(error)) = diff
+            && error.code == eliot_core::ErrorCode::Unavailable
         {
-            let why = [
-                git_error.clone(),
-                read.digest.as_ref().err().cloned(),
-                Some(diff_error_words(changes.source, error)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            items.push(KeyedView::new(
-                "failed",
-                super::page_ui::read_failed(
-                    format!("Couldn't read changes: {why}"),
-                    "Retry",
-                    !changes.reading,
-                    context.message(Message::Pane(PaneMsg::Refresh)),
-                ),
-            ));
-            return self.pane_body("Changes", items);
+            let words = "This chat has no project, so there are no changes to show.";
+            return self.pane_body(
+                "Changes",
+                vec![KeyedView::new("none", super::page_ui::quiet(words))],
+            );
         }
 
         let unnamed = changes.source == Source::LastTurn && self.last_turn_unnamed();
@@ -1571,7 +1568,12 @@ impl DesktopApp {
             )),
             Some(Err(error)) => items.push(KeyedView::new(
                 "files-error",
-                super::page_ui::error_line(diff_error_words(changes.source, error)),
+                super::page_ui::read_failed(
+                    diff_error_words(changes.source, error),
+                    "Retry",
+                    !changes.reading,
+                    context.message(Message::Pane(PaneMsg::Refresh)),
+                ),
             )),
             Some(Ok(diff)) if diff.reply.files.is_empty() => items.push(KeyedView::new(
                 "empty",
@@ -2566,19 +2568,34 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
     })
 }
 
-/// Read one Agent's active claims for Details › Work.
-async fn work_record(data_dir: &Path, agent: &str) -> Result<WorkRecord, String> {
-    Ok(WorkRecord {
-        claims: client::call(
-            data_dir,
-            &ClaimListRequest {
-                project: None,
-                agent: Some(agent.to_owned()),
-            },
-        )
-        .await
-        .map_err(|error| error.user_message()),
-    })
+/// Include peers editing the same files, not everyone sharing a broad scope.
+async fn work_record(
+    data_dir: &Path,
+    agent: &str,
+    project: Option<String>,
+) -> Result<WorkRecord, String> {
+    use eliot_core::api::ClaimSource::Changed;
+    let mut record: ClaimListResponse = client::call(
+        data_dir,
+        &ClaimListRequest {
+            agent: project.is_none().then(|| agent.to_owned()),
+            project,
+        },
+    )
+    .await
+    .map_err(|error| error.user_message())?;
+    let files: HashSet<_> = record
+        .claims
+        .iter()
+        .filter(|c| c.agent == agent && c.source == Changed)
+        .map(|c| eliot_core::workspace_path_key(&c.glob).into_owned())
+        .collect();
+    record.claims.retain(|c| {
+        c.agent == agent
+            || c.source == Changed
+                && files.contains(eliot_core::workspace_path_key(&c.glob).as_ref())
+    });
+    Ok(record)
 }
 
 /// A row of controls (`.toolbar-row`), 8 DIPs apart: `lead` at the start,
@@ -3097,7 +3114,6 @@ fn tree_row(
     };
     let button = controls::row(entry.selected)
         .grid_column(1)
-        .height(height)
         .min_height(height)
         .automation_name(format!("Open {words}"))
         .on_click(context.message(Message::Pane(PaneMsg::TreeOpen(row.id.clone()))))

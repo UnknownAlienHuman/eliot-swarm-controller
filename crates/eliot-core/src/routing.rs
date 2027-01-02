@@ -276,7 +276,9 @@ impl RouteSkipReason {
             Self::CyberPolicy => "provider refused the turn under its cyber policy",
             Self::CannotCommit => "its sandbox cannot commit on this branch",
             Self::InvalidProfile => "profile does not resolve",
-            Self::HarnessCheckFailed => "harness self-check failed and awaits a later pass",
+            Self::HarnessCheckFailed => {
+                "this version failed to start twice; repair it in Settings > Models and run an Agent explicitly"
+            }
         }
     }
 }

@@ -23,8 +23,8 @@ mod transcript;
 use super::move_ui;
 use super::*;
 use crate::state::ConversationTarget;
+pub(super) use decision::QUESTION_ID;
 use eliot_core::api::CommandSubmitRequest;
-use eliot_core::api::auth_login::{AuthLoginRequest, AuthLoginResponse};
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
@@ -399,10 +399,6 @@ pub(super) struct ChatState {
     /// Launches from this window: the Agent, its first input and what was
     /// submitted, so Retry of a start that did not happen starts it again.
     pub(super) launches: HashMap<String, (String, Submitted)>,
-    /// The open conversation came from a search suggestion: the keyboard
-    /// stays in the search box (its arrows, Enter and Esc), so the latest
-    /// turn is not followed by moving focus.
-    pub(super) opened_from_search: bool,
     // Mutations.
     /// The composer's text, shared with the composer component.
     pub(super) drafts: Rc<std::cell::RefCell<Drafts>>,
@@ -503,6 +499,7 @@ impl DesktopApp {
             );
         }
         self.rebuild_items();
+        self.take_focus(FocusTarget::Composer);
         self.follow_latest(true, context);
         let blank = snapshot.text.trim().is_empty();
         self.spawn_draft(
@@ -611,8 +608,7 @@ impl DesktopApp {
                             // far-edge anchor keeps the end only once the
                             // view is there, and a short history arrives in
                             // one frame at the top, so it is scrolled there
-                            // once (observed live); typing goes to the
-                            // composer.
+                            // once (observed live).
                             self.follow_latest(true, context);
                         }
                         self.set_status("Retained history loaded; following live events.");
@@ -751,11 +747,6 @@ impl DesktopApp {
                             "The latest turn was not scrolled into view: the transcript was not realized",
                         );
                     }
-                }
-                // Typing goes on in the composer; focus would leave the
-                // search box and close its list.
-                if !self.chat.opened_from_search {
-                    self.take_focus(FocusTarget::Composer);
                 }
             }
             ChatMsg::ScrolledToEnd(epoch, outcome) => {
@@ -910,6 +901,7 @@ impl DesktopApp {
                     );
                 }
                 self.rebuild_items();
+                self.take_focus(FocusTarget::Composer);
                 self.follow_latest(true, context);
                 self.spawn_draft(action, mutation_id, key, text, revision, blank, context);
             }
@@ -923,6 +915,8 @@ impl DesktopApp {
                 }
             }
             ChatMsg::InterruptRequested(bound) => {
+                // The button goes with the turn.
+                self.take_focus(FocusTarget::Composer);
                 let turn = bound.turn.clone().unwrap_or_default();
                 let key = format!("interrupt:{}:{}:{turn}", bound.agent, bound.generation);
                 self.submit_watched(context, "Stop", key, move |data_dir, mutation_id| {
@@ -985,16 +979,7 @@ impl DesktopApp {
                 self.chat.sign_in_status =
                     Some((epoch, format!("Requesting a {harness} sign-in…")));
                 let _task = context.spawn_background(move |_| {
-                    let result = client::block_on(eliot_client::client_call_typed(
-                        &data_dir,
-                        "auth.login",
-                        &AuthLoginRequest {
-                            harness: harness.clone(),
-                            revision: None,
-                        },
-                    ))
-                    .map(|reply: AuthLoginResponse| format!("{:?}", reply.status).to_lowercase())
-                    .map_err(|error| error.user_message());
+                    let result = request_sign_in(&data_dir, &harness);
                     Message::Chat(ChatMsg::SignInFinished(epoch, harness, result))
                 });
             }
@@ -1006,11 +991,7 @@ impl DesktopApp {
                 {
                     return;
                 }
-                let note = match result {
-                    Ok(status) => format!("{harness} sign-in: {status}."),
-                    Err(error) => format!("{harness} sign-in was not confirmed: {error}"),
-                };
-                self.chat.sign_in_status = Some((epoch, note));
+                self.chat.sign_in_status = Some((epoch, result.unwrap_or_else(|error| error)));
                 self.refresh_chat(context);
             }
             ChatMsg::LiveRetry => self.start_snapshot(context),
@@ -1047,6 +1028,8 @@ impl DesktopApp {
                 if !self.current_request(&request) {
                     return;
                 }
+                // The pressed button is disabled: the question keeps the keys.
+                self.take_focus(FocusTarget::Composer);
                 let verb = if approve { "Approve" } else { "Deny" };
                 let key = format!(
                     "{verb}:{}:{}:{}:{}",
@@ -1076,6 +1059,7 @@ impl DesktopApp {
                 if !self.current_request(&request) || !can_answer(&request, &self.chat.answers) {
                     return;
                 }
+                self.take_focus(FocusTarget::Composer);
                 let answer = self
                     .chat
                     .answers
@@ -1584,6 +1568,12 @@ impl DesktopApp {
                 Main::Automations => self.triggers_page(context),
                 Main::Conversation | Main::Settings => self.settings_view(context),
             };
+            // Each place is a page of its own, so it opens at its top.
+            let name = match self.main {
+                Main::Project => self.project.key.clone(),
+                Main::Task => self.task.id.clone(),
+                main => format!("{main:?}"),
+            };
             // Opaque over the transcript beneath: the card's background on
             // the window's base, so it reads as the card itself; its corners
             // follow the main card's (a Border does not clip its child).
@@ -1601,6 +1591,10 @@ impl DesktopApp {
                     Border::new()
                         .background(ThemeBrush::CardBackground)
                         .corner_radius(corners)
+                        .element_ref(&self.page_ref)
+                        .is_tab_stop(true)
+                        .allow_focus_on_interaction(false)
+                        .automation_name("Page")
                         .content(content),
                 );
             return Grid::new()
@@ -1616,7 +1610,7 @@ impl DesktopApp {
                 // in every layout of this grid).
                 .keyed_children([
                     KeyedView::new("transcript", transcript),
-                    KeyedView::new("page", page),
+                    KeyedView::new(format!("page:{name}"), page),
                 ])
                 .into();
         }

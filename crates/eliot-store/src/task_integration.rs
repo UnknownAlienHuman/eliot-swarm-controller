@@ -1514,25 +1514,21 @@ impl Store {
         })
     }
 
-    /// Retain a refused checkpoint, or index paths for an existing tip or
-    /// a fast-forward. None of these transitions arms a sender.
     pub fn prepare_task_checkpoint_send(
         &mut self,
         id: &str,
         expected_old: Option<&str>,
-        paths: &[String],
-        limits: core::api::MailLimits,
         now: i64,
-    ) -> Result<Option<Change<core::api::MailSendResponse>>> {
+    ) -> Result<bool> {
         self.task_write(|tx| {
-            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(None); };
+            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
             if step.phase != TaskCheckpointPhase::Pinned
                 || expected_old.is_some_and(|old| !core::api::is_git_oid(old)
                     || old.len() != step.tip.len()
                     || old.bytes().all(|byte| byte == b'0'))
                 || !checkpoint_authorized(tx, &step.input, &step.transport)?
             {
-                return Ok(None);
+                return Ok(false);
             }
             let changed = if expected_old == Some(step.tip.as_str()) {
                 checkpoint_tip_saved_tx(tx, &step, true, now)?
@@ -1547,11 +1543,7 @@ impl Store {
                     params![id,encode_json(&phase)?,now,encode_json(&TaskCheckpointPhase::Pinned)?],
                 )) == 1
             };
-            if !changed {
-                return Ok(None);
-            }
-            Self::checkpoint_paths_tx(tx, &step.input.scope, &step.transport.common_dir,
-                &step.input.workspace.project_id, paths, limits, now).map(Some)
+            Ok(changed)
         })
     }
 

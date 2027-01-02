@@ -233,7 +233,7 @@ For `task.done`, `task.verdict`, `task.plan` and `task.blocked`, adapters with a
 | task.gate.get | Owner, Task id, optional Workspace id | Read the current Gate identity, subject, revisions and decision state. For a terminal Task, supply the Workspace's Attempt id to read that cleanup Gate. With only the Task id, an open cleanup Gate takes precedence over an approved one. |
 | task.gate.decide | Owner, operation id, Task id, expected rev, Gate id, optional rejection reason | Admit the decision against the displayed subject and retain its outcome by operation id. The Owner audit and the decision queue separately for the Store writer. After a lost reply, repeat the decision with the same id. Claim and executor replacement bind the selected route; merge rechecks the Step before sending and rejection returns the Task to its continuation; cleanup rejection closes that Workspace's Step, keeps the archive and leaves the Task terminal. Review uses the frozen result, analysis the assigned analyst's frozen proposal, and dependency approval applies the admitted definition once or queues it behind in-flight publication. The Task still waits for unfinished dependencies. |
 | task.list | Owner, optional `project_id`, `since_ms`, cursor and limit | Page committed Tasks, the newest first. Project pages include the bounded title from each current Task definition. With `since_ms` the page holds the unfinished Tasks and those changed since then, each with its title and `work`: the running or newest Attempt's model, role and start, and its last note or message. |
-| task.get | Owner or authorized manager, Task id and optional revision-bound section. An Attempt may only read a referenced report as the running aggregate reviewer. | With `section=detail`, read the current revision, Attempt, scoped Stop receipt, Attempt usage, Task-wide Gate, current wait and permitted decision groups in one Store snapshot. Workspace cleanup Gates use their scoped Inbox rows. Each group carries the same exact item reference accepted by `owner.decide`. The brief retains its section cursor and digest. The Owner can also read retained plan receipts with the plan section. For `section=report`, supply the child’s `task_id`, `rev` and the referenced payload SHA-256 as `content_digest`; repeat with `next_offset` as `offset`. Each page requires the same live review assignment and returns exact UTF-8 text, never a redacted substitute. |
+| task.get | Owner or authorized manager, Task id and optional revision-bound section. An Attempt may only read a referenced report as the running aggregate reviewer. | Git: `exported_rev`, `exported_oid` (card), `journal_oid` (result). `swarm task history <id>` reads `section=history` (dated Git diffs and result). `detail` includes revision, Attempt, Stop, usage, Gate, wait and decisions. Workspace cleanup Gates use their scoped Inbox rows. Groups use `owner.decide` item references. The brief retains its section cursor and digest. The Owner can also read retained plan receipts with the plan section. For `section=report`, supply the child’s `task_id`, `rev` and the referenced payload SHA-256 as `content_digest`; repeat with `next_offset` as `offset`. Each page requires the same live review assignment and returns exact UTF-8 text, never a redacted substitute. |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
 | task.stop | Owner, `id`, `task_id`, `expected_rev`, `reason`. CLI `swarm task stop --task-id <TASK_ID> --expected-rev <REV> --reason <REASON> --id <ULID>`. | Record the Owner pause and preserve the earlier Hold. If journal confirmation fails, the outcome is unknown. Retry with the same ID and arguments. A successful reply includes the current `stop_status` when available and a `next_step` while proof is pending. An integration-owned Task records `pending: true` in the admission receipt. |
 | task.move | Owner only. `swarm task move --task-id <TASK_ID> --expected-rev <REV> [--route <ID>] --id <ULID>`. The optional RPC field is `route_id`. | Request executor replacement for a running or held executor. The pending receipt acknowledges the request. Track the gate and new Attempt with `task.get`. Reuse the same ID and payload after a lost reply. See [routing](routing.md) for admission and rollback. |
@@ -283,7 +283,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm completion <SHELL>` — generate shell completions without connecting to the daemon.
 - `swarm mcp` — serve one generic { method, params } MCP tool over stdio (default) or loopback StreamableHTTP.
 - `swarm status` — read daemon state without starting a daemon.
-- `swarm doctor` — report harness self-checks and missing profile executables.
+- `swarm doctor` — show harness health and current repairs.
 
 **cleanup**
 - `swarm cleanup plan` — list eligible cleanup candidates with measured bytes.
@@ -340,7 +340,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **store**
 - `swarm store compact` — rebuild the Store and enable incremental vacuum after a disk-space preflight.
-- `swarm store retention-preview` — estimate retention effects from a read-only Store snapshot.
 
 **provider**
 - `swarm provider holds` — read one bounded page of durable provider holds.
@@ -372,7 +371,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.
 - `swarm task blocked [text]` — report a blocker for the authenticated Task Attempt.
 - `swarm task create --project <PROJECT>` — create a Task under a registered Project from a complete JSON definition.
-- `swarm task adopt <FILE>` — admit a released Muse session using a JSON request with a retained adoption ID.
+- `swarm adopt <session> [--goal TEXT] [--chat]` — continue a session from `discover` as a Task or chat.
 - `swarm task edit --task-id <TASK_ID>` — edit fields or replace the complete definition of a ready, claimed, running, or held Task.
 - `swarm task cancel --task-id <TASK_ID> [--expected-rev <EXPECTED_REV>] [--reason <REASON>]` — cancel at the specified revision or the revision just read. The CLI supplies a default reason and always sends both fields. For exact replay, keep the original revision, reason and operation ID.
 - `swarm task stop --task-id <TASK_ID> --expected-rev <EXPECTED_REV> --reason <REASON>` — pause a Task at the expected revision.
@@ -407,7 +406,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - model catalogues: see the block Donor note for the canonical form.
 - `swarm quota --harness <HARNESS>` — read provider-supported account quota with timestamp, scope, status and details when supported.
 - `swarm attach --profile <PROFILE> --harness <HARNESS> --scope <SCOPE> --ref <REF>` — replay a retained observer attach by its original ID.
-- `swarm heavy [AGENT]` — read heavy child-process episodes with per-Agent totals over a window.
 - `swarm launch-queue [INTENT]` — read one launch intent or list pending launches and their wait reasons.
 - `swarm ls` — list compact Agent summaries in your scope.
 - `swarm top` — list compact Agent summaries with cached observations in your scope.
@@ -424,7 +422,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm watch [AGENT]` — follow new committed events; use --after to replay retained history.
 - `swarm result <AGENT>` — read an Agent's retained turn results.
 - `swarm history --view <VIEW> <AGENT>` — read a retained observer subject.
-- `swarm who [--project <PROJECT>]` — show ordinary Agent workers and live Task `attempts`. An Attempt is confined to its Project. Each Attempt reports task, rev, gen, attempt_id, route and bounded changed_paths from the owned Workspace (dirty and committed since base). Check paths_complete before treating an empty list as clean.
+- `swarm who [PATH] [--project <PROJECT>]` — show ordinary Agent workers and live Task `attempts`. An Attempt is confined to its Project. Each Attempt reports task, rev, gen, attempt_id, route and bounded changed_paths from the owned Workspace (dirty and committed since base). Check paths_complete before treating an empty list as clean.
 - `swarm identity` — read your authenticated identity and allowed scopes.
 
 **lifecycle**
@@ -484,11 +482,9 @@ For Agents, `wake_on_mail` allows an ordinary send now or queued behind current 
 - `swarm inbox apply [--kind KIND] [ITEM ...]` — apply recommendations by kind or reviewed references.
 
 **variables and claims**
-- `swarm var set <KEY> [VALUE]` — write one variable, optionally guarded by its expected version.
-- `swarm var get <KEY>` — read one variable value with its version and writer.
-- `swarm var list` — page variable keys and their versions within a readable scope.
-- `swarm claim set <GLOB> [AGENT]` — claim a project-relative glob for an Agent generation.
-- `swarm claim list [AGENT]` — list live claims in scope.
+- `swarm var set <KEY> [VALUE]`, `var get <KEY>`, `var list` — share project facts with writer and time.
+- `swarm claim set <GLOB> [AGENT]` — announce plans until the Agent or Task ends.
+- `swarm claim list [AGENT]` — show changed files, Task scope and plans.
 - `swarm claim release <GLOB> [AGENT]` — release one live claim.
 
 ## Приёмка

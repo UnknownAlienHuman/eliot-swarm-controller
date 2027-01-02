@@ -5,7 +5,7 @@ use crate::git_monitor::GitProbe;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, SecretPolicy};
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use tokio::time::Instant;
 
 mod task_inputs;
@@ -14,6 +14,7 @@ pub(crate) use task_inputs::{render_task_definition, render_task_input_context};
 
 const CONTRACT_MAIL: &str = "\nBefore `swarm task done`, read your unread contract mail with `swarm msg inbox` \
     and settle any overlap with the named Task via `swarm msg send --to task:<id> --thread contract:<name>`.\n";
+const COORDINATION: &str = "See edits with `swarm who <path>`, announce plans with `swarm claim set <glob>`, share project facts with `swarm var set/get/list`.\n";
 const ROUTING: &str = "Do not ask what the architecture already decides: if a model is exhausted, use the next allowed route.\n";
 pub(crate) const COMMIT_GUIDANCE: &str = "\nCommit your changes on this branch before `swarm task done`; \
     this Task authorizes those commits, but only the integrator may push or merge. \
@@ -32,7 +33,9 @@ pub(crate) fn workspace_card_guidance(
         eliot_core::api::TaskKind::Change => COMMIT_GUIDANCE,
         eliot_core::api::TaskKind::Report => "",
     };
-    format!("\n# Task branch\nFrozen base: `{base}`\n{CONTRACT_MAIL}{commits}{ROUTING}")
+    format!(
+        "\n# Task branch\nFrozen base: `{base}`\n{CONTRACT_MAIL}{COORDINATION}{commits}{ROUTING}"
+    )
 }
 
 pub(crate) fn matches_workspace_card(
@@ -73,24 +76,17 @@ pub(crate) fn matches_workspace_card(
             {
                 let notes = notes.strip_prefix(REBASE).unwrap_or(notes);
                 let guidance = &current[branch.len()..];
+                let prior = guidance.replace(COORDINATION, "");
                 return Ok(notes.is_empty()
                     || notes == CONTRACT_MAIL
-                    || notes == guidance
-                    || Some(notes) == guidance.strip_suffix(ROUTING));
+                    || [guidance, &prior]
+                        .into_iter()
+                        .any(|g| notes == g || Some(notes) == g.strip_suffix(ROUTING)));
             }
         }
     }
     Ok(false)
 }
-
-const IDENTITY: [&str; 6] = [
-    "-c",
-    "user.name=Eliot Swarm",
-    "-c",
-    "user.email=swarm@eliot.invalid",
-    "-c",
-    "commit.gpgSign=false",
-];
 
 /// A stored record can predate a registered secret. Mask before JSON escaping.
 pub(crate) fn mask_record(value: &mut Value, policy: &SecretPolicy) {
@@ -145,55 +141,6 @@ async fn read_line(
     first_line(&output.stdout)
 }
 
-async fn input_line(
-    git: &GitProbe,
-    root: &Path,
-    args: &[&str],
-    input: &[u8],
-    deadline: Instant,
-) -> Result<String> {
-    let output = git
-        .workspace_input_command(root, args, input, deadline)
-        .await?;
-    if output.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "Git task record step failed",
-        ));
-    }
-    first_line(&output.stdout)
-}
-
-async fn write_blob(
-    git: &GitProbe,
-    root: &Path,
-    bytes: &[u8],
-    deadline: Instant,
-) -> Result<String> {
-    input_line(
-        git,
-        root,
-        &["hash-object", "-w", "--stdin", "--no-filters"],
-        bytes,
-        deadline,
-    )
-    .await
-}
-
-async fn write_tree(
-    git: &GitProbe,
-    root: &Path,
-    entries: &[(String, String, String, String)],
-    deadline: Instant,
-) -> Result<String> {
-    let mut input = Vec::new();
-    for (mode, kind, oid, name) in entries {
-        input.extend_from_slice(format!("{mode} {kind} {oid}\t{name}").as_bytes());
-        input.push(0);
-    }
-    input_line(git, root, &["mktree", "-z"], &input, deadline).await
-}
-
 async fn task_commit(
     git: &GitProbe,
     root: &Path,
@@ -209,260 +156,6 @@ async fn task_commit(
     )
     .await
     .ok()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TaskExportOutcome {
-    Published(String),
-    Conflict(&'static str),
-}
-
-enum TaskDefinitionRef {
-    Absent,
-    Oid(String),
-    Unexpected,
-}
-
-/// Publish one Store task-definition revision into its private, parented Git
-/// history. The ref is deliberately separate from the legacy task refs above.
-pub(crate) async fn export_task_revision(
-    data_root: &Path,
-    task_id: &str,
-    rev: i64,
-    parent_rev: Option<i64>,
-    parent_oid: Option<&str>,
-    text: &str,
-) -> Result<TaskExportOutcome> {
-    let parsed = ulid::Ulid::from_string(task_id)
-        .map_err(|_| Error::new(ErrorCode::Invalid, "task definition id is invalid"))?;
-    if parsed.to_string() != task_id || rev < 1 {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "task definition metadata is invalid",
-        ));
-    }
-    if parent_rev != (rev > 1).then_some(rev - 1)
-        || parent_rev.is_some() != parent_oid.is_some()
-        || parent_oid.is_some_and(|oid| !eliot_core::api::is_git_oid(oid))
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "task definition parent is invalid",
-        ));
-    }
-    let _write_lane = crate::work_truth_repo::write_lane().await;
-    let Some(root) =
-        crate::work_truth_repo::open_without_workspace(data_root, parent_oid.is_none()).await?
-    else {
-        return Ok(TaskExportOutcome::Conflict(
-            "Task definition repository is missing.",
-        ));
-    };
-    let git = GitProbe::new()?;
-    let deadline =
-        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
-    let reference = format!("refs/eliot/task-definitions/{task_id}");
-    // An empty normal CAS value requires a nonexistent ref in either object format.
-    let expected_parent = parent_oid.unwrap_or("");
-    let path = format!("tasks/{task_id}/task.md");
-    let digest = eliot_core::api::sha256_hex(text.as_bytes());
-    let parent = parent_rev.map_or_else(|| "none".to_owned(), |value| value.to_string());
-    let message = format!(
-        "eliot task definition\ntask: {task_id}\nrev: {rev}\nparent-rev: {parent}\nparent-oid: {}\ncontent-sha256: {digest}",
-        parent_oid.unwrap_or("none"),
-    );
-    let identity = TaskRevisionIdentity {
-        parent_oid,
-        message: &message,
-        path: &path,
-        digest: &digest,
-    };
-
-    match read_task_definition_ref(&git, &root, &reference, deadline).await? {
-        TaskDefinitionRef::Oid(oid) if oid == expected_parent => {}
-        TaskDefinitionRef::Oid(oid) => {
-            if task_definition_matches(&git, &root, &oid, &identity, deadline).await? {
-                return Ok(TaskExportOutcome::Published(oid));
-            }
-            return Ok(TaskExportOutcome::Conflict(
-                "Task definition ref has an unexpected tip.",
-            ));
-        }
-        TaskDefinitionRef::Absent if parent_oid.is_some() => {
-            return Ok(TaskExportOutcome::Conflict(
-                "Task definition parent ref is missing.",
-            ));
-        }
-        TaskDefinitionRef::Absent => {}
-        TaskDefinitionRef::Unexpected => {
-            return Ok(TaskExportOutcome::Conflict(
-                "Task definition ref has an unexpected type.",
-            ));
-        }
-    }
-
-    let blob = write_blob(&git, &root, text.as_bytes(), deadline).await?;
-    let task_tree = write_tree(
-        &git,
-        &root,
-        &[(
-            "100644".to_owned(),
-            "blob".to_owned(),
-            blob,
-            "task.md".to_owned(),
-        )],
-        deadline,
-    )
-    .await?;
-    let id_tree = write_tree(
-        &git,
-        &root,
-        &[(
-            "040000".to_owned(),
-            "tree".to_owned(),
-            task_tree,
-            task_id.to_owned(),
-        )],
-        deadline,
-    )
-    .await?;
-    let tree = write_tree(
-        &git,
-        &root,
-        &[(
-            "040000".to_owned(),
-            "tree".to_owned(),
-            id_tree,
-            "tasks".to_owned(),
-        )],
-        deadline,
-    )
-    .await?;
-    let mut commit_args = IDENTITY.to_vec();
-    commit_args.extend(["commit-tree", tree.as_str(), "--no-gpg-sign"]);
-    if let Some(parent) = parent_oid {
-        commit_args.extend(["-p", parent]);
-    }
-    commit_args.extend(["-m", message.as_str()]);
-    let commit = input_line(&git, &root, &commit_args, &[], deadline).await?;
-    let updated = git
-        .workspace_input_command(
-            &root,
-            &[
-                "update-ref",
-                "--no-deref",
-                &reference,
-                &commit,
-                expected_parent,
-            ],
-            &[],
-            deadline,
-        )
-        .await;
-    if updated.is_ok_and(|reply| reply.code == 0) {
-        return Ok(TaskExportOutcome::Published(commit));
-    }
-
-    let deadline =
-        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
-    match read_task_definition_ref(&git, &root, &reference, deadline).await? {
-        TaskDefinitionRef::Oid(oid)
-            if oid != expected_parent
-                && task_definition_matches(&git, &root, &oid, &identity, deadline).await? =>
-        {
-            Ok(TaskExportOutcome::Published(oid))
-        }
-        TaskDefinitionRef::Oid(oid) if oid == expected_parent => Err(Error::new(
-            ErrorCode::Unavailable,
-            "Task definition export CAS did not publish",
-        )),
-        TaskDefinitionRef::Absent if parent_oid.is_none() => Err(Error::new(
-            ErrorCode::Unavailable,
-            "Task definition export CAS did not publish",
-        )),
-        _ => Ok(TaskExportOutcome::Conflict(
-            "Task definition ref changed during publication.",
-        )),
-    }
-}
-
-async fn read_task_definition_ref(
-    git: &GitProbe,
-    root: &Path,
-    reference: &str,
-    deadline: Instant,
-) -> Result<TaskDefinitionRef> {
-    let result = git
-        .workspace_command(
-            root,
-            &[
-                "for-each-ref",
-                "--count=1",
-                "--format=%(refname)%00%(objectname)%00%(symref)%00%(objecttype)",
-                reference,
-            ],
-            deadline,
-        )
-        .await?;
-    if result.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "task definition ref read failed",
-        ));
-    }
-    if result.stdout.is_empty() {
-        return Ok(TaskDefinitionRef::Absent);
-    }
-    let raw = first_line(&result.stdout)?;
-    let mut fields = raw.split('\0');
-    match (fields.next(), fields.next(), fields.next(), fields.next()) {
-        (Some(name), Some(oid), Some(""), Some("commit"))
-            if name == reference && eliot_core::api::is_git_oid(oid) =>
-        {
-            Ok(TaskDefinitionRef::Oid(oid.to_owned()))
-        }
-        _ => Ok(TaskDefinitionRef::Unexpected),
-    }
-}
-
-struct TaskRevisionIdentity<'a> {
-    parent_oid: Option<&'a str>,
-    message: &'a str,
-    path: &'a str,
-    digest: &'a str,
-}
-
-async fn task_definition_matches(
-    git: &GitProbe,
-    root: &Path,
-    oid: &str,
-    identity: &TaskRevisionIdentity<'_>,
-    deadline: Instant,
-) -> Result<bool> {
-    let show = git
-        .workspace_command(root, &["show", "-s", "--format=%P%x00%B", oid], deadline)
-        .await?;
-    if show.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "task definition read failed",
-        ));
-    }
-    let body = std::str::from_utf8(&show.stdout)
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "task definition read failed"))?;
-    let (parents, message) = body
-        .split_once('\0')
-        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "task definition read failed"))?;
-    if parents != identity.parent_oid.unwrap_or("")
-        || message.trim_end_matches(['\r', '\n']) != identity.message
-    {
-        return Ok(false);
-    }
-    let path = format!("{oid}:{}", identity.path);
-    let tree = git
-        .workspace_command(root, &["cat-file", "blob", &path], deadline)
-        .await?;
-    Ok(tree.code == 0 && eliot_core::api::sha256_hex(&tree.stdout) == identity.digest)
 }
 
 /// Whether this profile needs additional Git roots for staging.

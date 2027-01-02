@@ -14,9 +14,8 @@ use eliot_plugin::{
     },
     native_transport::NativeLaunch,
     session::{
-        agent_resume_subject, ensure_no_start_input, frozen_start_profile, frozen_start_program,
-        frozen_start_workspace, optional_profile_text, split_provider_model, target_environment,
-        validate_source_plan,
+        ensure_no_start_input, frozen_start_profile, frozen_start_program, frozen_start_workspace,
+        optional_profile_text, split_provider_model, target_environment, validate_source_plan,
     },
     skill,
 };
@@ -142,14 +141,16 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
         .to_owned();
     let data_dir = stable_store_dir(store_root, &params.agent_id)?;
     let config_root = input.root.join(&settings.files.private_config_dir);
-    let retained = agent_resume_subject(params, LABEL)?;
-    let (scope, resume) = input
-        .task
-        .and_then(|t| t.native_session.as_ref())
-        .map(|s| (s.native_scope.clone(), Some(s.native_ref.clone())))
-        .or_else(|| retained.map(|s| (s.native_scope, Some(s.native_ref))))
+    let (mut scope, resume) = input
+        .resume()?
+        .map(|s| (s.native_scope, Some(s.native_ref)))
         .unwrap_or_default();
-    let store = if resume.is_some() {
+    // An external session has no per-Agent directory yet. Bind the native
+    // database to this Agent during prepare, as on a fresh native launch.
+    let store = if params.generation == 1 && scope == settings.archive.native_scope_prefix {
+        scope.clear();
+        SessionStore::Native
+    } else if resume.is_some() {
         SessionStore::retained(&scope, &data_dir)?
     } else if provider.is_some() {
         SessionStore::Isolated
@@ -334,7 +335,7 @@ impl AcpPlan for Plan {
                     &self.launch.program,
                     &context,
                     &self.data_dir,
-                    self.resume.as_ref().map(|_| self.scope.as_str()),
+                    (!self.scope.is_empty()).then_some(self.scope.as_str()),
                     deadline,
                 )
                 .await?;

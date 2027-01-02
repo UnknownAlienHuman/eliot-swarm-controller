@@ -17,7 +17,6 @@ pub(super) struct Initialized {
     pub(super) credential: String,
     pub(super) instance_dir: String,
     pub(super) journal_root: Option<PathBuf>,
-    pub(super) discovery_only: bool,
 }
 
 pub(super) async fn wait_events(actor: Option<&mut JoinHandle<Result<()>>>) -> Result<()> {
@@ -154,23 +153,8 @@ impl CodexPlugin {
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
-        if self
-            .initialized
-            .as_ref()
-            .is_some_and(|initialized| initialized.discovery_only)
-            && !matches!(
-                request.method.as_str(),
-                "discover" | "discover.initialize" | "shutdown"
-            )
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "credentialless Codex reader only supports discovery and shutdown",
-            ));
-        }
         let result = match request.method.as_str() {
-            "initialize" => self.initialize(&request.params, false),
-            "discover.initialize" => self.initialize(&request.params, true),
+            "initialize" => self.initialize(&request.params),
             "native.unarchive" => self.native_unarchive(&request.params).await,
             method @ ("discover"
             | "profile.store"
@@ -217,11 +201,9 @@ impl CodexPlugin {
         )
     }
 
-    fn initialize(&mut self, raw: &Value, discovery_only: bool) -> Result<Value> {
+    fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Invalid plugin initialize request")?;
-        if (!discovery_only && !initialize_fields_valid(&params))
-            || discovery_only && !params.credential.is_empty()
-        {
+        if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Invalid Codex reader credentials",
@@ -236,7 +218,6 @@ impl CodexPlugin {
             credential: params.credential,
             instance_dir: params.instance_dir,
             journal_root: params.store_root.map(PathBuf::from),
-            discovery_only,
         });
         Ok(json!(codex_manifest().with_protocol(protocol)))
     }

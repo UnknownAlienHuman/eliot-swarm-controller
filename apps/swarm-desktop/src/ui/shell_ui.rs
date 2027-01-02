@@ -183,7 +183,7 @@ pub(super) enum ShellMsg {
         Option<eliot_core::Result<(monitor::AttentionRead, monitor::FleetChanges)>>,
     ),
     /// The replies of one sidebar refresh, together: one window render.
-    Refreshed(Vec<ShellMsg>, Fallible<bool>),
+    Refreshed(Vec<ShellMsg>, Fallible<crate::startup::Update>),
     /// An inbox read that replied with the sidebar's refresh.
     Inbox(super::inbox_ui::InboxMsg),
     Task(super::task_ui::TaskMsg),
@@ -291,7 +291,7 @@ const PRIME_RETRY_MS: u64 = 16;
 /// Focus attempts for Ctrl+K and for focus held back until the window is
 /// the foreground window, and the wait between them: right after a cold
 /// start or an activation WinUI refuses focus until the content is ready.
-const FOCUS_TRIES: u8 = 20;
+pub(super) const FOCUS_TRIES: u8 = 20;
 const FOCUS_RETRY_MS: u64 = 100;
 /// A suggestion WinUI reports as chosen this soon after ↑/↓ was reached
 /// with the arrows: it is only highlighted.
@@ -419,8 +419,6 @@ pub(super) struct Search {
     /// The suggestion reached with ↑/↓: its label, Agent id and the input
     /// epoch then. Enter opens it while no other input came between.
     pub(super) highlighted: Option<(String, String, u64)>,
-    /// The Search row opened into its field (the row, Ctrl+K).
-    pub(super) open: bool,
 }
 
 /// The server side of the sidebar search: the rows `agent.list` returned
@@ -470,7 +468,7 @@ impl DesktopApp {
             ShellMsg::DaemonReady(result) => match result {
                 Ok((discovered, read, acl_repaired)) => {
                     self.startup_error = None;
-                    self.update = Ok(false);
+                    self.update = Ok(crate::startup::Update::Current);
                     self.restart_error = None;
                     let restarted = self.link_ready(context);
                     self.prefs = crate::settings::Preferences::from_reply(&read);
@@ -754,9 +752,7 @@ impl DesktopApp {
                 // One sidebar refresh replied: the next one comes a cadence
                 // later, or later still after rounds with a failed read.
                 let failed = replies.iter().any(ShellMsg::read_failed);
-                // An unrelated failed read (for example, search) doesn't
-                // invalidate a connection another sidebar read confirmed.
-                if replies.iter().any(|reply| !reply.read_failed()) && update != self.update {
+                if update != self.update {
                     self.restart_error = None;
                     self.update = update;
                 }
@@ -786,6 +782,7 @@ impl DesktopApp {
                             self.monitor.last_snapshot = None;
                         }
                         self.monitor.replaying = changes.replaying;
+                        self.pane.work_changed |= changes.work;
                         if !changes.rows.is_empty()
                             && nav::apply_changes(
                                 &mut self.nav.agents,
@@ -867,7 +864,13 @@ impl DesktopApp {
                 }
             }
             ShellMsg::SidebarToggled => self.nav.pane_open = !self.nav.pane_open,
-            ShellMsg::PaneOpened(open) => self.nav.pane_open = open,
+            // The control closes its pane by itself only over a narrow page;
+            // in a wide window it also reports one while it loads.
+            ShellMsg::PaneOpened(open) => {
+                if self.layout.class == split_ui::SizeClass::Compact {
+                    self.nav.pane_open = open;
+                }
+            }
             ShellMsg::NavChosen(tag) => self.nav_chosen(&tag, context),
             ShellMsg::Now(msg) => self.now_update(msg, context),
             ShellMsg::AgentOpened(agent) => {
@@ -879,7 +882,6 @@ impl DesktopApp {
                     self.nav.agents.push(agent.clone());
                 }
                 self.close_popover();
-                self.chat.opened_from_search = false;
                 if self.main != Main::Conversation {
                     self.main = Main::Conversation;
                     self.reprime_fields(context);
@@ -1138,7 +1140,7 @@ impl DesktopApp {
                         if let Some(target) = self.focus_held.take()
                             && self.dialog_kind() == 0
                         {
-                            self.focus_held_now(target, FOCUS_TRIES, context);
+                            self.focus_now(target, FOCUS_TRIES, context);
                         }
                         self.watch_foreground(context);
                     }
@@ -1164,11 +1166,30 @@ impl DesktopApp {
                     Shortcut::NewTask => self.new_task(context),
                     Shortcut::Back => self.step(false, context),
                     Shortcut::Forward => self.step(true, context),
-                    Shortcut::Search => {
-                        self.nav.search.open = true;
-                        self.focus_search(FOCUS_TRIES, context)
-                    }
+                    Shortcut::Search => self.focus_search(FOCUS_TRIES, context),
                     Shortcut::Settings => self.open_settings(None, context),
+                    Shortcut::Escape => {
+                        let settings = self.main == Main::Settings;
+                        let query = if settings {
+                            &self.settings.query
+                        } else {
+                            &self.nav.search.text
+                        };
+                        if crate::elements::has_focus(sidebar_ui::SEARCH_ID) || !query.is_empty() {
+                            if settings {
+                                self.settings.query.clear();
+                            }
+                            self.leave_search();
+                            self.take_focus(if self.main == Main::Conversation {
+                                FocusTarget::Composer
+                            } else {
+                                FocusTarget::Page
+                            });
+                        } else if self.panel_shown() {
+                            self.pane.full = false;
+                            self.close_panel();
+                        }
+                    }
                     Shortcut::Sidebar => self.nav.pane_open = !self.nav.pane_open,
                     found @ (Shortcut::Terminal | Shortcut::Changes | Shortcut::Details) => {
                         let wanted = match found {
@@ -1226,7 +1247,7 @@ impl DesktopApp {
             ShellMsg::FocusSearchLater(tries) => {
                 self.focus_later(ShellMsg::FocusSearch(tries), context)
             }
-            ShellMsg::FocusHeld(target, tries) => self.focus_held_now(target, tries, context),
+            ShellMsg::FocusHeld(target, tries) => self.focus_now(target, tries, context),
             ShellMsg::FocusHeldLater(target, tries) => {
                 self.focus_later(ShellMsg::FocusHeld(target, tries), context)
             }
@@ -1299,7 +1320,7 @@ impl DesktopApp {
                                 .filter_map(|read| read.join().ok())
                                 .collect()
                         });
-                        let update = root.and_then(|root| image?.replacement(&root));
+                        let update = root.and_then(|root| image?.update(&root));
                         Message::Shell(ShellMsg::Refreshed(replies, update))
                     });
                 }
@@ -1509,14 +1530,19 @@ impl DesktopApp {
 
     /// Open the Agent a search found.
     fn open_found(&mut self, id: &str, context: &ComponentContext<Self>) {
-        // The box shows the query again, not the suggestion WinUI wrote
-        // into it when the arrows reached it.
-        self.nav.search.text = self.nav.search.query.clone();
         if let Some(agent) = self.find_agent(id).cloned() {
             self.nav.selection.select_agent(Some(agent.id.clone()));
             self.shell_update(ShellMsg::AgentOpened(agent), context);
-            self.chat.opened_from_search = true;
+            self.leave_search();
+            self.take_focus(FocusTarget::Composer);
         }
+    }
+
+    fn leave_search(&mut self) {
+        self.nav.search.text.clear();
+        self.nav.search.query.clear();
+        self.clear_found();
+        self.refresh_search();
     }
 
     /// Leave the open conversation locally (the Agent keeps running) and
@@ -1827,11 +1853,21 @@ impl DesktopApp {
         }
     }
 
-    /// Focus the control a quiet start held back (`take_focus`); a refused
-    /// or unbound focus is tried again, `tries` times in all.
-    fn focus_held_now(&self, target: FocusTarget, tries: u8, context: &ComponentContext<Self>) {
+    /// Move the keyboard focus (`take_focus`); a refused or unbound focus is
+    /// tried again, `tries` times in all.
+    pub(super) fn focus_now(
+        &self,
+        target: FocusTarget,
+        tries: u8,
+        context: &ComponentContext<Self>,
+    ) {
         let Some(left) = tries.checked_sub(1) else {
             return;
+        };
+        // Nobody types into a message box out of sight.
+        let target = match target {
+            FocusTarget::Composer if self.pane_covers() => FocusTarget::Pane,
+            target => target,
         };
         let later = context.sender();
         let retry = move |result: Result<bool, _>| {
@@ -1840,8 +1876,13 @@ impl DesktopApp {
             }
         };
         let accepted = match target {
-            FocusTarget::Composer => self.chat.composer_ref.request_focus_result(retry),
-            FocusTarget::Search => self.nav.search_ref.request_focus_result(retry),
+            FocusTarget::Composer => {
+                let question = self.decision_ref.clone();
+                self.chat.composer_ref.request_focus_result(retry.clone())
+                    || question.request_focus_result(retry)
+            }
+            FocusTarget::Page => self.page_ref.request_focus_result(retry),
+            FocusTarget::Pane => self.pane_ref.request_focus_result(retry),
         };
         if !accepted && left > 0 {
             self.focus_later(ShellMsg::FocusHeld(target, left), context);
@@ -1981,6 +2022,11 @@ impl DesktopApp {
     /// conversation, which keeps its scroll, selection and draft.
     pub(super) fn pane_docked(&self) -> bool {
         self.panel_shown() && !self.pane.full && self.layout.docks
+    }
+
+    /// The pane lies over the conversation.
+    pub(super) fn pane_covers(&self) -> bool {
+        self.panel_shown() && !self.pane_docked()
     }
 
     /// Write an explicit theme or startup choice into `[desktop]` at once,
@@ -2515,20 +2561,26 @@ impl DesktopApp {
         if self.daemon_down() {
             return None;
         }
+        use crate::startup::Update;
         let (title, error) = match &self.update {
-            Ok(false) => return None,
+            Ok(Update::Current) => return None,
             Err(error) => ("Could not check the window update", Some(error)),
-            Ok(true) if self.restart_error.is_some() => {
+            Ok(Update::Restart) if self.restart_error.is_some() => {
                 ("Could not restart window", self.restart_error.as_ref())
             }
-            Ok(true) => ("Swarm was updated", None),
+            Ok(_) => ("Swarm was updated", None),
         };
         let bar = InfoBar::new().is_open(true).is_closable(false).title(title);
         let bar = match error {
             Some(error) => bar.severity(InfoBarSeverity::Error).message(error),
-            None => bar.message("Restarting discards unsent drafts."),
+            None if self.update == Ok(Update::Older) => bar.message(
+                "This window is older, and some pages may not open. Close it and start the new Eliot Swarm.",
+            ),
+            None => bar.message(
+                "This window is older, and some pages may not open. Restarting it discards unsent drafts.",
+            ),
         };
-        let restart = self.update.is_ok().then(|| {
+        let restart = (self.update == Ok(Update::Restart)).then(|| {
             controls::outlined()
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)

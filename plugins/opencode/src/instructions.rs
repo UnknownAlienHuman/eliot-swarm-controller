@@ -1,16 +1,13 @@
-//! OpenCode native project and user instruction discovery declarations.
+//! OpenCode project instruction discovery.
 
 use eliot_core::api::InstructionInventoryPath;
 use eliot_core::api::InstructionReadStatus::{Conditional, Documented};
-use eliot_core::api::harness::{ProjectInstructionRead, UserInstructionFiles};
-use eliot_plugin::capabilities::{
-    check_instruction_path, duplicate_instruction_error, leak_one, leak_str,
-};
+use eliot_core::api::harness::ProjectInstructionRead;
+use eliot_plugin::capabilities::{check_instruction_path, duplicate_instruction_error, leak_str};
 
 pub(super) struct Instructions {
     pub inventory: &'static [InstructionInventoryPath],
     pub project_read: Option<ProjectInstructionRead>,
-    pub user_files: Option<UserInstructionFiles>,
 }
 
 pub(super) fn validate_local(
@@ -26,11 +23,6 @@ pub(super) fn validate_local(
         "opencode",
         "files.config_dir_name",
         &settings.files.config_dir_name,
-    )?;
-    check_instruction_path(
-        "opencode",
-        "files.config_fallback_dir",
-        &settings.files.config_fallback_dir,
     )?;
     if settings.files.agents_file == settings.instructions.claude_file {
         return Err(duplicate_instruction_error(
@@ -50,18 +42,8 @@ pub(super) fn declare(settings: &crate::settings::OpencodeSettings) -> Instructi
         report_version: false,
         byte_limit: None,
     });
-    let user_path = leak_str(&format!(
-        "{}/{}",
-        settings.files.config_dir_name, settings.files.agents_file
-    ));
-    let user_files = Some(UserInstructionFiles {
-        root_override_env: Some(leak_str(&settings.env.xdg_config_home)),
-        home_subdir: leak_str(&settings.files.config_fallback_dir),
-        paths: leak_one(user_path),
-    });
     Instructions {
         inventory: &[],
         project_read,
-        user_files,
     }
 }

@@ -1,6 +1,4 @@
 //! OS facts and ephemeral counters, independent of the native lifecycle source.
-#[cfg(target_os = "linux")]
-use crate::platform::unix::{LinuxProcessSweep, enumerate_process_sweep};
 use crate::{
     bus::Bus,
     common::{OrJsonError, PAGE_MAX, now_ms},
@@ -32,12 +30,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, watch},
-    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at},
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval, sleep_until},
 };
 
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
-const SAMPLE_TTL_MS: i64 = 4_000;
+const GIT_INTERVAL: Duration = Duration::from_secs(2);
 const PAGE_LIMIT: usize = 1_000;
 const WATCH_RETRY: Duration = Duration::from_secs(30);
 
@@ -131,6 +128,7 @@ enum ProcessKey {
 #[derive(Clone)]
 pub(crate) struct WorkspaceProcessHandle {
     target: Arc<Target>,
+    record: ProcessRecord,
 }
 
 #[derive(Clone)]
@@ -147,39 +145,12 @@ struct State {
     bus: Bus,
     secrets: SecretSet,
     targets: Mutex<HashMap<ProcessKey, Arc<Target>>>,
-    unavailable: Mutex<Option<String>>,
     git_bindings: Mutex<HashMap<Key, String>>,
     git_workspaces: Mutex<HashMap<String, Arc<GitWorkspace>>>,
     git_unavailable: Mutex<Option<String>>,
     project_readbacks: crate::workspace_git::ProjectReadCache,
     patch_reads: patch_reads::PatchReadCache,
     git_base_notices: Mutex<GitBaseNoticeConfig>,
-    heavy_thresholds: Mutex<eliot_core::HeavyThresholds>,
-}
-
-/// In-memory observe state for one target: open heavy episodes, committed
-/// episode keys and the latest native usage.
-/// Episodes are keyed by process identity (boot id, pid, start time) so PID
-/// reuse never merges two episodes.
-#[derive(Debug, Default)]
-struct ObserveTracker {
-    episodes: HashMap<String, OpenHeavyEpisode>,
-    emitted_heavy: HashSet<String>,
-    session_usage: Option<SessionUsage>,
-}
-
-#[derive(Debug, Default)]
-struct OpenHeavyEpisode {
-    category: String,
-    category_source: String,
-    start_ms: i64,
-    last_ms: i64,
-    first_cpu_ns: Option<u64>,
-    last_cpu_ns: Option<u64>,
-    peak_rss_bytes: u64,
-    exit_code: Option<i32>,
-    exited: bool,
-    misses: u8,
 }
 
 struct Target {
@@ -188,10 +159,8 @@ struct Target {
     generation: i64,
     owner: String,
     observer: CustodyObserver,
-    sampling: AsyncMutex<()>,
-    cache: Mutex<Cache>,
     workspace: Option<WorkspaceProcessContext>,
-    observe: Mutex<ObserveTracker>,
+    usage: Mutex<Option<SessionUsage>>,
     pinned_wake: Mutex<Option<(ProcessIdentity, crate::platform::PinnedProcess)>>,
     // Streaming text and runtime.progress may not have a durable event yet.
     turn_progress: Mutex<Option<(String, i64)>>,
@@ -207,13 +176,6 @@ pub(crate) struct BackgroundProcessCandidate {
     pub(crate) tool_item: Option<String>,
     /// The binding used the harness's own tool times, not commit times.
     pub(crate) native_times: bool,
-}
-
-#[derive(Clone, Default)]
-struct Cache {
-    snapshot: Option<ProcessSnapshot>,
-    sampled_at: Option<i64>,
-    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -284,9 +246,7 @@ struct GitCache {
 
 #[derive(Default)]
 struct GitGroup {
-    base_oid: Option<String>,
-    base_ref: Option<String>,
-    common_dir: Option<String>,
+    base: Option<eliot_store::GitBase>,
     observe_upstream: bool,
     busy: bool,
     bindings: Vec<Key>,
@@ -319,14 +279,12 @@ impl Monitoring {
                 bus,
                 secrets,
                 targets: Mutex::new(HashMap::new()),
-                unavailable: Mutex::new(None),
                 git_bindings: Mutex::new(HashMap::new()),
                 git_workspaces: Mutex::new(HashMap::new()),
                 git_unavailable: Mutex::new(None),
                 project_readbacks: Default::default(),
                 patch_reads: Default::default(),
                 git_base_notices: Mutex::new(GitBaseNoticeConfig::default()),
-                heavy_thresholds: Mutex::new(eliot_core::HeavyThresholds::default()),
             }),
         }
     }
@@ -339,22 +297,8 @@ impl Monitoring {
         *self.inner.git_base_notices.lock_recover()
     }
 
-    pub(crate) fn mark_unavailable(&self, code: &str) {
-        *self.inner.unavailable.lock_recover() = Some(code.to_owned());
-    }
-
-    fn mark_available(&self) {
-        *self.inner.unavailable.lock_recover() = None;
-    }
-
     fn mark_git_available(&self) {
         *self.inner.git_unavailable.lock_recover() = None;
-    }
-
-    /// Install the [daemon] observe thresholds once at startup. Sweeps read
-    /// them from memory; the daemon never re-reads the config file per sweep.
-    pub(crate) fn set_heavy_thresholds(&self, thresholds: eliot_core::HeavyThresholds) {
-        *self.inner.heavy_thresholds.lock_recover() = thresholds;
     }
 
     /// Keep the latest accepted native session snapshot in the live monitor.
@@ -364,25 +308,22 @@ impl Monitoring {
         let Some(target) = self.target(agent, generation) else {
             return;
         };
-        let mut tracker = target.observe.lock_recover();
-        let newer = tracker.session_usage.as_ref().is_none_or(|current| {
-            match (current.observed_at, usage.observed_at) {
-                (Some(current), Some(incoming)) => incoming > current,
-                (Some(_), None) => false,
-                (None, Some(_)) | (None, None) => true,
-            }
-        });
+        let mut tracker = target.usage.lock_recover();
+        let newer =
+            tracker
+                .as_ref()
+                .is_none_or(|current| match (current.observed_at, usage.observed_at) {
+                    (Some(current), Some(incoming)) => incoming > current,
+                    (Some(_), None) => false,
+                    (None, Some(_)) | (None, None) => true,
+                });
         if newer {
-            tracker.session_usage = Some(usage);
+            *tracker = Some(usage);
         }
     }
 
     pub(crate) fn live_session_usage(&self, agent: &str, generation: i64) -> Option<SessionUsage> {
-        self.target(agent, generation)?
-            .observe
-            .lock_recover()
-            .session_usage
-            .clone()
+        self.target(agent, generation)?.usage.lock_recover().clone()
     }
 
     pub(crate) async fn prepare_generation(&self, agent: &Agent) -> Result<()> {
@@ -448,7 +389,7 @@ impl Monitoring {
             .or_insert_with(|| Arc::new(GitWorkspace::default()));
     }
 
-    pub(crate) async fn attach(&self, agent: &Agent, observer: CustodyObserver) -> Result<()> {
+    pub(crate) fn attach(&self, agent: &Agent, observer: CustodyObserver) -> Result<()> {
         let key = ProcessKey::Agent(agent.id.clone(), agent.generation);
         let target = Arc::new(Target {
             key: key.clone(),
@@ -456,10 +397,8 @@ impl Monitoring {
             generation: agent.generation,
             owner: owner(&agent.id, agent.generation),
             observer,
-            sampling: AsyncMutex::new(()),
-            cache: Mutex::new(Cache::default()),
             workspace: None,
-            observe: Mutex::new(ObserveTracker::default()),
+            usage: Mutex::default(),
             pinned_wake: Mutex::new(None),
             turn_progress: Mutex::default(),
         });
@@ -471,18 +410,8 @@ impl Monitoring {
                     "process observation is already attached",
                 ));
             }
-            targets.insert(key, Arc::clone(&target));
+            targets.insert(key, target);
         }
-        // A failed read-only probe leaves unknown observation; it does not fail native startup.
-        // Controlled startup holds its cleanup gate here. Bound this initial
-        // sample, including its Store wait, by the existing sampling cadence.
-        // The target stays registered; a timed-out blocking read has no native
-        // effect, and its dropped future cannot later commit a stale snapshot.
-        let _ = timeout_at(
-            Instant::now() + SAMPLE_INTERVAL,
-            self.sample_target(&target),
-        )
-        .await;
         Ok(())
     }
 
@@ -522,10 +451,10 @@ impl Monitoring {
         Ok(())
     }
 
-    pub(crate) async fn attach_workspace_process(
+    pub(crate) fn attach_workspace_process(
         &self,
         context: WorkspaceProcessContext,
-        observer: CustodyObserver,
+        (observer, identity): (CustodyObserver, ProcessIdentity),
     ) -> Result<WorkspaceProcessHandle> {
         let key = ProcessKey::Workspace(context.clone());
         let target = Arc::new(Target {
@@ -534,10 +463,8 @@ impl Monitoring {
             generation: context.target_generation,
             owner: workspace_owner(&context.agent, context.target_generation),
             observer,
-            sampling: AsyncMutex::new(()),
-            cache: Mutex::new(Cache::default()),
-            workspace: Some(context),
-            observe: Mutex::new(ObserveTracker::default()),
+            workspace: Some(context.clone()),
+            usage: Mutex::default(),
             pinned_wake: Mutex::new(None),
             turn_progress: Mutex::default(),
         });
@@ -551,34 +478,47 @@ impl Monitoring {
             }
             targets.insert(key, Arc::clone(&target));
         }
-        // Initial sampling is an edge, not just a timer: short setup processes
-        // must remain visible even if they exit before the next periodic tick.
-        let _ = self.sample_target(&target).await;
-        Ok(WorkspaceProcessHandle { target })
+        let record = ProcessRecord {
+            identity,
+            owner: target.owner.clone(),
+            role: context.role.to_owned(),
+            state: ProcessState::Running,
+            exit_code: None,
+            updated_at: now_ms(),
+        };
+        let handle = WorkspaceProcessHandle { target, record };
+        self.record_workspace_root(&handle)?;
+        Ok(handle)
     }
 
-    pub(crate) async fn finish_workspace_process(
+    pub(crate) fn finish_workspace_process(
         &self,
-        handle: &WorkspaceProcessHandle,
+        mut handle: WorkspaceProcessHandle,
+        quiescent: bool,
+        code: Option<i32>,
     ) -> Result<()> {
-        {
-            let mut targets = self.inner.targets.lock_recover();
-            match targets.get(&handle.target.key) {
-                Some(current) if !Arc::ptr_eq(current, &handle.target) => {
-                    return Err(Error::new(
-                        ErrorCode::BadState,
-                        "workspace observer invocation changed",
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    // A timer may have seen departure before wait() supplied its
-                    // exact leader exit code. Preserve that final same-identity update.
-                    targets.insert(handle.target.key.clone(), Arc::clone(&handle.target));
-                }
-            }
+        self.inner.targets.lock_recover().remove(&handle.target.key);
+        if quiescent {
+            handle.record.state = ProcessState::Exited;
+            handle.record.exit_code = code;
+        } else {
+            handle.record.state = ProcessState::Unknown;
         }
-        self.sample_target(&handle.target).await
+        self.record_workspace_root(&handle)
+    }
+
+    fn record_workspace_root(&self, handle: &WorkspaceProcessHandle) -> Result<()> {
+        let target = &handle.target;
+        let events = self.inner.store.write(|s, now| {
+            s.observe_workspace_processes(
+                &target.agent,
+                target.generation,
+                std::slice::from_ref(&handle.record),
+                now,
+            )
+        })?;
+        self.inner.bus.publish(&events);
+        Ok(())
     }
 
     pub(crate) async fn process_put(
@@ -600,7 +540,6 @@ impl Monitoring {
                 "process observation is not attached for this generation",
             )
         })?;
-        let _sampling = target.sampling.lock().await;
         let observer = target.observer.clone();
         let process_owner = target.owner.clone();
         let sampled_at = now_ms();
@@ -652,57 +591,22 @@ impl Monitoring {
         )
     }
 
-    /// Sample an exiting root before its native stdout is drained. Only the OS
-    /// observer determines process facts; failed probes never synthesize an exit.
-    pub(crate) async fn sample_generation(&self, agent: &Agent) -> Result<()> {
-        self.release_background_wake_pin(&agent.id, agent.generation);
-        match self.target(&agent.id, agent.generation) {
-            Some(target) => self.sample_target(&target).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Close the OS source after independent readback of the exact local
-    /// Job and its exited process records. The reader may still be draining.
-    #[cfg(windows)]
-    pub(crate) async fn close_exited_generation_job(&self, agent: &Agent) -> Result<bool> {
-        let namespace = {
-            let store = self.inner.store.readers().snapshot()?;
-            let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
-            if proof.process_custody_exited {
-                return Ok(true);
-            }
-            let Some(namespace) = store.exited_agent_job_namespace(&agent.id, agent.generation)?
-            else {
-                return Ok(false);
-            };
-            namespace
-        };
-        let name =
-            crate::platform::custody::agent_custody_name(&namespace, &agent.id, agent.generation);
-        let closed =
-            tokio::task::spawn_blocking(move || crate::platform::windows::named_job_closed(&name))
-                .await
-                .map_err(|_| {
-                    Error::new(ErrorCode::ProcessObservation, "Job readback task failed")
-                })??;
-        if !closed {
-            return Ok(false);
-        }
+    /// Called after the actor has waited for the leader and its Job/group.
+    pub(crate) async fn finish_generation(&self, agent: &Agent, code: Option<i32>) -> Result<()> {
+        // The root is recorded before observer attachment, even on setup failure.
         let mut store = self.inner.store.admission().await;
-        if store
-            .read()?
-            .exited_agent_job_namespace(&agent.id, agent.generation)?
-            .as_deref()
-            != Some(namespace.as_str())
-        {
-            return Ok(false);
-        }
+        let events = store
+            .write(|s, now| s.finish_agent_processes(&agent.id, agent.generation, code, now))?;
+        self.inner.bus.publish(&events);
         let events = store.write(|s, now| {
             s.set_process_source_status(&agent.id, agent.generation, "ok", true, now)
         })?;
         self.inner.bus.publish(&events);
-        Ok(true)
+        self.inner
+            .targets
+            .lock_recover()
+            .remove(&ProcessKey::Agent(agent.id.clone(), agent.generation));
+        Ok(())
     }
 
     pub(crate) fn release_background_wake_pin(&self, agent: &str, generation: i64) {
@@ -723,18 +627,13 @@ impl Monitoring {
         let Some(target) = self.target(&agent.id, agent.generation) else {
             return Ok(None);
         };
-        if let Err(error) = self.sample_target(&target).await {
-            crate::logging::record(
-                secrets,
-                "daemon.background_wake_sample_failed",
-                &[("agent", &agent.id)],
-                Some(&error),
-            );
-            return Ok(None);
-        }
-        let Some(snapshot) = target.cache.lock_recover().snapshot.clone() else {
-            return Ok(None);
-        };
+        let records = self
+            .inner
+            .store
+            .read(|s| s.list_processes(&target.owner, None, PAGE_LIMIT))?;
+        let snapshot = tokio::task::spawn_blocking(move || target.snapshot(&records))
+            .await
+            .map_err(|_| Error::new(ErrorCode::ProcessObservation, "process query failed"))??;
         if !snapshot.complete {
             return Ok(None);
         }
@@ -771,20 +670,6 @@ impl Monitoring {
                     sample.record.identity.pid,
                     sample.record.identity.start_time,
                 ));
-            }
-        }
-        if harness_pids.is_empty() {
-            let store = self.inner.store.readers().snapshot()?;
-            for record in
-                store.list_processes(&owner(&agent.id, agent.generation), None, PAGE_LIMIT)?
-            {
-                if record.role == "harness" && record.state == ProcessState::Running {
-                    harness_pids.insert(record.identity.pid, record.identity.start_time);
-                    sample_starts.insert(record.identity.pid, record.identity.start_time);
-                    if live_processes.len() < 256 {
-                        live_processes.push((record.identity.pid, record.identity.start_time));
-                    }
-                }
             }
         }
         if harness_pids.is_empty() || live_processes.is_empty() {
@@ -940,11 +825,10 @@ impl Monitoring {
         }))
     }
 
-    pub(crate) async fn view(&self, agent: &Agent) -> Result<ObservationView> {
-        let store = self.inner.store.readers().snapshot()?;
-        let facts = Self::read_observation_facts(&store, agent)?;
-        drop(store);
-        Ok(self.render_observation(&facts))
+    pub(crate) fn view(&self, store: &Store, agent: &Agent) -> ObservationView {
+        Self::read_observation_facts(store, agent)
+            .map(|facts| self.render_observation(&facts))
+            .unwrap_or_else(|error| ObservationView::unavailable(error.code.as_str().to_owned()))
     }
 
     pub(crate) fn read_observation_facts(store: &Store, agent: &Agent) -> Result<ObservationFacts> {
@@ -975,13 +859,8 @@ impl Monitoring {
     }
 
     pub(crate) fn render_observation(&self, facts: &ObservationFacts) -> ObservationView {
-        let cache = self
-            .target(&facts.id, facts.generation)
-            .map(|target| target.cache.lock_recover().clone())
-            .unwrap_or_default();
-        let unavailable = self.inner.unavailable.lock_recover().clone();
-        let mut processes = facts.processes.clone();
-        refresh_process_timestamps(&mut processes, &cache);
+        let (processes, stats) =
+            self.read_stats(&facts.id, facts.generation, false, &facts.processes);
         let now = now_ms();
         let workspace = match &facts.workspace {
             Ok(workspace) => workspace
@@ -998,7 +877,7 @@ impl Monitoring {
         ObservationView::Data(Box::new(ObservationData {
             processes_truncated: processes.len() == PAGE_LIMIT,
             processes,
-            stats: stats_view(&cache, unavailable, now),
+            stats,
             liveness: LivenessView {
                 state: facts.state,
                 last_model_progress: facts.last_model_progress,
@@ -1051,22 +930,47 @@ impl Monitoring {
     }
 
     fn render_workspace(&self, agent: &str, facts: &WorkspaceFacts) -> WorkspaceView {
-        let cache = self.workspace_cache(agent, facts.generation);
-        let mut processes = facts.processes.clone();
-        refresh_process_timestamps(&mut processes, &cache);
-        let unavailable = self.inner.unavailable.lock_recover().clone();
+        let (processes, stats) = self.read_stats(agent, facts.generation, true, &facts.processes);
         WorkspaceView::Data(Box::new(WorkspaceObservation {
             owner: workspace_owner(agent, facts.generation),
             target_generation: facts.generation,
             phase: facts.phase,
             processes_truncated: processes.len() == PAGE_LIMIT,
             processes,
-            stats: stats_view(&cache, unavailable, now_ms()),
+            stats,
             source: facts.source.clone(),
         }))
     }
 
-    fn workspace_cache(&self, agent: &str, generation: i64) -> Cache {
+    // Render on the blocking RPC reader. Cached fleet facts never contain OS counters.
+    fn read_stats(
+        &self,
+        agent: &str,
+        generation: i64,
+        workspace: bool,
+        records: &[ProcessRecord],
+    ) -> (Vec<ProcessRecord>, ProcessStatsView) {
+        let stats = stats_view(self.snapshot(agent, generation, workspace, records));
+        let processes = match &stats.samples {
+            Some(samples) => samples.iter().map(|s| s.record.clone()).collect(),
+            None => records.to_vec(),
+        };
+        (processes, stats)
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        agent: &str,
+        generation: i64,
+        workspace: bool,
+        records: &[ProcessRecord],
+    ) -> Result<Option<ProcessSnapshot>> {
+        if !workspace {
+            return match self.target(agent, generation) {
+                Some(target) => target.snapshot(records).map(Some),
+                None => Ok(None),
+            };
+        }
         let targets: Vec<_> = self
             .inner
             .targets
@@ -1080,59 +984,22 @@ impl Monitoring {
             .cloned()
             .collect();
         if targets.is_empty() {
-            return Cache::default();
+            return Ok(None);
         }
         let mut snapshot = ProcessSnapshot {
             samples: Vec::new(),
             complete: true,
         };
-        let mut sampled_at: Option<i64> = None;
-        let mut error = None;
-        let mut identities = HashSet::new();
         for target in targets {
-            let cache = target.cache.lock_recover();
-            if let Some(at) = cache.sampled_at {
-                sampled_at = Some(sampled_at.map_or(at, |previous| previous.min(at)));
-            }
-            error = error.or_else(|| cache.error.clone());
-            if let Some(current) = &cache.snapshot {
-                snapshot.complete &= current.complete;
-                for sample in &current.samples {
-                    if identities.insert(sample.record.identity.clone())
-                        && snapshot.samples.len() < PAGE_LIMIT
-                    {
-                        snapshot.samples.push(sample.clone());
-                    } else {
-                        snapshot.complete = false;
-                    }
-                }
-            } else {
-                snapshot.complete = false;
-                error.get_or_insert_with(|| "workspace_process_unsampled".to_owned());
-            }
+            let current = target.snapshot(records)?;
+            snapshot.complete &= current.complete;
+            snapshot.samples.extend(current.samples);
         }
-        Cache {
-            snapshot: Some(snapshot),
-            sampled_at,
-            error,
+        if snapshot.samples.len() > PAGE_LIMIT {
+            snapshot.samples.truncate(PAGE_LIMIT);
+            snapshot.complete = false;
         }
-    }
-
-    pub(crate) fn refresh_process_timestamps(
-        &self,
-        agent: &str,
-        generation: i64,
-        scope: &str,
-        processes: &mut [ProcessRecord],
-    ) {
-        let cache = if scope == "workspace" {
-            self.workspace_cache(agent, generation)
-        } else {
-            self.target(agent, generation)
-                .map(|target| target.cache.lock_recover().clone())
-                .unwrap_or_default()
-        };
-        refresh_process_timestamps(processes, &cache);
+        Ok(Some(snapshot))
     }
 
     pub(crate) async fn git_view(&self, agent: &Agent) -> Result<GitView> {
@@ -1242,34 +1109,6 @@ impl Monitoring {
         Ok(())
     }
 
-    pub(crate) async fn run(
-        self,
-        mut shutdown: watch::Receiver<bool>,
-        running: impl FnOnce(),
-    ) -> Result<()> {
-        let mut ticks = interval(SAMPLE_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        running();
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = ticks.tick() => {
-                    self.sample_all().await;
-                    self.mark_available();
-                }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-        self.sample_all().await;
-        Ok(())
-    }
-
     pub(crate) async fn finish_git(&self) {
         self.inner.project_readbacks.clear();
         if let Ok(groups) = self.git_inputs(true) {
@@ -1331,7 +1170,7 @@ impl Monitoring {
         mut shutdown: watch::Receiver<bool>,
         report: ProjectReadbackReporter<'_>,
     ) -> Result<()> {
-        let mut ticks = interval(SAMPLE_INTERVAL);
+        let mut ticks = interval(GIT_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut next = Instant::now();
         let cache = &self.inner.project_readbacks;
@@ -1347,7 +1186,7 @@ impl Monitoring {
                 _ = sleep_until(next) => {}
                 _ = shutdown.changed() => break,
             }
-            next = Instant::now() + SAMPLE_INTERVAL;
+            next = Instant::now() + GIT_INTERVAL;
             let refresh = async {
                 let registrations = self.inner.store.read(|snapshot| {
                     snapshot.list_project_registrations("owner", None, PAGE_MAX)
@@ -1374,7 +1213,7 @@ impl Monitoring {
         mut shutdown: watch::Receiver<bool>,
         running: impl FnOnce(),
     ) -> Result<()> {
-        let mut ticks = interval(SAMPLE_INTERVAL);
+        let mut ticks = interval(GIT_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // A bound Agent's native stream closing makes its binding final:
         // read it now instead of at the next tick, so a stopped Agent's Git
@@ -1428,12 +1267,8 @@ impl Monitoring {
             };
             let historical = key.1 < current.generation;
             let group = groups.entry(workspace.clone()).or_default();
-            if group.bindings.is_empty()
-                && let Some(row) = store.get_workspace_by_path(&workspace)?
-            {
-                group.base_oid = Some(row.base_oid);
-                group.base_ref = row.base_ref;
-                group.common_dir = Some(row.repo_common_dir);
+            if group.bindings.is_empty() {
+                group.base = store.git_base(&workspace)?;
             }
             if historical
                 || ((current.is_terminal() || flush)
@@ -1564,8 +1399,12 @@ impl Monitoring {
         for (workspace, group) in groups {
             let target = self.inner.git_workspaces.lock_recover()[&workspace].clone();
             let live = group.closing.len() < group.bindings.len();
-            let (dirty, healthy) =
-                self.update_watcher(&target, &workspace, group.common_dir.as_deref(), live);
+            let (dirty, healthy) = self.update_watcher(
+                &target,
+                &workspace,
+                group.base.as_ref().map(|b| b.common_dir.as_str()),
+                live,
+            );
             if !flush
                 && !dirty
                 && group.closing.is_empty()
@@ -1585,15 +1424,23 @@ impl Monitoring {
                     .store
                     .read(|s| s.previous_git_head(&workspace, &group.bindings))?;
                 let mut snapshot = GitProbe::new()?
-                    .probe(&workspace, group.base_oid.as_deref(), previous, now_ms())
+                    .probe(
+                        &workspace,
+                        group.base.as_ref().map(|b| b.oid.as_str()),
+                        group.base.as_ref().and_then(|b| b.task_main.as_deref()),
+                        previous,
+                        now_ms(),
+                    )
                     .await?;
                 if group.observe_upstream
                     && !flush
                     && let Some(branch) = snapshot.branch.as_deref()
                     && branch.len() <= 256
                     && eliot_core::api::valid_diff_path(branch)
-                    && let Ok(checkout) =
-                        DiffCheckout::open(&workspace, group.common_dir.as_deref())
+                    && let Ok(checkout) = DiffCheckout::open(
+                        &workspace,
+                        group.base.as_ref().map(|b| b.common_dir.as_str()),
+                    )
                     && checkout.head().ok().as_ref() == snapshot.head.as_ref()
                     && snapshot.head.is_some()
                     && let Ok(tip) = checkout.origin_default()
@@ -1601,10 +1448,9 @@ impl Monitoring {
                     && self.check_git_value(serde_json::json!(tip)).is_ok()
                 {
                     snapshot.upstream_dependency = group
-                        .base_ref
-                        .as_deref()
-                        .zip(group.base_oid.as_deref())
-                        .and_then(|(base, oid)| checkout.base_dependency(base, oid))
+                        .base
+                        .as_ref()
+                        .and_then(|b| checkout.base_dependency(b.reference.as_deref()?, &b.oid))
                         .filter(|dependency| {
                             self.check_git_value(serde_json::json!(dependency)).is_ok()
                         });
@@ -1623,9 +1469,7 @@ impl Monitoring {
             .await;
             let health = match &result {
                 Err(_) => "error",
-                Ok(snapshot) if !snapshot.complete || started.elapsed() >= SAMPLE_INTERVAL => {
-                    "slow"
-                }
+                Ok(snapshot) if !snapshot.complete || started.elapsed() >= GIT_INTERVAL => "slow",
                 Ok(_) => "ok",
             };
             let mut observed = HashSet::new();
@@ -1687,436 +1531,32 @@ impl Monitoring {
             .cloned()
     }
 
-    async fn sample_all(&self) {
-        let targets: Vec<_> = self
-            .inner
-            .targets
-            .lock_recover()
-            .values()
-            .cloned()
-            .collect();
-        #[cfg(target_os = "linux")]
-        self.sample_all_sweep(targets).await;
-        #[cfg(not(target_os = "linux"))]
-        for target in targets {
-            let _ = self.sample_target(&target).await;
-        }
-    }
-
-    /// Sample every captured target from one shared host enumeration. New
-    /// targets attached mid-sweep wait for the next sweep. The scan is skipped
-    /// when no captured leader is current; a failed scan is committed as
-    /// unavailable to each captured target without rescanning per target.
-    /// All captured sampling locks are held across the shared scan; each is
-    /// released right after that target's own commit.
-    /// Returns the host enumerations this sweep performed: 0 when skipped or
-    /// failed, 1 when scanned. The count is scoped to the sweep's return
-    /// value, never to a process-global counter.
-    #[cfg(target_os = "linux")]
-    async fn sample_all_sweep(&self, targets: Vec<Arc<Target>>) -> usize {
-        self.sample_all_sweep_with(targets, enumerate_process_sweep)
-            .await
-    }
-
-    /// Sweep with the host enumeration injected: production passes
-    /// [`enumerate_process_sweep`], while tests inject a failing or refusing
-    /// enumerator scoped to that sweep.
-    #[cfg(target_os = "linux")]
-    async fn sample_all_sweep_with<E>(&self, targets: Vec<Arc<Target>>, enumerate: E) -> usize
-    where
-        E: FnOnce() -> Result<LinuxProcessSweep> + Send + 'static,
-    {
-        if targets.is_empty() {
-            return 0;
-        }
-        // Serialize with concurrent per-target samplers in capture order; a
-        // concurrent sampler holds at most one target lock, so this cannot
-        // deadlock.
-        let mut guards = Vec::with_capacity(targets.len());
-        for target in &targets {
-            guards.push(target.sampling.lock().await);
-        }
-        // One timestamp for the whole sweep, taken before the shared scan.
-        let sampled_at = now_ms();
-        let observers: Vec<CustodyObserver> = targets
-            .iter()
-            .map(|target| target.observer.clone())
-            .collect();
-        let scan = tokio::task::spawn_blocking(move || {
-            let leaders_before: Vec<bool> = observers
-                .iter()
-                .map(|observer| observer.group_is_current())
-                .collect();
-            if !leaders_before.iter().any(|current| *current) {
-                return Ok((leaders_before, None));
-            }
-            enumerate().map(|sweep| (leaders_before, Some(sweep)))
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::ProcessObservation,
-                "process sampling task failed",
-            )
-        })
-        .and_then(|result| result);
-        let (leaders_before, sweep) = match scan {
-            Ok((leaders, sweep)) => (leaders, sweep),
-            Err(error) => {
-                // All locks were held across the shared scan above; release
-                // each target right after its own failure commit so a
-                // single-target sampler waits only for earlier commits.
-                let mut guards = guards.into_iter();
-                for target in &targets {
-                    let guard = guards.next();
-                    let _ = self
-                        .commit_snapshot(target, Err(error.clone()), sampled_at)
-                        .await;
-                    drop(guard);
-                }
-                return 0;
-            }
-        };
-        // Enumeration was skipped only when every captured leader is gone; the
-        // empty sweep is then unused because no member is attributed.
-        let enumerations = usize::from(sweep.is_some());
-        let sweep = sweep.unwrap_or(LinuxProcessSweep {
-            entries: Vec::new(),
-            complete: false,
-        });
-        let sweep = Arc::new(sweep);
-        let mut built = Vec::with_capacity(targets.len());
-        for (target, leader_before) in targets.iter().zip(leaders_before) {
-            let observer = target.observer.clone();
-            let process_owner = target.owner.clone();
-            let sweep = Arc::clone(&sweep);
-            let result = tokio::task::spawn_blocking(move || {
-                observer.snapshot_with_sweep(&process_owner, sampled_at, &sweep, leader_before)
-            })
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::ProcessObservation,
-                    "process sampling task failed",
-                )
-            })
-            .and_then(|result| result);
-            built.push((target, result));
-        }
-        // Release the shared sweep before touching the Store.
-        drop(sweep);
-        // All locks were held across the shared scan and snapshot builds
-        // above; release each target right after its own commit.
-        let mut guards = guards.into_iter();
-        for (target, result) in built {
-            let guard = guards.next();
-            let _ = self.commit_snapshot(target, result, sampled_at).await;
-            drop(guard);
-        }
-        enumerations
-    }
-
-    async fn sample_target(&self, target: &Arc<Target>) -> Result<()> {
-        let _sampling = target.sampling.lock().await;
-        let observer = target.observer.clone();
-        let process_owner = target.owner.clone();
-        let sampled_at = now_ms();
-        let result =
-            tokio::task::spawn_blocking(move || observer.snapshot(&process_owner, sampled_at))
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::ProcessObservation,
-                        "process sampling task failed",
-                    )
-                })
-                .and_then(|result| result);
-        self.commit_snapshot(target, result, sampled_at).await
-    }
-
-    async fn commit_snapshot(
-        &self,
-        target: &Arc<Target>,
-        result: Result<ProcessSnapshot>,
-        sampled_at: i64,
-    ) -> Result<()> {
-        let mut snapshot = match result {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
-                let _ = self.set_source_status(target, "error", false).await;
-                return Err(error);
-            }
-        };
-        if let Some(context) = &target.workspace {
-            for sample in &mut snapshot.samples {
-                // The platform's verified root role is presentation, not authority.
-                if sample.record.role == "plugin" {
-                    sample.record.role = context.role.to_owned();
-                }
-            }
-        }
-        let final_exit = snapshot.complete
-            && snapshot
-                .samples
-                .iter()
-                .all(|sample| sample.record.state == ProcessState::Exited);
-        let observed = {
-            let mut store = self.inner.store.admission().await;
-            let mut result = Ok(());
-            for samples in snapshot.samples.chunks(PAGE_LIMIT) {
-                let events = if target.workspace.is_some() {
-                    store.write(|s, _| {
-                        s.observe_workspace_processes(
-                            &target.agent,
-                            target.generation,
-                            &ProcessSnapshot {
-                                samples: samples.to_vec(),
-                                complete: snapshot.complete,
-                            },
-                            sampled_at,
-                        )
-                    })
-                } else {
-                    let records: Vec<ProcessRecord> =
-                        samples.iter().map(|sample| sample.record.clone()).collect();
-                    store.write(|s, _| {
-                        s.observe_processes(&target.agent, target.generation, &records, sampled_at)
-                    })
-                };
-                match events {
-                    Ok(events) => self.inner.bus.publish(&events),
-                    Err(error) => {
-                        result = Err(error);
-                        break;
-                    }
-                }
-            }
-            result
-        };
-        if let Err(error) = observed {
-            target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
-            let _ = self.set_source_status(target, "error", false).await;
-            return Err(error);
-        }
-        let health = if target.workspace.is_some() && !snapshot.complete {
-            "slow"
-        } else {
-            "ok"
-        };
-        // Workspace source lifetime includes subsequent setup steps/removal;
-        // set_source_status keeps it open even after this owned scope exits.
-        if let Err(error) = self.set_source_status(target, health, final_exit).await {
-            target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
-            return Err(error);
-        }
-        self.process_wake_changes(target, &snapshot);
-        self.observe_sampled(target, &snapshot.samples, sampled_at)
-            .await;
-        *target.cache.lock_recover() = Cache {
-            snapshot: Some(snapshot),
-            sampled_at: Some(sampled_at),
-            error: None,
-        };
-        if final_exit {
-            let key = target.key.clone();
-            let mut targets = self.inner.targets.lock_recover();
-            if targets
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, target))
-            {
-                targets.remove(&key);
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn last_turn_pulse(&self, agent: &Agent) -> Option<i64> {
         let target = self.target(&agent.id, agent.generation)?;
         let pulse = target.turn_progress.lock_recover();
         let (turn, at) = pulse.as_ref()?;
         (agent.active_turn.as_ref() == Some(turn)).then_some(*at)
     }
+}
 
-    /// Close heavy child-process episodes for the sampled Agent.
-    /// Workspace targets are out of scope: their
-    /// setup runner owns its own lifecycle. Failures here never fail the
-    /// sample; the next sweep retries.
-    async fn observe_sampled(&self, target: &Arc<Target>, samples: &[ProcessSample], now: i64) {
-        if target.workspace.is_some() {
-            return;
-        }
-        let thresholds = *self.inner.heavy_thresholds.lock_recover();
-        let mut seen = HashSet::new();
-        let mut probes = Vec::new();
-        {
-            let mut tracker = target.observe.lock_recover();
-            for sample in samples {
-                if sample.record.role != "child" {
-                    continue;
+impl Target {
+    fn snapshot(&self, records: &[ProcessRecord]) -> Result<ProcessSnapshot> {
+        let mut snapshot = self.observer.snapshot(&self.owner, now_ms())?;
+        // The Job/group knows membership, not which member the plugin registered.
+        // Bind the saved role by birth identity, also after daemon adoption.
+        for sample in &mut snapshot.samples {
+            if let Some(context) = &self.workspace {
+                if sample.record.role == "plugin" {
+                    sample.record.role = context.role.to_owned();
                 }
-                let key = episode_key(&sample.record.identity);
-                seen.insert(key.clone());
-                if let Some(open) = tracker.episodes.get_mut(&key) {
-                    apply_sample(open, sample, now);
-                } else if !tracker.emitted_heavy.contains(&key)
-                    && !probes.iter().any(|(known, _)| known == &key)
-                {
-                    probes.push((key, sample.record.identity.pid));
-                }
+            } else if records
+                .iter()
+                .any(|r| r.role == "harness" && r.identity == sample.record.identity)
+            {
+                sample.record.role = "harness".to_owned();
             }
         }
-        // Classify new identities outside the lock: one quick read-only
-        // query per new child; failures fail closed (no episode opened).
-        let mut classified = Vec::new();
-        for (key, pid) in probes {
-            if let Some(class) = command_class_for(pid) {
-                classified.push((key, class));
-            }
-        }
-        let mut closing = Vec::new();
-        {
-            let mut tracker = target.observe.lock_recover();
-            for (key, class) in classified {
-                tracker
-                    .episodes
-                    .entry(key)
-                    .or_insert_with(|| OpenHeavyEpisode {
-                        category: class.category,
-                        category_source: class.source.to_owned(),
-                        start_ms: now,
-                        last_ms: now,
-                        first_cpu_ns: None,
-                        last_cpu_ns: None,
-                        peak_rss_bytes: 0,
-                        exit_code: None,
-                        exited: false,
-                        misses: 0,
-                    });
-            }
-            // New episodes missed the first update pass; apply this sweep.
-            for sample in samples {
-                if sample.record.role != "child" {
-                    continue;
-                }
-                let key = episode_key(&sample.record.identity);
-                if let Some(open) = tracker.episodes.get_mut(&key)
-                    && open.start_ms == now
-                {
-                    apply_sample(open, sample, now);
-                }
-            }
-            tracker.episodes.retain(|key, open| {
-                if seen.contains(key) {
-                    return true;
-                }
-                open.misses = open.misses.saturating_add(1);
-                if open.exited || open.misses >= 2 {
-                    closing.push((key.clone(), std::mem::take(open)));
-                    return false;
-                }
-                true
-            });
-        }
-        // Hold back closing episodes whose category still has an open episode:
-        // that command is still running, and this tail belongs to its single
-        // episode. Held episodes rejoin the open map with their state intact.
-        let mut ready: Vec<(String, OpenHeavyEpisode)> = Vec::new();
-        {
-            let mut tracker = target.observe.lock_recover();
-            let open_categories: HashSet<String> = tracker
-                .episodes
-                .values()
-                .map(|open| open.category.clone())
-                .collect();
-            for (key, open) in closing {
-                if open_categories.contains(open.category.as_str()) {
-                    tracker.episodes.insert(key, open);
-                } else {
-                    ready.push((key, open));
-                }
-            }
-        }
-        let mut episodes = Vec::with_capacity(ready.len());
-        for (key, open) in ready {
-            let end_source = if open.exited {
-                "observed_exit"
-            } else {
-                "last_seen"
-            };
-            let episode = eliot_core::HeavyEpisode {
-                category: open.category,
-                category_source: open.category_source,
-                started_at: open.start_ms,
-                ended_at: open.last_ms.max(open.start_ms),
-                end_source: end_source.to_owned(),
-                duration_ms: open.last_ms.max(open.start_ms) - open.start_ms,
-                cpu_ms: open
-                    .first_cpu_ns
-                    .and_then(|first| {
-                        open.last_cpu_ns
-                            .map(|last| last.saturating_sub(first) / 1_000_000)
-                    })
-                    .unwrap_or(0) as i64,
-                peak_rss_bytes: open.peak_rss_bytes,
-                exit_code: open.exit_code,
-            };
-            if episode.validate().is_ok() {
-                target.observe.lock_recover().emitted_heavy.insert(key);
-                episodes.push(episode);
-            }
-        }
-        // Overlapping episodes from one command (wrapper, driver, compiler,
-        // console host) merge into one episode per command.
-        let mut heavy = Vec::new();
-        for episode in eliot_core::merge_heavy_episodes(episodes) {
-            if episode.crosses(&thresholds) {
-                heavy.push(episode);
-            }
-        }
-        if heavy.is_empty() {
-            return;
-        }
-        let mut published = Vec::new();
-        {
-            for episode in heavy {
-                if let Ok(event) = self.inner.store.write(|s, _| {
-                    s.commit_observe_event(
-                        Some(&target.agent),
-                        Some(target.generation),
-                        eliot_core::ACTIVITY_HEAVY_KIND,
-                        episode.payload(),
-                        now,
-                    )
-                }) {
-                    published.push(event);
-                }
-            }
-        }
-        if !published.is_empty() {
-            self.inner.bus.publish(&published);
-        }
-    }
-
-    async fn set_source_status(&self, target: &Target, health: &str, closed: bool) -> Result<()> {
-        let mut store = self.inner.store.admission().await;
-        let events = if target.workspace.is_some() {
-            store.write(|s, now| {
-                s.set_workspace_process_source_status(
-                    &target.agent,
-                    target.generation,
-                    health,
-                    false,
-                    now,
-                )
-            })?
-        } else {
-            store.write(|s, now| {
-                s.set_process_source_status(&target.agent, target.generation, health, closed, now)
-            })?
-        };
-        self.inner.bus.publish(&events);
-        Ok(())
+        Ok(snapshot)
     }
 }
 
@@ -2162,26 +1602,22 @@ fn age_ms(now: i64, timestamp: i64) -> Option<i64> {
     now.checked_sub(timestamp).filter(|age| *age >= 0)
 }
 
-fn stats_view(cache: &Cache, unavailable: Option<String>, now: i64) -> ProcessStatsView {
-    let sample_age_ms = cache.sampled_at.and_then(|at| age_ms(now, at));
-    let clock_regressed = cache.sampled_at.is_some_and(|at| at > now);
-    let stale = unavailable.is_some()
-        || cache.error.is_some()
-        || clock_regressed
-        || sample_age_ms.is_some_and(|age| age > SAMPLE_TTL_MS);
-    let available = cache.snapshot.is_some() && !stale;
-    let coverage = match cache.snapshot.as_ref() {
+fn stats_view(result: Result<Option<ProcessSnapshot>>) -> ProcessStatsView {
+    let (snapshot, error) = match result {
+        Ok(snapshot) => (snapshot, None),
+        Err(error) => (None, Some(error.code.as_str().to_owned())),
+    };
+    let sampled_at = snapshot
+        .as_ref()
+        .and_then(|s| s.samples.first())
+        .map(|s| s.record.updated_at);
+    let now = now_ms();
+    let coverage = match &snapshot {
         None => StatsCoverage::Unknown,
-        Some(_) if stale => StatsCoverage::Stale,
         Some(snapshot) if snapshot.complete => StatsCoverage::Complete,
         Some(_) => StatsCoverage::Partial,
     };
-    let samples = cache
-        .snapshot
-        .as_ref()
-        .filter(|_| available)
-        .map(|snapshot| &snapshot.samples);
-    let total_samples = samples.filter(|_| cache.snapshot.as_ref().is_some_and(|s| s.complete));
+    let total_samples = snapshot.as_ref().filter(|s| s.complete).map(|s| &s.samples);
     let cpu_time_ns = total_samples.and_then(|samples| {
         if samples.is_empty() {
             return None;
@@ -2199,17 +1635,17 @@ fn stats_view(cache: &Cache, unavailable: Option<String>, now: i64) -> ProcessSt
             .try_fold(0_u64, |total, sample| total.checked_add(sample.rss_bytes?))
     });
     ProcessStatsView {
-        available,
-        sampled_at: cache.sampled_at,
-        age_ms: sample_age_ms,
-        ttl_ms: SAMPLE_TTL_MS,
-        clock_regressed,
+        available: snapshot.is_some(),
+        sampled_at,
+        age_ms: sampled_at.and_then(|at| age_ms(now, at)),
+        ttl_ms: 4_000,
+        clock_regressed: sampled_at.is_some_and(|at| at > now),
         coverage,
-        complete: cache.snapshot.as_ref().map(|snapshot| snapshot.complete),
+        complete: snapshot.as_ref().map(|snapshot| snapshot.complete),
         cpu_time_ns,
         rss_bytes,
-        samples: samples.cloned(),
-        error: unavailable.or_else(|| cache.error.clone()),
+        samples: snapshot.map(|s| s.samples),
+        error,
     }
 }
 
@@ -2217,79 +1653,8 @@ pub(crate) fn workspace_owner(agent: &str, target_generation: i64) -> String {
     format!("workspace:{agent}#{target_generation}")
 }
 
-fn episode_key(identity: &ProcessIdentity) -> String {
-    let (boot, pid, start_time) = identity.key();
-    format!("{boot}/{pid}/{start_time}")
-}
-
-fn apply_sample(open: &mut OpenHeavyEpisode, sample: &ProcessSample, now: i64) {
-    open.last_ms = now;
-    open.misses = 0;
-    if let Some(cpu) = sample.cpu_time_ns {
-        if open.first_cpu_ns.is_none() {
-            open.first_cpu_ns = Some(cpu);
-        }
-        open.last_cpu_ns = Some(cpu);
-    }
-    if let Some(rss) = sample.rss_bytes {
-        open.peak_rss_bytes = open.peak_rss_bytes.max(rss);
-    }
-    if sample.record.state == ProcessState::Exited {
-        open.exited = true;
-        open.exit_code = sample.record.exit_code;
-    }
-}
-
-/// Read-only program identity for one owned child process: its own argv plus
-/// ancestors' argv resolve through harness plumbing (console hosts, the
-/// shell wrapper) to the program that actually consumed the resources. The
-/// Windows probe uses `QueryFullProcessImageNameW` plus best-effort
-/// `NtQueryInformationProcess` command-line and parent reads; Linux reads
-/// `/proc/<pid>/cmdline` and `/proc/<pid>/stat`. Plumbing alone fails closed
-/// to `None` so no episode opens on it.
-#[cfg(windows)]
-fn command_class_for(pid: u32) -> Option<crate::platform::CommandClass> {
-    crate::platform::windows::resolve_heavy_category(pid)
-}
-
-#[cfg(target_os = "linux")]
-fn command_class_for(pid: u32) -> Option<crate::platform::CommandClass> {
-    crate::platform::unix::resolve_heavy_category(pid)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn command_class_for(_pid: u32) -> Option<crate::platform::CommandClass> {
-    None
-}
-
 fn owner(agent: &str, generation: i64) -> String {
     format!("agent:{agent}#{generation}")
-}
-
-/// A cache is installed only after Store accepts the exact observation.
-/// Never let an older cache or a different process fact refresh a durable row.
-fn refresh_process_timestamps(processes: &mut [ProcessRecord], cache: &Cache) {
-    let Some(snapshot) = &cache.snapshot else {
-        return;
-    };
-    let samples: HashMap<_, _> = snapshot
-        .samples
-        .iter()
-        .map(|sample| (&sample.record.identity, &sample.record))
-        .collect();
-    for process in processes {
-        let Some(sample) = samples.get(&process.identity) else {
-            continue;
-        };
-        if sample.updated_at > process.updated_at
-            && sample.owner == process.owner
-            && sample.role == process.role
-            && sample.state == process.state
-            && sample.exit_code == process.exit_code
-        {
-            process.updated_at = sample.updated_at;
-        }
-    }
 }
 
 /// How much earlier a recorded process start can read than the true spawn:

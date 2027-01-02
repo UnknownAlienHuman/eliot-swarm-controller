@@ -430,52 +430,6 @@ impl PublicationGit {
         Ok(main)
     }
 
-    /// Only Task commits contribute overlap mail, never a merge or its main history.
-    pub(crate) async fn checkpoint_history_paths(
-        &self,
-        base: &str,
-        tip: &str,
-        main: &str,
-    ) -> Result<Vec<String>> {
-        // All three revisions are full OIDs from the pinned step and the approved origin.
-        let output = self
-            .require_success(&[
-                "log",
-                "--format=",
-                "--no-notes",
-                "--no-show-signature",
-                "--full-history",
-                "--no-merges",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                tip,
-                "--not",
-                base,
-                main,
-                "--",
-            ])
-            .await?;
-        if output.is_empty() {
-            return Ok(Vec::new());
-        }
-        let paths = std::str::from_utf8(&output)
-            .map_err(|_| not_allowed("Checkpoint paths are not valid UTF-8"))?;
-        let paths = paths
-            .strip_suffix('\0')
-            .ok_or_else(|| unavailable("Checkpoint path listing is incomplete"))?;
-        let mut paths: Vec<String> = paths
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        Ok(paths)
-    }
-
     /// An origin-only commit cannot be an ancestor of the pinned local chain.
     /// Distinguish that refusal from a failed ancestry probe (e.g. interrupted Git).
     pub(crate) async fn has_commit(&self, oid: &str) -> Result<bool> {

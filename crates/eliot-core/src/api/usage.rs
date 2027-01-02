@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FIRST_CALL_TURNS: usize = 64;
 pub const MAX_NATIVE_CHILD_TURN_MARKERS: usize = 64;
-pub const PROFILE_FIRST_CALL_WINDOW: usize = 256;
 pub const MAX_ASSIGNMENT_USAGE_PAGE: usize = 256;
 pub const MAX_USAGE_RECENT_TURNS: usize = 64;
 pub const MAX_USAGE_ATTEMPTS: usize = 16;
@@ -79,38 +78,6 @@ pub struct NativeChildTurnMarker {
     /// belong to the turn.
     #[serde(default)]
     pub has_native_children: Option<bool>,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileFirstCallInput {
-    pub profile: String,
-    pub harness: String,
-    pub mcp_policy: Option<String>,
-    pub sampled_turns: usize,
-    pub average_input_tokens: i64,
-}
-
-/// Bounded comparison of completed parent turns, grouped by the exact current
-/// profile snapshot. Median token counts use only that parent's own reported
-/// turn-scoped usage; child usage remains separately attributed in `usage.summary`.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileNativeChildUsage {
-    pub profile: String,
-    pub harness: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_policy: Option<String>,
-    pub sampled_turns: usize,
-    pub turns_with_children: usize,
-    pub turns_without_children: usize,
-    pub turns_with_unknown_children: usize,
-    pub token_samples_with_children: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub median_parent_tokens_with_children: Option<i64>,
-    pub token_samples_without_children: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub median_parent_tokens_without_children: Option<i64>,
 }
 
 /// One usage-summary scope: exactly one of `agent`, `project` or `root`.

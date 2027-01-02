@@ -756,10 +756,6 @@ pub enum TaskExecutionEvent {
         aggregate: bool,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
-    InitialRouteRefused {
-        scope: CommandScope,
-        adoption_wait: Option<TaskRouteWait>,
-    },
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
@@ -908,7 +904,6 @@ pub enum TaskExecutionFact {
 pub enum TaskLaunchFailureClass {
     #[serde(alias = "authentication")]
     Route,
-    LocalRoute,
     Other,
     GateSuperseded,
 }
@@ -1005,15 +1000,12 @@ lifecycle_rules! {
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         REBOOT_UNKNOWN: [Claimed, Running] "host_rebooted" ["unresolved_effect"] => Some(TaskStatus::Held), "blocked:input";
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
-        LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_INFRA: [Claimed] "launch_failed" ["infrastructure"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         RESUME_FRESH: [Running] "resume_failed" ["fresh_session"] => Some(TaskStatus::Ready);
         ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held), "gate:replace_executor";
-        ADOPTED_ROUTE_WAIT: [Claimed] "route_wait" ["adopted_start_refused_before_dispatch"] => Some(TaskStatus::Held);
-        ADOPTED_ROUTE_CONTINUE: [Held] "route_restored" ["adopted_route_current"] => Some(TaskStatus::Claimed);
         ROUTE_WAIT_CONTINUE: [Held] "route_restored" ["retained_route_current"] => Some(TaskStatus::Running);
         ROUTE_WAIT_PROVIDER: [Held] "route_provider_wait" ["retained_route_current_and_provider_held"] => Some(TaskStatus::Held), "provider";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
@@ -1746,13 +1738,8 @@ pub fn reduce_task_execution(
                     scope: scope.clone(),
                 });
             } else {
-                let adopted = attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
                 ATTEMPT_ROUTE_RESUME.apply(&mut attempt.status)?;
-                if adopted {
-                    ADOPTED_ROUTE_CONTINUE.apply_task(&mut state)?;
-                } else {
-                    ROUTE_WAIT_CONTINUE.apply_task(&mut state)?;
-                }
+                ROUTE_WAIT_CONTINUE.apply_task(&mut state)?;
                 state.held_reason = None;
                 intents.push(TaskExecutionIntent::Start {
                     scope: scope.clone(),
@@ -1982,34 +1969,6 @@ pub fn reduce_task_execution(
             state.current_attempt = None;
             state.status = TaskStatus::Held;
             state.held_reason = Some("children".to_owned());
-        }
-        TaskExecutionEvent::InitialRouteRefused {
-            scope,
-            adoption_wait,
-        } => {
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Executor {
-                return Err(invalid_transition(
-                    "initial route refusal requires the executor",
-                ));
-            }
-            attempt.native_work = NativeWorkEvidence::ConfirmedAbsent;
-            if let Some(wait) = adoption_wait {
-                ATTEMPT_ROUTE_WAIT.apply(&mut attempt.status)?;
-                ADOPTED_ROUTE_WAIT.apply_task(&mut state)?;
-                state.held_reason = Some(wait.reason().into());
-                facts.push(TaskExecutionFact::RetainedRouteBlocked {
-                    scope: scope.clone(),
-                    wait: *wait,
-                });
-            } else {
-                ATTEMPT_LAUNCH_ABSENT.apply(&mut attempt.status)?;
-                LAUNCH_LOCAL_ROUTE.apply_task(&mut state)?;
-                facts.push(TaskExecutionFact::LaunchFailed {
-                    scope: scope.clone(),
-                    class: TaskLaunchFailureClass::LocalRoute,
-                });
-            }
         }
         TaskExecutionEvent::LaunchRefused {
             scope,

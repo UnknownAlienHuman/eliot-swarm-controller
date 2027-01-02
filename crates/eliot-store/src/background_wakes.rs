@@ -2,14 +2,13 @@
 
 use super::{
     Error, Result, Store, agent_has_active_stop_tx, command_binding, commit_transaction,
-    format_agent_id, load_agent_by_num, load_turn, parse_agent_id, process_record_from_row,
-    validate_limit, write_binding,
+    format_agent_id, load_agent_by_num, load_turn, parse_agent_id, validate_limit, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
 use eliot_core::{
-    BACKGROUND_SERVER_TOPIC, NATIVE_WAKE_SCOPE_PROCESS_TREE, ProcessIdentity, ProcessRecord,
-    ProcessState, TurnOutcome, TurnState, api::AgentBackgroundWakeView,
+    BACKGROUND_SERVER_TOPIC, NATIVE_WAKE_SCOPE_PROCESS_TREE, ProcessIdentity, TurnOutcome,
+    TurnState, api::AgentBackgroundWakeView,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
@@ -398,29 +397,6 @@ impl Store {
         {
             return Ok(None);
         }
-        let owner = format!("agent:{}#{}", input.agent, input.generation);
-        let process_query = tx.query_row(
-            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-             FROM processes WHERE owner = ?1 AND pid = ?2 AND start_time = ?3
-               AND host_boot_id = ?4",
-            params![
-                owner,
-                input.process.pid,
-                start_time,
-                input.process.host_boot_id
-            ],
-            process_record_from_row,
-        );
-        let proc_row: Option<ProcessRecord> = process_query.optional().map_err(sql_error!())?;
-        let Some(proc_row) = proc_row else {
-            return Ok(None);
-        };
-        if proc_row.owner != owner
-            || proc_row.role != "child"
-            || proc_row.state != ProcessState::Running
-        {
-            return Ok(None);
-        }
         let already_woken = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM background_process_wakes
              WHERE agent = ?1 AND generation = ?2 AND pid = ?3 AND start_time = ?4
@@ -547,38 +523,6 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    pub fn background_wake_process(
-        &self,
-        agent: &str,
-        generation: i64,
-        identity: &ProcessIdentity,
-    ) -> Result<Option<ProcessRecord>> {
-        if generation <= 0 {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "process generation is invalid",
-            ));
-        }
-        let start_time = i64::try_from(identity.start_time)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "process start time is out of range"))?;
-        let direct_owner = format!("agent:{agent}#{generation}");
-        let workspace_owner = format!("workspace:{agent}#{generation}");
-        let process = self.connection.query_row(
-            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-             FROM processes WHERE owner IN (?1, ?2) AND pid = ?3 AND start_time = ?4
-               AND host_boot_id = ?5",
-            params![
-                direct_owner,
-                workspace_owner,
-                identity.pid,
-                start_time,
-                identity.host_boot_id
-            ],
-            process_record_from_row,
-        );
-        process.optional().map_err(sql_error!())
-    }
-
     pub fn next_background_wake(&self, now: i64) -> Result<Option<i64>> {
         self.connection.prepare_cached(
             "SELECT min(at)
@@ -597,7 +541,6 @@ impl Store {
         &self,
         now: i64,
         since: Option<i64>,
-        observed: &HashSet<i64>,
         recheck: &HashSet<String>,
     ) -> Result<Vec<BackgroundWakeRecord>> {
         let mut stmt = self
@@ -616,12 +559,10 @@ impl Store {
                  SELECT rowid FROM background_process_wakes INDEXED BY background_process_wakes_one_open_per_generation
                    WHERE state IN ('waiting','delivering','delivery_pending') AND state='waiting'
                      AND agent IN (
-                         SELECT value FROM json_each(?3)
-                         UNION ALL
                          SELECT agent FROM events WHERE seq > ?2 AND kind IN
                            ('process.exited','agent.stopped','agent.lost','agent.failed','session.ended'))
                  UNION ALL
-                 SELECT w.rowid FROM json_each(?4) AS hint CROSS JOIN background_process_wakes w
+                 SELECT w.rowid FROM json_each(?3) AS hint CROSS JOIN background_process_wakes w
                    ON w.id=hint.value WHERE w.state='waiting'
                  UNION ALL
                  SELECT rowid FROM background_process_wakes INDEXED BY background_wakes_retry
@@ -634,12 +575,7 @@ impl Store {
             )
             .map_err(sql_error!())?;
         stmt.query_map(
-            params![
-                now,
-                since,
-                super::encode_json(observed)?,
-                super::encode_json(recheck)?
-            ],
+            params![now, since, super::encode_json(recheck)?],
             decode_record_row,
         )
         .map_err(sql_error!())?

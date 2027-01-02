@@ -338,10 +338,22 @@ impl Router {
 
     // Only facts with a possible effect need their own checkpoint.
     async fn note_committed_fact(&self, event: &Event) -> Result<bool> {
-        if event.agent.is_none() || event.generation.is_none() {
+        let (Some(agent), Some(generation)) = (&event.agent, event.generation) else {
             return Ok(false);
-        }
+        };
         match (event.source.as_str(), event.kind.as_str()) {
+            ("git", "git.changed") => {
+                if event.data["base_oid"].is_string()
+                    && ["dirty", "committed_paths"]
+                        .iter()
+                        .any(|k| event.data[*k].as_array().is_some_and(|p| !p.is_empty()))
+                {
+                    let mail = self.inner.store.write(|s, now| {
+                        s.overlap_mail(agent, generation, self.inner.mail.limits(), now)
+                    })?;
+                    self.publish_service_mail(mail);
+                }
+            }
             ("daemon", "provider.hold_updated") => self.note_native_auth_hold(event).await?,
             ("daemon", "command.applied" | "command.failed") => {
                 self.reconcile_launch_refusal(event).await?

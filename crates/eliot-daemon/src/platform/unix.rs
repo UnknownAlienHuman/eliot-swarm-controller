@@ -4,11 +4,10 @@
 )]
 
 use super::io_error;
+#[cfg(target_os = "linux")]
 use super::process_observation::unknown_sample;
 #[cfg(target_os = "linux")]
-use super::process_observation::{
-    CommandClass, MAX_PROCESS_SAMPLES, SweepEntry, exited_sample, select_sweep_members,
-};
+use super::process_observation::{MAX_PROCESS_SAMPLES, exited_sample};
 #[cfg(target_os = "linux")]
 use eliot_client::platform::unix::effective_uid;
 use eliot_client::platform::unix::{
@@ -22,9 +21,6 @@ pub(crate) mod supervisor;
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, Result};
 #[cfg(target_os = "linux")]
 use eliot_core::{ProcessIdentity, ProcessRecord, ProcessState};
-use eliot_plugin::process_activity::ProcessActivitySnapshot;
-#[cfg(target_os = "linux")]
-use eliot_plugin::process_activity::ProcessFamilyState;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -292,6 +288,12 @@ async fn wait_member_exit(pid: u32, current: impl FnOnce() -> Result<bool>) -> R
     Ok(())
 }
 
+/// Wait for the exact recorded process to exit on its OS exit event.
+#[cfg(target_os = "linux")]
+pub(crate) async fn wait_process_exit(identity: &ProcessIdentity) -> Result<()> {
+    wait_member_exit(identity.pid, || super::exact_process_alive(identity)).await
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn host_boot_id() -> Result<String> {
     // Other Unix targets lack a shared boot UUID API. Keep the approximation
@@ -522,53 +524,26 @@ impl InspectedLocalPeer {
 #[cfg(target_os = "linux")]
 const MAX_PROC_SCAN_ENTRIES: usize = 65_536;
 
-/// One bounded host-process enumeration shared by a monitoring sweep.
+/// Adoption checks only matching executables and stops at the first open session.
 #[cfg(target_os = "linux")]
-pub(crate) struct LinuxProcessSweep {
-    pub(crate) entries: Vec<SweepEntry>,
-    pub(crate) complete: bool,
-}
-
-/// Enumerate host processes once per sweep. `/proc` is host-wide: the scan
-/// cap applies to this single enumeration, never per owner. A failed scan is
-/// an error (unavailable); truncation or stat errors are incomplete coverage,
-/// and an omitted process is not proof of exit.
-#[cfg(target_os = "linux")]
-pub(crate) fn enumerate_process_sweep() -> Result<LinuxProcessSweep> {
-    let mut sweep = LinuxProcessSweep {
-        entries: Vec::new(),
-        complete: true,
-    };
-    let entries =
-        fs::read_dir("/proc").map_err(|error| io_error("enumerate host processes", error))?;
-    // /proc is host-wide: scanned directory entries are bounded once per
-    // sweep. This never limits spawning or signals a process.
-    for (index, entry) in entries.enumerate() {
-        if index >= MAX_PROC_SCAN_ENTRIES {
-            sweep.complete = false;
-            break;
-        }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                sweep.complete = false;
-                continue;
-            }
-        };
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        match read_linux_process_stat(pid) {
-            Ok(stat) => sweep.entries.push((pid, stat)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => sweep.complete = false,
-        }
-    }
-    Ok(sweep)
+pub(super) fn session_open(image: &str, session: &str) -> bool {
+    fs::read_dir("/proc").is_ok_and(|entries| {
+        entries.take(MAX_PROC_SCAN_ENTRIES).flatten().any(|entry| {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                return false;
+            };
+            fs::read_link(entry.path().join("exe"))
+                .is_ok_and(|path| path.file_name().is_some_and(|name| name == image))
+                && read_linux_process_identity(pid)
+                    .ok()
+                    .and_then(|(_, start)| inspect_process_node(pid, start))
+                    .is_some_and(|node| super::names_session(&node.argv, session))
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -660,7 +635,6 @@ fn process_group_leader_matches(identity: &ProcessGroupIdentity) -> Result<bool>
 pub(crate) fn process_group_leader_exited_unreaped(
     identity: &ProcessGroupIdentity,
 ) -> Result<bool> {
-    validate_process_group_leader(identity)?;
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: this is our retained direct child, and WNOWAIT leaves its exit
     // status waitable so the validated leader continues to anchor its PGID.
@@ -700,19 +674,9 @@ pub(crate) fn process_group_leader_exited_unreaped(
     Ok(true)
 }
 
-/// Check the recorded group while its exact exited leader is still unreaped.
-/// Only that revalidated leader is excluded; every other PGID member retains it.
-#[cfg(target_os = "linux")]
-pub(crate) fn process_group_empty_except_leader(identity: &ProcessGroupIdentity) -> Result<bool> {
-    if !process_group_leader_exited_unreaped(identity)? || identity.live_member()?.is_some() {
-        return Ok(false);
-    }
-    process_group_leader_exited_unreaped(identity)
-}
-
 #[cfg(target_os = "linux")]
 impl ProcessGroupIdentity {
-    fn live_member(&self) -> Result<Option<(u32, u64)>> {
+    pub(super) fn live_member(&self) -> Result<Option<(u32, u64)>> {
         let entries = fs::read_dir("/proc")
             .map_err(|error| io_error("enumerate retained process group", error))?;
         for (index, entry) in entries.enumerate() {
@@ -763,10 +727,6 @@ fn read_linux_process_identity(pid: u32) -> std::io::Result<(i32, u64)> {
     Ok((stat.pgid, stat.start_ticks))
 }
 
-#[cfg(target_os = "linux")]
-/// Handle deletion is unavailable off Windows: always keep a directory whose
-/// daemon lock file is present.
-
 /// Group probe for a leader recorded by an earlier daemon, after
 /// `recorded_process_alive` showed that leader is gone.
 #[cfg(target_os = "linux")]
@@ -812,9 +772,6 @@ pub(crate) struct ProcessObserver {
     group: ProcessGroupIdentity,
     root: ProcessIdentity,
     root_exit: Option<Option<i32>>,
-    activity: ProcessActivitySnapshot,
-    activity_counters: std::collections::HashMap<ProcessIdentity, (u64, u64, u64)>,
-    retired_counters: (u64, u64, u64),
 }
 
 #[cfg(target_os = "linux")]
@@ -846,23 +803,16 @@ impl ProcessObserver {
             group,
             root,
             root_exit: None,
-            activity: ProcessActivitySnapshot::UNKNOWN,
-            activity_counters: std::collections::HashMap::new(),
-            retired_counters: (0, 0, 0),
         })
     }
 
-    pub(crate) fn group_is_current(&self) -> bool {
+    fn group_is_current(&self) -> bool {
         read_linux_process_identity(self.group.pid).ok()
             == Some((self.group.pgid, self.group.start_ticks))
     }
 
     pub(crate) fn record_root_exit(&mut self, code: Option<i32>) {
         self.root_exit = Some(code);
-    }
-
-    pub(crate) fn activity_snapshot(&self) -> ProcessActivitySnapshot {
-        self.activity
     }
 
     pub(crate) fn known_process_group_empty(&self) -> Result<bool> {
@@ -877,37 +827,6 @@ impl ProcessObserver {
     }
 
     pub(crate) fn snapshot(&mut self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
-        self.snapshot_with(owner, now, enumerate_process_sweep)
-    }
-
-    /// Snapshot with the host enumeration injected: production passes
-    /// [`enumerate_process_sweep`], while tests inject a refusing enumerator
-    /// scoped to that snapshot instead of counting through a process global.
-    fn snapshot_with<E>(&mut self, owner: &str, now: i64, enumerate: E) -> Result<ProcessSnapshot>
-    where
-        E: FnOnce() -> Result<LinuxProcessSweep>,
-    {
-        let leader_before = self.group_is_current();
-        if !leader_before {
-            // Keep the existing load bound: a dead group avoids a host-wide
-            // sweep, and its exit path owns family settlement.
-            let empty = LinuxProcessSweep {
-                entries: Vec::new(),
-                complete: false,
-            };
-            return Ok(self.snapshot_from_sweep(owner, now, &empty, false));
-        }
-        let sweep = enumerate()?;
-        Ok(self.snapshot_from_sweep(owner, now, &sweep, leader_before))
-    }
-
-    pub(crate) fn snapshot_from_sweep(
-        &mut self,
-        owner: &str,
-        now: i64,
-        sweep: &LinuxProcessSweep,
-        leader_before: bool,
-    ) -> ProcessSnapshot {
         let root = ProcessSample {
             record: ProcessRecord {
                 identity: self.root.clone(),
@@ -924,103 +843,59 @@ impl ProcessObserver {
             samples: vec![self.refresh(&root, now)],
             complete: false,
         };
-        if !leader_before {
-            self.activity = ProcessActivitySnapshot::UNKNOWN;
-            return snapshot;
+        if !self.group_is_current() {
+            return Ok(snapshot);
         }
-        // The shared scan cap was applied once during enumeration; the member
-        // cap below applies per owner. This never limits spawning or signals.
-        snapshot.complete = sweep.complete;
-        let (members, members_complete) = select_sweep_members(
-            &sweep.entries,
-            self.group.pgid,
-            self.root.pid,
-            MAX_PROCESS_SAMPLES.saturating_sub(1),
-        );
-        if !members_complete {
-            snapshot.complete = false;
+        let entries =
+            fs::read_dir("/proc").map_err(|error| io_error("enumerate host processes", error))?;
+        let mut complete = true;
+        let mut members = Vec::new();
+        for (index, entry) in entries.enumerate() {
+            if index >= MAX_PROC_SCAN_ENTRIES {
+                complete = false;
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat = match read_linux_process_stat(pid) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            if pid == self.root.pid || stat.pgid != self.group.pgid {
+                continue;
+            }
+            if members.len() >= MAX_PROCESS_SAMPLES.saturating_sub(1) {
+                complete = false;
+                break;
+            }
+            members.push((pid, stat));
         }
+        if !self.group_is_current() {
+            return Ok(snapshot);
+        }
+        snapshot.complete = complete;
         snapshot.samples.extend(
             members
                 .into_iter()
                 .map(|(pid, stat)| self.sample(pid, stat, "child", owner, now)),
         );
-        // Verify the root and its children across each I/O read.
-        let mut current = std::collections::HashMap::new();
-        let mut activity_complete = snapshot.complete;
-        for sample in &snapshot.samples {
-            let identity = &sample.record.identity;
-            let Some((cpu_time_ns, (read_bytes, written_bytes))) =
-                sample.cpu_time_ns.and_then(|cpu| {
-                    process_io_bytes(identity.pid, identity.start_time, self.group.pgid)
-                        .map(|io| (cpu, io))
-                })
-            else {
-                // Linux can deny /proc/<pid>/io for an unreaped zombie.
-                // Retire its last counters below, just like a reaped member.
-                if sample.record.state != ProcessState::Exited {
-                    activity_complete = false;
-                }
-                continue;
-            };
-            current.insert(identity.clone(), (cpu_time_ns, read_bytes, written_bytes));
-        }
-        if !self.group_is_current() {
-            // The identity-bound leader is the authority for this PGID. A
-            // changed leader invalidates both newly seen members and activity.
-            snapshot.samples.truncate(1);
-            snapshot.complete = false;
-            activity_complete = false;
-        }
-        if activity_complete {
-            for (identity, counters) in &self.activity_counters {
-                if !current.contains_key(identity) {
-                    self.retired_counters.0 = self.retired_counters.0.saturating_add(counters.0);
-                    self.retired_counters.1 = self.retired_counters.1.saturating_add(counters.1);
-                    self.retired_counters.2 = self.retired_counters.2.saturating_add(counters.2);
-                }
-            }
-            for (identity, counters) in &mut current {
-                if let Some(previous) = self.activity_counters.get(identity) {
-                    counters.0 = counters.0.max(previous.0);
-                    counters.1 = counters.1.max(previous.1);
-                    counters.2 = counters.2.max(previous.2);
-                }
-            }
-            self.activity_counters = current;
-        }
-        let family_live = snapshot
-            .samples
-            .iter()
-            .any(|sample| sample.record.state == ProcessState::Running);
-        self.activity = if activity_complete && family_live {
-            let totals = self.activity_counters.values().fold(
-                self.retired_counters,
-                |mut total, counters| {
-                    total.0 = total.0.saturating_add(counters.0);
-                    total.1 = total.1.saturating_add(counters.1);
-                    total.2 = total.2.saturating_add(counters.2);
-                    total
-                },
-            );
-            ProcessActivitySnapshot {
-                family: ProcessFamilyState::Live,
-                complete: true,
-                cpu_time_ns: Some(totals.0),
-                read_bytes: Some(totals.1),
-                written_bytes: Some(totals.2),
-            }
-        } else {
-            ProcessActivitySnapshot {
-                family: if family_live {
-                    ProcessFamilyState::Live
-                } else {
-                    ProcessFamilyState::Unknown
-                },
-                ..ProcessActivitySnapshot::UNKNOWN
-            }
-        };
-        snapshot
+        Ok(snapshot)
     }
 
     pub(crate) fn register_pid(
@@ -1057,7 +932,7 @@ impl ProcessObserver {
         Ok(self.sample(pid, stat, role, owner, now))
     }
 
-    pub(crate) fn refresh(&self, old: &ProcessSample, now: i64) -> ProcessSample {
+    fn refresh(&self, old: &ProcessSample, now: i64) -> ProcessSample {
         if old.record.identity == self.root
             && let Some(code) = self.root_exit
         {
@@ -1127,9 +1002,6 @@ impl ProcessObserver {
             "process observation requires Linux boot and birth identity",
         ))
     }
-    pub(crate) fn activity_snapshot(&self) -> ProcessActivitySnapshot {
-        ProcessActivitySnapshot::UNKNOWN
-    }
     pub(crate) fn register_pid(
         &self,
         _pid: u32,
@@ -1141,9 +1013,6 @@ impl ProcessObserver {
             ErrorCode::Unsupported,
             "process observation requires Linux boot and birth identity",
         ))
-    }
-    pub(crate) fn refresh(&self, old: &ProcessSample, now: i64) -> ProcessSample {
-        unknown_sample(old, now)
     }
     pub(crate) fn record_root_exit(&mut self, _code: Option<i32>) {}
 
@@ -1163,14 +1032,10 @@ fn unknown_process_identity(action: &str, error: std::io::Error) -> Error {
     )
 }
 
-/// Ancestor depth bound for heavy attribution: the harness wrapper, driver
-/// and compiler sit within a few levels; anything deeper is not one command.
-#[cfg(target_os = "linux")]
-const HEAVY_ANCESTOR_DEPTH: usize = 8;
 /// Cap on one argv read: only the program plus its first tokens ever matter
 /// downstream, and the full body never persists.
 #[cfg(target_os = "linux")]
-const MAX_HEAVY_ARGV_TOKENS: usize = 64;
+const MAX_ARGV_TOKENS: usize = 64;
 
 /// Bounded argv for one Linux process from `/proc/<pid>/cmdline`
 /// (`proc(5)`). Missing, unreadable, empty, overlong or exited processes
@@ -1184,68 +1049,19 @@ fn proc_argv(pid: u32) -> Option<Vec<String>> {
     }
     let file = fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
     let body = super::process_observation::read_bounded_cmdline(file)?;
-    let mut args = eliot_core::split_unix_cmdline(&body);
-    if args.is_empty() || args.len() > MAX_HEAVY_ARGV_TOKENS {
+    let mut args: Vec<_> = body
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| std::str::from_utf8(part).ok().map(str::to_owned))
+        .collect();
+    if args.is_empty() || args.len() > MAX_ARGV_TOKENS {
         return None;
     }
     if args.iter().any(|token| token.len() > 32_768) {
         return None;
     }
-    args.truncate(MAX_HEAVY_ARGV_TOKENS);
+    args.truncate(MAX_ARGV_TOKENS);
     Some(args)
-}
-
-/// Parent pid for heavy attribution from `/proc/<pid>/stat` (`proc(5)`):
-/// the comm field may hold spaces and parens, so the fields after the last
-/// `)` are read and the ppid is the second one. Missing or unparsable
-/// results fail closed to None.
-#[cfg(target_os = "linux")]
-fn proc_parent_pid(pid: u32) -> Option<u32> {
-    if pid == 0 {
-        return None;
-    }
-    let file = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
-    let body = super::process_observation::read_bounded_cmdline(file)?;
-    let text = std::str::from_utf8(&body).ok()?;
-    let after = text.rsplit(')').next()?;
-    let mut fields = after.split_whitespace();
-    let _state = fields.next()?;
-    let ppid: u32 = fields.next()?.parse().ok()?;
-    if ppid == 0 {
-        return None;
-    }
-    Some(ppid)
-}
-
-/// Bounded program identity for one Linux process: its own argv plus
-/// ancestors' argv (nearest first) resolve through harness plumbing (console
-/// hosts, the shell wrapper) to the program that actually consumed the
-/// resources, via `eliot_core::resolve_heavy_category`. Missing, unreadable
-/// or exited processes fail closed to None; only the first 64 KiB of each
-/// cmdline are ever read and full argv never persists.
-#[cfg(target_os = "linux")]
-pub(crate) fn resolve_heavy_category(pid: u32) -> Option<CommandClass> {
-    let own = proc_argv(pid)?;
-    let mut ancestors: Vec<Vec<String>> = Vec::new();
-    let mut seen: Vec<u32> = vec![pid];
-    let mut cursor = proc_parent_pid(pid);
-    while let Some(ppid) = cursor {
-        if ancestors.len() >= HEAVY_ANCESTOR_DEPTH || seen.contains(&ppid) || ppid == 0 {
-            break;
-        }
-        seen.push(ppid);
-        match proc_argv(ppid) {
-            Some(argv) => {
-                ancestors.push(argv);
-                cursor = proc_parent_pid(ppid);
-            }
-            None => break,
-        }
-    }
-    eliot_core::resolve_heavy_category(&own, &ancestors).map(|category| CommandClass {
-        category,
-        source: eliot_core::CATEGORY_SOURCE_CMDLINE,
-    })
 }
 
 pub(crate) struct PinnedProcess;
@@ -1273,32 +1089,6 @@ pub(crate) fn process_start_unix_ms(start_ticks: u64) -> Option<i64> {
     btime
         .checked_mul(1_000)?
         .checked_add(ticks.checked_mul(1_000)? / ticks_per_second)
-}
-
-/// Read logical byte counters from one birth-checked process. The two stat
-/// reads bracket `/proc/<pid>/io` so PID reuse or exit races make coverage
-/// incomplete instead of looking like inactivity.
-#[cfg(target_os = "linux")]
-fn process_io_bytes(pid: u32, start_ticks: u64, pgid: i32) -> Option<(u64, u64)> {
-    let before = read_linux_process_stat(pid).ok()?;
-    if before.start_ticks != start_ticks || before.pgid != pgid {
-        return None;
-    }
-    let contents = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
-    let mut read_bytes = None;
-    let mut written_bytes = None;
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("rchar:") {
-            read_bytes = value.trim().parse().ok();
-        } else if let Some(value) = line.strip_prefix("wchar:") {
-            written_bytes = value.trim().parse().ok();
-        }
-    }
-    let after = read_linux_process_stat(pid).ok()?;
-    if after.start_ticks != start_ticks || after.pgid != pgid {
-        return None;
-    }
-    Some((read_bytes?, written_bytes?))
 }
 
 pub(crate) fn pin_process(_identity: &eliot_core::ProcessIdentity) -> Option<PinnedProcess> {

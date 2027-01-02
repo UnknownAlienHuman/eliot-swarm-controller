@@ -124,14 +124,20 @@ pub(crate) enum CliCommand {
     Project(ProjectArgs),
     /// Discover one page of native sessions through an explicit profile.
     Discover(DiscoverArgs),
+    /// Continue a discovered session as a Task in its Project or as a chat.
+    Adopt {
+        session: String,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        chat: bool,
+    },
     /// List installed harness executables with versions. Starts no model
     /// turn and performs no inference.
     Harnesses,
-    /// Report harness self-checks and missing profile executables. Read-only;
+    /// Show harness health and current repairs. Read-only;
     /// starts no model turn and performs no inference.
     Doctor,
-    /// Read heavy child-process episodes with per-Agent totals over a window.
-    Heavy(HeavyArgs),
     /// Read a harness native model catalogue through its own read-only
     /// method. Starts no model turn and performs no inference.
     Models(ModelsArgs),
@@ -251,7 +257,7 @@ pub(crate) enum CliCommand {
     /// Read or decide Owner inbox items, or read Agent mail.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox(OwnerInboxArgs),
-    /// Read or compare-and-swap shared variables.
+    /// Share project variables with their writer and time.
     Var(VarArgs),
     /// Show current workers and their file areas.
     Who(WhoArgs),
@@ -523,22 +529,13 @@ pub(crate) struct DiscoverArgs {
     pub(crate) after: Option<String>,
     #[arg(long)]
     pub(crate) archived: bool,
-    /// Recheck this session on the selected inventory page for Task adoption.
-    #[arg(long, value_name = "NATIVE_REF", requires_all = ["scope", "project", "route"])]
-    pub(crate) check_adoption: Option<String>,
-    /// Registered Project for the read-only adoption preflight.
-    #[arg(long, value_name = "PROJECT", requires = "check_adoption")]
-    pub(crate) project: Option<String>,
-    /// Accepted Task route for the read-only adoption preflight.
-    #[arg(long, value_name = "ROUTE", requires = "check_adoption")]
-    pub(crate) route: Option<String>,
     #[command(flatten)]
     pub(crate) page: PageArgs,
 }
 
 #[derive(Args)]
 pub(crate) struct ModelsArgs {
-    /// Harness code: codex|claude|muse|muse-agent|opencode|antigravity|qwen-code. Omitted lists
+    /// Harness code: codex|claude|muse|muse-agent|opencode|antigravity|qwen-code|grok-build. Omitted lists
     /// every harness through the unified catalogue.
     #[arg(long, value_name = "HARNESS")]
     pub(crate) harness: Option<String>,
@@ -571,7 +568,7 @@ pub(crate) struct ModelsArgs {
 
 #[derive(Args)]
 pub(crate) struct QuotaArgs {
-    /// Harness code: codex|claude|muse|opencode|antigravity|qwen-code.
+    /// Harness code: codex|claude|muse|opencode|antigravity|qwen-code|grok-build.
     #[arg(long, value_name = "HARNESS")]
     pub(crate) harness: String,
     /// Optional named profile selecting the native route/account. Omitted
@@ -607,7 +604,7 @@ pub(crate) struct LaunchArgs {
     /// role is the default role; the CLI preserves omission for replay identity.
     #[arg(long, value_name = "ROLE", conflicts_with_all = ["profile", "harness"])]
     pub(crate) role: Option<String>,
-    /// Ad-hoc Owner launch harness (codex|claude|muse|opencode|antigravity|qwen-code).
+    /// Ad-hoc Owner launch harness (codex|claude|muse|opencode|antigravity|qwen-code|grok-build).
     /// The daemon freezes a profile-equivalent snapshot from built-in
     /// per-harness defaults plus --model/--effort/--auth. Owner-only.
     #[arg(long, value_name = "HARNESS")]
@@ -909,17 +906,6 @@ pub(crate) struct StatsArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct HeavyArgs {
-    #[command(flatten)]
-    pub(crate) agent: OptionalAgent,
-    #[command(flatten)]
-    pub(crate) generation: GenerationArgs,
-    /// Window in seconds; defaults to 3600.
-    #[arg(long, value_name = "SECS")]
-    pub(crate) window_secs: Option<u64>,
-}
-
-#[derive(Args)]
 pub(crate) struct UsageArgs {
     #[arg(
         value_name = "AGENT",
@@ -1040,12 +1026,6 @@ pub(crate) enum TaskCommand {
             required_unless_present = "definition"
         )]
         definition_json: Option<String>,
-    },
-    /// Admit a released Muse session using a JSON request with a retained adoption ID.
-    Adopt {
-        /// Read the complete request from FILE. Use - to read stdin.
-        #[arg(value_name = "FILE")]
-        request: PathBuf,
     },
     /// Start a manager Attempt to plan an aggregate Task.
     ManagerStart {
@@ -1180,6 +1160,8 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         after: Option<String>,
     },
+    /// Show Git changes to the Task, authors, dates and final result.
+    History { task_id: String },
     /// Read one Task section, or `detail` for retained Attempt, turn and Stop WIP receipts.
     Get {
         #[arg(long)]
@@ -1705,6 +1687,8 @@ pub(crate) struct VarArgs {
 
 #[derive(Args)]
 pub(crate) struct WhoArgs {
+    #[arg(value_name = "PATH")]
+    pub(crate) path: Option<String>,
     #[arg(long, value_name = "PROJECT")]
     pub(crate) project: Option<String>,
     /// Include bounded recent Git history per worker.
@@ -1857,22 +1841,6 @@ pub(crate) struct StoreArgs {
 pub(crate) enum StoreCommand {
     /// Rebuild the Store and enable incremental vacuum after a disk-space preflight.
     Compact,
-    /// Estimate retention effects from a read-only Store snapshot.
-    RetentionPreview(RetentionPreviewArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct RetentionPreviewArgs {
-    #[arg(long, conflicts_with = "events_seconds", value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) events_days: Option<i64>,
-    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) events_seconds: Option<i64>,
-    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) processes_seconds: Option<i64>,
-    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) commands_days: Option<i64>,
-    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    pub(crate) mail_days: Option<i64>,
 }
 
 #[derive(Args)]
@@ -1983,11 +1951,11 @@ pub(crate) struct MsgAckArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum VarCommand {
-    /// Write one variable, optionally guarded by its expected version.
+    /// Set a shared variable.
     Set(VarSetArgs),
-    /// Read one variable value with its version and writer.
+    /// Read a variable, its writer and time.
     Get(VarGetArgs),
-    /// Page variable keys and their versions within a readable scope.
+    /// List variable keys, writers and times.
     List(VarListArgs),
 }
 
@@ -2022,10 +1990,6 @@ pub(crate) struct VarSetArgs {
     /// Parse the value (inline or from --value-file) as JSON instead of storing it as a string.
     #[arg(long)]
     pub(crate) as_json: bool,
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) expect_version: Option<i64>,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) note: Option<String>,
 }
 
 #[derive(Args)]
@@ -2034,16 +1998,6 @@ pub(crate) struct VarGetArgs {
     pub(crate) key: String,
     #[arg(long, value_name = "SCOPE")]
     pub(crate) scope: Option<String>,
-    /// Wait until the version differs from this baseline (absent rows read
-    /// as version 0) instead of reading once.
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) after_version: Option<i64>,
-    /// Wait up to SECS for the version change (0 reads once; extreme values
-    /// are rejected). Each wait RPC long-polls the server for up to 30
-    /// seconds under one checked absolute deadline. A positive wait requires
-    /// --after-version.
-    #[arg(long, value_name = "SECS")]
-    pub(crate) wait: Option<u64>,
 }
 
 #[derive(Subcommand)]
@@ -2062,11 +2016,6 @@ pub(crate) struct ClaimSetArgs {
     pub(crate) glob: String,
     #[command(flatten)]
     pub(crate) agent: OptionalAgent,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) note: Option<String>,
-    /// Claim lifetime in seconds (1 to 86400, default 3600).
-    #[arg(long, value_name = "SECS")]
-    pub(crate) ttl_secs: Option<u64>,
 }
 
 #[derive(Args)]
@@ -2349,6 +2298,9 @@ pub(crate) enum PluginCommand {
     /// Internal Qwen Code plugin entry point (hidden).
     #[command(name = "qwen-code", hide = true)]
     QwenCode,
+    /// Internal Grok Build plugin entry point (hidden).
+    #[command(name = "grok-build", hide = true)]
+    GrokBuild,
     /// Internal Antigravity command-hook entry point (hidden).
     #[command(name = "antigravity-hook", hide = true)]
     AntigravityHook,

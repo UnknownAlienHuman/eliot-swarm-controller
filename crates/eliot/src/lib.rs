@@ -7,8 +7,7 @@ use eliot_core::api::{
     HarnessCapabilities,
     auth_login::{
         MAX_NATIVE_AUTH_HELPER_FRAME_BYTES, NATIVE_AUTH_HELPER_PROTOCOL_VERSION,
-        NativeAuthHelperReply, NativeAuthHelperRequest, NativeAuthInvocationData,
-        NativeAuthOperation,
+        NativeAuthHelperReply, NativeAuthHelperRequest, NativeAuthOperation,
     },
     desktop_recovery::{
         DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION, DesktopRecoveryHelperReply,
@@ -34,9 +33,10 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
         eliot_plugin_muse_agent::DECLARATION,
         eliot_plugin_antigravity::settings::DECLARATION,
         eliot_plugin_qwen_code::settings::DECLARATION,
+        eliot_plugin_grok_build::settings::DECLARATION,
     ]);
     type Builder = eliot_core::api::harness::HarnessCapabilitiesBuilder;
-    let declarations: [(&str, Builder); 7] = [
+    let declarations: [(&str, Builder); 8] = [
         ("codex", eliot_plugin_codex::capabilities::declaration),
         ("claude", eliot_plugin_claude::capabilities::declaration),
         ("opencode", eliot_plugin_opencode::capabilities::declaration),
@@ -49,6 +49,10 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
         (
             "qwen-code",
             eliot_plugin_qwen_code::capabilities::declaration,
+        ),
+        (
+            "grok-build",
+            eliot_plugin_grok_build::capabilities::declaration,
         ),
     ];
     eliot_core::api::register_harness_capabilities(declarations)
@@ -246,12 +250,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
             let invocation = capabilities
                 .and_then(|capabilities| capabilities.login)
                 .and_then(|command| (command.resolve)())
-                .filter(|(executable, _)| executable.is_absolute())
-                .map(|(executable, args)| NativeAuthInvocationData {
-                    executable,
-                    args,
-                    environment: Vec::new(),
-                });
+                .filter(|invocation| invocation.executable.is_absolute());
             Ok(NativeAuthHelperReply::ResolveLogin {
                 protocol_version,
                 invocation,
@@ -261,17 +260,17 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
             let state = capabilities
                 .and_then(|capabilities| capabilities.signed_in_check)
                 .and_then(|check| {
-                    let (executable, args) = (check.command.resolve)()?;
+                    let invocation = (check.command.resolve)()?;
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()?;
                     let output = runtime
                         .block_on(eliot_client::process::bounded_output_with_env(
-                            &executable,
-                            &args,
+                            &invocation.executable,
+                            &invocation.args,
                             None,
-                            &[],
+                            &invocation.environment,
                             64 * 1024,
                             Duration::from_secs(20),
                         ))

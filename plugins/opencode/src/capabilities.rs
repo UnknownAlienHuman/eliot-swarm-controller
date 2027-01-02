@@ -54,6 +54,19 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         files.plugins_dir.as_str(),
     ]);
     HarnessCapabilities {
+        discovery_store: Some(|profile, env| {
+            if profile.get("local_provider").is_some() {
+                return Err(eliot_core::Error::new(
+                    eliot_core::ErrorCode::ProfileError,
+                    "OpenCode local providers use a private store. Select a native-login profile for external sessions.",
+                ));
+            }
+            let keys = crate::settings::load()?.env;
+            Ok(serde_json::json!([
+                env[&keys.database],
+                env[&keys.xdg_data_home]
+            ]))
+        }),
         task_caller_identity: Some((
             leak_str(&settings.protocol.session_id_meta),
             leak_str(&env.session_id),
@@ -130,7 +143,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         effort: true,
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::SessionInstructionsFile,
         project_instruction_read: instructions.project_read,
-        user_instruction_files: instructions.user_files,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::Workspace),
         native_delete: true,
         // Verbatim native/eliot-context.ts blobs from ebece3895 and 16319c88e.
@@ -168,15 +180,16 @@ fn auth_command() -> Option<NativeAuthInvocation> {
         .ok()?
         .into_iter()
         .find(|path| path.is_absolute())?;
-    Some((
-        exe,
-        settings
+    Some(NativeAuthInvocation {
+        executable: exe,
+        args: settings
             .auth
             .args
             .iter()
             .map(|arg| arg.as_str().into())
             .collect(),
-    ))
+        environment: Vec::new(),
+    })
 }
 
 fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAuthState {

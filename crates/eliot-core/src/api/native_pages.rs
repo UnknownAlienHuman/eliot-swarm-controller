@@ -17,9 +17,11 @@ pub enum DiscoverCustody {
     Unknown,
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscoverSubject {
     pub native_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub workspace: Option<String>,
     pub state: String,
     pub created_at: Option<i64>,

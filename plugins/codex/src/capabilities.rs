@@ -213,7 +213,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         route_client_key_env_selector: Some(is_route_selector_env_name),
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::DeveloperInstructions,
         project_instruction_read: instructions.project_read,
-        user_instruction_files: instructions.user_files,
         requires_pass_env: true,
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",
@@ -224,7 +223,7 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             guard_file,
             binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
-        native_discovery: true,
+        discovery_store: Some(|profile, _| Ok(profile["pass_env_values"].clone())),
         reconcile_unfinished_tools: true,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore),
         native_delete: true,

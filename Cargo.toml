@@ -13,6 +13,7 @@ members = [
     "plugins/opencode",
     "plugins/antigravity",
     "plugins/qwen-code",
+    "plugins/grok-build",
     "apps/swarm-desktop",
     "build/swarm-dev",
     "extensions/local-model",
@@ -37,6 +38,7 @@ eliot-plugin-claude = { path = "plugins/claude" }
 eliot-plugin-opencode = { path = "plugins/opencode" }
 eliot-plugin-antigravity = { path = "plugins/antigravity" }
 eliot-plugin-qwen-code = { path = "plugins/qwen-code" }
+eliot-plugin-grok-build = { path = "plugins/grok-build" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 schemars = "=1.2.3"

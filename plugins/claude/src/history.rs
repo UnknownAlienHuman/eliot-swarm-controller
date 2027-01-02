@@ -1,4 +1,4 @@
-//! Claude's native transcript cleanup.
+//! Claude's native transcript inventory and cleanup.
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
@@ -27,6 +27,107 @@ pub(crate) fn claude_scope(config_dir: Option<&str>) -> String {
         }
         None => "claude-config:default".to_owned(),
     }
+}
+
+pub(crate) fn discover(raw: &Value) -> Result<Value> {
+    use eliot_core::api::DiscoverSubject;
+    use std::io::{BufRead, BufReader, Read};
+    let query: eliot_plugin::DiscoverParams = decode(raw, "Invalid Claude discovery")?;
+    if query.archived {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Claude does not list archived sessions",
+        ));
+    }
+    let files = crate::settings::load()?.files;
+    let env = &query.target_environment;
+    let scope = claude_scope(env[&files.config_dir_env].as_str());
+    let mut inventory = Vec::new();
+    let mut open = std::collections::HashSet::new();
+    let entries = |path: PathBuf| std::fs::read_dir(path).into_iter().flatten().flatten();
+    for root in transcript_roots(env, &scope).unwrap_or_default() {
+        for entry in entries(root.join("sessions")) {
+            if let Some(pid) = entry
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                && eliot_plugin::native_transport::process_birth_identity(pid).is_ok()
+                && let Ok(bytes) = std::fs::read(entry.path())
+                && let Ok(record) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(id) = record["sessionId"].as_str()
+            {
+                open.insert(id.to_owned());
+            }
+        }
+        for project in entries(root.join(&files.projects_dir)) {
+            for entry in entries(project.path()) {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "jsonl")
+                    && let Some(id) = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|id| is_native_uuid(id))
+                    && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+                {
+                    inventory.push((modified, id.to_owned(), path));
+                }
+            }
+        }
+    }
+    inventory.sort_unstable_by(|a, b| b.cmp(a));
+    // A resumed session can have transcripts in more than one project directory.
+    let mut seen = std::collections::HashSet::new();
+    inventory.retain(|(_, id, _)| seen.insert(id.clone()));
+    let start = query
+        .cursor
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| Error::invalid_field("cursor", "a transcript offset"))?;
+    let next = start.saturating_add(query.limit);
+    let cursor = (next < inventory.len()).then(|| next.to_string());
+    let subjects = inventory
+        .into_iter()
+        .skip(start)
+        .take(query.limit)
+        .filter_map(|(modified, id, path)| {
+            let file = std::fs::File::open(path).ok()?;
+            for line in BufReader::new(file.take(1 << 20))
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if record["type"] == "user" && record["sessionId"] == id {
+                    let content = &record["message"]["content"];
+                    let title = content.as_str().or_else(|| content[0]["text"].as_str());
+                    return Some(DiscoverSubject {
+                        state: if open.contains(&id) {
+                            "active"
+                        } else {
+                            "unknown"
+                        }
+                        .into(),
+                        native_ref: id,
+                        workspace: record["cwd"].as_str().map(str::to_owned),
+                        title: title.map(|text| eliot_core::bound_chars(text, 256)),
+                        updated_at: modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_millis() as i64),
+                        ..Default::default()
+                    });
+                }
+            }
+            None
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"harness":"claude","native_scope":scope,"subjects":subjects,"next_cursor":cursor,
+        "coverage":{"kind":"transcripts","complete":cursor.is_none()}}),
+    )
 }
 
 pub(crate) async fn delete(raw: &Value) -> Result<Value> {

@@ -15,11 +15,15 @@
 //! - `HCBT_CREATEWND`: the window is noted, unchanged.
 //! - `HCBT_ACTIVATE`, the first one (inside WinUI's first show, before
 //!   XAML draws): a window closed maximized is maximized, and a start asked
-//!   to be minimized is minimized right after that show returns. Neither
-//!   the start's show command nor `WS_MAXIMIZE` at creation survives
-//!   WinUI's first show (observed live: `start /min` opened a restored
-//!   window over the owner's work); a minimized window restores maximized,
-//!   which Reactor's own maximized placement would not keep.
+//!   to be minimized is cloaked. Neither the start's show command nor
+//!   `WS_MAXIMIZE` at creation survives WinUI's first show (observed live:
+//!   `start /min` opened a restored window over the owner's work); a
+//!   minimized window restores maximized, which Reactor's own maximized
+//!   placement would not keep.
+//!
+//! The cloaked window is minimized and shown to the taskbar after its first
+//! frame ([`prepare`]): WinUI fails in its first frame (0x80040111 out of
+//! `CXcpDispatcher::Tick`) when the window is minimized before it.
 //!
 //! The close request captures the normal bounds and maximized state while
 //! the window is still live, before releasing the daemon.
@@ -44,6 +48,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
@@ -173,8 +178,8 @@ impl Drop for Hook {
 }
 
 /// `CBTProc`: note the WinUI window as it is created; at its first
-/// activation minimize it right after when the start asked so, and maximize
-/// it when it closed maximized. Every event passes on unchanged.
+/// activation cloak it when the start asked for a minimized one, and
+/// maximize it when it closed maximized. Every event passes on unchanged.
 unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let window = wparam as HWND;
     if code == HCBT_CREATEWND as i32 && WINDOW.get().is_null() && is_winui(window) {
@@ -186,12 +191,8 @@ unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
             WINDOW_ID.store(window as isize, Ordering::Relaxed);
         }
     } else if code == HCBT_ACTIVATE as i32 && window == WINDOW.get() {
-        if MINIMIZE.take() {
-            // Once WinUI's first show returns, not inside its activation:
-            // minimizing the window being activated made it the foreground
-            // window although the start asked for none (observed live).
-            // SAFETY: a thread timer with a callback, no window.
-            unsafe { SetTimer(std::ptr::null_mut(), 0, 0, Some(minimize)) };
+        if MINIMIZE.get() {
+            cloak(window, true);
         }
         if MAXIMIZE.take() {
             maximize(window);
@@ -201,10 +202,16 @@ unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
+/// The first size report: the first frame has laid the window out.
 pub fn prepare() -> bool {
     let Some(w) = crate::app_window::own_window() else {
         return false;
     };
+    if MINIMIZE.take() {
+        // Outside of the window's own update.
+        // SAFETY: a thread timer with a callback, no window.
+        unsafe { SetTimer(std::ptr::null_mut(), 0, 0, Some(minimize)) };
+    }
     // SAFETY: the UI thread installs its own window's callback once shown.
     unsafe { SetWindowSubclass(w, Some(intercept), 1, 0) != 0 }
 }
@@ -284,8 +291,22 @@ pub fn hidden() -> bool {
         && (unsafe { IsIconic(window) } != 0 || unsafe { IsWindowVisible(window) } == 0)
 }
 
-/// `TIMERPROC` of the one-shot timer set at the first activation: minimize
-/// the window without activating anything.
+/// Keep the window out of sight while WinUI draws it as a shown one.
+fn cloak(window: HWND, on: bool) {
+    let on = i32::from(on);
+    // SAFETY: a window of this process; the attribute is one BOOL.
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_CLOAK as u32,
+            (&raw const on).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+}
+
+/// `TIMERPROC` of the one-shot timer set after the first frame: minimize
+/// the window without activating anything and end its cloak.
 unsafe extern "system" fn minimize(_: HWND, _: u32, timer: usize, _: u32) {
     // SAFETY: this thread's timer, ended at its first call.
     unsafe { KillTimer(std::ptr::null_mut(), timer) };
@@ -293,6 +314,7 @@ unsafe extern "system" fn minimize(_: HWND, _: u32, timer: usize, _: u32) {
     if !window.is_null() {
         // SAFETY: the WinUI window of this thread.
         unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
+        cloak(window, false);
     }
 }
 

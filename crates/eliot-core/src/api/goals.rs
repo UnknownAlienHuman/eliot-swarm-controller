@@ -21,33 +21,8 @@ pub const MAX_GOAL_CHECK_ARGS: usize = 32;
 pub const MIN_GOAL_CHECK_TIMEOUT_MS: i64 = 1_000;
 pub const MAX_GOAL_CHECK_TIMEOUT_MS: i64 = 600_000;
 pub const DEFAULT_GOAL_CHECK_TIMEOUT_MS: i64 = 60_000;
-/// Upper bound for the internal status view of known Goal checks.
-pub const MAX_GOAL_CHECK_DEADLINE_STATUS: usize = 256;
 /// Most `scope` or `check_inputs` globs of one Goal.
 pub const MAX_GOAL_SCOPE_GLOBS: usize = 32;
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalCheckDeadlineSource {
-    Explicit,
-    History,
-    Fallback,
-}
-
-/// Read-only deadline and bounded history summary for one current project or Goal check.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalCheckDeadlineStatus {
-    pub project_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    /// Redacted executable label; check identity is the full SHA-256 digest.
-    pub check_program: String,
-    pub check_id: String,
-    pub deadline_ms: i64,
-    pub history_size: u64,
-    pub source: GoalCheckDeadlineSource,
-    pub timeout_retry_safe: bool,
-}
 
 crate::wire_enum! {
     #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

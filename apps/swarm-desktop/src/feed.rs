@@ -207,7 +207,7 @@ async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Proj
             if let Err(error) = request.effective_limit() {
                 Err(error.user_message())
             } else {
-                eliot_client::client_call_typed(data_dir, "owner.inbox", &request)
+                crate::client::read(data_dir, "owner.inbox", &request)
                     .await
                     .map(|reply: eliot_core::api::OwnerInboxResponse| reply.items)
                     .map_err(|e| e.user_message())

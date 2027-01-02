@@ -102,8 +102,6 @@ pub struct Files {
     pub mcp_servers_key: String,
     pub mcp_disabled_key: String,
     pub mcp_http_keys: Vec<String>,
-    pub instructions_home_subdir: String,
-    pub instructions_user_paths: Vec<String>,
     pub instructions_project_path: String,
     pub hooks_dir: String,
     pub hooks_file: String,

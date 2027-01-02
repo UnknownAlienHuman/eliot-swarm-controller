@@ -61,7 +61,6 @@ pub fn discovery() -> InstallDiscovery {
 pub fn capabilities(_: bool) -> HarnessCapabilities {
     HarnessCapabilities {
         detached_runtime: true,
-        defer_harness_check: true, // There is no unattended provider call.
         agent_runtime_deadlines: true,
         reader_executable_discovery: true,
         native_route: NativeRoute::FixedCredential(NAME),
@@ -109,6 +108,7 @@ pub static VENDOR: AcpVendor = AcpVendor {
     text_quota_hint: None,
     runtime_quota: None,
     quota_read: None,
+    inventory: None,
     hooks: None,
     prompt_failure: |error, policy| {
         let restriction = eliot_core::ProviderRestriction {
@@ -156,7 +156,9 @@ pub static VENDOR: AcpVendor = AcpVendor {
             always_checked_efforts: vec![],
             compact_command: None,
             file_edit_tools: vec![],
-            steer_mechanism: Some(settings()?.steer_mechanism),
+            steer_mechanism: Some(eliot_plugin::acp::vendor::Steer::standard(
+                settings()?.steer_mechanism,
+            )),
             steer_turn_refusal: None,
         })
     },

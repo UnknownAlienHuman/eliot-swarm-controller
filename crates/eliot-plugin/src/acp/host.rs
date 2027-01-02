@@ -75,7 +75,7 @@ fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
         ManifestFeatures {
             start_requires_input: false,
             native_children: false,
-            discover: false,
+            discover: vendor().inventory.is_some(),
             observe: false,
             task_live_edits: true,
         },
@@ -389,6 +389,15 @@ impl Plugin {
             "runtime.start_readback" => self
                 .runtime_start_readback(&request.params)
                 .map(DispatchOutcome::Immediate),
+            "discover" => {
+                let init = self
+                    .initialized
+                    .as_ref()
+                    .ok_or_else(|| not_initialized(vendor().label))?;
+                super::probe::discover(init, &request.params)
+                    .await
+                    .map(DispatchOutcome::Immediate)
+            }
             "quota.read" => match vendor().quota_read {
                 Some(read) => read(request.params.clone())
                     .await

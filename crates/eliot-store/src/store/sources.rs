@@ -64,27 +64,14 @@ impl Store {
         &mut self,
         agent: &str,
         target_generation: i64,
-        snapshot: &ProcessSnapshot,
+        records: &[ProcessRecord],
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        if encode_json(snapshot)?.len() > MAX_FRAME_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "workspace process snapshot exceeds frame bound",
-            ));
-        }
-        let records: Vec<ProcessRecord> = snapshot
-            .samples
-            .iter()
-            .map(|sample| sample.record.clone())
-            .collect();
-        // Completeness describes only this custody snapshot. It never proves
-        // departure of a missing row from a different/prior runner's Job.
         let result = self.observe_processes_inner(
             agent,
             target_generation,
-            &records,
+            records,
             now,
             ProcessSourceKind::Workspace,
         );

@@ -107,6 +107,7 @@ pub async fn call<R: Checked>(data_dir: &Path, request: &R) -> Result<R::Reply> 
                 invalid_reply(R::METHOD, &error.message)
             }
         })
+        .map_err(|error| read_error(data_dir, error))
 }
 
 /// A daemon reply that does not match what was asked (`what`): its own code
@@ -118,6 +119,43 @@ pub fn invalid_reply(method: &str, what: &str) -> Error {
         ErrorCode::InvalidReply,
         format!("Swarm's {method} reply did not match the request: {what}"),
     )
+}
+
+/// Whether the running Swarm is another build than this window.
+pub fn other_build(data_dir: &Path) -> bool {
+    eliot_client::daemon_info(data_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|info| info.diagnostic_version != env!("ELIOT_BUILD_VERSION"))
+}
+
+/// An answer this window cannot read because Swarm was updated says so.
+fn read_error(data_dir: &Path, mut error: Error) -> Error {
+    let unreadable = matches!(
+        error.code,
+        ErrorCode::InvalidReply | ErrorCode::Unsupported | ErrorCode::UnsupportedProtocolVersion
+    ) || error.failure_where.as_deref() == Some("client.rpc.decode_result");
+    if unreadable && other_build(data_dir) {
+        // The code opens the sentence; like an invalid reply it leaves an
+        // outcome unconfirmed.
+        if let Some(code) = ErrorCode::decode_wire("Swarm_was_updated") {
+            error.code = code;
+        }
+        let words = "this window is older and cannot show this. Restart the window.";
+        error.message = words.to_owned().into();
+    }
+    error
+}
+
+/// [`call`] for a method whose reply has no check of its own.
+pub async fn read<T: serde::de::DeserializeOwned>(
+    data_dir: &Path,
+    method: &str,
+    request: &impl serde::Serialize,
+) -> Result<T> {
+    eliot_client::client_call_typed(data_dir, method, request)
+        .await
+        .map_err(|error| read_error(data_dir, error))
 }
 
 /// One owned input text, bound the way every submitter bounds it: never
@@ -539,8 +577,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
     use eliot_core::api::{DaemonSidebarRequest, DaemonSidebarResponse, ProfileCommandIssue};
 
     let request = DaemonSidebarRequest::default();
-    let status: DaemonSidebarResponse =
-        eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await?;
+    let status: DaemonSidebarResponse = read(data_dir, "daemon.sidebar", &request).await?;
     ProfileCommandIssue::validate_list(&status.profile_command_issues)?;
     Ok(status)
 }
@@ -739,8 +776,7 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
             after: after.take(),
         };
         request.validate()?;
-        let reply: LaunchQueueView =
-            eliot_client::client_call_typed(data_dir, "launch.queue", &request).await?;
+        let reply: LaunchQueueView = read(data_dir, "launch.queue", &request).await?;
         interactive.extend(reply.interactive);
         match reply.next_after {
             Some(cursor) => after = Some(cursor),

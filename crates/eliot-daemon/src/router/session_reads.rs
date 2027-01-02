@@ -1,6 +1,13 @@
 use super::*;
 use eliot_core::api::{AgentDiscoverRequest, CommandGetRequest, DiscoverPage};
 
+struct SessionInventory {
+    query: AgentDiscoverRequest,
+    profile: Value,
+    environment: Value,
+    profiles: Vec<String>,
+}
+
 impl Router {
     pub(super) async fn turn_preview_watch(
         &self,
@@ -63,43 +70,64 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::DiscoverPage>> {
         require_owner(principal)?;
-        let request: AgentDiscoverRequest = params.decode()?;
-        request.validate()?;
+        let (_, inventory) = self.session_inventory(params.decode()?)?;
+        let (page, _) = self.discover_sessions(&inventory).await?;
+        RpcReply::encode_internal(page, "discovery page could not be encoded")
+    }
+
+    fn session_inventory(&self, query: AgentDiscoverRequest) -> Result<(String, SessionInventory)> {
+        query.validate()?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
-        let mut profile = self.resolve_profile_cached(&request.profile)?;
-        let harness = profile
-            .get("harness")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(ErrorCode::ProfileError, "resolved profile has no harness")
-            })?;
-        if request
-            .harness
-            .as_deref()
-            .is_some_and(|name| name != harness)
-        {
+        let mut profile = self.resolve_profile_cached(&query.profile)?;
+        crate::config::capture_native_store_inputs(
+            &mut profile,
+            self.inner.stand_store_root.as_deref(),
+        )?;
+        let harness = required_text(&profile, "harness")?;
+        if query.harness.as_deref().is_some_and(|name| name != harness) {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "harness does not match the selected profile",
             ));
         }
+        let store = HarnessCapabilities::of(harness)
+            .discovery_store
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Unsupported, "profile does not support discovery")
+            })?;
+        let environment = Value::Object(crate::config::build_process_environment(&profile)?);
+        let key = format!("{harness}:{}", store(&profile, &environment)?);
+        Ok((
+            key,
+            SessionInventory {
+                query,
+                profile,
+                environment,
+                profiles: Vec::new(),
+            },
+        ))
+    }
+
+    async fn discover_sessions(
+        &self,
+        inventory: &SessionInventory,
+    ) -> Result<(DiscoverPage, String)> {
+        let request = &inventory.query;
+        let mut profile = inventory.profile.clone();
         let candidate = crate::adhoc::resolve_profile_command_until(
             &request.profile,
-            harness,
+            required_text(&profile, "harness")?,
             profile.get("cmd").and_then(Value::as_str),
             std::time::Instant::now() + crate::adhoc::discovery_budget(),
         )
         .await?;
+        let command = candidate.cmd.clone();
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
-        crate::config::capture_native_store_inputs(
-            &mut profile,
-            self.inner.stand_store_root.as_deref(),
-        )?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -111,6 +139,7 @@ impl Router {
             .plugin_host
             .discover(
                 profile,
+                inventory.environment.clone(),
                 request.native_scope.clone(),
                 request.cursor.clone(),
                 request.archived,
@@ -123,90 +152,80 @@ impl Router {
                 "plugin returned an invalid discovery page",
             )
         })?;
-        if let Some(selection) = &request.adoption_preflight {
-            request.validate_response(&page)?;
-            self.check_external_session_adoption(&request.profile, &page, selection)
-                .await?;
-        }
-        RpcReply::encode_internal(page, "discovery page could not be encoded")
+        Ok((page, command))
     }
 
-    async fn check_external_session_adoption(
+    pub(super) async fn external_session(
         &self,
-        profile: &str,
-        page: &DiscoverPage,
-        selection: &eliot_core::api::ExternalSessionAdoptionPreflight,
-    ) -> Result<()> {
-        let subject = page
-            .subjects
-            .iter()
-            .find(|subject| subject.native_ref == selection.native_ref)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "The selected session is absent from the reread page. Refresh the inventory.",
-                )
-            })?;
-        let (project, route) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let project = store
-                .get_project_registration("owner", &selection.project_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "The selected Project is not registered",
-                    )
-                })?;
-            let route = store.selected_route(&selection.route_id)?;
-            (project, route)
+        request: &eliot_core::api::TaskAdoptRequest,
+    ) -> Result<(Vec<String>, String, eliot_core::api::DiscoverSubject)> {
+        let profiles = match &request.profile {
+            Some(name) => vec![name.clone()],
+            None => crate::config::profiles_edit::list(
+                &self.inner.data_root,
+                &self.secret_policy_snapshot(),
+            )?
+            .profiles
+            .into_iter()
+            .filter(|p| {
+                p.launchable
+                    && HarnessCapabilities::of(&p.harness)
+                        .discovery_store
+                        .is_some()
+            })
+            .map(|p| p.name)
+            .collect(),
         };
-        if route.harness != page.harness
-            || !route.has_task_model()
-            || route.id != profile
-            || (!project.profiles.is_empty()
-                && !project.profiles.iter().any(|name| name == profile))
-        {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "The selected Task route does not match the discovery profile and Project policy",
-            ));
-        }
-        let workspace = subject.workspace.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ScopeMismatch,
-                "The selected session has no reported workspace",
-            )
-        })?;
-        crate::project_registration::verify_project_registration(&project).await?;
-        let mut projects = [project];
-        self.project_git_readbacks(&mut projects, true, true).await;
-        let [project] = projects;
-        let key = eliot_core::workspace_path_key(workspace);
-        if key != eliot_core::workspace_path_key(&project.checkout)
-            && !project
-                .checkouts
-                .iter()
-                .any(|checkout| key == eliot_core::workspace_path_key(&checkout.path))
-        {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "The selected session workspace is not a verified checkout of the Project",
-            ));
-        }
-        if subject.ephemeral == Some(true) {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "An ephemeral session has no durable session to adopt",
-            ));
-        }
-        let detail = match subject.state.as_str() {
-            "busy" | "waiting" => {
-                "The native reader reports active work or pending input in the selected session."
+        let mut failure = None;
+        // Read each store once, retaining all its profiles for Project routing.
+        let mut stores = std::collections::BTreeMap::new();
+        for name in profiles {
+            match self.session_inventory(AgentDiscoverRequest::new(&name)) {
+                Ok((key, inventory)) => {
+                    stores.entry(key).or_insert(inventory).profiles.push(name);
+                }
+                Err(error) => failure = Some(error),
             }
-            _ => {
-                "The native reader cannot prove that the selected session's writer has stopped. Task admission requires evidence of writer release."
+        }
+        let mut pages: std::collections::VecDeque<_> = stores.into_values().collect();
+        while let Some(mut inventory) = pages.pop_front() {
+            let (page, command) = match self.discover_sessions(&inventory).await {
+                Ok(page) => page,
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            if let Some(row) = page
+                .subjects
+                .into_iter()
+                .find(|s| s.native_ref == request.session)
+            {
+                if matches!(
+                    row.state.as_str(),
+                    "active" | "busy" | "waiting" | "running"
+                ) || crate::platform::session_open(&command, &row.native_ref)
+                {
+                    return Err(Error::new(
+                        ErrorCode::CustodyUnproven,
+                        "This session is open in another program. Close it there, then run swarm adopt again.",
+                    ));
+                }
+                if row.ephemeral == Some(true) {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "An ephemeral session cannot be resumed",
+                    ));
+                }
+                return Ok((inventory.profiles, page.native_scope, row));
             }
-        };
-        Err(Error::new(ErrorCode::CustodyUnproven, detail).with_where("task.adopt.custody"))
+            if page.next_cursor.is_some() {
+                inventory.query.cursor = page.next_cursor;
+                inventory.query.native_scope = Some(page.native_scope);
+                pages.push_back(inventory);
+            }
+        }
+        Err(failure.unwrap_or_else(|| Error::new(ErrorCode::NotFound,
+            "Session not found. Use swarm discover with a configured profile and copy the native_ref.")))
     }
 }

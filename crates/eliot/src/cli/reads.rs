@@ -1,8 +1,7 @@
 //! Read-only agent views and their table rendering.
 use super::args::{
-    EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HeavyArgs, HistoryArgs, ListFilterArgs,
-    LsArgs, OptionalAgent, PageArgs, ProcessesArgs, ResultArgs, ShowArgs, StatsArgs, UsageArgs,
-    WatchArgs, WhyArgs,
+    EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HistoryArgs, ListFilterArgs, LsArgs,
+    PageArgs, ProcessesArgs, ResultArgs, ShowArgs, StatsArgs, UsageArgs, WatchArgs, WhyArgs,
 };
 use super::support::read_and_print;
 use super::support::{
@@ -15,11 +14,9 @@ use eliot_core::api::{
     AgentEditsRequest, AgentGetRequest, AgentGitRequest, AgentHistoryRequest, AgentListRequest,
     AgentListResponse, AgentListRow, AgentPatchDigestRequest, AgentProcessesRequest,
     AgentResultRequest, AgentResultResponse, AgentStatsRequest, AgentStatsResponse,
-    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse,
-    EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
-    EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
-    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObserveHeavyRequest,
-    ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest, ProfileListResponse,
+    DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest, EventsBoundsResponse, EventsFilter,
+    EventsReadRequest, EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse,
+    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ProfileCommandIssue,
     SwarmWaitRequest, TaskGetRequest, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
     UsageTurn, WaitTurnRef,
 };
@@ -394,7 +391,41 @@ pub(crate) async fn run_processes(
         after,
         limit,
     };
-    read_and_print!(&data_dir, json_output, params)
+    if json_output {
+        return read_and_print!(&data_dir, true, params);
+    }
+    let page = super::support::read_checked(&data_dir, &params).await?;
+    let stats = super::support::read_checked(
+        &data_dir,
+        &AgentStatsRequest {
+            id: page.agent.clone(),
+            generation: None,
+        },
+    )
+    .await
+    .ok();
+    let samples = stats.as_ref().and_then(|stats| {
+        let eliot_core::api::ObservationView::Data(data) = &stats.observation else {
+            return None;
+        };
+        if page.scope.as_deref() == Some("workspace") {
+            let Some(eliot_core::api::WorkspaceView::Data(ws)) = &data.workspace else {
+                return None;
+            };
+            ws.stats.samples.as_ref()
+        } else {
+            data.stats.samples.as_ref()
+        }
+    });
+    for record in &page.processes {
+        let sample =
+            samples.and_then(|list| list.iter().find(|s| s.record.identity == record.identity));
+        print_process(record, sample);
+    }
+    if let Some(next) = page.next {
+        outln!("next {next}");
+    }
+    Ok(0)
 }
 
 pub(crate) async fn run_stats(
@@ -417,42 +448,31 @@ pub(crate) async fn run_stats(
     )
 }
 
-/// Heavy-work rollup for `swarm stats`.
-pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
+fn print_process(record: &eliot_core::ProcessRecord, sample: Option<&eliot_core::ProcessSample>) {
+    let value = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
     outln!(
-        "stats {}#{} heavy {}",
-        response.agent,
-        response.generation,
-        heavy_cell(response.heavy.as_ref()),
+        "{} {} {} CPU ms {} RSS bytes {}",
+        record.identity.pid,
+        record.role,
+        eliot_core::api::process_state_name(record.state),
+        value(sample.and_then(|s| s.cpu_time_ns).map(|n| n / 1_000_000)),
+        value(sample.and_then(|s| s.rss_bytes))
     );
-    if let Some(heavy) = &response.heavy {
-        outln!(
-            "  heavy episodes {} latest {} cpu_ms {}",
-            heavy.episodes,
-            heavy.latest_category.as_deref().unwrap_or("-"),
-            heavy.total_cpu_ms,
-        );
+}
+
+pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
+    outln!("stats {}#{}", response.agent, response.generation);
+    if let eliot_core::api::ObservationView::Data(data) = &response.observation
+        && let Some(samples) = &data.stats.samples
+    {
+        for sample in samples {
+            print_process(&sample.record, Some(sample));
+        }
+    } else {
+        outln!("process stats unavailable");
     }
 }
 
-/// Compact heavy cell for agent tables: - when no heavy episode was ever
-/// recorded, otherwise `<episodes>:<category>` (for example `3:cargo-build`).
-pub(crate) fn heavy_cell(heavy: Option<&eliot_core::api::HeavySummaryView>) -> String {
-    match heavy {
-        None => "-".to_owned(),
-        Some(heavy) => format!(
-            "{}{}",
-            heavy.episodes,
-            heavy
-                .latest_category
-                .as_deref()
-                .map(|category| format!(":{category}"))
-                .unwrap_or_default(),
-        ),
-    }
-}
-
-/// Compact Git-aware work cell for agent tables.
 pub(crate) fn work_cell(summary: &eliot_core::api::AgentSummary) -> String {
     let Some(work) = &summary.work else {
         return "-".to_owned();
@@ -655,7 +675,7 @@ pub(crate) async fn run_doctor(
         Some(Ok(entries)) => Ok(entries),
         Some(Err(_)) | None => eliot_client::data_dir_acl_report(&data_dir),
     };
-    let response: HarnessDoctorResponse =
+    let mut response: HarnessDoctorResponse =
         match eliot_client::client_call_typed(&data_dir, "harness.doctor", &params).await {
             Ok(response) => response,
             Err(error) => {
@@ -670,144 +690,36 @@ pub(crate) async fn run_doctor(
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
-    let status_request = DaemonStatusRequest {
-        disk_usage_freshness: true,
-        ..Default::default()
-    };
-    let disk_status = eliot_client::client_call_typed::<_, DaemonStatusResponse>(
-        &data_dir,
-        "daemon.status",
-        &status_request,
-    )
-    .await
-    .ok()
-    .filter(|status| status_request.validate_response(status).is_ok());
-    let antigravity_limits = response
-        .harnesses
-        .iter()
-        .any(|entry| entry.harness == "antigravity" && entry.installed)
-        || eliot_client::client_call_typed::<_, ProfileListResponse>(
-            &data_dir,
-            "profile.list",
-            &ProfileListRequest::default(),
-        )
-        .await
-        .is_ok_and(|profiles| {
-            profiles
-                .profiles
-                .iter()
-                .any(|profile| profile.harness == "antigravity")
-        });
-    let acl_entries = match acl_report {
-        Ok(entries) => entries,
-        Err(error) => {
-            diag!("data directory ACL report unavailable: {}", error.message);
-            Vec::new()
-        }
-    };
-    if json_output {
-        let mut value = serde_json::to_value(&response)
-            .map_err(|_| Failure::new(4, "harness.doctor response is invalid"))?;
-        if let Some(status) = &disk_status {
-            value["disk_usage"] = serde_json::json!(status.disk_usage);
-            value["automatic_cleanup"] = serde_json::json!(status.automatic_cleanup);
-        }
-        if antigravity_limits {
-            value["antigravity_runtime_limits"] = serde_json::json!(ANTIGRAVITY_RUNTIME_LIMITS);
-        }
-        if !acl_entries.is_empty() {
-            let entries = serde_json::to_value(&acl_entries)
-                .map_err(|_| Failure::new(4, "data directory ACL report is invalid"))?;
-            let Some(object) = value.as_object_mut() else {
-                return Err(Failure::new(4, "harness.doctor response is invalid"));
-            };
-            object.insert("foreign_data_dir_aces".to_owned(), entries);
-        }
-        print_value(&value, true);
-    } else {
-        print_doctor_table(&response);
-        if let Some(status) = &disk_status {
-            super::daemon::print_disk_report(status);
-        }
-        if antigravity_limits {
-            for limit in ANTIGRAVITY_RUNTIME_LIMITS {
-                outln!("  Antigravity {limit}");
-            }
-        }
-        if let Some(project_checks) = &response.project_checks {
-            use eliot_core::api::ProjectCheckConfiguration;
-            match project_checks {
-                ProjectCheckConfiguration::Available {
-                    registered,
-                    configured,
-                    unconfigured_projects,
-                } => {
-                    outln!(
-                        "\nProject checks configured for {configured} of {registered} registered projects"
-                    );
-                    for project in unconfigured_projects {
-                        outln!("  {project} needs policy.check.argv");
-                    }
-                    if *configured > *registered {
-                        diag!(
-                            "project check coverage is invalid: {configured} configured exceeds {registered} registered projects"
-                        );
-                    } else {
-                        let omitted = registered
-                            .saturating_sub(*configured)
-                            .saturating_sub(unconfigured_projects.len());
-                        if omitted > 0 {
-                            outln!("  {omitted} additional projects need a check");
-                        }
-                    }
-                }
-                ProjectCheckConfiguration::Unavailable => {
-                    outln!("\nProject check configuration is unavailable");
-                }
-            }
-        }
-        if let Some(latency) = &response.rpc_latency {
-            outln!(
-                "\nLocal RPC latency (µs, rolling {} s)",
-                latency.window_seconds
-            );
-            for method in &latency.methods {
-                let call = method.duration_us;
-                let wait = method.store_wait_us;
-                outln!(
-                    "{}  n={}  total {}/{}/{}/{}  Store wait {}/{}/{}/{}  (p50/p95/p99/max)",
-                    method.method,
-                    method.count,
-                    call.p50,
-                    call.p95,
-                    call.p99
-                        .map_or_else(|| "n/a".to_owned(), |value| value.to_string()),
-                    call.max,
-                    wait.p50,
-                    wait.p95,
-                    wait.p99
-                        .map_or_else(|| "n/a".to_owned(), |value| value.to_string()),
-                    wait.max,
-                );
-            }
-            if !latency.slowest.is_empty() {
-                outln!("Slowest calls (µs)");
-                for call in &latency.slowest {
-                    outln!("{}  {}", call.method, call.duration_us);
-                }
-            }
-        }
-        print_foreign_data_dir_aces(&acl_entries);
+    match acl_report {
+        Ok(entries) if !entries.is_empty() => response.issues.push(format!(
+            "{}\nReview the data directory permissions.",
+            format_foreign_data_dir_aces(&entries)
+        )),
+        Err(error) => response.issues.push(format!(
+            "Check data directory permissions: {}",
+            error.message
+        )),
+        _ => {}
     }
+    print_doctor(&response, json_output);
     Ok(0)
 }
 
-const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 4] = [
-    "ACP cannot read back a lost native prompt reply. Native completion remains unproven.",
-    "Interrupting a native scheduled run may leave its outcome unknown if the native Stop hook is missing.",
-    "Task steering and Task Stop-hook continuation decisions are unsupported.",
-    "ACP has no effective MCP server inventory. Verify Swarm MCP with a tool call.",
-];
+pub(super) fn print_doctor(response: &HarnessDoctorResponse, json_output: bool) {
+    if json_output {
+        print_value(&serde_json::json!(response), true);
+    } else {
+        for entry in &response.harnesses {
+            outln!("{}", entry.summary());
+        }
+        for issue in &response.issues {
+            super::render::multiline(issue, true);
+        }
+        if response.issues.is_empty() {
+            outln!("No other problems found.");
+        }
+    }
+}
 
 pub(crate) fn report_doctor_acl(
     report: &eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>,
@@ -849,12 +761,6 @@ pub(crate) fn format_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataD
     output
 }
 
-fn print_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataDirAce]) {
-    if !entries.is_empty() {
-        outln!("{}", format_foreign_data_dir_aces(entries));
-    }
-}
-
 fn inherited_identity_context() -> bool {
     [
         "ELIOT_AGENT_ID",
@@ -876,244 +782,6 @@ pub(crate) fn print_profile_command_issue(issue: &ProfileCommandIssue) {
         issue.configured_cmd,
         issue.profile
     );
-}
-
-pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
-    for (kind, count) in &response.retained_records {
-        if *count > 0 {
-            outln!("Retained {}: {count}", kind.replace('_', " "));
-        }
-    }
-    outln!(
-        "{:<12} {:<9} {:<14} {:<11} DOC",
-        "HARNESS",
-        "INSTALLED",
-        "VERSION",
-        "CHECK"
-    );
-    for entry in &response.harnesses {
-        let check = match entry.check_outcome {
-            HarnessCheckOutcome::NotChecked => "not-checked",
-            HarnessCheckOutcome::Passed => "passed",
-            HarnessCheckOutcome::Failed => "FAILED",
-        };
-        outln!(
-            "{:<12} {:<9} {:<14} {:<11} {}",
-            entry.harness,
-            yes_no(entry.installed),
-            entry.version.as_deref().unwrap_or("-"),
-            check,
-            entry.doc_section,
-        );
-        let checked_at = entry
-            .checked_at
-            .and_then(super::support::utc_datetime)
-            .map_or(String::new(), |time| {
-                let precision = if time.subsec_nanosecond() == 0 { 0 } else { 9 };
-                format!(" at {time:.precision$}Z")
-            });
-        match entry.check_outcome {
-            HarnessCheckOutcome::NotChecked => {
-                if let Some(reason) = &entry.not_checked_reason {
-                    outln!("  check: not checked ({})", reason.replace('_', " "));
-                } else {
-                    outln!("  check: not checked");
-                }
-            }
-            HarnessCheckOutcome::Passed => {
-                outln!(
-                    "  check: passed{}{checked_at}",
-                    entry
-                        .check_profile
-                        .as_deref()
-                        .map_or(String::new(), |profile| format!(" on {profile}")),
-                );
-            }
-            HarnessCheckOutcome::Failed => {
-                outln!(
-                    "  check: FAILED{checked_at} (step {}){}",
-                    entry.failure_step.as_deref().unwrap_or("?"),
-                    entry
-                        .failure_error
-                        .as_deref()
-                        .map_or(String::new(), |error| format!(": {error}"))
-                );
-            }
-        }
-        if let Some(mismatch) = &entry.contract_mismatch {
-            outln!("  contract mismatch: {mismatch}");
-        }
-        if let Some(agent) = &entry.check_agent {
-            outln!("  check Agent: {agent}");
-        }
-    }
-    for issue in &response.profile_command_issues {
-        print_profile_command_issue(issue);
-        let harness = response
-            .harnesses
-            .iter()
-            .find(|row| row.harness == issue.harness);
-        match (&issue.replacement, harness) {
-            (Some(replacement), _) => {
-                let version = replacement.version.as_deref().unwrap_or("version unknown");
-                outln!("  installed replacement {} ({version})", replacement.cmd);
-            }
-            (None, Some(harness)) if harness.installed => {
-                let version = harness.version.as_deref().unwrap_or("version unknown");
-                outln!("  installed version {version}, replacement path unavailable");
-            }
-            (None, _) => outln!(
-                "  no installed replacement found. Install or repair {} first.",
-                issue.harness
-            ),
-        }
-        outln!(
-            "  repair: remove `cmd` from `[profiles.{}]` and save Profiles to follow the vendor installation.",
-            issue.profile
-        );
-    }
-    for (profile, reason) in &response.profile_cyber_access_program_issues {
-        outln!("Codex profile {profile} has an unverified cyber access program. {reason}");
-    }
-    if response.owner_rules_check_unavailable {
-        outln!("Owner rules comparison unavailable");
-    }
-    if !response.owner_rules_drift.is_empty() {
-        use eliot_core::api::OwnerRulesGlobalFileStatus::{Different, Match, Missing, Unreadable};
-        outln!("Global instruction files compared with Swarm owner rules");
-        for file in &response.owner_rules_drift {
-            let status = match file.status {
-                Match => "matches",
-                Different => "differs",
-                Missing => "missing",
-                Unreadable => "unreadable",
-            };
-            outln!("  {} {} ({status})", file.harness, file.path);
-        }
-    }
-    outln!("First-call input by profile (tokens)");
-    if response.profile_first_calls.is_empty() {
-        outln!("  No measured profile samples");
-    }
-    for sample in &response.profile_first_calls {
-        outln!(
-            "  {} ({}, MCP {}) average {} over {} turns",
-            sample.profile,
-            sample.harness,
-            sample.mcp_policy.as_deref().unwrap_or("unknown"),
-            sample.average_input_tokens,
-            sample.sampled_turns,
-        );
-    }
-    if response.profile_first_calls_truncated {
-        outln!(
-            "  Limited to the newest {} retained turn rows",
-            eliot_core::api::PROFILE_FIRST_CALL_WINDOW
-        );
-    }
-    for sample in &response.profile_native_child_usage {
-        outln!(
-            "  {} ({}, MCP {}) native children on {}/{} turns with known attribution ({} unknown). Median parent tokens with children {} (n={}), without children {} (n={})",
-            sample.profile,
-            sample.harness,
-            sample.mcp_policy.as_deref().unwrap_or("unknown"),
-            sample.turns_with_children,
-            sample.turns_with_children + sample.turns_without_children,
-            sample.turns_with_unknown_children,
-            counter_cell(sample.median_parent_tokens_with_children),
-            sample.token_samples_with_children,
-            counter_cell(sample.median_parent_tokens_without_children),
-            sample.token_samples_without_children,
-        );
-    }
-    if response.profile_native_child_usage_truncated {
-        outln!(
-            "  Native child comparison uses the newest {} retained turn rows",
-            eliot_core::api::PROFILE_FIRST_CALL_WINDOW
-        );
-    }
-    if !response.goal_check_deadlines.is_empty() {
-        outln!("Goal check deadlines");
-    }
-    for check in &response.goal_check_deadlines {
-        let source = match check.source {
-            GoalCheckDeadlineSource::Explicit => "explicit",
-            GoalCheckDeadlineSource::History => "history",
-            GoalCheckDeadlineSource::Fallback => "fallback",
-        };
-        let subject = check.agent.as_deref().unwrap_or("project policy");
-        outln!(
-            "  {} / {} / {}  {} ms ({source}, {} successful runs)",
-            check.project_id,
-            subject,
-            check.check_program,
-            check.deadline_ms,
-            check.history_size,
-        );
-    }
-}
-
-pub(crate) async fn run_heavy(
-    HeavyArgs {
-        agent:
-            OptionalAgent {
-                agent: agent_positional,
-                legacy_agent,
-            },
-        generation: GenerationArgs { generation },
-        window_secs,
-    }: HeavyArgs,
-    data_dir: PathBuf,
-    json_output: bool,
-) -> Result<u8, Failure> {
-    let params = ObserveHeavyRequest {
-        agent: resolve_agent_target(agent_positional, legacy_agent)?,
-        generation,
-        window_secs,
-    };
-    read_and_print_or_human!(
-        &data_dir,
-        json_output,
-        params,
-        |response| print_heavy_table(&response)
-    )
-}
-
-pub(crate) fn print_heavy_table(response: &ObserveHeavyResponse) {
-    outln!(
-        "Heavy work over the last {} s (since {}):",
-        response.window_secs,
-        response.since
-    );
-    outln!(
-        "{:<8} {:<8} {:<10} {:<10} {:<12} LATEST",
-        "AGENT",
-        "EPISODES",
-        "WALL_S",
-        "CPU_S",
-        "PEAK_RSS_B"
-    );
-    for totals in &response.agents {
-        outln!(
-            "{:<8} {:<8} {:<10} {:<10} {:<12} {}",
-            totals.agent,
-            totals.episodes.len(),
-            totals.total_duration_ms / 1000,
-            totals.total_cpu_ms / 1000,
-            totals.peak_rss_bytes,
-            totals
-                .episodes
-                .first()
-                .map(|episode| episode.category.as_str())
-                .unwrap_or("-"),
-        );
-    }
-    if response.truncated {
-        outln!("truncated: the window holds more episodes than shown");
-    }
-    if response.agents.is_empty() {
-        outln!("no heavy episodes in this window");
-    }
 }
 
 pub(crate) async fn run_git_status(
@@ -1827,11 +1495,6 @@ fn top_row_diagnostic(index: usize, agent_id: Option<&str>, error: CoreError) ->
 /// `DATA` reports observation data availability only, never freshness or
 /// liveness. `--json` keeps printing the raw response; this table never
 /// replaces it.
-/// Heavy-process observation for `swarm top`.
-pub(crate) fn observe_cell(summary: &AgentSummary) -> String {
-    heavy_cell(summary.heavy.as_ref())
-}
-
 pub(crate) fn print_agent_table(
     response: &AgentListResponse,
     with_observations: bool,
@@ -1840,7 +1503,7 @@ pub(crate) fn print_agent_table(
 ) {
     if with_observations {
         outln!(
-            "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
+            "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12}",
             "ID",
             "GEN",
             "STATE",
@@ -1849,8 +1512,7 @@ pub(crate) fn print_agent_table(
             "AGE",
             "LAST_OUT",
             "USAGE",
-            "DATA",
-            "OBS"
+            "DATA"
         );
     } else {
         outln!(
@@ -1897,7 +1559,7 @@ pub(crate) fn print_agent_table(
                 })
                 .unwrap_or_else(|| "-".to_owned());
             outln!(
-                "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
+                "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12}",
                 truncate_cell(&summary.id, 6),
                 summary.generation,
                 truncate_cell(&summary.display_state(), 22),
@@ -1907,7 +1569,6 @@ pub(crate) fn print_agent_table(
                 outcome,
                 fleet_usage_cell(summary),
                 observation,
-                truncate_cell(&observe_cell(summary), 14),
             );
         } else {
             let seen = age_cell(

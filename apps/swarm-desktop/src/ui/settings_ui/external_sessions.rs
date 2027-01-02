@@ -169,7 +169,7 @@ impl DesktopApp {
                     .items_source(options)
                     .selected_index(selected_index)
                     .placeholder_text("Select a profile")
-                    .automation_name("Native session profile")
+                    .automation_name("Preset")
                     .on_selection_changed(context.callback(|index| {
                         Message::Settings(SettingsMsg::ExternalSessionProfile(index))
                     })),

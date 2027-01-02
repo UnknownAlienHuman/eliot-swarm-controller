@@ -156,16 +156,17 @@ use the latest reported value per counter and cost unit, not the sum of snapshot
 history cleanup. The default event window is 30 days. Current projections
 and recovery state survive ordinary event pruning.
 
-- Pending triggers and open sources can hold back pruning. Task stop, verdict
-  and gate events remain available by sequence beyond the general replay window.
+- Events expire by age, even below a replay floor advanced by Agent deletion.
+  Pending triggers, open source batches and live Task submissions stay protected.
+  Task stop, verdict and gate events remain available by sequence.
   A cursor older than the retained history for its filter returns `history_gap`.
 - Recent or open commands, running turns and live references protect a command
   tree. The first Owner message of a root or chat survives pruning and archiving.
   If a retained parent has lost children, `command.children` reports `history_gap`.
 - Ordinary mutation results stay through the retry window plus clock skew.
   Acknowledged mail expires seven days after reading. Ordinary unread mail stays.
-- `processes_seconds` controls pruning of exited child processes. Records
-  needed to establish custody are protected.
+- Once custody and reader drain are settled, exited process rows are removed.
+  The OS source records family exit independently of the reader.
 
 See [retention predicates](../../crates/eliot-store/src/retention.rs)
 and [event replay](api.md#event-replay).

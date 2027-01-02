@@ -57,12 +57,15 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
     let quota_method = settings.quota.args.join(" ");
     HarnessCapabilities {
         steer_next_turn: true,
-        task_external_adoption: cfg!(windows),
+        discovery_store: Some(|_, env| {
+            Ok(env[&crate::settings::load()?.files.data_home_env].clone())
+        }),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(leak_str(
             &settings.models.catalogue_provider,
         )),
         instruction_inventory: &[],
         native_route: NativeRoute::FixedCredential("ambient"),
+        manual_login: Some("muse login"),
         profile: ProfileCapabilities {
             fields: profile_fields(&settings),
             named_profile: Some(crate::profile_config::MAPPING),
@@ -108,7 +111,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         native_access_bounds: Some(native_access_bounds),
         owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
         project_instruction_read: instructions,
-        defer_harness_check: true, // #949
         resume_config: true,
         effort: true,
         compact: true,

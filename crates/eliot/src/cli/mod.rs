@@ -108,6 +108,11 @@ pub(crate) fn read_only_stand(
         ));
     }
     match command {
+        CliCommand::Doctor => {
+            let report =
+                eliot_daemon::operator::stand_copy_doctor(data_dir).map_err(Failure::for_read)?;
+            reads::print_doctor(&report, json_output);
+        }
         CliCommand::Status => {
             let high_water = eliot_daemon::operator::stand_copy_event_high_water(data_dir)
                 .map_err(Failure::for_read)?;
@@ -135,17 +140,10 @@ pub(crate) fn read_only_stand(
                 reads::print_agent_table(&result, false, 0, false);
             }
         }
-        CliCommand::Store(
-            args @ args::StoreArgs {
-                command: args::StoreCommand::RetentionPreview(_),
-            },
-        ) => {
-            return store::run_store(args, data_dir.to_owned(), json_output);
-        }
         _ => {
             return Err(Failure::new(
                 3,
-                "read-only Store stands support status, ls, and store retention-preview",
+                "read-only Store stands support status, doctor and ls",
             ));
         }
     }
@@ -233,6 +231,23 @@ pub(crate) fn dispatch(
         }
         CliCommand::Project(args) => Box::pin(rules::run_project(args, data_dir, json_output, id)),
         CliCommand::Discover(args) => Box::pin(agents::run_discover(args, data_dir, json_output)),
+        CliCommand::Adopt {
+            session,
+            goal,
+            chat,
+        } => Box::pin(async move {
+            use support::print_value;
+            support::mutate_and_print!(
+                &data_dir,
+                json_output,
+                eliot_core::api::TaskAdoptRequest {
+                    session,
+                    goal,
+                    chat,
+                    profile: None
+                }
+            )
+        }),
         CliCommand::Harnesses => Box::pin(agents::run_harnesses(data_dir, json_output)),
         CliCommand::Models(args) => Box::pin(agents::run_models(args, data_dir, json_output)),
         CliCommand::Quota(args) => Box::pin(agents::run_quota(args, data_dir, json_output)),
@@ -283,7 +298,6 @@ pub(crate) fn dispatch(
         CliCommand::Stats(args) => Box::pin(reads::run_stats(args, data_dir, json_output)),
         CliCommand::Usage(args) => Box::pin(reads::run_usage(args, data_dir, json_output)),
         CliCommand::Doctor => Box::pin(reads::run_doctor(data_dir, json_output, doctor_acl_report)),
-        CliCommand::Heavy(args) => Box::pin(reads::run_heavy(args, data_dir, json_output)),
         CliCommand::Git(args) => {
             Box::pin(async move { git::run(args.command, &data_dir, json_output, id).await })
         }

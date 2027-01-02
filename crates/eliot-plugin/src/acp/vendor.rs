@@ -144,23 +144,9 @@ impl PlanInput<'_> {
     }
 
     pub fn resume(&self) -> Result<Option<session::ResumeSubject>> {
-        match (
-            self.task,
-            self.params.generation,
-            self.params.resume_from.as_ref(),
-        ) {
-            (Some(task), _, _) => Ok(session::task_resume_subject(task)),
-            // First-generation adoption has a native subject but no earlier Agent stream.
-            (None, 1, Some(subject)) => {
-                let native: eliot_core::TaskNativeSession = serde_json::from_value(subject.clone())
-                    .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid adopted session"))?;
-                native.validate()?;
-                Ok(Some(session::ResumeSubject {
-                    native_scope: native.native_scope,
-                    native_ref: native.native_ref,
-                }))
-            }
-            _ => session::agent_resume_subject(self.params, label()),
+        match self.task {
+            Some(task) => Ok(session::task_resume_subject(task)),
+            None => session::agent_resume_subject(self.params, label()),
         }
     }
 }
@@ -273,6 +259,30 @@ pub struct HookVendor {
     pub stop: fn(&super::hooks::HookInput, &SecretPolicy) -> HookStop,
 }
 
+/// Standard prompt-shaped steering or a vendor's mid-turn RPC.
+#[derive(Debug)]
+pub struct Steer {
+    pub method: String,
+    pub supported: fn(&Value) -> bool,
+    pub params: fn(&str, &str, bool) -> Value,
+    pub accepted: fn(&Value) -> Option<bool>,
+}
+
+impl Steer {
+    pub fn standard(method: String) -> Self {
+        Self {
+            method,
+            supported: |init| init.pointer("/_meta/steering/supported") == Some(&Value::Bool(true)),
+            params: super::prompt_params,
+            accepted: |reply| match reply["outcome"].as_str() {
+                Some("injected") => Some(true),
+                Some("promptRequired") => Some(false),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Native vocabulary the shared ACP driver reads from the plugin settings.
 #[derive(Debug)]
 pub struct AcpSettings {
@@ -287,7 +297,7 @@ pub struct AcpSettings {
     pub file_edit_tools: Vec<String>,
     /// The native steer mechanism named in receipts and used as the request
     /// method when ACP steering is enabled.
-    pub steer_mechanism: Option<String>,
+    pub steer_mechanism: Option<Steer>,
     /// The refusal for a steer that does not match the live prompt.
     pub steer_turn_refusal: Option<String>,
 }
@@ -297,6 +307,8 @@ pub type NativeRead = fn(Value) -> BoxFuture<'static, Result<Value>>;
 
 /// Builds the quota confirmation reader for one accepted launch.
 pub type RuntimeQuotaReader = fn(&NativeLaunch) -> Option<Box<dyn RuntimeQuota>>;
+
+pub type Inventory = fn(&TargetEnvironment) -> Result<(Vec<String>, String)>;
 
 /// Everything the shared ACP driver needs from one vendor.
 pub struct AcpVendor {
@@ -322,6 +334,7 @@ pub struct AcpVendor {
     pub plan: fn(PlanInput<'_>) -> Result<Box<dyn AcpPlan>>,
     pub resolve_configure_target: fn(&Value, &str, Option<&str>) -> Result<ConfigureTarget>,
     pub model_list: NativeRead,
+    pub inventory: Option<Inventory>,
     /// Delete one retained native session; `credential` is redacted from output.
     pub native_delete: fn(NativeDeleteParams, String) -> BoxFuture<'static, Result<Value>>,
     pub quota_read: Option<NativeRead>,

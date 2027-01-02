@@ -73,7 +73,6 @@ schema_url = "https://opencode.ai/config.json"
 agents_file = "AGENTS.md"
 skills_dir = "skills"
 private_config_dir = "config"
-config_fallback_dir = ".config"
 plugins_dir = "plugins"
 project_config_files = ["opencode.json", "opencode.jsonc"]
 project_dir = ".opencode"

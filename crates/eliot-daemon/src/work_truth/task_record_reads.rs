@@ -164,10 +164,9 @@ pub(crate) async fn read_task_record_section(
     let section = &request.section;
     let offset = request.offset.unwrap_or(0);
     let git = GitProbe::new()?;
-    let root = crate::work_truth_repo::existing(data_root).await?;
+    let root = crate::work_truth_repo::existing(data_root)?;
     let deadline = Instant::now()
         + std::time::Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
-    let _read_lane = crate::work_truth_repo::read_lane(deadline).await?;
     let commit = task_commit(&git, &root, task_ref, deadline)
         .await
         .ok_or_else(|| {

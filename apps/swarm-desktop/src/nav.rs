@@ -40,6 +40,8 @@ pub struct UiAgent {
     pub harness: String,
     pub state: eliot_core::AgentState,
     pub status_line: Option<String>,
+    /// Its last turn ended without an answer.
+    pub unanswered: bool,
     /// The recorded registration ID (the daemon's project label), independently
     /// of the execution path. Move queries the authorization scope, never
     /// this label; Handoff narrows listed rows by the scope.
@@ -108,6 +110,7 @@ impl UiAgent {
                 summary.native_notice.as_ref(),
                 crate::handoff::now_ms(),
             ),
+            unanswered: summary.last_outcome == Some(eliot_core::TurnOutcome::Failure),
             project_id: summary.project.clone(),
             project_scope: summary.project_scope.clone(),
             repo_common_dir: summary.repo_common_dir.clone(),
@@ -140,6 +143,7 @@ impl UiAgent {
             harness: agent.harness.clone(),
             state: agent.state,
             status_line: None,
+            unanswered: false,
             project_id: agent.project.clone(),
             project_scope: agent.project_scope.clone(),
             repo_common_dir: None,
@@ -681,7 +685,7 @@ pub struct Section {
     pub checkout: String,
     pub checkouts: Vec<String>,
     /// Queued launches and automation waits with their reasons ([`waits`]).
-    pub waits: Vec<String>,
+    pub waits: Vec<(String, String)>,
     /// Visible task rows, newest work first.
     pub rows: Vec<Row>,
     /// Its tasks working now, counted over the listed rows' live states
@@ -809,7 +813,8 @@ fn group_place(
     }
 }
 
-/// Show why each launch in the group is waiting and who can change it.
+/// Each waiting launch of the group by its id: why it waits and who can
+/// change it.
 /// Include watched intents beyond the first `launch.queue` page.
 /// The no-project group covers chats and unregistered folders.
 pub fn waits(
@@ -817,51 +822,26 @@ pub fn waits(
     intents: &[eliot_core::api::LaunchIntentView],
     project: Option<&str>,
     registered: &HashSet<&str>,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let here = |candidate: &str| match project {
         Some(project) => candidate == project,
         None => !registered.contains(candidate),
     };
-    let mut lines: Vec<String> = queue
-        .map(|queue| {
-            queue
-                .interactive
-                .iter()
-                .filter(|intent| intent.state == LaunchIntentState::Queued && here(&intent.project))
-                .map(|intent| match &intent.reason {
-                    Some(reason) => format!("Queued launch: {}", wait_reason_words(reason)),
-                    None => "Queued launch: waiting for an Account slot".to_owned(),
-                })
-                .collect::<Vec<_>>()
+    // The intents this window queued show even when the queue page carrying
+    // them was never read.
+    let queued = queue.map_or(&[][..], |queue| &queue.interactive);
+    let mut seen = HashSet::new();
+    queued
+        .iter()
+        .chain(intents)
+        .filter(|intent| intent.state == LaunchIntentState::Queued && here(&intent.project))
+        .filter(|intent| seen.insert(intent.id.as_str()))
+        .map(|intent| {
+            let why = intent.reason.as_ref().map(wait_reason_words);
+            let why = why.unwrap_or_else(|| "waiting for an Account slot".to_owned());
+            (intent.id.clone(), why)
         })
-        .unwrap_or_default();
-    let seen: HashSet<&str> = queue
-        .map(|queue| {
-            queue
-                .interactive
-                .iter()
-                .map(|intent| intent.id.as_str())
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    // Watched intents this window queued: their wait reason shows even
-    // when the queue page carrying them was never read.
-    lines.extend(
-        intents
-            .iter()
-            .filter(|intent| {
-                intent.state == LaunchIntentState::Queued
-                    && here(&intent.project)
-                    && !seen.contains(intent.id.as_str())
-            })
-            .map(|intent| match &intent.reason {
-                Some(reason) => {
-                    format!("Queued launch {}: {}", intent.id, wait_reason_words(reason))
-                }
-                None => format!("Queued launch {}: waiting for an Account slot", intent.id),
-            }),
-    );
-    lines
+        .collect()
 }
 
 /// A wait reason in plain words: what holds the launch (the daemon's code
@@ -870,7 +850,10 @@ pub fn wait_reason_words(reason: &LaunchWaitReason) -> String {
     let capacity = reason.code == "capacity_unavailable";
     let what = match reason.code.as_str() {
         "capacity_unavailable" => match reason.scope.split_once(':') {
-            Some(("account", account)) => format!("Account {account} capacity is full"),
+            // An account without a name of its own has a generated one.
+            Some(("account", account)) if !account.starts_with("profile-") => {
+                format!("Account {account} capacity is full")
+            }
             _ => "launch capacity is full".to_owned(),
         },
         "provider_held" => {

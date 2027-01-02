@@ -329,8 +329,10 @@ impl EventFilter {
                 .as_ref()
                 .is_some_and(|agent| self.agents.contains(agent))
             || (event.agent.is_none()
-                && coordination::changed_var(event)
-                    .is_some_and(|change| self.var_scopes.contains(&change.scope))))
+                && event.kind == "var.changed"
+                && event.data["scope"]
+                    .as_str()
+                    .is_some_and(|s| self.var_scopes.contains(s))))
             && (self.kinds.is_empty() || self.kinds.contains(&event.kind))
             && (self.sources.is_empty() || self.sources.contains(&event.source))
     }

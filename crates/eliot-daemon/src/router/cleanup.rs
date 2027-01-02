@@ -18,7 +18,6 @@ mod worktrees;
 pub(super) use automatic::AutomaticCleanupState;
 pub(crate) use inventory::agent_artifact_root;
 pub(super) use inventory::{private_chat_root, swarm_preparation_failure};
-pub(super) use native::needs_owner_native_subtree;
 pub(crate) use worktrees::WorktreeWait;
 
 fn cleanup_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {

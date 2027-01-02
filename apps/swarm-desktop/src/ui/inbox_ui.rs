@@ -23,7 +23,8 @@ impl From<InboxMsg> for Message {
 pub(super) enum InboxMsg {
     /// Owner counts and executable diagnostics from the sidebar's status read.
     Status(Fallible<eliot_core::api::DaemonSidebarResponse>),
-    Loaded(Fallible<OwnerInboxResponse>),
+    /// The items, and the names of the works whose folders they are about.
+    Loaded(Fallible<(OwnerInboxResponse, crate::worktrees::Names)>),
     /// Make a choice for every item of one cause; a choice that needs the
     /// owner's words or a second look opens the dialog first.
     Choose(Vec<OwnerInboxItemRef>, OwnerAction),
@@ -51,6 +52,7 @@ pub(super) struct InboxState {
     pub(super) counts: BTreeMap<Kind, usize>,
     pub(super) profile_command_issues: Vec<ProfileCommandIssue>,
     items: Option<Vec<OwnerInboxItem>>,
+    names: crate::worktrees::Names,
     error: Option<String>,
     page_read: feed::Refresh,
     sidebar_read: feed::Refresh,
@@ -129,6 +131,11 @@ fn asks_words(action: &OwnerAction) -> Option<String> {
         .map(|(key, _)| key.clone())
 }
 
+/// An item about the folder of a work, not about the work.
+fn about_folder(item: &OwnerInboxItem) -> bool {
+    item.kind == Kind::CleanupWorktrees || item.subject.starts_with("worktree-removal:")
+}
+
 fn snooze() -> OwnerAction {
     OwnerAction {
         choice: "snooze".to_owned(),
@@ -157,6 +164,8 @@ pub(super) struct Need {
     /// What Swarm knows about it, in its own words.
     details: String,
     failure: Option<String>,
+    /// Each folder of a card about several, with its own choices.
+    folders: Vec<Need>,
 }
 
 /// The Task an item is about.
@@ -172,6 +181,25 @@ fn item_task(item: &OwnerInboxItem) -> Option<String> {
         .or_else(|| item.subject.split(':').find(ulid).map(str::to_owned))
 }
 
+/// When a model's limit ends, for a Task that waits for it.
+fn limit_ends(item: &OwnerInboxItem, now: i64) -> Option<String> {
+    let at = item.wait.as_ref()?.next_at_ms.filter(|at| *at > now)?;
+    (item.kind == Kind::TaskWait && item.reason == "provider").then(|| {
+        format!(
+            "The models for this task have used up their limits. It goes on by itself when one is free again, at the latest {}.",
+            usage_ui::clock(at, now)
+        )
+    })
+}
+
+/// What the agent of a Task asks for, in its own words: the daemon puts them
+/// after its own first line.
+fn asked(item: &OwnerInboxItem) -> Option<String> {
+    let (_, words) = item.wait.as_ref()?.next_step.split_once("\n\n")?;
+    (item.reason == "blocked:input")
+        .then(|| words.strip_prefix("Blocked: ").unwrap_or(words).to_owned())
+}
+
 /// What happened, in one sentence, by the choice that solves it.
 fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
     match (item.kind, choice) {
@@ -179,6 +207,9 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
             "You are signed out. Sign in so that its agents can work again."
         }
         (_, "resume_task") => "This task was stopped. Continue starts it from where it was.",
+        (Kind::TaskWait, "clear_hold") => {
+            "The models for this task have used up their limits. It goes on by itself when one is free again."
+        }
         (_, "edit_task_goal") => "The task cannot go on as it is written. Change what you ask for.",
         (_, "keep" | "keep_workspace") => {
             "The work is over and its files are still there. Decide whether to keep them."
@@ -194,7 +225,6 @@ fn sentence(item: &OwnerInboxItem, choice: &str) -> &'static str {
         (_, choice) if choice.starts_with("approve") => {
             "The task waits for your approval. After it, the work goes on by itself."
         }
-        (_, "cancel" | "cancel_task") => "This cannot go on by itself. Discard ends it.",
         (Kind::Hold, _) if item.reason == "auth" => {
             "You were signed out. Sign in there again, then let its agents go on."
         }
@@ -226,7 +256,7 @@ impl DesktopApp {
             // One cause, one item: a Task once, the same reason of a kind once.
             let cause = match (item_task(item), subject_agent(&item.subject)) {
                 (Some(task), _) => task,
-                (None, Some(agent)) if item.kind != Kind::Stuck => {
+                (None, Some(agent)) if item.kind != Kind::Stuck && !about_folder(item) => {
                     format!("{}:{agent}", item.kind.as_str())
                 }
                 _ if matches!(item.kind, Kind::HarnessAuth | Kind::HarnessCheck) => item.cursor(),
@@ -241,9 +271,33 @@ impl DesktopApp {
         needs
     }
 
+    /// The work whose folder this item is about.
+    fn folder_work(&self, item: &OwnerInboxItem) -> Option<&str> {
+        let agent = subject_agent(&item.subject)?;
+        self.prefs
+            .display_name(&format!("agent:{agent}"))
+            .or_else(|| Some(self.inbox.names.get(agent)?.0.as_str()))
+    }
+
+    /// "Newest: “A”, “B”.": the works whose folders these items are about.
+    fn folder_works(&self, items: &[&OwnerInboxItem]) -> Option<String> {
+        let mut items = items.to_vec();
+        items.sort_by_key(|item| item.age_ms);
+        let mut names: Vec<&str> = Vec::new();
+        for name in items.iter().filter_map(|item| self.folder_work(item)) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.truncate(3);
+        let newest = if items.len() > 1 { "Newest" } else { "Work" };
+        (!names.is_empty()).then(|| format!("{newest}: “{}”.", names.join("”, “")))
+    }
+
     fn need(&self, items: &[&OwnerInboxItem]) -> Option<Need> {
         let does = |action: &&OwnerAction| {
-            !["inspect", "review", "reject", "pause"]
+            // Discard throws work away: it is offered under "…" only.
+            !["inspect", "review", "reject", "pause", "cancel"]
                 .iter()
                 .any(|word| action.choice.starts_with(word))
         };
@@ -260,11 +314,19 @@ impl DesktopApp {
             .iter()
             .max_by_key(|item| main(item).map(|action| action.choice.starts_with("approve")))?;
         let task = item_task(item);
-        let agent = subject_agent(&item.subject);
-        let open = match (&task, agent) {
+        let folder = about_folder(item);
+        // Folders are decided one by one, inside of their card.
+        let several = folder && items.len() > 1;
+        let agent = subject_agent(&item.subject).filter(|_| !several);
+        let work = match (&task, agent) {
             (Some(task), _) => Message::Shell(ShellMsg::Task(task_ui::TaskMsg::Open(task.clone()))),
             (None, Some(agent)) => InboxMsg::OpenAgent(agent.to_owned()).into(),
             (None, None) => Message::Shell(ShellMsg::PlaceOpened(page_ui::Place::Inbox)),
+        };
+        let open = if folder {
+            Message::Shell(ShellMsg::SettingsPage(settings_ui::Page::Worktrees))
+        } else {
+            work.clone()
         };
         let action = main(&item);
         // Kinds that are solved where the work is shown.
@@ -279,10 +341,30 @@ impl DesktopApp {
                 "Agents left changes that are not saved in Git. Save what you need; the rest can be removed.",
                 Message::Shell(ShellMsg::SettingsPage(settings_ui::Page::Worktrees)),
             )),
+            Kind::TriggerWait if item.subject == "trigger:task.repair" => Some((
+                "Not now",
+                "Stopped tasks are not repaired by themselves at the moment. Look at the ones listed here.",
+                InboxMsg::Choose(vec![reference(item)], snooze()).into(),
+            )),
+            Kind::TaskWait if item.reason == "gate:accept_review" => Some((
+                "Read it",
+                "The result is ready. Read it, then approve it or ask for changes.",
+                open.clone(),
+            )),
+            Kind::TaskWait if item.reason == "review_independent_route" => Some((
+                "Choose a model",
+                "The work is done, but no model is left to review it. Add one under Review.",
+                Message::Shell(ShellMsg::SettingsPage(settings_ui::Page::Routing)),
+            )),
             Kind::TriggerWait => Some((
                 "Open automations",
                 "An automation is switched off after an error.",
                 Message::Shell(ShellMsg::PlaceOpened(page_ui::Place::Automations)),
+            )),
+            Kind::Stuck if folder => Some((
+                "Open folders",
+                "The work is over, but Swarm could not remove its folder. Press Review there to try again; what is saved in Git stays.",
+                open.clone(),
             )),
             _ => None,
         };
@@ -306,7 +388,14 @@ impl DesktopApp {
                 let wait = item.owner_wait();
                 let words = wait
                     .map(|wait| wait.owner_action.as_ref().unwrap_or(&wait.next_step))
-                    .or(item.detail.as_ref())?;
+                    .or(item.detail.as_ref())
+                    .map(String::as_str);
+                let words = words.or_else(|| {
+                    let mut choices = item.choices.iter();
+                    choices
+                        .any(|other| other.choice.starts_with("cancel"))
+                        .then_some("This cannot go on by itself.")
+                })?;
                 let (button, message) = match (&task, agent) {
                     (Some(_), _) => ("Open the task".to_owned(), open.clone()),
                     (None, Some(_)) => ("Open the chat".to_owned(), open.clone()),
@@ -315,7 +404,7 @@ impl DesktopApp {
                         InboxMsg::Choose(same.clone(), snooze()).into(),
                     ),
                 };
-                (button, words.as_str(), message)
+                (button, words, message)
             }
         };
         let mut menu: Vec<(String, Message)> = Vec::new();
@@ -326,10 +415,10 @@ impl DesktopApp {
                 "Open the chat"
             };
             if words != button {
-                menu.push((words.to_owned(), open.clone()));
+                menu.push((words.to_owned(), work));
             }
         }
-        if item.kind != Kind::HarnessRequest {
+        if item.kind != Kind::HarnessRequest && !several {
             for other in &item.choices {
                 let words = choice_words(&other.choice);
                 if !["inspect", "review", "verify"]
@@ -354,18 +443,23 @@ impl DesktopApp {
                 InboxMsg::Choose(same.clone(), snooze()).into(),
             ));
         }
+        let mut words = limit_ends(item, crate::handoff::now_ms())
+            .or_else(|| asked(item))
+            .unwrap_or_else(|| words.to_owned());
+        if let Some(works) = self.folder_works(items).filter(|_| folder) {
+            words = format!("{words} {works}");
+        }
+        let count = eliot_core::count_words(items.len() as u64, "folder", "folders");
         let title = match (&task, agent, item.kind) {
             (Some(task), ..) => self.task_title(task).unwrap_or("A task").to_owned(),
-            (None, _, Kind::Stuck) if item.subject.starts_with("worktree-removal:") => {
-                "Cleaning up".to_owned()
-            }
+            (None, _, Kind::Stuck) if folder => format!("{count} could not be removed"),
             (None, None, Kind::Stuck) if item.subject.starts_with("disk-reserve:") => {
                 "Low disk space".to_owned()
             }
             (None, None, Kind::Stuck) if item.subject.starts_with("store-writer:") => {
                 "Swarm could not save its data".to_owned()
             }
-            (None, _, Kind::CleanupWorktrees) => "Unsaved changes".to_owned(),
+            (None, _, Kind::CleanupWorktrees) => format!("Unsaved changes in {count}"),
             (None, Some(agent), _) => {
                 let title = self.agent_title(agent);
                 if title == agent {
@@ -385,13 +479,24 @@ impl DesktopApp {
                     .map_or("A model", crate::picker::harness_label)
                     .to_owned()
             }
+            (None, None, Kind::TriggerWait) if item.subject == "trigger:task.repair" => {
+                "Automatic repair".to_owned()
+            }
             (None, None, Kind::TriggerWait) => "Automation".to_owned(),
             _ => "Swarm".to_owned(),
         };
+        let mut folders: Vec<Need> = Vec::new();
+        for item in items.iter().filter(|_| several) {
+            folders.extend(self.need(&[*item]).map(|need| Need {
+                title: self.folder_work(item).unwrap_or("A chat").to_owned(),
+                ..need
+            }));
+        }
+        folders.sort_by_key(|need| need.age_ms);
         Some(Need {
             key: item.cursor(),
             title,
-            sentence: words.to_owned(),
+            sentence: words,
             age_ms: items.iter().map(|item| item.age_ms).max().unwrap_or(0),
             button,
             message,
@@ -407,6 +512,7 @@ impl DesktopApp {
                 .iter()
                 .find_map(|item| self.inbox.failure(item))
                 .map(str::to_owned),
+            folders,
             task,
         })
     }
@@ -433,8 +539,9 @@ impl DesktopApp {
                 let inbox = &mut self.inbox;
                 let again = inbox.page_read.finish();
                 match read {
-                    Ok(read) => {
+                    Ok((read, names)) => {
                         inbox.items = Some(read.items);
+                        inbox.names.extend(names);
                         inbox.error = None;
                     }
                     Err(error) => inbox.error = Some(error),
@@ -491,7 +598,7 @@ impl DesktopApp {
                 self.refresh_owner_views(true, context);
             }
             InboxMsg::OpenAgent(agent) => {
-                self.monitor_update(MonitorMsg::RowOpened(agent), context);
+                self.open_agent(&agent, context);
             }
         }
     }
@@ -524,6 +631,10 @@ impl DesktopApp {
                 continue;
             }
             self.inbox.failed.remove(&shown);
+            if self.main == Main::Task {
+                // The button goes with the decision.
+                self.take_focus(FocusTarget::Page);
+            }
             let choice = if self.inbox.items.iter().flatten().any(|row| {
                 row.matches(&item)
                     && row
@@ -562,19 +673,25 @@ impl DesktopApp {
         if !self.inbox.page_read.begin() {
             return;
         }
+        let known: HashSet<String> = self.inbox.names.keys().cloned().collect();
         self.spawn_read(context, move || {
             let request = OwnerInboxRequest {
                 after: None,
                 limit: Some(OwnerInboxRequest::MAX_ROWS),
             };
-            ShellMsg::Inbox(InboxMsg::Loaded(
-                client::block_on(eliot_client::client_call_typed(
-                    &data_dir,
-                    "owner.inbox",
-                    &request,
-                ))
-                .map_err(|error: eliot_core::Error| error.user_message()),
-            ))
+            let read = client::block_on(async {
+                let read: OwnerInboxResponse =
+                    client::read(&data_dir, "owner.inbox", &request).await?;
+                let folders = read.items.iter().filter(|item| about_folder(item));
+                let wanted: HashSet<String> = folders
+                    .filter_map(|item| subject_agent(&item.subject))
+                    .filter(|agent| !known.contains(*agent))
+                    .map(str::to_owned)
+                    .collect();
+                let names = config_client::work_names(&data_dir, &wanted).await;
+                Ok::<_, eliot_core::Error>((read, names))
+            });
+            ShellMsg::Inbox(InboxMsg::Loaded(read.map_err(|error| error.user_message())))
         });
     }
 
@@ -728,10 +845,7 @@ fn need_card(need: Need, context: &mut ViewContext<DesktopApp>) -> View {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .tooltip(need.title.clone()),
         ),
-        KeyedView::new(
-            "sentence",
-            controls::body(need.sentence).text_wrapping(TextWrapping::Wrap),
-        ),
+        KeyedView::new("sentence", now_ui::need_sentence(&need.sentence)),
         KeyedView::new(
             "age",
             controls::secondary(format!("Waits {}", monitor::elapsed_label(need.age_ms))),
@@ -755,17 +869,50 @@ fn need_card(need: Need, context: &mut ViewContext<DesktopApp>) -> View {
             more_button(&need.title, need.menu, !need.busy, context),
         ));
     }
+    let content: View = if need.folders.is_empty() {
+        details(need.details).into()
+    } else {
+        let rows = need.folders.into_iter();
+        StackPanel::new()
+            .keyed_children(
+                rows.map(|folder| KeyedView::new(folder.key.clone(), folder_row(folder, context)))
+                    .collect::<Vec<_>>(),
+            )
+            .into()
+    };
     Expander::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .automation_name(need.title)
         .header(now_ui::row(controls::glyph::ATTENTION, text, buttons))
-        .content(
-            controls::secondary(need.details)
-                .text_wrapping(TextWrapping::Wrap)
-                .is_text_selection_enabled(true),
-        )
+        .content(content)
         .into()
+}
+
+fn details(words: String) -> TextBlock {
+    controls::secondary(words)
+        .text_wrapping(TextWrapping::Wrap)
+        .is_text_selection_enabled(true)
+}
+
+/// One folder of a card: its work, where it is and its own choices.
+fn folder_row(need: Need, context: &mut ViewContext<DesktopApp>) -> Grid {
+    let mut text = vec![
+        KeyedView::new(
+            "title",
+            controls::body(need.title.clone()).text_wrapping(TextWrapping::Wrap),
+        ),
+        KeyedView::new("details", details(need.details)),
+    ];
+    if let Some(failure) = need.failure {
+        text.push(KeyedView::new("failure", page_ui::error_line(failure)));
+    }
+    let menu = more_button(&need.title, need.menu, !need.busy, context);
+    now_ui::row(
+        controls::glyph::FOLDER,
+        text,
+        vec![KeyedView::new("menu", menu)],
+    )
 }
 
 /// The "…" button with the choices that are not the main one.

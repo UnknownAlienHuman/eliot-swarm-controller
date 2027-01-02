@@ -1190,12 +1190,6 @@ fn read_owner_rules_config(data_root: &Path) -> core::Result<(String, OwnerRules
     Ok((revision, super::parse_config(&source)?.owner_rules))
 }
 
-/// Compare only text the Owner configured with their native user files.
-pub(crate) fn configured_owner_rules_text(data_root: &Path) -> core::Result<Option<String>> {
-    let (_, rules) = read_owner_rules_config(data_root)?;
-    Ok((!rules.text.trim().is_empty()).then_some(rules.text))
-}
-
 /// Read the effective instruction and its unified-settings revision.
 pub(crate) fn owner_rules_snapshot(data_root: &Path) -> core::Result<Option<(String, String)>> {
     let (revision, rules) = read_owner_rules_config(data_root)?;

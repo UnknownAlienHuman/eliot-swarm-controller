@@ -2,10 +2,7 @@
 use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
-use eliot_core::api::{
-    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskManagerStartRequest,
-    TaskManagerStartResponse,
-};
+use eliot_core::api::{RouteDefinition, TaskManagerStartRequest, TaskManagerStartResponse};
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
     CommandScope, Error, ErrorCode, Event, Result, SubmitCommand, TaskAttempt,
@@ -325,7 +322,6 @@ impl Router {
             let (attempt, project, kind, mut card, continuation) = {
                 let s = store.readers().snapshot()?;
                 let (task, definition) = s.task_definition(&scope.task)?;
-                s.require_task_adoption_project(scope)?;
                 let Some(attempt) = s.task_execution_projection(&scope.task)?.0 else {
                     return Ok(());
                 };
@@ -362,7 +358,7 @@ impl Router {
                         .transpose()?,
                 )
             };
-            let (workspace, handoff) = self
+            let (workspace, handoff, launch) = self
                 .inner
                 .workspaces
                 .prepare_task_workspace(scope, &attempt, &project, kind, &mut card, shutdown)
@@ -449,14 +445,15 @@ impl Router {
                     && Path::new(&workspace)
                         .join(eliot_core::api::TaskDefinition::ARCHITECTURE)
                         .is_file();
-                (
-                    "launch",
-                    json!({
-                        "project":project.checkout,"registered_project":project.id,"workspace":workspace,
-                        "task_architecture":architecture, "profile":binding.process_profile_id,
-                        "harness":binding.harness,"profile_snapshot":profile,"text":initial_input
-                    }),
-                )
+                let mut args = json!({
+                    "project":project.checkout,"registered_project":project.id,"workspace":workspace,
+                    "task_architecture":architecture, "profile":binding.process_profile_id,
+                    "harness":binding.harness,"profile_snapshot":profile,"text":initial_input
+                });
+                if let Some(native) = launch.and_then(|b| b.resume_from) {
+                    args["resume_from"] = json!(native);
+                }
+                ("launch", args)
             }
         };
         let request = SubmitCommand {
@@ -568,68 +565,6 @@ impl Router {
             self.publish_locked(&store.write(|s, now| s.replan_after_child_change(&parent, now))?);
         }
         Ok(())
-    }
-
-    pub(in crate::router) async fn prepare_external_task_adoption(
-        &self,
-        request: &TaskAdoptRequest,
-    ) -> Result<(ProjectRegistrationView, TaskClaimInput)> {
-        let project_id = &request.definition.project_id;
-        self.prepare_task_routing().await?;
-        let (project, routes_rev, route) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let project = store
-                .get_project_registration("owner", project_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "The selected Project is not registered",
-                    )
-                })?;
-            if request.definition.kind == eliot_core::api::TaskKind::Change {
-                project.require_task_publication_origin()?;
-            }
-            let (revision, route) = store
-                .select_initial_task_executor_route(&request.definition)?
-                .filter(|(_, route)| route.id == request.route_id)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ScopeMismatch,
-                        "The adoption route must be the selected Project executor route",
-                    )
-                })?;
-            (project, revision, route)
-        };
-        if !eliot_core::api::HarnessCapabilities::of(&route.harness).task_external_adoption
-            || !route.has_task_model()
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "External Task adoption requires a supported local harness route",
-            ));
-        }
-        self.ensure_disk_reserve_for_new_claim(project_id).await?;
-        crate::project_registration::verify_project_registration(&project).await?;
-        let binding = self.task_route_binding(&route, routes_rev)?;
-        let profile = self.task_process_profile(&binding).await?;
-        crate::config::build_verified_process_environment(
-            self.inner.stand_store_root.as_deref(),
-            &binding.harness,
-            &profile,
-        )?;
-        let profile = self.resolve_task_profile(&binding, profile).await?;
-        crate::proxy::check_profile_ready(&profile).await?;
-        Ok((
-            project,
-            TaskClaimInput {
-                task_id: request.id.clone(),
-                expected_rev: 1,
-                op_id: operation_id(),
-                attempt_id: operation_id(),
-                route_binding: Some(binding),
-                external_blockers: Vec::new(),
-            },
-        ))
     }
 
     async fn reconcile_retained_route(
@@ -850,8 +785,8 @@ impl Router {
                 let mut route_errors = Vec::new();
                 for (revision, route) in routes {
                     let binding = match self.task_candidate_binding(&route, revision).await {
-                        Ok(binding) => binding,
-                        Err(error) => {
+                        Ok((binding, None)) => binding,
+                        Ok((_, Some(error))) | Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));
                             continue;
                         }
@@ -941,22 +876,24 @@ impl Router {
         &self,
         route: &RouteDefinition,
         routes_rev: i64,
-    ) -> Result<AcceptedRouteBinding> {
+    ) -> Result<(AcceptedRouteBinding, Option<Error>)> {
         let (revision, mut profile) = self.task_route_profile(route)?;
+        let candidate = crate::adhoc::resolve_profile_command(
+            &route.id,
+            &route.harness,
+            profile["cmd"].as_str(),
+        )
+        .await?;
+        self.check_automatic_harness_admission(&route.harness, candidate.version.as_deref())?;
         profile["model"] = json!(route.model);
-        if let Some(error) = self
+        let reserve = self
             .quota_reserve_wait(
                 &route.id,
                 &profile,
                 std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
-            .await
-        {
-            return Err(error);
-        }
-        crate::adhoc::resolve_profile_command(&route.id, &route.harness, profile["cmd"].as_str())
-            .await?;
-        Ok(route.binding(routes_rev, revision))
+            .await;
+        Ok((route.binding(routes_rev, revision), reserve))
     }
 
     fn task_route_matches(

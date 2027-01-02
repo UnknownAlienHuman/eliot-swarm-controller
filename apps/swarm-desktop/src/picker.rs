@@ -23,7 +23,14 @@ use eliot_core::api::{
 use crate::settings::{ModelRef, Preferences};
 
 /// The harness groups, in the order the picker shows them.
-pub const HARNESSES: [&str; 5] = ["codex", "claude", "opencode", "muse", "antigravity"];
+pub const HARNESSES: [&str; 6] = [
+    "codex",
+    "claude",
+    "opencode",
+    "muse",
+    "antigravity",
+    "grok-build",
+];
 /// `models.catalog` availability of a model under a provider hold.
 const HELD: &str = eliot_core::api::harness::CATALOG_HELD;
 
@@ -84,19 +91,21 @@ pub fn harness_label(code: &str) -> &str {
         "opencode" => "OpenCode",
         "muse" => "Muse",
         "antigravity" => "Antigravity",
+        "grok-build" => "Grok Build",
         other => other,
     }
 }
 
 /// Organization prefixes a model route puts before the model's own name
 /// (`baidu-ernie-…`); [`model_short`] drops them.
-const MODEL_ORGS: [&str; 6] = [
+const MODEL_ORGS: [&str; 7] = [
     "baidu",
     "meta",
     "google",
     "openai",
     "anthropic",
     "mistralai",
+    "xai",
 ];
 
 /// An effective model slug in short, for compact labels. One rule:
@@ -186,6 +195,7 @@ pub fn provider_label(provider: &str) -> String {
         "opencode-go" => "OpenCode".to_owned(),
         "openrouter" => "OpenRouter".to_owned(),
         "deepseek" => "DeepSeek".to_owned(),
+        "xai" => "xAI".to_owned(),
         "gpt" => "GPT".to_owned(),
         other => {
             let mut chars = other.chars();
@@ -1150,11 +1160,12 @@ pub struct Maker {
 }
 
 /// The makers with an agent app of their own come first.
-const MAKERS: [(&str, &str); 4] = [
+const MAKERS: [(&str, &str); 5] = [
     ("OpenAI", "codex"),
     ("Anthropic", "claude"),
     ("Google", "antigravity"),
     ("Meta", "muse"),
+    ("xAI", "grok-build"),
 ];
 
 /// Antigravity lists a model once per effort.
@@ -1227,7 +1238,7 @@ pub fn way_label(harness: &str, provider: &str, id: &str) -> String {
     let mut label = harness_label(harness).to_owned();
     let own = matches!(
         (harness, provider),
-        ("codex", "openai") | ("claude" | "antigravity" | "muse", _)
+        ("codex", "openai") | ("grok-build", "xai") | ("claude" | "antigravity" | "muse", _)
     );
     if !own && provider != harness {
         let service = match provider {
@@ -1263,6 +1274,7 @@ fn maker_of(title: &str) -> Option<&'static str> {
         "Claude" => "Anthropic",
         "Gemini" | "Gemma" => "Google",
         "Muse" | "Llama" => "Meta",
+        "Grok" => "xAI",
         "DeepSeek" => "DeepSeek",
         _ if first.starts_with("Qwen") => "Qwen",
         _ => return None,

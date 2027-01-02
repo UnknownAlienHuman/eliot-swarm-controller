@@ -476,7 +476,11 @@ impl WorkspaceManager {
         kind: TaskKind,
         task_md: &mut String,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
+    ) -> Result<(
+        PathBuf,
+        Option<TaskWorkspaceHandoff>,
+        Option<eliot_store::TaskLaunchBinding>,
+    )> {
         scope.validate_for(attempt)?;
         let role = attempt.role;
         let git = WorkspaceGit::new()?;
@@ -665,7 +669,11 @@ impl WorkspaceManager {
             );
         }
         write_task_card(&preparation, saved.handoff.as_ref(), role, kind, task_md).await?;
-        Ok((PathBuf::from(preparation.worktree_path), saved.handoff))
+        Ok((
+            PathBuf::from(preparation.worktree_path),
+            saved.handoff,
+            launch,
+        ))
     }
 
     async fn freeze_task_workspace(

@@ -9,7 +9,6 @@ use super::*;
 pub use controller::TaskControllerAction;
 
 mod admission_gate;
-mod adoption;
 mod analysis;
 pub(crate) mod checkpoint;
 mod claim;
@@ -49,12 +48,10 @@ use eliot_core::{
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
-        ProjectRegistrationView, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
-        TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-        TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
-        TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
-        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, TaskSummary,
-        WorkflowDefinition,
+        TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+        TaskGateSubject, TaskGateView, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
+        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanSection,
+        TaskPlanStatus, TaskStatus, TaskSummary, WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -123,5 +120,3 @@ pub enum TaskStopProof {
         observed_at_ms: i64,
     },
 }
-
-pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";

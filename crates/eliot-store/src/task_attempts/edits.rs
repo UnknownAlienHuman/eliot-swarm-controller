@@ -709,9 +709,6 @@ impl Store {
         let task = &request.task_id;
         let mut events = owner_control::cancel_tx(tx, &state, &request.id, &request.reason, now)?;
         let summary = task_summary(tx, task)?;
-        if summary.status == TaskStatus::Cancelled {
-            adoption::remove_pending_adoption_tx(tx, task)?;
-        }
         let value = TaskMutationResponse {
             id: request.id.clone(),
             task_id: task.clone(),

@@ -16,8 +16,6 @@ const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 /// Cadence of the power poll that re-asserts the request while work is in
 /// flight and releases it once the Store reads idle.
 const POWER_HOLD_INTERVAL: Duration = Duration::from_secs(5);
-/// Probe Git's auto-GC thresholds independently of the Store retention tick.
-const WORK_TRUTH_GC_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(super) async fn run(
     store: crate::store_lock::StoreHandle,
@@ -44,108 +42,8 @@ pub(super) async fn run(
             Arc::clone(&policy),
             shutdown.clone()
         ),
-        run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
     )?;
     Ok(())
-}
-
-async fn run_harness_check_maintenance(
-    router: crate::router::Router,
-    policy: Arc<SecretPolicy>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let mut ticker =
-        tokio::time::interval(Duration::from_secs(eliot_core::HARNESS_CHECK_TICK_SECS));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut check_tasks = tokio::task::JoinSet::new();
-    let mut cleanup_scan = crate::router::HarnessCheckCleanupScan::default();
-    // Restore claims left by the previous worker before admitting new work.
-    let mut recover_claims = true;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                let available = eliot_core::HARNESS_CHECK_BATCH_LIMIT
-                    .saturating_sub(check_tasks.len());
-                let inventory = crate::adhoc::CheckInventory::refresh(&policy).await;
-                match router.maintain_harness_checks(
-                    available, &inventory, &mut cleanup_scan, &mut recover_claims,
-                ).await {
-                    Ok((started, orphans)) => {
-                        for agent_id in orphans {
-                            let orphan_router = router.clone();
-                            let orphan_shutdown = shutdown.clone();
-                            check_tasks.spawn(async move {
-                                orphan_router
-                                    .retry_harness_check_cleanup(&agent_id, orphan_shutdown)
-                                    .await
-                            });
-                        }
-                        for work in started {
-                            let drive_router = router.clone();
-                            let drive_shutdown = shutdown.clone();
-                            check_tasks.spawn(async move {
-                                drive_router.drive_harness_check(work, drive_shutdown).await
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        // Maintenance can fail after claiming a check but before spawning its drive.
-                        recover_claims = true;
-                        logging::record(
-                            &policy,
-                            "daemon.harness_check_maintenance_failed",
-                            &[
-                                ("producer", "daemon.harness_check_maintenance"),
-                                ("method", "harness.check.maintenance"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                }
-                continue;
-            }
-            joined = check_tasks.join_next(), if !check_tasks.is_empty() => {
-                match joined {
-                    Some(Ok(Err(error))) => {
-                        logging::record(
-                            &policy,
-                            "daemon.harness_check_failed",
-                            &[
-                                ("producer", "daemon.harness_check"),
-                                ("method", "harness.check.drive"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                    Some(Err(error)) => {
-                        let error = maintenance_join_error("harness check", &error);
-                        logging::record(
-                            &policy,
-                            "daemon.harness_check_task_failed",
-                            &[
-                                ("producer", "daemon.harness_check"),
-                                ("method", "harness.check.drive.join"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    while let Some(joined) = check_tasks.join_next().await {
-                        if let Ok(Err(error)) = joined {
-                            logging::record(&policy, "daemon.harness_check_failed", &[], Some(&error));
-                        }
-                    }
-                    return Ok(());
-                }
-                continue;
-            }
-        }
-    }
 }
 
 /// Keep Windows out of idle sleep while any Agent turn or Task attempt is in
@@ -258,6 +156,7 @@ async fn run_provider_maintenance(
                 }
                 if recovered {
                     logging::record(&policy, "store.writer_recovered", &[], None);
+                    router.custody_wake().notify_one();
                     router.signal_launch_wake();
                     router.signal_task_policy();
                 }
@@ -309,25 +208,11 @@ async fn run_retention(
     let mut interval_seconds = config.retention.maintenance_interval_seconds();
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut git_gc = tokio::time::interval_at(
-        tokio::time::Instant::now() + WORK_TRUTH_GC_INTERVAL,
-        WORK_TRUTH_GC_INTERVAL,
-    );
-    git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
     // the configured cadence for subsequent passes.
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
-            _ = git_gc.tick() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if let Err(error) = crate::work_truth_repo::collect_garbage(&data_root).await {
-                    logging::record(&policy, "daemon.work_truth_gc_failed", &[], Some(&error));
-                }
-                continue;
-            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;

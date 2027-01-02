@@ -19,9 +19,8 @@ use eliot_core::ErrorCode;
 use eliot_core::api::harness::RECOMMENDED_QUOTA_RESERVE_PERCENT;
 use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentDiscoverRequest, AgentGetRequest,
-    AgentGetResponse, CommandGetRequest, ExternalSessionAdoptionPreflight, HarnessListRequest,
-    HarnessModelsRequest, HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmWaitRequest,
-    SwarmWaitResponse, WaitTurnRef,
+    AgentGetResponse, CommandGetRequest, HarnessListRequest, HarnessModelsRequest,
+    HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -42,31 +41,12 @@ pub(crate) async fn run_discover(
         scope,
         after,
         archived,
-        check_adoption,
-        project,
-        route,
         page: PageArgs { limit },
     }: DiscoverArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
     validate_limit(limit)?;
-    let adoption_preflight = match (check_adoption, project, route) {
-        (Some(native_ref), Some(project_id), Some(route_id)) => {
-            Some(ExternalSessionAdoptionPreflight {
-                native_ref,
-                project_id,
-                route_id,
-            })
-        }
-        (None, None, None) => None,
-        _ => {
-            return Err(Failure::new(
-                2,
-                "adoption preflight requires --check-adoption, --project and --route",
-            ));
-        }
-    };
     let params = AgentDiscoverRequest {
         profile,
         harness,
@@ -74,7 +54,7 @@ pub(crate) async fn run_discover(
         cursor: after,
         archived,
         limit,
-        adoption_preflight,
+        adoption_preflight: None,
     };
     read_and_print!(&data_dir, json_output, params)
 }

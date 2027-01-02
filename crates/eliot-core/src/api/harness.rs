@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 pub mod profile_blocks;
 
-pub use super::instructions::{ProjectInstructionRead, UserInstructionFiles};
+pub use super::instructions::ProjectInstructionRead;
 
 /// The native and remote execution adapters the controller supports.
 pub const SUPPORTED_HARNESSES: &[&str] = &[
@@ -37,6 +37,7 @@ pub const SUPPORTED_HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "qwen-code",
+    "grok-build",
 ];
 
 /// How `configure` switches the live native session before Store records an overlay.
@@ -196,6 +197,9 @@ pub type QuotaEvidenceReader = fn(&serde_json::Value, Option<&str>) -> Option<Qu
 /// Adapter-owned identity for a native response route whose withheld responses
 /// must be scoped across profiles.
 pub type ProviderResponseRouteIdentity = fn(&serde_json::Value) -> Option<serde_json::Value>;
+
+/// Profile and process environment inputs selecting the same external inventory.
+pub type DiscoveryStore = fn(&serde_json::Value, &serde_json::Value) -> Result<serde_json::Value>;
 pub type RouteClientKeyEnvSelector = fn(&str) -> bool;
 pub type QuotaUsageWindows = fn(&serde_json::Value, i64) -> Vec<QuotaWindowBounds>;
 
@@ -392,7 +396,7 @@ pub enum NativeAuthState {
     Unknown,
 }
 
-pub type NativeAuthInvocation = (std::path::PathBuf, Vec<std::ffi::OsString>);
+pub use super::auth_login::NativeAuthInvocationData as NativeAuthInvocation;
 
 /// Resolve the current Owner installation and its fixed vendor argv in the caller's session.
 #[derive(Clone, Copy, Debug)]
@@ -433,6 +437,8 @@ pub struct HarnessCapabilities {
     pub task_caller_identity: Option<(&'static str, &'static str)>,
     pub native_route: NativeRoute,
     pub native_auth: Option<NativeAuthCapability>,
+    /// Sign-in instruction when the desktop cannot open a login session.
+    pub manual_login: Option<&'static str>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,
     /// `None` when the adapter has no ad-hoc effort mapping.
@@ -513,10 +519,6 @@ pub struct HarnessCapabilities {
     pub project_instruction_read: Option<ProjectInstructionRead>,
     /// Project instruction candidates contributed to the composed inventory.
     pub instruction_inventory: &'static [InstructionInventoryPath],
-    /// User instruction files that doctor may compare with committed owner rules.
-    pub user_instruction_files: Option<UserInstructionFiles>,
-    /// The adapter is waiting on a route repair before unattended checks.
-    pub defer_harness_check: bool,
     /// Writes a prepared MCP configuration before start.
     pub prepared_mcp_config: Option<NativeMcpSources>,
     pub skill_wrapper: Option<NativeSkillWrapper>,
@@ -538,10 +540,7 @@ pub struct HarnessCapabilities {
     pub requires_pass_env: bool,
     /// Profiles that have a frozen store input must carry it.
     pub frozen_store_environment: Option<FrozenStoreEnvironment>,
-    /// Supports discovering existing native sessions through a dedicated reader.
-    pub native_discovery: bool,
-    /// This adapter can verify external writer release and load into a Task Workspace.
-    pub task_external_adoption: bool,
+    pub discovery_store: Option<DiscoveryStore>,
     /// Native archive support and the binding required by its reader.
     pub native_archive: Option<NativeArchiveBinding>,
     /// Native session delete support through the harness's own mechanism.
@@ -992,7 +991,7 @@ fn decode_ui_capabilities<'de, D: serde::Deserializer<'de>>(
 /// One harness installation fact.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessEntry {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// True when the installed native executable was found.
     pub installed: bool,
@@ -1003,6 +1002,9 @@ pub struct HarnessEntry {
     /// Bounded `<exe> --version` first line, or null when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Same short diagnosis as doctor on the Models page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
     /// Machine-readable failure code when not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -1052,7 +1054,7 @@ impl HarnessListResponse {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessModelsRequest {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Optional named profile selecting the native route/account. Omitted or
     /// null means ad-hoc daemon defaults for the harness. A supplied profile
@@ -1363,7 +1365,7 @@ impl HarnessModelsResponse {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessQuotaRequest {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Optional named profile selecting the native route/account. Omitted or
     /// null means ad-hoc daemon defaults for the harness. A supplied profile
@@ -1647,7 +1649,7 @@ impl ModelsCatalogRequest {
 /// One unified catalogue model.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsCatalogEntry {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// Native model id verbatim (`provider/model` for OpenCode).
     pub id: String,
@@ -1801,7 +1803,7 @@ pub const MAX_CATALOG_FAILURE_MESSAGE_BYTES: usize = 512;
 /// error of its `harness.models` read.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelsCatalogFailure {
-    /// Harness code: codex|claude|muse|opencode|antigravity.
+    /// Harness code from [`SUPPORTED_HARNESSES`].
     pub harness: String,
     /// The read's error code (`busy`, `unavailable`, `native_failure`, ...).
     pub code: String,
@@ -1955,7 +1957,11 @@ pub fn model_family(id: &str) -> Option<String> {
     if family.is_empty() || matches!(family.as_str(), "auto" | "default") {
         return None;
     }
-    Some(family)
+    Some(if family == "grok" {
+        "xai".into()
+    } else {
+        family
+    })
 }
 
 /// Case-insensitive substring match over model id, display name, provider

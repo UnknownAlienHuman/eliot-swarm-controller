@@ -115,14 +115,13 @@ pub use config_views::{
 };
 pub use coordination::{
     ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimReleaseResponse,
-    ClaimSetRequest, ClaimSetResponse, ClaimView, DEFAULT_CLAIM_TTL_SECS,
-    DEFAULT_MAX_UNREAD_BYTES_PER_AGENT, DEFAULT_MAX_UNREAD_MESSAGES_PER_AGENT,
-    LIVENESS_MAIL_THREAD_PREFIX, MAX_CLAIM_GLOB_BYTES, MAX_CLAIM_NOTE_BYTES, MAX_CLAIM_TTL_SECS,
+    ClaimSetRequest, ClaimSetResponse, ClaimSource, ClaimView, DEFAULT_MAX_UNREAD_BYTES_PER_AGENT,
+    DEFAULT_MAX_UNREAD_MESSAGES_PER_AGENT, LIVENESS_MAIL_THREAD_PREFIX, MAX_CLAIM_GLOB_BYTES,
     MAX_CLAIMS_PER_AGENT, MAX_MAIL_ACK_IDS, MAX_MAIL_INBOX_ROWS, MAX_MAIL_RECIPIENTS,
     MAX_MAIL_TEXT_BYTES, MAX_MAIL_THREAD_BYTES, MAX_VAR_KEY_BYTES, MAX_VAR_LIST_ROWS,
-    MAX_VAR_NOTE_BYTES, MAX_VAR_SCOPE_BYTES, MAX_VAR_VALUE_BYTES, MAX_WHO_PATHS, MAX_WHO_TASKS,
-    MAX_WHO_WORKERS, MailAckRequest, MailAckResponse, MailDefinitionArgs, MailDeliveredEvent,
-    MailDelivery, MailDeliverySummary, MailInboxRequest, MailInboxResponse, MailLimits, MailMode,
+    MAX_VAR_SCOPE_BYTES, MAX_VAR_VALUE_BYTES, MAX_WHO_PATHS, MAX_WHO_TASKS, MAX_WHO_WORKERS,
+    MailAckRequest, MailAckResponse, MailDefinitionArgs, MailDeliveredEvent, MailDelivery,
+    MailDeliverySummary, MailInboxRequest, MailInboxResponse, MailLimits, MailMode,
     MailReadRequest, MailSendRequest, MailSendResponse, SWARM_MAIL_SENDER, VarDefinitionArgs,
     VarGetRequest, VarGetResponse, VarListCursor, VarListEntry, VarListRequest, VarListResponse,
     VarScope, VarSetRequest, VarSetResponse, WhoAttempt, WhoRequest, WhoResponse,
@@ -149,10 +148,9 @@ pub use update_health::{
 };
 
 pub use goals::{
-    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource, GoalCheckDeadlineStatus, GoalCounters,
-    GoalDefinition, GoalGetRequest, GoalMode, GoalScopeBase, GoalScopeCheckFile,
-    GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalStatus, GoalView,
-    MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS, MAX_GOAL_CHECK_DEADLINE_STATUS,
+    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCounters, GoalDefinition, GoalGetRequest, GoalMode,
+    GoalScopeBase, GoalScopeCheckFile, GoalScopeCheckIdentity, GoalScopeCheckResolution,
+    GoalScopeStart, GoalStatus, GoalView, MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS,
     MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_GLOBS,
     MAX_GOAL_TEXT_BYTES, MIN_GOAL_CHECK_TIMEOUT_MS,
 };
@@ -180,10 +178,7 @@ pub use instructions::{
     InstructionDeliveryView, InstructionFileStatus, InstructionFileView, InstructionInventoryPath,
     InstructionReadStatus, InstructionSourceStatus,
 };
-pub use maintenance::{
-    MaintenanceRunRequest, MaintenanceRunResponse, RetentionPreviewRequest,
-    RetentionPreviewResponse, RetentionPreviewRow,
-};
+pub use maintenance::{MaintenanceRunRequest, MaintenanceRunResponse};
 pub use monitor_views::{
     FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
     LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,
@@ -198,20 +193,14 @@ pub use native_pages::{
     MAX_DISCOVER_PAGE_ENTRIES, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_PAGE_BYTES,
     MAX_OBSERVATION_PAGE_ENTRIES, ObservationPage, ObservationQuery,
 };
-pub use native_requests::{
-    AgentDiscoverRequest, AgentHistoryRequest, ExternalSessionAdoptionPreflight,
-};
+pub use native_requests::{AgentDiscoverRequest, AgentHistoryRequest};
 pub use notify::{
     ATTENTION_EVENT_KIND, ATTENTION_TOPIC, EmitDefinitionArgs, NotifyDefinitionArgs, OwnerWait,
     UserEventCommand,
 };
 pub use observe::{
-    DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,
-    HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView,
-    HeavySummaryView, MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
-    MAX_UNCONFIGURED_PROJECT_CHECKS, ObserveHeavyRequest, ObserveHeavyResponse,
-    OwnerRulesGlobalFile, OwnerRulesGlobalFileStatus, ProfileCommandIssue,
-    ProjectCheckConfiguration, WorkSummaryView,
+    DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus, HarnessDoctorRequest,
+    HarnessDoctorResponse, MAX_DOCTOR_HARNESSES, ProfileCommandIssue, WorkSummaryView,
 };
 pub use organization::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,
@@ -247,7 +236,6 @@ pub use usage::{
     AgentUsageTurn, AttemptUsage, AttemptUsageTotals, FirstCallInput, MAX_ASSIGNMENT_USAGE_PAGE,
     MAX_ATTEMPT_USAGE_TURNS, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
     MAX_USAGE_ATTEMPTS, MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, NativeChildUsageTurn,
-    PROFILE_FIRST_CALL_WINDOW, ProfileFirstCallInput, ProfileNativeChildUsage,
     ProjectAssignmentUsageRequest, ProjectAssignmentUsageResponse, SessionCostTotal, SessionFacts,
     TaskUsageView, TurnCounterTotals, TurnExpenditure, UsageCost, UsageRoleSummary,
     UsageRoleTotals, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,

@@ -1,7 +1,7 @@
 # Общий ACP-адаптер
 
 `eliot_plugin::acp` связывает [Runtime](../runtime.md) с [ACP v1](https://agentclientprotocol.com/protocol/v1/prompt-turn).
-Antigravity, Muse Code, Muse Agent, Qwen Code и OpenCode задают через `AcpVendor` запуск, параметры модели, режимы, расширения и чтение квоты.
+Харнессы задают через `AcpVendor` запуск, параметры модели, режимы, расширения и чтение квоты.
 
 ## Сессия
 
@@ -16,4 +16,4 @@ Antigravity, Muse Code, Muse Agent, Qwen Code и OpenCode задают чере�
 - Разрешения и вопросы открыты до ответа или конца хода. Выбор берётся из предложения харнесса; Task не получает интерактивного допуска. Steer, [hooks](../hooks.md), фоновая работа и способ подтверждения компактации зависят от харнесса.
 - Ответ на prompt завершает ход после всех предшествующих обновлений. JSON-RPC error означает failed с очищенным `native_error`, подтверждённый лимит — `provider_restriction`. Потеря ответа не доказывает исход и не разрешает повтор.
 - `session/cancel` — уведомление. Прерывание prompt подтверждает `stopReason: cancelled`. Для stopped нужны также выход принадлежащего Runtime процесса и дочитанный поток.
-- При перезапуске демона Runtime продолжает запись в общий журнал. Подтверждения Store ждёт ответ SEND, а не чтение ACP. Повторная доставка следует [автомату Delivery](../automata.md).
+- Для чата и Task `agent.command` возвращает `queued` после записи prompt. SEND остаётся dispatched до `turn.started` в Store. Runtime ведёт [журнал доставки](../automata.md).

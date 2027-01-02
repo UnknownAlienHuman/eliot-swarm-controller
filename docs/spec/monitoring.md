@@ -40,10 +40,15 @@ See [background wakes](automation.md#automatic-background-process-wake).
 
 ## Process observation and terminal ordering
 
-`swarm processes AGENT` lists process records. `swarm stats AGENT --json` reports
-sampled CPU time in nanoseconds and RSS in bytes. Samples expire after four
-seconds. Partial samples can show individual processes but not totals.
-A missing process in a partial scan does not establish exit.
+`swarm processes AGENT` and `swarm stats AGENT` read the process family on demand.
+The Terminal pane uses the same requests. `agent.processes` lists identities;
+`agent.stats`, `agent.get` and `agent.list` with observations include CPU time
+in nanoseconds and RSS in bytes. The display TTL is four seconds. Partial
+snapshots show individual processes but not totals. Neither read writes to Store.
+
+Stop waits for the leader and its Windows Job or Linux process group to exit.
+If the reply times out, the Windows actor still waits for Job exit before
+replaying pending events and releasing the slot. Recovery checks PID and start time.
 
 Process exit and the end of a turn are separate facts. The daemon drains
 the native stream before reporting a lost session: a final event can still
@@ -168,7 +173,7 @@ latest finished turn (`turn`) and falls back to cumulative session usage
 
 ## Local RPC latency
 
-`swarm status --json` and `swarm doctor` report local RPC latency and Store
+`swarm status --json` reports local RPC latency and Store
 lock wait separately, in microseconds. Each method keeps up to 128 samples
 from the last five minutes. Only authenticated calls with a written reply
 count. Long polls are excluded. Restarting the daemon clears the samples.
@@ -189,13 +194,6 @@ Swarm observed; unavailable rows have no counts.
   commands that advanced their target in the window. It is a fleet average,
   not a bill or the cost of an individual change.
 
-## Heavy work and harness checks
+## Harness checks
 
-`swarm heavy` (`observe.heavy`) summarizes `activity.heavy` episodes.
-A child process tree qualifies by elapsed time, CPU time or peak RSS.
-See [observation thresholds](configuration.md#observation-thresholds).
-
-`swarm doctor` (`harness.doctor`) shows installed harness versions and check
-results. A new version starts unchecked. The isolated check exercises launch,
-a tool call, steer, stop and resume. A confirmed failure blocks automatic
-selection, not an explicit Owner launch. A passing check restores eligibility.
+`swarm doctor` reads installation, login, quota and real Agent outcomes. A route's quota hold does not zero the harness allowance. Two identical start failures exclude a version from automatic selection until a good turn. New versions and explicit launches remain eligible. No test turns or polling.

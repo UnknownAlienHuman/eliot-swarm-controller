@@ -420,8 +420,8 @@ async fn put_events(
     crate::logging::record(
         &SecretPolicy::new(&source.source_credentials[..]),
         "events_put_rejected",
-        &[("agent", &key.id), ("cause", cause)],
-        None,
+        &[("agent", &key.id)],
+        Some(&error),
     );
     if !(child && error.failure_where.as_deref() == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION))
         && let Some(mut gap) = batch_gap(&params)

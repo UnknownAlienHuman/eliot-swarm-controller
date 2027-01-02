@@ -258,8 +258,9 @@ pub(crate) async fn quota(client: &NativeClient) -> Result<Value> {
 pub(crate) async fn discover(
     client: &NativeClient,
     params: DiscoverParams,
-    scope: String,
+    store: NativeStoreBinding,
 ) -> Result<Value> {
+    let scope = store.native_scope;
     if params.native_scope.is_some_and(|s| s != scope) {
         return Err(Error::new(ErrorCode::ScopeMismatch, "Codex store changed"));
     }
@@ -272,10 +273,20 @@ pub(crate) async fn discover(
         .data
         .into_iter()
         .map(|thread| DiscoverSubject {
-            native_ref: thread.id,
-            workspace: None,
+            title: thread
+                .name
+                .filter(|s| !s.trim().is_empty())
+                .or(thread.preview)
+                .map(|text| eliot_core::bound_chars(&text, 256)),
+            workspace: thread.cwd,
             custody: Some(DiscoverCustody::Unknown),
-            state: observed_state(thread.status).into(),
+            state: if writer_active(&store.home, &thread.id) {
+                "active"
+            } else {
+                observed_state(thread.status, &settings.dictionaries.active_waiting_flags)
+            }
+            .into(),
+            native_ref: thread.id,
             created_at: thread.created_at.checked_mul(1000),
             updated_at: thread.updated_at.checked_mul(1000),
             source: Some(source_label(&thread.source).into()),
@@ -297,22 +308,26 @@ pub(crate) async fn discover(
         next_cursor: page.next_cursor
     }))
 }
-fn observed_state(status: NativeDiscoveryStatus) -> &'static str {
+fn writer_active(home: &str, id: &str) -> bool {
+    let path = Path::new(home)
+        .join("thread-writer-locks")
+        .join(format!("{id}.lock"));
+    std::fs::File::open(path).is_ok_and(|lock| {
+        matches!(
+            lock.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+fn observed_state(status: NativeDiscoveryStatus, waiting: &[String]) -> &'static str {
     match status {
         NativeDiscoveryStatus::Idle => "idle",
         NativeDiscoveryStatus::Active { active_flags } => {
-            if active_flags.iter().any(|flag| {
-                !crate::settings::load_or_defaults()
-                    .dictionaries
-                    .active_waiting_flags
-                    .iter()
-                    .any(|waiting| waiting == flag)
-            }) {
-                "unknown"
-            } else if active_flags.is_empty() {
-                "busy"
-            } else {
+            if active_flags.iter().any(|flag| waiting.contains(flag)) {
                 "waiting"
+            } else {
+                "busy"
             }
         }
         // Reader-local unloaded/error state is never external stop evidence.

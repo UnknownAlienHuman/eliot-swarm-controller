@@ -6,8 +6,7 @@ type ResumeOrder = HashMap<(String, i64), watch::Receiver<bool>>;
 fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::Busy
-            | ErrorCode::Capacity
+        ErrorCode::Capacity
             | ErrorCode::CapacityUnavailable
             | ErrorCode::Internal
             | ErrorCode::PlatformIo
@@ -232,7 +231,9 @@ impl Router {
                 self.run_boot_resume(admission, Some((id.clone(), generation)))
                     .await
             }
-            Err(error) if error.code == ErrorCode::ProviderHeld => Ok(Some(error)),
+            Err(error) if matches!(error.code, ErrorCode::ProviderHeld | ErrorCode::Busy) => {
+                Ok(Some(error))
+            }
             Err(error) if retry_restart_resume_admission(&error.code) => Err(error),
             Err(error) => {
                 self.note_update_boot_request(id, generation).await;

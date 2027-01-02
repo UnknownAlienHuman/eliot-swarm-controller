@@ -37,9 +37,7 @@ impl CodexPlugin {
                 .to_ascii_uppercase()
                 .starts_with("ELIOT_")
         });
-        if !initialized.credential.is_empty() {
-            target.secrets.push(initialized.credential.clone());
-        }
+        target.secrets.push(initialized.credential.clone());
         let cwd = PathBuf::from(
             raw["workspace"]
                 .as_str()
@@ -99,14 +97,12 @@ impl CodexPlugin {
                 let store = reader.store(&config, &env, &cwd)?;
                 if method == "discover" {
                     let params: DiscoverParams = decode(raw, "Invalid discovery request")?;
-                    discovery::discover(client, params, store.native_scope).await?
+                    discovery::discover(client, params, store).await?
                 } else {
                     json!(store)
                 }
             }
-            "model.list" => {
-                Self::models(client, profile, raw["qualify_cyber_access_program"] == true).await?
-            }
+            "model.list" => Self::models(client).await?,
             "quota.read" => discovery::quota(client).await?,
             "native.archive" => {
                 client
@@ -210,14 +206,8 @@ impl CodexPlugin {
         }
         Ok(result)
     }
-    async fn models(client: &NativeClient, snapshot: &Value, qualify: bool) -> Result<Value> {
+    async fn models(client: &NativeClient) -> Result<Value> {
         let entries = discover_models(client).await?;
-        if qualify
-            && let Some(program) =
-                profile_cyber_access_program(snapshot.get("cyber_access_program"))?
-        {
-            require_cyber_access_program(&entries, snapshot["model"].as_str(), program)?;
-        }
         let default = entries
             .iter()
             .find(|entry| entry.is_default)

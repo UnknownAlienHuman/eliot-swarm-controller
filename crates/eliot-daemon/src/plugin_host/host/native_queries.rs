@@ -178,6 +178,7 @@ impl PluginHost {
     pub(crate) async fn discover(
         &self,
         profile: Value,
+        environment: Value,
         native_scope: Option<String>,
         cursor: Option<String>,
         archived: bool,
@@ -202,17 +203,6 @@ impl PluginHost {
                 ));
             }
         }
-        if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
-            .native_discovery
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "profile does not support discovery",
-            ));
-        }
-        // Resolved values are transported only to this owned process. No Agent
-        // credentials or Store rows are created by discovery.
-        let environment = Value::Object(build_process_environment(&profile)?);
         let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_subject_page(
@@ -500,37 +490,6 @@ impl PluginHost {
         source: String,
         deadline: Instant,
     ) -> Result<ModelCatalogue> {
-        self.read_models(
-            profile,
-            environment,
-            workspace,
-            Some(source),
-            deadline,
-            false,
-        )
-        .await
-    }
-
-    pub(crate) async fn qualify_cyber_access_program(
-        &self,
-        profile: Value,
-        environment: Value,
-        deadline: Instant,
-    ) -> Result<()> {
-        self.read_models(profile, environment, None, None, deadline, true)
-            .await?;
-        Ok(())
-    }
-
-    async fn read_models(
-        &self,
-        profile: Value,
-        environment: Value,
-        workspace: Option<String>,
-        source: Option<String>,
-        deadline: Instant,
-        qualify_cyber_access_program: bool,
-    ) -> Result<ModelCatalogue> {
         let Some(harness) = profile
             .get("harness")
             .and_then(Value::as_str)
@@ -538,7 +497,7 @@ impl PluginHost {
         else {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "harness.models needs a codex, claude, muse, opencode or antigravity profile",
+                "harness.models needs a supported harness profile",
             ));
         };
         let options = HarnessCapabilities::of(harness).model_reader;
@@ -547,10 +506,9 @@ impl PluginHost {
             profile,
             workspace,
             part: ModelListPart::Models,
-            qualify_cyber_access_program,
         };
         require_read_time(deadline)?;
-        let registration = self.register_reader(None, source.map(|key| format!("models:{key}")))?;
+        let registration = self.register_reader(None, Some(format!("models:{source}")))?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_model_catalogue(request, deadline, stop_rx).await
         })
@@ -1143,7 +1101,7 @@ impl PluginHost {
             };
         };
         let opened = self
-            .open_discovery_reader(
+            .open_reader_with_cleanup(
                 &AgentKey {
                     id: "discovery".to_owned(),
                     generation: 0,

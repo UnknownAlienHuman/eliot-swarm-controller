@@ -37,9 +37,7 @@ impl StopDeadlines {
     }
 }
 
-/// Read back the independent process-custody and native-source facts that
-/// make a stop applied. Allow one final Store read after the sampling budget
-/// so lock contention at the deadline cannot hide already committed proof.
+/// Subscribe before readback: the actor closes custody and drains the reader independently.
 pub(super) async fn wait_for_stop_exit_proof(
     state: &Weak<HostState>,
     agent: &Agent,
@@ -51,6 +49,8 @@ pub(super) async fn wait_for_stop_exit_proof(
             "plugin host is unavailable for stop proof",
         )
     })?;
+    let mut events = state.bus.subscribe();
+    let mut drains = state.bus.reader_drained.subscribe();
     let last = loop {
         let proof = state
             .store
@@ -74,19 +74,11 @@ pub(super) async fn wait_for_stop_exit_proof(
         if Instant::now() >= until {
             break proof;
         }
-        if !proof.process_custody_exited {
-            #[cfg(windows)]
-            if matches!(
-                timeout_at(until, state.monitoring.close_exited_generation_job(agent)).await,
-                Ok(Ok(true))
-            ) {
-                continue;
-            }
-            // A single sampling failure does not invalidate independent
-            // proof from the OS observer or the host's final sample.
-            let _ = timeout_at(until, state.monitoring.sample_generation(agent)).await;
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => {},
+            _ = events.recv() => {},
+            _ = drains.recv() => {},
         }
-        tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(until)).await;
     };
     Err(Error::new(
         ErrorCode::Unknown,
@@ -408,40 +400,41 @@ impl PluginHost {
         };
         self.stop_recorded_agent_runtime(agent, RecordedStop::RootOnly)
             .await?;
-        let snapshot = tokio::task::spawn_blocking(move || {
-            let generation = &snapshot.retained;
-            if generation.processes_truncated {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "retained process identities exceed the readback bound",
-                ));
-            }
-            let name = crate::platform::custody::agent_custody_name(
-                &generation.custody_namespace,
-                &generation.agent,
-                generation.generation,
-            );
-            if !crate::platform::windows::named_job_closed(&name)? {
-                crate::platform::windows::terminate_named_generation_job(&name)?;
-            }
-            match crate::platform::restart_custody(generation)? {
-                crate::platform::RestartCustody::Closed {
-                    orphan_possible: false,
-                    ..
-                } => Ok(snapshot),
-                _ => Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "failed generation Job or retained process is still live",
-                )),
-            }
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "failed generation Job verification did not return",
-            )
-        })??;
+        let generation = &snapshot.retained;
+        if generation.processes_truncated {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "retained process identities exceed the readback bound",
+            ));
+        }
+        let name = crate::platform::custody::agent_custody_name(
+            &generation.custody_namespace,
+            &generation.agent,
+            generation.generation,
+        );
+        if !crate::platform::windows::named_job_closed(&name)? {
+            crate::platform::windows::terminate_named_generation_job(&name).await?;
+        }
+        let snapshot =
+            tokio::task::spawn_blocking(move || {
+                match crate::platform::restart_custody(&snapshot.retained)? {
+                    crate::platform::RestartCustody::Closed {
+                        orphan_possible: false,
+                        ..
+                    } => Ok(snapshot),
+                    _ => Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "failed generation Job or retained process is still live",
+                    )),
+                }
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "failed generation Job verification did not return",
+                )
+            })??;
         crate::platform::custody::recheck_failed_job(&snapshot.retained)?;
         let events = self
             .state
@@ -468,7 +461,7 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let (namespace, guard) = {
+        let (namespace, guard, already_exited) = {
             let store = self.state.store.readers().snapshot()?;
             let current = store
                 .get_agent(&agent.id)?
@@ -506,34 +499,38 @@ impl PluginHost {
                 key,
                 "daemon_force_exit_without_session_terminal",
             )?;
-            (namespace, guard)
+            let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
+            (namespace, guard, proof.process_custody_exited)
         };
-        let already_exited = self
-            .state
-            .monitoring
-            .close_exited_generation_job(agent)
-            .await?;
-        if !already_exited
-            && !self
+        if !already_exited {
+            if !self
                 .stop_recorded_agent_runtime(agent, RecordedStop::RootOnly)
                 .await?
-        {
-            let name = crate::platform::custody::agent_custody_name(
-                &namespace,
-                &agent.id,
-                agent.generation,
-            );
-            tokio::task::spawn_blocking(move || {
-                crate::platform::windows::terminate_named_generation_job(&name)
-            })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unknown, "force-stop Job termination task failed"))?
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "force-stop could not verify an empty generation Job",
-                )
-            })?;
+            {
+                let name = crate::platform::custody::agent_custody_name(
+                    &namespace,
+                    &agent.id,
+                    agent.generation,
+                );
+                if !crate::platform::windows::terminate_named_generation_job(&name).await? {
+                    // The Job name can disappear before the last process signals.
+                    let (records, truncated) = self.state.store.read(|store| {
+                        store.recorded_custody_processes(&agent.id, agent.generation)
+                    })?;
+                    if truncated {
+                        return Err(Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            "retained process identities exceed the readback bound",
+                        ));
+                    }
+                    for record in records.into_iter().filter(|record| !record.exited) {
+                        crate::platform::wait_process_exit(&record.identity).await?;
+                    }
+                }
+            }
+            // A fenced actor may no longer own the OS source. Its reader still
+            // has to drain independently before this Stop can be applied.
+            self.state.monitoring.finish_generation(agent, None).await?;
         }
         wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, until).await?;
         let mut outcome = json!({

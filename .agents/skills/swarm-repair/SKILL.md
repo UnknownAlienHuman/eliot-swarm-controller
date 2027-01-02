@@ -11,7 +11,7 @@ Fix the cause using the Store record, event or native state. Avoid arbitrary ret
 
 ```sh
 swarm status --json                 # daemon state without starting one
-swarm doctor                        # harness self-checks, missing executables
+swarm doctor                        # login, quota, actual Agent outcomes and repairs
 swarm harnesses                     # installed harness versions
 swarm ls --state idle               # also: --state waiting|lost|failed
 swarm show <agent> --json           # state, active turn, pending requests

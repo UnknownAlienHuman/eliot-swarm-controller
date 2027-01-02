@@ -748,15 +748,7 @@ pub fn split_provider_model(model: &str) -> Option<(&str, &str)> {
     Some((provider, id))
 }
 
-/// A validated retained resume subject: the exact native session to continue
-/// with its retained sources. The
-/// request family is new in the resuming generation, so only the
-/// session/turn/message ownership is required of the retained source.
-#[derive(Debug)]
-pub struct ResumeSubject {
-    pub native_scope: String,
-    pub native_ref: String,
-}
+pub use eliot_core::TaskNativeSession as ResumeSubject;
 
 /// Task starts carry their own scope and may use generation zero. Only
 /// project the frozen launch fields used by the native session plan.
@@ -771,10 +763,7 @@ pub fn task_launch_params(task: &eliot_core::TaskAttemptStartParams, id: &str) -
 }
 
 pub fn task_resume_subject(task: &eliot_core::TaskAttemptStartParams) -> Option<ResumeSubject> {
-    task.native_session.as_ref().map(|native| ResumeSubject {
-        native_scope: native.native_scope.clone(),
-        native_ref: native.native_ref.clone(),
-    })
+    task.native_session.clone()
 }
 
 /// Read the optional retained subject from an Agent start.
@@ -807,43 +796,12 @@ pub fn parse_resume_subject(
     generation: i64,
     harness: &str,
 ) -> Result<ResumeSubject> {
-    let resume = resume.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            format!("{harness} resume_from must be an object"),
-        )
-    })?;
-    if resume.len() != 2
-        || !resume.contains_key("native_scope")
-        || !resume.contains_key("native_ref")
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            format!("{harness} resume_from must contain only native_scope and native_ref"),
-        ));
+    let subject: ResumeSubject = decode(resume, "Invalid native session")?;
+    subject.validate()?;
+    // A first launch can resume a session from outside Swarm, with no earlier Agent stream.
+    if generation == 1 {
+        return Ok(subject);
     }
-    let native_scope = resume
-        .get("native_scope")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("{harness} resume_from requires native_scope"),
-            )
-        })?
-        .to_owned();
-    let native_ref = resume
-        .get("native_ref")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("{harness} resume_from requires native_ref"),
-            )
-        })?
-        .to_owned();
     let source_state = source_state.and_then(Value::as_object).ok_or_else(|| {
         Error::new(
             ErrorCode::Unknown,
@@ -904,10 +862,7 @@ pub fn parse_resume_subject(
             format!("{harness} retained source did not own the required event families"),
         ));
     }
-    Ok(ResumeSubject {
-        native_scope,
-        native_ref,
-    })
+    Ok(subject)
 }
 
 /// Canonicalizing path comparison shared by the server readiness proofs:

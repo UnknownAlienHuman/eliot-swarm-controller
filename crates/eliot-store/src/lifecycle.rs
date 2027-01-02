@@ -436,10 +436,7 @@ impl Store {
         data: Value,
         now: i64,
     ) -> Result<Event> {
-        if !matches!(
-            kind,
-            core::ACTIVITY_HEAVY_KIND | "agent.restart_resume_blocked"
-        ) {
+        if kind != "agent.restart_resume_blocked" {
             return Err(Error::new(ErrorCode::Invalid, "unknown observe event kind"));
         }
         self.ensure_writer_healthy()?;
@@ -621,7 +618,7 @@ impl Store {
                         &tx,
                         principal,
                         &var_scope,
-                        &definition,
+                        &definition.key,
                         &encoded_value,
                         Some(command_id),
                         now,
@@ -1461,9 +1458,7 @@ pub(super) fn transition_lost_tx(
     let process_loss = capacity::is_process_loss(reason)
         || matches!(
             reason,
-            core::DAEMON_RESTART_REASON
-                | "daemon_force_exit_without_session_terminal"
-                | "stream_task_failed"
+            core::DAEMON_RESTART_REASON | "daemon_force_exit_without_session_terminal"
         );
     let mut loss_turn = agent.active_turn.clone();
     if process_loss && loss_turn.is_none() {

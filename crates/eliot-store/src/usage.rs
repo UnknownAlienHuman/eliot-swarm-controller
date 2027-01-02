@@ -9,36 +9,12 @@ use eliot_core::api::harness::{
 };
 use eliot_core::api::{
     AgentUsageTurn, FirstCallInput, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
-    MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, PROFILE_FIRST_CALL_WINDOW,
-    ProfileFirstCallInput, ProfileNativeChildUsage, ProjectUsageView, SessionCostTotal,
+    MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, ProjectUsageView, SessionCostTotal,
     SessionFacts, TurnCounterTotals, TurnExpenditure, UsageCost, UsageRoleSummary,
     UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
-
-#[derive(Default)]
-struct ProfileNativeChildAccum {
-    sampled_turns: usize,
-    turns_with_children: usize,
-    turns_without_children: usize,
-    turns_with_unknown_children: usize,
-    tokens_with_children: Vec<i64>,
-    tokens_without_children: Vec<i64>,
-}
-
-fn median_tokens(tokens: &mut [i64]) -> Option<i64> {
-    if tokens.is_empty() {
-        return None;
-    }
-    tokens.sort_unstable();
-    let middle = tokens.len() / 2;
-    if tokens.len().is_multiple_of(2) {
-        Some(((i128::from(tokens[middle - 1]) + i128::from(tokens[middle])) / 2) as i64)
-    } else {
-        Some(tokens[middle])
-    }
-}
 
 const QUOTA_ROUTE_MATCH: &str = "
     a.harness = ?1 AND a.profile = ?2 AND a.observe_only = 0
@@ -427,120 +403,6 @@ impl Store {
             result.push(usage);
         }
         Ok(result)
-    }
-
-    /// Compare parent turns over the newest retained profile samples.
-    pub fn doctor_usage_summaries(
-        &self,
-    ) -> Result<(
-        Vec<ProfileFirstCallInput>,
-        bool,
-        Vec<ProfileNativeChildUsage>,
-        bool,
-    )> {
-        let mut query = db!(self.connection.prepare_cached(&format!(
-            "SELECT a.profile, a.harness, a.profile_snapshot->>'mcp', t.usage, {HAS_CHILDREN},
-                    t.state FROM (SELECT rowid AS seq,agent,generation,turn_id,state,usage
-                                  FROM turns ORDER BY rowid DESC LIMIT ?1) t
-             LEFT JOIN agents a ON a.id=t.agent AND a.generation=t.generation AND a.origin='eliot'
-             ORDER BY t.seq DESC"
-        )));
-        let mut rows = db!(query.query([PROFILE_FIRST_CALL_WINDOW as i64 + 1]));
-        let mut truncated = false;
-        let mut by_first_call = BTreeMap::new();
-        let mut by_profile = BTreeMap::new();
-        for index in 0..=PROFILE_FIRST_CALL_WINDOW {
-            let Some(row) = db!(rows.next()) else {
-                break;
-            };
-            if index == PROFILE_FIRST_CALL_WINDOW {
-                truncated = true;
-                break;
-            }
-            let Some(profile) = db!(row.get::<_, Option<String>>(0)) else {
-                continue;
-            };
-            if db!(row.get::<_, String>(5)) != "completed" {
-                continue;
-            }
-            let harness = db!(row.get::<_, String>(1));
-            let mcp_policy = db!(row.get::<_, Option<String>>(2));
-            let has_children = db!(row.get::<_, Option<bool>>(4));
-            let usage = db!(row.get::<_, Option<String>>(3))
-                .as_deref()
-                .map(|u| decode_turn_usage(u, &harness))
-                .transpose()?;
-            if let Some(input) = usage.as_ref().and_then(|u| u.first_call_input_tokens) {
-                let (sum, count) = by_first_call
-                    .entry((profile.clone(), harness.clone(), mcp_policy.clone()))
-                    .or_insert((0_i128, 0));
-                *sum += i128::from(input);
-                *count += 1;
-            }
-            let sample = by_profile
-                .entry((profile, harness, mcp_policy))
-                .or_insert_with(ProfileNativeChildAccum::default);
-            sample.sampled_turns += 1;
-            match has_children {
-                Some(true) => sample.turns_with_children += 1,
-                Some(false) => sample.turns_without_children += 1,
-                None => sample.turns_with_unknown_children += 1,
-            }
-            let Some(usage) = usage else {
-                continue;
-            };
-            if !matches!(usage.scope.as_deref(), Some("turn" | "main_loop_turn")) {
-                continue;
-            }
-            let Some(tokens) = usage.reported_total() else {
-                continue;
-            };
-            match has_children {
-                Some(true) => sample.tokens_with_children.push(tokens),
-                Some(false) => sample.tokens_without_children.push(tokens),
-                None => {}
-            }
-        }
-        let profile_first_calls = by_first_call
-            .into_iter()
-            .map(
-                |((profile, harness, mcp_policy), (sum, count))| ProfileFirstCallInput {
-                    profile,
-                    harness,
-                    mcp_policy,
-                    sampled_turns: count,
-                    average_input_tokens: (sum / count as i128) as i64,
-                },
-            )
-            .collect();
-        let profile_native_child_usage = by_profile
-            .into_iter()
-            .map(|((profile, harness, mcp_policy), mut sample)| {
-                let median_parent_tokens_with_children =
-                    median_tokens(&mut sample.tokens_with_children);
-                let median_parent_tokens_without_children =
-                    median_tokens(&mut sample.tokens_without_children);
-                ProfileNativeChildUsage {
-                    profile,
-                    harness,
-                    mcp_policy,
-                    sampled_turns: sample.sampled_turns,
-                    turns_with_children: sample.turns_with_children,
-                    turns_without_children: sample.turns_without_children,
-                    turns_with_unknown_children: sample.turns_with_unknown_children,
-                    token_samples_with_children: sample.tokens_with_children.len(),
-                    median_parent_tokens_with_children,
-                    token_samples_without_children: sample.tokens_without_children.len(),
-                    median_parent_tokens_without_children,
-                }
-            })
-            .collect();
-        Ok((
-            profile_first_calls,
-            truncated,
-            profile_native_child_usage,
-            truncated,
-        ))
     }
 }
 

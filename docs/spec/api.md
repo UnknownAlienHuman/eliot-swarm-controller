@@ -197,8 +197,9 @@ read the exact turn for its outcome.
 `agent.discover` gives the Owner
 [native session metadata](../../crates/eliot-core/src/api/native_pages.rs),
 not control. Keep the profile, scope and filters fixed when paging. An
-incomplete inventory cannot establish absence. Discovery can check a
-selected session for `task.adopt` without creating a Task.
+incomplete inventory cannot establish absence. The local Owner calls
+`task.adopt` with `session` (the row's `native_ref`), optionally `profile`,
+`goal` and `chat`. The result is `task.task_id` or `chat.agent`.
 
 A new `attach` is `unsupported`. For an external observer, `agent.history`
 reads only the retained native subject of its current generation.
@@ -226,14 +227,12 @@ as `task:<id>` on a `contract:<name>` thread.
 See [mailbox and wake behavior](coordination.md#mailbox).
 
 The Owner must name a variable scope. Agents default to their project;
-global variables are read-only for them. Use `expect_version` with `var.set` to
-avoid overwriting another edit (version zero means absent). On
-`version_conflict`, reread with `var.get` before deciding what to write.
+global variables are read-only for them. A write replaces the value.
 See [shared variables](coordination.md#shared-variables).
 
 ## Work attribution
 
-Use `who` to find other workers before editing. Claims are advisory;
+Use `who [path]` to find other workers before editing. Claims are advisory;
 overlap does not lock a file. A dirty workspace alone does not identify
 the author. See [claims](coordination.md#claims-and-hierarchy) and
 [Git observations](monitoring.md#git-and-filesystem-monitor).

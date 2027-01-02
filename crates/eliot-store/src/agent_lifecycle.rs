@@ -76,13 +76,10 @@ fn current_agent_tree_tx(
         let detached_observer = row.observe_only
             && row.origin == core::AgentOrigin::External
             && row.state == AgentState::Unknown;
-        let check_cleanup = archived.is_none() && row.is_harness_check();
         let allowed = if archived.is_some() {
             idle || row.state.is_terminal() || detached_observer
         } else {
-            matches!(row.state, AgentState::Stopped | AgentState::Failed)
-                || (check_cleanup && row.state == AgentState::Lost)
-                || detached_observer
+            matches!(row.state, AgentState::Stopped | AgentState::Failed) || detached_observer
         };
         if !allowed {
             if archived.is_some()
@@ -453,7 +450,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<Vec
         withdraw_swarm_notes_tx(tx, *agent, "agent_deleted", now, None)?;
     }
     delete_db!(processes::delete_tree_processes(tx));
-    delete_db!(tx.execute("DELETE FROM child_process_counts WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE child_process_counts.owner GLOB 'agent:a'||d.id||'#*' OR child_process_counts.owner GLOB 'workspace:a'||d.id||'#*')",[]));
+
     // Preserve existing mutation receipts. Create retry tombstones only
     // for commands whose identities would otherwise disappear.
     delete_db!(retain_deleted_command_write_tombstones(tx, now));

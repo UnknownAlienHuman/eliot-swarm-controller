@@ -9,11 +9,11 @@ use super::{
 use crate::task_edit::{TaskFieldEditPreparation, prepare_task_field_edit, read_field_edit_race};
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
-    TaskMoveRequest, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest, TaskMoveRequest,
+    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -352,16 +352,6 @@ async fn run_command(
             };
             mutate_and_print!(&data_dir, json_output, request)
         }
-        TaskCommand::Adopt { request } => {
-            let body = load_text(None, Some(&request))?
-                .ok_or_else(|| Failure::new(2, "An adoption request is required"))?;
-            let request: TaskAdoptRequest = serde_json::from_str(&body)
-                .map_err(|_| Failure::new(2, "The file must contain a valid adoption request"))?;
-            if supplied_id.as_ref().is_some_and(|id| id != &request.id) {
-                return Err(Failure::new(2, "--id must match the adoption request ID"));
-            }
-            mutate_and_print!(&data_dir, json_output, request)
-        }
         TaskCommand::ManagerStart {
             task_id,
             expected_rev,
@@ -572,6 +562,30 @@ async fn run_command(
             };
             read_and_print!(&data_dir, json_output, request)
         }
+        TaskCommand::History { task_id } => {
+            let mut request = TaskGetRequest {
+                task_id,
+                section: "history".into(),
+                rev: None,
+                content_digest: None,
+                offset: None,
+            };
+            let mut text = String::new();
+            loop {
+                let page = read_checked(&data_dir, &request).await?;
+                text.push_str(&page.text);
+                let Some(next) = page.next_offset else { break };
+                request.offset = Some(next);
+                request.rev = Some(page.task.rev);
+                request.content_digest = Some(page.content_digest);
+            }
+            if json_output {
+                print_value(&serde_json::Value::String(text), true);
+            } else {
+                super::render::multiline(&text, !text.ends_with('\n'));
+            }
+            Ok(0)
+        }
         TaskCommand::Get {
             task_id,
             section,
@@ -610,9 +624,11 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
             .as_deref()
             .map_or_else(String::new, |title| format!(" — {title}"))
     );
-    if response.section != "detail" {
-        outln!("{}", response.text);
-        return;
+    if let (Some(rev), Some(oid)) = (task.exported_rev, &task.exported_oid) {
+        outln!("  work-truth.git rev {rev}: {oid}");
+    }
+    if let Some(oid) = &task.journal_oid {
+        outln!("  Journal: {oid}");
     }
 
     outln!(

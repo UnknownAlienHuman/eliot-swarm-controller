@@ -47,6 +47,18 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
     let mcp_config_file = leak_str(&files.mcp_config_file);
     let instructions = crate::instructions::declare(&settings);
     HarnessCapabilities {
+        discovery_store: Some(|profile, env| {
+            if profile["mcp"] == "minimal" {
+                return Err(eliot_core::Error::new(
+                    eliot_core::ErrorCode::ProfileError,
+                    "Antigravity minimal profiles use a private store. Select an inherit profile for external sessions.",
+                ));
+            }
+            let keys = crate::settings::load()?.launch.config_scope_env;
+            Ok(Value::Array(
+                keys.iter().map(|key| env[key].clone()).collect(),
+            ))
+        }),
         detached_runtime: true,
         agent_runtime_deadlines: true,
         // Antigravity compacts through native `/compact` prompt text, flagged
@@ -134,7 +146,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             http_keys: leak_strs(&files.mcp_http_keys),
         }),
         owner_rules_delivery: OwnerRulesDeliveryMethod::AntigravitySystemPromptAppend,
-        user_instruction_files: instructions.user_files,
         reader_executable_discovery: true,
         resume_config: true,
         native_delete: true,
@@ -280,20 +291,6 @@ mod tests {
             defaults
                 .files
                 .mcp_http_keys
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        );
-        let user_files = declaration.user_instruction_files.expect("user files");
-        assert_eq!(
-            user_files.home_subdir,
-            defaults.files.instructions_home_subdir
-        );
-        assert_eq!(
-            user_files.paths.to_vec(),
-            defaults
-                .files
-                .instructions_user_paths
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()

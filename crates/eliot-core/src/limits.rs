@@ -16,8 +16,6 @@ pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 pub const MAX_SOURCE_BATCH_BYTES: usize = 900 * 1024;
 /// Tool facts per source batch.
 pub const MAX_TOOL_EVENTS_PER_BATCH: usize = 16;
-/// Continuous absence of native and process-family progress on a bound turn.
-pub const NATIVE_PROGRESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 pub const NATIVE_PROGRESS_STALLED_REASON: &str = "native_progress_stalled";
 /// The adapter lost the turn without a native terminal.
 pub const NATIVE_TERMINAL_UNCONFIRMED_REASON: &str = "native_terminal_unconfirmed";

@@ -18,7 +18,6 @@ mod command;
 mod context;
 mod diagnostics;
 mod error;
-mod harness_check;
 mod ids;
 mod mcp_policy;
 mod naming;
@@ -87,16 +86,6 @@ pub use error::{
     OWNER_MARKED_LOST_REASON, PLUGIN_EXIT_WHERE, PLUGIN_ROOT_EXITED_REASON, ProcessExit, Result,
     STORE_WRITER_RECOVERING, bound_chars, normalize_failure_where, swarm_loss_location,
 };
-pub use harness_check::{
-    CHECK_STEPS, HARNESS_CHECK_BATCH_LIMIT, HARNESS_CHECK_INVENTORY_SECS, HARNESS_CHECK_LAUNCH_ARG,
-    HARNESS_CHECK_MAX_ATTEMPTS, HARNESS_CHECK_QUOTA_RETRY_SECS, HARNESS_CHECK_RESUME_TEXT,
-    HARNESS_CHECK_RETRY_SECS, HARNESS_CHECK_STEER_TEXT, HARNESS_CHECK_TICK_SECS,
-    HARNESS_CHECK_TIMEOUT_SECS, HARNESS_CHECK_TOOL_PROMPT, MAX_HARNESS_CHECK_ERROR_BYTES,
-    MAX_HARNESS_CHECK_VERSION_BYTES, NOT_CHECKED_ATTEMPT_LIMIT, NOT_CHECKED_NEW_VERSION,
-    NOT_CHECKED_NO_CHEAP_PROFILE, NOT_CHECKED_QUOTA, NOT_CHECKED_ROUTE_UNAVAILABLE,
-    NOT_CHECKED_TRANSIENT, NOT_CHECKED_UNCONFIRMED, OUTCOME_FAILED, OUTCOME_NOT_CHECKED,
-    OUTCOME_PASSED, cheapest_model_rank, is_quota_refusal, is_terminal_outcome,
-};
 pub use ids::{parse_agent_id, parse_mutation_id};
 pub use mcp_policy::{
     MAX_MCP_ALLOW_ENTRIES, MAX_MCP_SERVER_NAME_LEN, MCP_POLICY_INHERIT, MCP_POLICY_MINIMAL,
@@ -119,12 +108,8 @@ pub use native_data::{
 };
 pub use native_store::NativeStoreBinding;
 pub use observe::{
-    ACTIVITY_HEAVY_KIND, BUILD_WORKER_PROGRAMS, CATEGORY_SOURCE_CMDLINE, CATEGORY_SOURCE_IMAGE,
-    CONSOLE_HOST_PROGRAMS, DEFAULT_HEAVY_CPU_SECS, DEFAULT_HEAVY_RSS_BYTES,
-    DEFAULT_HEAVY_WALL_SECS, HeavyEpisode, HeavyThresholds, OBSERVE_LEVEL_DEBUG,
-    OBSERVED_ROLLOUT_FAMILIES, SHELL_WRAPPER_PROGRAMS, classify_heavy_command, harness_doc_section,
-    merge_heavy_episodes, normalize_harness_version, resolve_heavy_category, same_harness_version,
-    split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
+    CONSOLE_HOST_PROGRAMS, OBSERVED_ROLLOUT_FAMILIES, SHELL_WRAPPER_PROGRAMS, harness_doc_section,
+    normalize_harness_version, same_harness_version, split_windows_command_line,
 };
 pub use presentation::{
     AgentClass, AgentTone, AgentVerdict, agent_verdict, count_words, elapsed_milliseconds_words,

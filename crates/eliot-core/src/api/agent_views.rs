@@ -2,7 +2,7 @@
 //! Store authorization and the exact workspace target remain Router decisions.
 
 use super::instructions::InstructionDeliveryView;
-use super::{GitView, HeavySummaryView, ObservationView, StatsCoverage, WorkSummaryView};
+use super::{GitView, ObservationView, StatsCoverage, WorkSummaryView};
 use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
@@ -146,12 +146,12 @@ pub fn agent_status_line(
         .or_else(|| native_notice.and_then(|notice| notice.provider_kind));
     if let Some(provider_kind) = provider_kind {
         let kind = match provider_kind {
-            ProviderRestrictionKind::RateLimit => "rate limited",
-            ProviderRestrictionKind::Quota => "quota exhausted",
-            ProviderRestrictionKind::Auth => "authentication required",
-            ProviderRestrictionKind::ModelRemoved => "model unavailable",
-            ProviderRestrictionKind::ModelMismatch => "model mismatch",
-            ProviderRestrictionKind::Outage => "provider outage",
+            ProviderRestrictionKind::RateLimit => "the provider asks to slow down",
+            ProviderRestrictionKind::Quota => "the model's limit is used up",
+            ProviderRestrictionKind::Auth => "you are signed out",
+            ProviderRestrictionKind::ModelRemoved => "the model is not offered any more",
+            ProviderRestrictionKind::ModelMismatch => "another model answered",
+            ProviderRestrictionKind::Outage => "the provider does not answer",
         };
         let waiting_for_provider = active_turn.is_some()
             && (matches!(
@@ -160,44 +160,38 @@ pub fn agent_status_line(
             ) || (native_notice.is_none()
                 && provider_hold.is_some_and(|hold| hold.waiting_for_active_turn)));
         let mut line = if waiting_for_provider {
-            format!("Waiting for the provider: {kind}")
+            format!("Waiting: {kind}")
         } else if provider_hold.is_some() {
-            format!("Provider hold: {kind}")
+            format!("On hold: {kind}")
         } else {
-            format!("Provider error: {kind}")
+            format!("Error: {kind}")
         };
-        if let Some(hold) = provider_hold {
-            line.push_str(&format!(
-                ", held {}",
-                elapsed_time(now_ms.saturating_sub(hold.updated_at))
-            ));
-        }
         match native_notice.map(|notice| notice.kind) {
-            Some(NativeNoticeKind::Retrying) => line.push_str(", retrying"),
-            Some(NativeNoticeKind::Reconnecting) => line.push_str(", reconnecting"),
+            Some(NativeNoticeKind::Retrying | NativeNoticeKind::Reconnecting) => {
+                line.push_str(", tries again now");
+            }
             Some(NativeNoticeKind::Error) => {}
-            None if waiting_for_provider => line.push_str(", retrying"),
+            None if waiting_for_provider => line.push_str(", tries again now"),
             None => {
                 if let Some(retry_at) = provider_hold
                     .and_then(|hold| hold.retry_at)
                     .filter(|at| *at > now_ms)
                 {
-                    line.push_str(&format!(", retry in {}", remaining_time(retry_at - now_ms)));
+                    line.push_str(&format!(
+                        ", tries again in {}",
+                        remaining_time(retry_at - now_ms)
+                    ));
                 }
             }
-        }
-        if let Some(message) = native_notice.and_then(|notice| notice.message.as_deref()) {
-            line.push_str(": ");
-            line.push_str(message);
         }
         return Some(line);
     }
 
     let notice = native_notice?;
     let lead = match notice.kind {
-        NativeNoticeKind::Retrying => "Harness retrying",
-        NativeNoticeKind::Reconnecting => "Harness reconnecting",
-        NativeNoticeKind::Error => "Harness error",
+        NativeNoticeKind::Retrying => "Tries again",
+        NativeNoticeKind::Reconnecting => "Connects again",
+        NativeNoticeKind::Error => "Error",
     };
     Some(match notice.message.as_deref() {
         Some(message) => format!("{lead}: {message}"),
@@ -218,24 +212,6 @@ fn remaining_time(milliseconds: i64) -> String {
             format!("{hours}h")
         } else {
             format!("{}d", hours.saturating_add(23).div_euclid(24))
-        }
-    }
-}
-
-fn elapsed_time(milliseconds: i64) -> String {
-    let seconds = milliseconds.max(0).div_euclid(1_000);
-    if seconds < 60 {
-        return "just now".to_owned();
-    }
-    let minutes = seconds.div_euclid(60);
-    if minutes < 60 {
-        format!("{minutes}m")
-    } else {
-        let hours = minutes.div_euclid(60);
-        if hours < 24 {
-            format!("{hours}h")
-        } else {
-            format!("{}d", hours.div_euclid(24))
         }
     }
 }
@@ -324,10 +300,6 @@ pub struct AgentSummary {
     /// wire payloads, when the UI falls back to `project`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heavy: Option<HeavySummaryView>,
     /// The `chat.organization` group this row reads in, from the same
     /// committed predicate as the projection: the execution project when
     /// it is a retained registration, a chat's placement link when that
@@ -510,15 +482,6 @@ impl AgentSummary {
                 agent_id,
                 "must be nonnegative milliseconds",
             ));
-        }
-        if let Some(heavy) = &self.heavy {
-            heavy.validate().map_err(|_| {
-                invalid_response_detail(
-                    "agent.heavy",
-                    agent_id,
-                    "must satisfy the heavy summary rules",
-                )
-            })?;
         }
         if let Some(work) = &self.work {
             work.validate().map_err(|_| {
@@ -756,9 +719,8 @@ pub struct AgentGetResponse {
         deserialize_with = "optional_object"
     )]
     pub config: Option<AgentConfigView>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // The desktop still references this field; it is not part of the wire response.
+    #[serde(skip)]
     pub heavy: Option<HeavySummaryView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
@@ -1247,9 +1209,16 @@ pub struct AgentProcessesResponse {
     pub next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Cumulative for this process owner, including rows pruned by retention.
+    /// Not collected for live snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_counts: Option<ChildProcessCounts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeavySummaryView {
+    pub episodes: u64,
+    pub latest_category: Option<String>,
+    pub total_cpu_ms: u64,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1263,10 +1232,6 @@ pub struct AgentStatsResponse {
     /// committed. Never a turn total and never billing.
     #[serde(default, deserialize_with = "optional_object")]
     pub session_usage: Option<SessionUsage>,
-    /// Heavy-work rollup for the Agent generation, when at least one heavy
-    /// episode was ever recorded. Trailing field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heavy: Option<HeavySummaryView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2151,8 +2116,8 @@ impl CloudMcpStatus {
 }
 
 /// Retention and store-size visibility for `daemon.status`. Day settings
-/// remain available for compatibility; the seconds fields expose effective
-/// event and child-process ages. `db_bytes` and
+/// remain available for compatibility; `events_seconds` exposes the effective
+/// event age. `db_bytes` and
 /// `wal_bytes` are the `eliot.db` main and WAL file sizes;
 /// `pruned_through` is the retained-event watermark. `auto_vacuum_mode`,
 /// `page_count`, and `freelist_pages` show whether deleted pages can shrink
@@ -2166,7 +2131,8 @@ pub struct RetentionView {
     pub mail_days: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_seconds: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // The desktop still reads this field. Custody no longer has an age window.
+    #[serde(skip)]
     pub processes_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance_interval_seconds: Option<i64>,
@@ -2196,11 +2162,7 @@ impl RetentionView {
                 return Err(invalid_response());
             }
         }
-        for seconds in [
-            self.events_seconds,
-            self.processes_seconds,
-            self.maintenance_interval_seconds,
-        ] {
+        for seconds in [self.events_seconds, self.maintenance_interval_seconds] {
             if seconds.is_some_and(|value| value <= 0) {
                 return Err(invalid_response());
             }
@@ -2219,8 +2181,7 @@ impl RetentionView {
         let unset = self.events_days.is_none()
             && self.commands_days.is_none()
             && self.mail_days.is_none()
-            && self.events_seconds.is_none()
-            && self.processes_seconds.is_none();
+            && self.events_seconds.is_none();
         let known = match &self.config_error {
             None => true,
             Some(error)

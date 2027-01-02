@@ -25,8 +25,6 @@ pub const MAX_MAIL_ACK_IDS: usize = 100;
 pub const MAX_VAR_VALUE_BYTES: usize = 16 * 1024;
 /// Variable keys stay small enough for list output.
 pub const MAX_VAR_KEY_BYTES: usize = 256;
-/// Optional variable notes stay small.
-pub const MAX_VAR_NOTE_BYTES: usize = 1024;
 /// Variable scopes encode as `global` or `project:<name>`.
 pub const MAX_VAR_SCOPE_BYTES: usize = 1024;
 pub const MAX_VAR_LIST_ROWS: usize = 100;
@@ -440,15 +438,6 @@ pub struct VarSetRequest {
     pub key: String,
     #[schemars(extend("x-maxEncodedBytes" = MAX_VAR_VALUE_BYTES), description = "Any JSON value, including null; compact encoded JSON is at most 16384 bytes.")]
     pub value: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        range(min = 0),
-        description = "Optional CAS version: zero creates an absent key; a stale version conflicts."
-    )]
-    pub expect_version: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-maxBytes" = MAX_VAR_NOTE_BYTES), description = "Optional note, at most 1024 UTF-8 bytes, no NUL.")]
-    pub note: Option<String>,
 }
 
 impl VarSetRequest {
@@ -457,27 +446,10 @@ impl VarSetRequest {
         validate_var_value(&self.value).map_err(|e| {
             e.with_field("params.value", "JSON value encoded in at most 16384 bytes")
         })?;
-        if self.expect_version.is_some_and(|version| version < 0) {
-            return Err(Error::invalid_field(
-                "params.expect_version",
-                "integer zero or greater",
-            ));
-        }
-        if let Some(note) = self.note.as_deref() {
-            validate_var_note(note).map_err(|e| {
-                e.with_field("params.note", "string at most 1024 UTF-8 bytes, no NUL")
-            })?;
-        }
         Ok(())
     }
 }
 
-/// Literal rule definition for one versioned `var.set` rule action.
-///
-/// Mirrors `VarSetRequest` for a saved trigger definition. Scope defaults are
-/// resolved under the saved originating principal at admission and again at
-/// execution: an omitted scope means the principal's own project, `global`
-/// stays Owner-only, and any other project scope is rejected.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VarDefinitionArgs {
@@ -485,10 +457,6 @@ pub struct VarDefinitionArgs {
     pub scope: Option<String>,
     pub key: String,
     pub value: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expect_version: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 impl VarDefinitionArgs {
@@ -497,17 +465,7 @@ impl VarDefinitionArgs {
             parse_var_scope(scope)?;
         }
         validate_var_key(&self.key)?;
-        validate_var_value(&self.value)?;
-        if self.expect_version.is_some_and(|version| version < 0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "expected variable version must be zero or positive",
-            ));
-        }
-        if let Some(note) = self.note.as_deref() {
-            validate_var_note(note)?;
-        }
-        Ok(())
+        validate_var_value(&self.value)
     }
 }
 
@@ -515,7 +473,7 @@ impl VarDefinitionArgs {
 pub struct VarSetResponse {
     pub scope: String,
     pub key: String,
-    pub version: i64,
+    pub set_at: i64,
     pub set_by: String,
 }
 
@@ -529,40 +487,11 @@ pub struct VarGetRequest {
     pub scope: Option<String>,
     #[schemars(extend("x-maxBytes" = MAX_VAR_KEY_BYTES), description = "Nonblank key, no NUL.")]
     pub key: String,
-    /// Long-poll until the version differs from this one; `None` reads once.
-    /// An absent row reads as version 0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(
-        range(min = 0),
-        description = "Optional CAS baseline: wait until the version differs; absent rows read as version 0."
-    )]
-    pub after_version: Option<i64>,
-    /// Long-poll up to this many milliseconds for a version change; values
-    /// above 30000 are accepted and clamped to 30000.
-    #[serde(default)]
-    #[schemars(
-        range(min = 0),
-        description = "Unsigned milliseconds; values above 30000 are accepted and clamped to 30000."
-    )]
-    pub wait_ms: u64,
 }
 
 impl VarGetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_var_scope_and_key(self.scope.as_deref(), &self.key)?;
-        if self.after_version.is_some_and(|version| version < 0) {
-            return Err(Error::invalid_field(
-                "params.after_version",
-                "integer zero or greater",
-            ));
-        }
-        if self.wait_ms > 0 && self.after_version.is_none() {
-            return Err(Error::invalid_field(
-                "params.wait_ms",
-                "a variable wait needs after_version",
-            ));
-        }
-        Ok(())
+        validate_var_scope_and_key(self.scope.as_deref(), &self.key)
     }
 }
 
@@ -572,9 +501,7 @@ pub struct VarGetResponse {
     pub scope: String,
     pub key: String,
     pub value: Value,
-    pub version: i64,
     pub set_by: String,
-    pub note: Option<String>,
     pub set_at: i64,
 }
 
@@ -633,7 +560,6 @@ pub struct VarListCursor {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarListEntry {
     pub key: String,
-    pub version: i64,
     pub set_by: String,
     pub set_at: i64,
 }
@@ -737,23 +663,10 @@ fn validate_var_value(value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_var_note(note: &str) -> Result<()> {
-    if note.len() > MAX_VAR_NOTE_BYTES || note.contains('\0') {
-        return Err(Error::new(ErrorCode::Invalid, "variable note is invalid"));
-    }
-    Ok(())
-}
-
 /// Project-relative claim globs stay small enough for list output.
 pub const MAX_CLAIM_GLOB_BYTES: usize = 1024;
-/// Optional claim notes stay small.
-pub const MAX_CLAIM_NOTE_BYTES: usize = 1024;
 /// Live claims per Agent generation stay bounded.
 pub const MAX_CLAIMS_PER_AGENT: usize = 100;
-/// Claims expire one hour after admission unless the caller says otherwise.
-pub const DEFAULT_CLAIM_TTL_SECS: u64 = 3_600;
-/// Claims live at most one day; refresh explicitly instead.
-pub const MAX_CLAIM_TTL_SECS: u64 = 24 * 3_600;
 /// `who` returns at most this many current workers.
 pub const MAX_WHO_WORKERS: usize = 100;
 pub const MAX_WHO_TASKS: usize = 100;
@@ -901,60 +814,6 @@ pub fn claim_globs_overlap_normalized(left: &str, right: &str) -> bool {
     }
 }
 
-fn validate_claim_note(note: &str) -> Result<()> {
-    if note.len() > MAX_CLAIM_NOTE_BYTES || note.contains('\0') {
-        return Err(Error::new(ErrorCode::Invalid, "claim note is invalid"));
-    }
-    Ok(())
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimSetRequest {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub glob: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_secs: Option<u64>,
-}
-
-impl ClaimSetRequest {
-    pub fn effective_ttl_secs(&self) -> u64 {
-        self.ttl_secs.unwrap_or(DEFAULT_CLAIM_TTL_SECS)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_identifier(&self.id, "claim id must not be empty")?;
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|agent| parse_agent_id(agent).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "claim Agent must name an Agent",
-            ));
-        }
-        normalize_claim_glob(&self.glob)?;
-        if let Some(note) = self.note.as_deref() {
-            validate_claim_note(note)?;
-        }
-        if self
-            .ttl_secs
-            .is_some_and(|ttl| ttl == 0 || ttl > MAX_CLAIM_TTL_SECS)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "claim TTL must be between 1 second and one day",
-            ));
-        }
-        Ok(())
-    }
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimConflict {
@@ -969,9 +828,6 @@ pub struct ClaimSetResponse {
     pub agent: String,
     pub generation: i64,
     pub glob: String,
-    #[serde(deserialize_with = "nullable")]
-    pub note: Option<String>,
-    pub expires_at: i64,
     pub admitted_at: i64,
     pub conflicts: Vec<ClaimConflict>,
     pub truncated: bool,
@@ -983,10 +839,16 @@ pub struct ClaimView {
     pub agent: String,
     pub generation: i64,
     pub glob: String,
-    #[serde(deserialize_with = "nullable")]
-    pub note: Option<String>,
-    pub expires_at: i64,
-    pub created_at: i64,
+    pub task: Option<String>,
+    pub source: ClaimSource,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimSource {
+    Changed,
+    Scope,
+    Manual,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,14 +895,17 @@ pub struct ClaimListResponse {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClaimReleaseRequest {
+pub struct ClaimRequest<const SET: bool> {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub glob: String,
 }
 
-impl ClaimReleaseRequest {
+pub type ClaimSetRequest = ClaimRequest<true>;
+pub type ClaimReleaseRequest = ClaimRequest<false>;
+
+impl<const SET: bool> ClaimRequest<SET> {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "claim id must not be empty")?;
         if self
@@ -1071,6 +936,8 @@ pub struct ClaimReleaseResponse {
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WhoRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1158,6 +1025,7 @@ pub struct WhoTaskCommitEvidence {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WhoAttempt {
+    pub agent: String,
     pub project: String,
     pub task: String,
     pub rev: i64,

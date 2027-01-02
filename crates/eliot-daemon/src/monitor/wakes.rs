@@ -1,62 +1,16 @@
-//! Coalesced process observations for automatic background wakes.
+//! A wake keeps the exact Windows process handle for its exit code.
 use super::*;
 
 #[derive(Default)]
-pub(super) struct WakeHints {
-    pending: Mutex<Pending>,
-    changed: tokio::sync::Notify,
-}
-
-#[derive(Default)]
-struct Pending {
-    armed: HashSet<String>,
-    processes: HashSet<i64>,
-}
+pub(super) struct WakeHints(Mutex<HashSet<String>>);
 
 impl Monitoring {
-    /// The caller signals progress after arming. A condition may already hold.
     pub(crate) fn note_armed_wake(&self, id: String) {
-        self.inner.wakes.pending.lock_recover().armed.insert(id);
+        self.inner.wakes.0.lock_recover().insert(id);
     }
 
-    pub(crate) async fn wake_hint(&self) {
-        self.inner.wakes.changed.notified().await;
-    }
-
-    pub(crate) fn take_wake_hints(&self, recheck: &mut HashSet<String>) -> HashSet<i64> {
-        let pending = std::mem::take(&mut *self.inner.wakes.pending.lock_recover());
-        recheck.extend(pending.armed);
-        pending.processes
-    }
-
-    // Child samples can be committed without a process.exited Event. Signal
-    // transitions only, including a child disappearing from a complete sweep.
-    pub(super) fn process_wake_changes(&self, target: &Target, snapshot: &ProcessSnapshot) {
-        let changed = {
-            let cache = target.cache.lock_recover();
-            let previous = cache.snapshot.as_ref();
-            previous.is_some_and(|old| {
-                old.samples.iter().zip(&snapshot.samples).any(|(a, b)| {
-                    a.record.identity != b.record.identity || a.record.state != b.record.state
-                }) || old.samples.len() != snapshot.samples.len()
-            })
-        };
-        if (changed
-            || target
-                .pinned_wake
-                .lock_recover()
-                .as_ref()
-                .is_some_and(|(_, pin)| pin.poll_exit().0 == ProcessState::Exited))
-            && let Ok(agent) = eliot_core::parse_agent_id(&target.agent)
-        {
-            self.inner
-                .wakes
-                .pending
-                .lock_recover()
-                .processes
-                .insert(agent);
-            self.inner.wakes.changed.notify_one();
-        }
+    pub(crate) fn take_wake_hints(&self, recheck: &mut HashSet<String>) {
+        recheck.extend(self.inner.wakes.0.lock_recover().drain());
     }
 
     /// Open a query handle to the exact identity. The caller installs it only
@@ -84,128 +38,11 @@ impl Monitoring {
         }
     }
 
-    /// Observe live/exit status for one armed background-process wake, reading
-    /// any pinned kernel handle first so exact exit codes are retained even if
-    /// the parent harness already closed its child handle.
-    pub(crate) async fn check_background_wake_process(
-        &self,
-        agent: &Agent,
-        identity: &ProcessIdentity,
-        force_sample: bool,
-    ) -> Result<Option<ProcessRecord>> {
-        let target = self.target(&agent.id, agent.generation);
-        let pin_poll = target.as_ref().and_then(|target| {
-            let guard = target.pinned_wake.lock_recover();
-            guard
-                .as_ref()
-                .filter(|(pinned_id, _)| pinned_id == identity)
-                .map(|(_, pinned)| pinned.poll_exit())
-        });
-        if let Some((ProcessState::Exited, exit_code)) = pin_poll {
-            let record = ProcessRecord {
-                identity: identity.clone(),
-                owner: owner(&agent.id, agent.generation),
-                role: "child".to_owned(),
-                state: ProcessState::Exited,
-                exit_code,
-                updated_at: now_ms(),
-            };
-            {
-                let events = self.inner.store.write(|s, _| {
-                    s.observe_processes(
-                        &agent.id,
-                        agent.generation,
-                        std::slice::from_ref(&record),
-                        record.updated_at,
-                    )
-                })?;
-                self.inner.bus.publish(&events);
-            }
-            if let Some(target) = target {
-                let mut guard = target.pinned_wake.lock_recover();
-                if guard
-                    .as_ref()
-                    .is_some_and(|(pinned_id, _)| pinned_id == identity)
-                {
-                    *guard = None;
-                }
-            }
-            return Ok(Some(record));
-        }
-        if let Some((ProcessState::Running, _)) = pin_poll {
-            return Ok(Some(self.wake_process_record(
-                agent,
-                identity,
-                ProcessState::Running,
-                None,
-            )));
-        }
-        // No usable handle (daemon restart, missing target or failed pin):
-        // probe the exact identity directly instead of trusting sampling.
-        let probe_identity = identity.clone();
-        let alive = tokio::task::spawn_blocking(move || {
-            crate::platform::exact_process_alive(&probe_identity)
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::ProcessObservation,
-                "background process probe failed",
-            )
-        })?;
-        match alive {
-            Ok(true) => {
-                if let Some(target) = target
-                    && target.pinned_wake.lock_recover().is_none()
-                    && let Some(pinned) = self.pin_background_process(identity).await
-                {
-                    *target.pinned_wake.lock_recover() = Some((identity.clone(), pinned));
-                }
-                Ok(Some(self.wake_process_record(
-                    agent,
-                    identity,
-                    ProcessState::Running,
-                    None,
-                )))
-            }
-            Ok(false) => {
-                let recorded = self.inner.store.read(|snapshot| {
-                    snapshot.background_wake_process(&agent.id, agent.generation, identity)
-                })?;
-                let exit_code = recorded
-                    .filter(|record| record.state == ProcessState::Exited)
-                    .and_then(|record| record.exit_code);
-                Ok(Some(self.wake_process_record(
-                    agent,
-                    identity,
-                    ProcessState::Exited,
-                    exit_code,
-                )))
-            }
-            Err(_) => {
-                if force_sample && let Some(target) = target {
-                    let _ = self.sample_target(&target).await;
-                }
-                let store = self.inner.store.readers().snapshot()?;
-                store.background_wake_process(&agent.id, agent.generation, identity)
-            }
-        }
-    }
-
-    fn wake_process_record(
-        &self,
-        agent: &Agent,
-        identity: &ProcessIdentity,
-        state: ProcessState,
-        exit_code: Option<i32>,
-    ) -> ProcessRecord {
-        ProcessRecord {
-            identity: identity.clone(),
-            owner: owner(&agent.id, agent.generation),
-            role: "child".to_owned(),
-            state,
-            exit_code,
-            updated_at: now_ms(),
-        }
+    pub(crate) fn take_exit_code(&self, wake: &eliot_store::BackgroundWakeRecord) -> Option<i32> {
+        let target = self.target(&wake.agent, wake.generation)?;
+        let (identity, pin) = target.pinned_wake.lock_recover().take()?;
+        (identity == wake.process)
+            .then(|| pin.poll_exit().1)
+            .flatten()
     }
 }
