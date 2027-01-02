@@ -2,7 +2,10 @@
 use super::*;
 use crate::platform::script_file::{cleanup::remove_dir_all, measurement::DirectoryWalk};
 use eliot_core::{ErrorCode, api::*};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 mod apply;
 mod automatic;
@@ -158,102 +161,101 @@ impl Router {
                             .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "agent changed"))
                     })
                     .transpose()?;
-                let mut scope = HashSet::new();
-                if let Some(caller) = &caller {
-                    scope.insert(caller.id.clone());
+                // Start from what is left on the disk, not from every Agent.
+                let mut left: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+                for (id, _) in s.worktree_controller_keys()? {
+                    left.entry(eliot_core::parse_agent_id(&id)?).or_default();
                 }
-                let mut after = None;
-                loop {
-                    let (agents, more) = s.list_agents(after.as_deref(), PAGE_MAX)?;
-                    let Some(last) = agents.last() else { break };
-                    after = Some(last.id.clone());
-                    for agent in agents {
-                        if let Some(caller) = &caller {
-                            if !agent.parent.as_ref().is_some_and(|p| scope.contains(p))
-                                || !s.agent_in_scope(caller, &agent.id)?
-                            {
-                                continue;
-                            }
-                            scope.insert(agent.id.clone());
+                for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                    let name = entry.file_name();
+                    if let Some((id, generation)) =
+                        name.to_str().and_then(|name| name.rsplit_once('-'))
+                        && let Ok(id) = eliot_core::parse_agent_id(id)
+                        && let Ok(generation) = generation.parse()
+                        && let Ok(meta) = entry.metadata()
+                        && meta.is_dir()
+                        && !meta.is_symlink()
+                        && let Ok(time) = meta.modified()
+                        && let Ok(time) = time.duration_since(std::time::UNIX_EPOCH)
+                        && let modified = time.as_millis() as i64
+                        && cutoff.is_none_or(|t| modified < t)
+                    {
+                        left.entry(id).or_default().push((generation, modified));
+                    }
+                }
+                for (id, generations) in left {
+                    let Some(agent) = s.get_agent(&format!("a{id}"))? else {
+                        continue;
+                    };
+                    if let Some(caller) = &caller {
+                        let mut parent = agent.parent.clone();
+                        while let Some(id) = parent.take_if(|id| *id != caller.id) {
+                            parent = s.get_agent(&id)?.and_then(|agent| agent.parent);
                         }
-                        if !agent.is_terminal()
-                            || agent.active_turn.is_some()
-                            || project.as_ref().is_some_and(|p| p != &agent.project)
-                        {
+                        if parent.is_none() || !s.agent_in_scope(caller, &agent.id)? {
                             continue;
-                        }
-                        if cutoff.is_some_and(|t| agent.updated_at >= t) {
-                            continue;
-                        }
-                        if let Some(w) = s.get_workspace(&agent.id)?
-                            && matches!(w.phase, WorkspacePhase::Ready | WorkspacePhase::Failed)
-                        {
-                            let a = artifact(
-                                &agent,
-                                agent.generation,
-                                Path::new(&w.worktree_path),
-                                ArtifactKind::Worktree,
-                                "Managed worktree",
-                            );
-                            let refusal = s.workspace_removal_eligibility(&agent.id).err();
-                            items.push(CleanupCandidate {
-                                artifact: a,
-                                bytes: None,
-                                verdict: if refusal.is_some() { "keep" } else { "safe" }.into(),
-                                reason: refusal
-                                    .as_ref()
-                                    .map_or("worktree", |e| e.code.as_str())
-                                    .to_owned(),
-                                detail: refusal.map(|e| *e.message),
-                            });
-                        }
-                        if !matches!(agent.state, AgentState::Stopped | AgentState::Failed) {
-                            continue;
-                        }
-                        for generation in 1..=agent.generation {
-                            let path = root.join(format!("{}-{generation}", agent.id));
-                            let Ok(meta) = path.symlink_metadata() else {
-                                continue;
-                            };
-                            if !meta.is_dir()
-                                || meta.is_symlink()
-                                || !s.runtime_generation_unused(&agent.id, generation)?
-                            {
-                                continue;
-                            }
-                            let mut a = artifact(
-                                &agent,
-                                generation,
-                                &path,
-                                ArtifactKind::Temp,
-                                "Agent temporary files",
-                            );
-                            if let Ok(time) = meta.modified().and_then(|t| {
-                                t.duration_since(std::time::UNIX_EPOCH)
-                                    .map_err(std::io::Error::other)
-                            }) {
-                                a.created_at = time.as_millis() as i64;
-                            }
-                            if cutoff.is_some_and(|t| a.created_at >= t) {
-                                continue;
-                            }
-                            a.expires_at = std::fs::read_to_string(path.join(".swarm-expiry"))
-                                .ok()
-                                .and_then(|v| v.parse().ok());
-                            if a.expires_at.is_some_and(|t| t > now_ms()) {
-                                continue;
-                            }
-                            items.push(CleanupCandidate {
-                                artifact: a,
-                                bytes: None,
-                                verdict: "safe".into(),
-                                reason: "finished".into(),
-                                detail: None,
-                            });
                         }
                     }
-                    if !more {
-                        break;
+                    if !agent.is_terminal()
+                        || agent.active_turn.is_some()
+                        || project.as_ref().is_some_and(|p| p != &agent.project)
+                    {
+                        continue;
+                    }
+                    if cutoff.is_some_and(|t| agent.updated_at >= t) {
+                        continue;
+                    }
+                    if let Some(w) = s.get_workspace(&agent.id)?
+                        && matches!(w.phase, WorkspacePhase::Ready | WorkspacePhase::Failed)
+                    {
+                        let a = artifact(
+                            &agent,
+                            agent.generation,
+                            Path::new(&w.worktree_path),
+                            ArtifactKind::Worktree,
+                            "Managed worktree",
+                        );
+                        let refusal = s.workspace_removal_eligibility(&agent.id).err();
+                        items.push(CleanupCandidate {
+                            artifact: a,
+                            bytes: None,
+                            verdict: if refusal.is_some() { "keep" } else { "safe" }.into(),
+                            reason: refusal
+                                .as_ref()
+                                .map_or("worktree", |e| e.code.as_str())
+                                .to_owned(),
+                            detail: refusal.map(|e| *e.message),
+                        });
+                    }
+                    if !matches!(agent.state, AgentState::Stopped | AgentState::Failed) {
+                        continue;
+                    }
+                    for (generation, modified) in generations {
+                        if !s.runtime_generation_unused(&agent.id, generation)? {
+                            continue;
+                        }
+                        let path = root.join(format!("{}-{generation}", agent.id));
+                        let mut a = artifact(
+                            &agent,
+                            generation,
+                            &path,
+                            ArtifactKind::Temp,
+                            "Agent temporary files",
+                        );
+                        a.created_at = modified;
+                        a.expires_at = std::fs::read_to_string(path.join(".swarm-expiry"))
+                            .ok()
+                            .and_then(|v| v.parse().ok());
+                        if a.expires_at.is_some_and(|t| t > now_ms()) {
+                            continue;
+                        }
+                        items.push(CleanupCandidate {
+                            artifact: a,
+                            bytes: None,
+                            verdict: "safe".into(),
+                            reason: "finished".into(),
+                            detail: None,
+                        });
                     }
                 }
                 Ok(items)
