@@ -46,12 +46,6 @@ pub(in crate::router) async fn resolve_task_launch_goal(
         {
             crate::project_registration::verify_project_registration(&registration).await?;
             defaults.insert("check".to_owned(), json!(check.argv));
-            if policy.budget.max_cost.is_some() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Task workflow does not enforce a Goal cost limit",
-                ));
-            }
             if !policy.scope.is_empty() {
                 defaults.insert("scope".to_owned(), json!(policy.scope));
             }

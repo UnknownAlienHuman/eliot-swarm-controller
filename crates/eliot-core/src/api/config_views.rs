@@ -73,16 +73,13 @@ pub fn source_location(source: &str, offset: Option<usize>) -> String {
     let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
     format!("config.toml:{line}:{column}")
 }
-const MAX_PROJECT_CHECK_ROUNDS: i64 = 16;
-
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema,
 )]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ProjectPolicyConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<ProjectPolicyCheck>,
-    pub budget: ProjectPolicyBudget,
     pub scope: Vec<String>,
     pub check_inputs: Vec<String>,
 }
@@ -92,31 +89,6 @@ pub struct ProjectPolicyCheck {
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_turn_end: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectPolicyBudget {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<i64>,
-    #[serde(default = "default_max_audits")]
-    pub max_audits: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost: Option<super::GoalCostLimit>,
-}
-
-fn default_max_audits() -> i64 {
-    2
-}
-
-impl Default for ProjectPolicyBudget {
-    fn default() -> Self {
-        Self {
-            max_rounds: None,
-            max_audits: default_max_audits(),
-            max_cost: None,
-        }
-    }
 }
 
 /// Validate and normalize a project's canonical launch policy.
@@ -144,13 +116,8 @@ pub fn normalize_project_policy(
             normalize_project_command_argv(&configured.argv, source, offset, id, field)?;
     }
 
-    let rounds_field = "policy.budget.max_rounds";
     if policy.check.is_none() {
-        let check_required_by = if policy.budget.max_rounds.is_some() {
-            Some(rounds_field)
-        } else if policy.budget.max_cost.is_some() {
-            Some("policy.budget.max_cost")
-        } else if !policy.scope.is_empty() {
+        let check_required_by = if !policy.scope.is_empty() {
             Some("policy.scope")
         } else if !policy.check_inputs.is_empty() {
             Some("policy.check_inputs")
@@ -167,42 +134,6 @@ pub fn normalize_project_policy(
             ));
         }
     }
-    if policy
-        .budget
-        .max_rounds
-        .is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds))
-    {
-        return Err(config_error_at(
-            source,
-            offset,
-            &format!("projects.{id}.{rounds_field}"),
-            "must be between 1 and 16",
-            ErrorCode::ProfileError,
-        ));
-    }
-
-    if !(0..=8).contains(&policy.budget.max_audits) {
-        return Err(config_error_at(
-            source,
-            offset,
-            &format!("projects.{id}.policy.budget.max_audits"),
-            "must be between 0 and 8",
-            ErrorCode::ProfileError,
-        ));
-    }
-
-    if let Some(limit) = &policy.budget.max_cost {
-        limit.validate().map_err(|error| {
-            config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.policy.budget.max_cost"),
-                &error.message,
-                ErrorCode::ProfileError,
-            )
-        })?;
-    }
-
     for (name, globs) in [
         ("scope", &policy.scope),
         ("check_inputs", &policy.check_inputs),

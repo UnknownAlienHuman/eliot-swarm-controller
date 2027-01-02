@@ -1144,8 +1144,7 @@ Settings and discovery update it from `config.toml`. The launch check in
 Opt-outs appear in Agent and Project readback.
 
 The settings API reads and saves this same canonical policy with the other project
-settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` file keys are not
-decoded; only `[projects.ID.policy]` applies. Settings readback exposes the nested
+settings. Settings readback exposes the nested
 policy shape. The desktop's
 project editor edits this block from the same settings data and saves it as one
 revision-checked projects save; Validate is a dry run, and a refusal shows the

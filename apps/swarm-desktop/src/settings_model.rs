@@ -220,18 +220,10 @@ pub struct PolicyFields {
     /// The check's explicit argv, one argument per entry (never a shell
     /// line: the daemon runs it without a shell).
     pub argv: Vec<String>,
-    pub max_rounds: String,
-    /// `budget.max_cost`: an amount in the native unit and that unit.
-    pub cost_amount: String,
-    pub cost_unit: String,
     /// Project-relative globs, one per entry.
     pub scope: Vec<String>,
     pub check_inputs: Vec<String>,
 }
-
-/// `policy.budget.max_rounds` when omitted: the Goal default of
-/// `docs/spec/configuration.md` (`[projects.ID.policy]`).
-pub const DEFAULT_POLICY_ROUNDS: i64 = 3;
 
 /// The lists of a policy that the editor shows one entry per field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,14 +240,11 @@ impl PolicyFields {
             argv: entries(&self.argv),
             scope: entries(&self.scope),
             check_inputs: entries(&self.check_inputs),
-            max_rounds: self.max_rounds.trim().to_owned(),
-            cost_amount: self.cost_amount.trim().to_owned(),
-            cost_unit: self.cost_unit.trim().to_owned(),
         } == Self::default()
     }
 
     /// Whether launches in the project install the policy Goal: the
-    /// policy has a check (a budget, scope or check inputs require one).
+    /// policy has a check (a scope or check inputs require one).
     pub fn installs_goal(&self) -> bool {
         !entries(&self.argv).is_empty()
     }
@@ -263,15 +252,6 @@ impl PolicyFields {
     /// The check argv as saved.
     pub fn check_argv(&self) -> Vec<String> {
         entries(&self.argv)
-    }
-
-    /// The rounds the policy Goal allows: `budget.max_rounds`, else the
-    /// documented default.
-    pub fn rounds(&self) -> i64 {
-        self.max_rounds
-            .trim()
-            .parse()
-            .unwrap_or(DEFAULT_POLICY_ROUNDS)
     }
 
     pub fn list(&self, list: PolicyList) -> &[String] {
@@ -291,49 +271,6 @@ impl PolicyFields {
     }
 }
 
-/// `amount` with `scale` implied decimals, exactly ("1.5", 3 → 1500).
-fn parse_fixed(text: &str, scale: u32, what: &str) -> Result<i64, String> {
-    let text = text.trim();
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |part: &str| part.chars().all(|ch| ch.is_ascii_digit());
-    if whole.is_empty() && fraction.is_empty()
-        || !digits(whole)
-        || !digits(fraction)
-        || fraction.len() > scale as usize
-    {
-        return Err(format!(
-            "{what} must be a number with at most {scale} decimals."
-        ));
-    }
-    let fraction = format!("{fraction:0<width$}", width = scale as usize);
-    format!("{whole}{fraction}")
-        .trim_start_matches('0')
-        .parse::<i64>()
-        .or_else(|error| match error.kind() {
-            std::num::IntErrorKind::Empty => Ok(0),
-            _ => Err(format!("{what} is too large.")),
-        })
-}
-
-/// `value` with `scale` implied decimals as text, trailing zeros dropped.
-fn format_fixed(value: i64, scale: u32) -> String {
-    if value < 0 {
-        return format!("-{}", format_fixed(value.saturating_neg(), scale));
-    }
-    let divisor = 10_i64.pow(scale);
-    let fraction = format!(
-        "{:0width$}",
-        value.rem_euclid(divisor),
-        width = scale as usize
-    );
-    let fraction = fraction.trim_end_matches('0');
-    if fraction.is_empty() {
-        value.div_euclid(divisor).to_string()
-    } else {
-        format!("{}.{fraction}", value.div_euclid(divisor))
-    }
-}
-
 /// A list's entries as saved: each trimmed, blank entries dropped; nothing
 /// is split, so every entry round-trips as typed.
 fn entries(list: &[String]) -> Vec<String> {
@@ -350,27 +287,8 @@ pub fn policy_fields(draft: &Value, id: &str) -> PolicyFields {
         return PolicyFields::default();
     };
     let check = policy.get("check");
-    let cost = policy
-        .get("budget")
-        .and_then(|budget| budget.get("max_cost"));
     PolicyFields {
         argv: strings(check.and_then(|check| check.get("argv"))),
-        max_rounds: policy
-            .get("budget")
-            .and_then(|budget| budget.get("max_rounds"))
-            .and_then(Value::as_i64)
-            .map(|rounds| rounds.to_string())
-            .unwrap_or_default(),
-        cost_amount: cost
-            .and_then(|cost| cost.get("amount_micros"))
-            .and_then(Value::as_i64)
-            .map(|micros| format_fixed(micros, 6))
-            .unwrap_or_default(),
-        cost_unit: cost
-            .and_then(|cost| cost.get("unit"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
         scope: strings(policy.get("scope")),
         check_inputs: strings(policy.get("check_inputs")),
     }
@@ -403,34 +321,7 @@ pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<
         check.insert("argv".to_owned(), json!(argv));
         policy.insert("check".to_owned(), Value::Object(check));
     }
-    let mut budget = match policy.get("budget") {
-        Some(Value::Object(budget)) => budget.clone(),
-        _ => Map::new(),
-    };
-    if fields.max_rounds.trim().is_empty() {
-        budget.remove("max_rounds");
-    } else {
-        let rounds = fields
-            .max_rounds
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| "Rounds must be a whole number.".to_owned())?;
-        budget.insert("max_rounds".to_owned(), json!(rounds));
-    }
-    match (fields.cost_amount.trim(), fields.cost_unit.trim()) {
-        ("", "") => {
-            budget.remove("max_cost");
-        }
-        ("", _) => return Err("Give the cost limit's amount.".to_owned()),
-        (_, "") => return Err("Give the cost limit's unit.".to_owned()),
-        (amount, unit) => {
-            budget.insert(
-                "max_cost".to_owned(),
-                json!({"unit": unit, "amount_micros": parse_fixed(amount, 6, "The cost limit")?}),
-            );
-        }
-    }
-    policy.insert("budget".to_owned(), Value::Object(budget));
+    policy.remove("budget");
     policy.insert("scope".to_owned(), json!(entries(&fields.scope)));
     policy.insert(
         "check_inputs".to_owned(),

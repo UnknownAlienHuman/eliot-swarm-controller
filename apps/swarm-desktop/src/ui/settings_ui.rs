@@ -398,9 +398,6 @@ pub(super) enum PolicyEdit {
     Entry(model::PolicyList, usize, String),
     /// Remove one entry of a list.
     Remove(model::PolicyList, usize),
-    Rounds(String),
-    CostAmount(String),
-    CostUnit(String),
 }
 
 /// The open project's policy editor: typed fields, saved together with
@@ -1370,9 +1367,6 @@ impl DesktopApp {
                                 entries.remove(index);
                             }
                         }
-                        PolicyEdit::Rounds(text) => fields.max_rounds = text,
-                        PolicyEdit::CostAmount(text) => fields.cost_amount = text,
-                        PolicyEdit::CostUnit(text) => fields.cost_unit = text,
                     }
                     if fields != policy.fields {
                         policy.fields = fields;
