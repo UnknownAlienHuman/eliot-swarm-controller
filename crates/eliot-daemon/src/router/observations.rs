@@ -2,8 +2,8 @@ use super::*;
 use eliot_core::api::{
     DoctorHarnessEntry, HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse,
     HeavyAgentTotals, HeavyEpisodeView, MaintenanceRunRequest, MaintenanceRunResponse,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProjectCheckConfiguration, ProviderClearHoldRequest,
-    ProviderHoldsRequest, UsageSummaryRequest,
+    ObserveHeavyRequest, ObserveHeavyResponse, ProviderClearHoldRequest, ProviderHoldsRequest,
+    UsageSummaryRequest,
 };
 
 impl Router {
@@ -151,176 +151,139 @@ impl Router {
         RpcReply::encode_internal(response, "heavy work could not be encoded")
     }
 
-    /// Read-only harness installation and self-check report per harness: the
-    /// installed probe facts plus the single durable self-check fact (the
-    /// installed version and when that version last passed, #932 item 3),
-    /// with the doc section and the last `harness_contract_mismatch` seen.
-    /// Recording a changed installed version marks it "not checked"; a new
-    /// version is never refused. Owner only, like `harness.list`; starts no
-    /// model turn and performs no inference.
     pub(super) async fn harness_doctor(
         &self,
-        params: RpcParams<'_, eliot_core::api::HarnessDoctorRequest>,
+        params: RpcParams<'_, HarnessDoctorRequest>,
         principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::HarnessDoctorResponse>> {
+    ) -> Result<RpcReply<HarnessDoctorResponse>> {
         require_owner(principal)?;
-        let request: HarnessDoctorRequest = params.decode()?;
-        request.validate()?;
-        let mut probes = Vec::new();
-        for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
-            probes.push((
-                *harness,
-                crate::adhoc::harness_installation_async(harness).await,
-            ));
-        }
-        let missing_commands = crate::config::missing_profile_commands(&self.inner.data_root);
-        let profile_command_issues = self.profile_command_issues(missing_commands, &probes);
-        #[cfg(windows)]
-        let windows_shell_issue = tokio::task::spawn_blocking(|| {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            eliot_plugin::install::windows_command_path(&path, true)
-                .err()
-                .map(|error| *error.message)
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
-        let (harnesses, summaries, retained_records) = self
+        params.decode()?;
+        let inventory = self
+            .harness_inventory(std::time::Instant::now() + crate::adhoc::discovery_budget())
+            .await?;
+        let router = self.clone();
+        let response = self
             .read_snapshot(move |store| {
-                let mut harnesses = Vec::new();
-                for (harness, entry) in &probes {
-                    let installed = entry
-                        .get("installed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let version = entry
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let row = store.get_harness_check(harness)?.filter(|row| {
-                        version
-                            .as_deref()
-                            .zip(row.installed_version.as_deref())
-                            .is_some_and(|(actual, recorded)| {
-                                eliot_core::same_harness_version(harness, actual, recorded)
-                            })
-                    });
-                    let checked = row.as_ref().filter(|row| row.version_checked());
-                    let check_outcome = row
-                        .as_ref()
-                        .map_or(HarnessCheckOutcome::NotChecked, |row| row.checked_outcome());
-                    let check_agent = version
-                        .as_deref()
-                        .map(|version| store.active_harness_check_agent(harness, version))
-                        .transpose()?
-                        .flatten();
-                    let contract_mismatch = store
-                        .latest_event_data("harness_contract_mismatch")?
-                        .and_then(|data| doctor_mismatch_text(&data));
-                    #[cfg(windows)]
-                    let contract_mismatch =
-                        if HarnessCapabilities::of(harness).windows_powershell_custody {
-                            windows_shell_issue.clone().or(contract_mismatch)
-                        } else {
-                            contract_mismatch
-                        };
-                    harnesses.push(DoctorHarnessEntry {
-                        harness: (*harness).to_owned(),
-                        installed,
-                        version,
-                        check_outcome,
-                        checked_version: checked.and_then(|row| row.checked_version.clone()),
-                        checked_at: checked.map(|row| row.checked_at),
-                        check_profile: checked
-                            .and_then(|row| row.check_profile.clone())
-                            .filter(|profile| !profile.is_empty()),
-                        check_agent,
-                        not_checked_reason: if checked.is_none() && installed {
-                            Some(
-                                row.as_ref()
-                                    .and_then(|row| row.not_checked_reason.clone())
-                                    .unwrap_or_else(|| {
-                                        eliot_core::NOT_CHECKED_NEW_VERSION.to_owned()
-                                    }),
-                            )
-                        } else {
-                            None
-                        },
-                        failure_step: checked.and_then(|row| row.failure_step.clone()),
-                        failure_error: checked.and_then(|row| row.failure_error.clone()),
-                        doc_section: eliot_core::harness_doc_section(harness).to_owned(),
-                        contract_mismatch,
-                    });
-                }
-                Ok((
-                    harnesses,
-                    store.doctor_usage_summaries()?,
-                    store.retained_records()?,
-                ))
+                let harnesses = Self::doctor_harnesses(
+                    store,
+                    &inventory.harnesses,
+                    Some(&router.inner.catalog_cache),
+                )?;
+                let issues = router.doctor_issues(store, &inventory.harnesses, &harnesses)?;
+                Ok(HarnessDoctorResponse { harnesses, issues })
             })
             .await?;
-        let (
-            profile_first_calls,
-            profile_first_calls_truncated,
-            profile_native_child_usage,
-            profile_native_child_usage_truncated,
-        ) = summaries;
-        let data_root = self.inner.data_root.clone();
-        let ((owner_rules_drift, owner_rules_check_unavailable), project_checks) =
-            tokio::task::spawn_blocking(move || {
-                let owner_rules = match owner_rules_doctor::check(&data_root) {
-                    Ok(files) => (files, false),
-                    Err(_) => (Vec::new(), true),
-                };
-                let project_checks =
-                    match crate::config::load_project_registration_config(&data_root) {
-                        Ok(projects) => {
-                            let registered = projects.len();
-                            let mut unconfigured_projects: Vec<_> = projects
-                                .into_iter()
-                                .filter(|project| {
-                                    project
-                                        .policy
-                                        .as_ref()
-                                        .and_then(|policy| policy.check.as_ref())
-                                        .is_none()
-                                })
-                                .map(|project| project.id)
-                                .collect();
-                            let configured = registered - unconfigured_projects.len();
-                            unconfigured_projects.sort_unstable();
-                            unconfigured_projects
-                                .truncate(eliot_core::api::MAX_UNCONFIGURED_PROJECT_CHECKS);
-                            ProjectCheckConfiguration::Available {
-                                registered,
-                                configured,
-                                unconfigured_projects,
-                            }
-                        }
-                        Err(_) => ProjectCheckConfiguration::Unavailable,
-                    };
-                (owner_rules, project_checks)
-            })
-            .await
-            .unwrap_or(((Vec::new(), true), ProjectCheckConfiguration::Unavailable));
-        let response = HarnessDoctorResponse {
-            retained_records,
-            rpc_latency: Some(self.inner.rpc_latencies.report(&self.inner.store)),
-            harnesses,
-            profile_command_issues,
-            profile_cyber_access_program_issues: self.doctor_cyber_access_program_issues().await,
-            profile_first_calls,
-            profile_first_calls_truncated,
-            profile_native_child_usage,
-            profile_native_child_usage_truncated,
-            goal_check_deadlines: Vec::new(),
-            owner_rules_drift,
-            owner_rules_check_unavailable,
-            project_checks: Some(project_checks),
-        };
-        request
-            .validate_response(&response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "harness doctor is invalid"))?;
-        RpcReply::encode_internal(response, "harness doctor could not be encoded")
+        RpcReply::encode_internal(response, "could not encode doctor response")
+    }
+
+    pub(super) fn doctor_harnesses(
+        store: &eliot_store::Store,
+        entries: &[eliot_core::api::HarnessEntry],
+        cache: Option<&Mutex<catalog::CatalogCache>>,
+    ) -> Result<Vec<DoctorHarnessEntry>> {
+        let now = now_ms();
+        let stream = store.stream_quotas(now)?;
+        let mut result = Vec::new();
+        for entry in entries {
+            let harness = entry.harness.clone();
+            let installed = entry.installed;
+            let version = entry.version.clone();
+            let health = version
+                .as_deref()
+                .map(|v| store.harness_health(&harness, v))
+                .transpose()?
+                .flatten();
+            let check_outcome = health
+                .as_ref()
+                .map_or(HarnessCheckOutcome::NotUsedYet, |s| s.outcome);
+            let failure_error = health.and_then(|s| s.failure_error);
+            let (login, hold) = store.harness_account(&harness)?;
+            let observation = stream.get(&harness);
+            let (signed_out, quota) = cache.map_or((false, None), |cache| {
+                cache.lock_recover().doctor_quota(
+                    &harness,
+                    now,
+                    observation.map(|q| q.observed_at_ms),
+                )
+            });
+            let window = observation.and_then(|q| {
+                q.windows
+                    .iter()
+                    .filter(|w| w.resets_at_ms.is_none_or(|at| at > now))
+                    .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+            });
+            let signed_in = signed_out.then_some(false).or(login).or_else(|| {
+                (hold.is_some()
+                    || window.is_some()
+                    || quota.is_some()
+                    || check_outcome == HarnessCheckOutcome::Works)
+                    .then_some(true)
+            });
+            let (used, reset) = match quota {
+                Some(q) if q.exhausted => (Some(100.0), q.headroom.reset_ms),
+                Some(q) => (q.headroom.max_used, q.headroom.reset_ms),
+                None => (
+                    window.map(|w| w.used_percent),
+                    window.and_then(|w| w.resets_at_ms),
+                ),
+            };
+            let quota_remaining_percent =
+                used.map(|used| (100.0 - used).ceil().clamp(0.0, 100.0) as u8);
+            let quota_limited = hold.is_some() || quota_remaining_percent == Some(0);
+            let mut actions = Vec::new();
+            if !installed {
+                actions.push(format!("install {harness} and check Settings > Models"));
+            } else {
+                if signed_in == Some(false) {
+                    actions.push(if HarnessCapabilities::supports_login(&harness) {
+                        format!("swarm auth login --harness {harness}")
+                    } else {
+                        HarnessCapabilities::of(&harness)
+                            .manual_login
+                            .unwrap_or("sign in through Settings > Models")
+                            .into()
+                    });
+                }
+                if quota_limited {
+                    actions.push("wait or choose another model in Settings > Routing".into());
+                } else if quota_remaining_percent.is_none()
+                    && signed_in != Some(false)
+                    && HarnessCapabilities::of(&harness).quota_readback.is_some()
+                {
+                    actions.push(format!("swarm quota --harness {harness}"));
+                }
+                if version.is_none() {
+                    actions.push(format!(
+                        "check {harness} --version and the executable in Settings > Profiles"
+                    ));
+                }
+                if failure_error.is_some() {
+                    actions.push(
+                        "repair or update in Settings > Models and run an Agent explicitly".into(),
+                    );
+                } else if check_outcome != HarnessCheckOutcome::Works
+                    && version.is_some()
+                    && signed_in != Some(false)
+                    && !quota_limited
+                {
+                    actions
+                        .push("choose a model in Settings > Models, then launch an Agent".into());
+                }
+            }
+            result.push(DoctorHarnessEntry {
+                harness,
+                installed,
+                version,
+                signed_in,
+                quota_remaining_percent,
+                quota_retry_at_ms: reset,
+                route_quota_retry_at_ms: hold,
+                check_outcome,
+                failure_error,
+                action: actions.join("; "),
+            });
+        }
+        Ok(result)
     }
 
     pub(super) async fn usage_summary(
@@ -409,22 +372,4 @@ impl Router {
         request.validate_response(&response)?;
         RpcReply::encode_internal(response, "maintenance.run result could not be encoded")
     }
-}
-
-/// Bounded mismatch text for the doctor: the payload's message when present,
-/// else the compact payload truncated to one short line. Shapes belong to
-/// k68; the doctor never assumes them.
-fn doctor_mismatch_text(data: &Value) -> Option<String> {
-    if let Some(message) = data
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.trim().is_empty())
-    {
-        return Some(message.chars().take(256).collect());
-    }
-    let compact = serde_json::to_string(data).ok()?;
-    if compact.is_empty() {
-        return None;
-    }
-    Some(compact.chars().take(256).collect())
 }

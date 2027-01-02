@@ -61,7 +61,6 @@ pub fn discovery() -> InstallDiscovery {
 pub fn capabilities(_: bool) -> HarnessCapabilities {
     HarnessCapabilities {
         detached_runtime: true,
-        defer_harness_check: true, // There is no unattended provider call.
         agent_runtime_deadlines: true,
         reader_executable_discovery: true,
         native_route: NativeRoute::FixedCredential(NAME),

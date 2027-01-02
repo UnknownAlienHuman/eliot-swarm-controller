@@ -40,7 +40,7 @@ pub(super) struct ReserveSample {
     location: &'static str,
 }
 
-fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
+pub(super) fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
     Ok(store
         .workflow_definition()?
         .definition

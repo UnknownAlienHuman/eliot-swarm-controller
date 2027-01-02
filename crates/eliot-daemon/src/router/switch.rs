@@ -275,7 +275,6 @@ impl Router {
                     switch_allows_other_profiles: allowed_profiles.is_none()
                         && provider_route.is_none()
                         && request.launch.profile.is_some(),
-                    ..Default::default()
                 },
             )
             .await?;

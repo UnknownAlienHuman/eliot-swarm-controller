@@ -22,7 +22,6 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const CATALOG_INTEREST: Duration = Duration::from_secs(5 * 60);
 const CATALOG_SEED_FILE: &str = "model-catalogue-last-good.json";
 const MAX_CATALOG_SEED_BYTES: usize = 4 * 1024 * 1024;
@@ -42,6 +41,7 @@ impl Router {
         let request: ModelsCatalogWatchRequest = params.decode()?;
         request.validate()?;
         let mut updates = self.inner.catalog_updates.subscribe();
+        self.inner.catalog_refresh.notify_one();
         let wait = async {
             loop {
                 if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -83,7 +83,13 @@ impl Router {
         let deadline = Instant::now() + crate::adhoc::discovery_budget();
         require_owner(principal)?;
         let request: ModelsCatalogRequest = params.decode()?;
-        let response = self.models_catalog_until(&request, deadline).await?;
+        let mut response = self.models_catalog_until(&request, deadline).await?;
+        let health = self.inner.store.read(|store| {
+            Self::doctor_harnesses(store, &response.harnesses, Some(&self.inner.catalog_cache))
+        })?;
+        for (entry, diagnosis) in response.harnesses.iter_mut().zip(health) {
+            entry.health = Some(diagnosis.summary());
+        }
         RpcReply::encode_internal(response, "unified catalogue could not be encoded")
     }
 
@@ -183,13 +189,10 @@ impl Router {
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut tick = tokio::time::interval(CATALOG_REFRESH_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.note_worker_task_running("catalog_refresh");
         while !*shutdown.borrow() {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = tick.tick() => {},
                 _ = self.inner.catalog_refresh.notified() => {},
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {

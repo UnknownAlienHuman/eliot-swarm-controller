@@ -3013,10 +3013,6 @@ pub(crate) fn profile_names_for_harness(data_root: &Path, harness: &str) -> Vec<
     matching_profile_names(data_root, |entry| entry.harness.trim() == harness)
 }
 
-pub(crate) fn profiles_with_cyber_access_program(data_root: &Path) -> Vec<String> {
-    matching_profile_names(data_root, |entry| entry.cyber_access_program.is_some())
-}
-
 fn matching_profile_names(
     data_root: &Path,
     matches: impl Fn(&ProfileEntry) -> bool,

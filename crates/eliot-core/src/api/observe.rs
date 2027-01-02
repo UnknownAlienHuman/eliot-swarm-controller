@@ -14,11 +14,8 @@ pub const MAX_OBSERVE_WINDOW_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_HEAVY_EPISODES: usize = 500;
 /// Most harnesses reported by one doctor response.
 pub const MAX_DOCTOR_HARNESSES: usize = 16;
-pub const MAX_UNCONFIGURED_PROJECT_CHECKS: usize = 32;
 /// Longest retained category or basis text on the wire.
 pub const MAX_OBSERVE_TEXT_BYTES: usize = 128;
-/// Longest retained growth/drift message on the wire.
-pub const MAX_OBSERVE_MESSAGE_BYTES: usize = 1024;
 
 fn text(value: &str, field: &str) -> Result<()> {
     if super::text_violation(
@@ -32,23 +29,6 @@ fn text(value: &str, field: &str) -> Result<()> {
         return Err(Error::new(
             ErrorCode::Invalid,
             format!("observe {field} must be a bounded nonempty string"),
-        ));
-    }
-    Ok(())
-}
-
-fn message_text(value: &str, field: &str) -> Result<()> {
-    if super::text_violation(
-        value,
-        MAX_OBSERVE_MESSAGE_BYTES,
-        true,
-        super::ControlPolicy::Allow,
-    )
-    .is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            format!("observe {field} message must be bounded and nonempty"),
         ));
     }
     Ok(())
@@ -360,62 +340,102 @@ fn totals<'de, D: serde::Deserializer<'de>>(
         .collect()
 }
 
-/// One harness installation fact with its self-check record (#932 item 3).
-/// The single fact per harness is the installed version and when that
-/// version last passed Swarm's own scenario. A new version is accepted and
-/// marked "not checked"; it is never refused.
+/// Facts from the installed executable, ordinary Agents and provider readbacks.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorHarnessEntry {
     pub harness: String,
     pub installed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    pub signed_in: Option<bool>,
+    pub quota_remaining_percent: Option<u8>,
+    pub quota_retry_at_ms: Option<i64>,
+    /// Earliest retry for a quota-limited route, not a harness-wide allowance.
+    pub route_quota_retry_at_ms: Option<i64>,
     pub check_outcome: HarnessCheckOutcome,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_checked_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_error: Option<String>,
-    pub doc_section: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contract_mismatch: Option<String>,
+    pub action: String,
 }
 
-/// The self-check state of one harness's installed version.
+impl DoctorHarnessEntry {
+    pub fn summary(&self) -> String {
+        let version = self.version.as_deref().unwrap_or("version unknown");
+        if !self.installed {
+            return format!("{}: not installed; {}", self.harness, self.action);
+        }
+        let login = match self.signed_in {
+            Some(true) => "signed in",
+            Some(false) => "signed out",
+            None => "sign-in unknown",
+        };
+        let quota = match self.quota_remaining_percent {
+            Some(0) => "empty".to_owned(),
+            Some(p) => format!("{p}% left"),
+            None if self.route_quota_retry_at_ms.is_some() => "empty on a route".to_owned(),
+            None => "unknown".to_owned(),
+        };
+        let mut line = format!(
+            "{}: installed {version}; {login}; quota {quota}",
+            self.harness
+        );
+        if let Some(at) = self
+            .quota_retry_at_ms
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        {
+            let event = if self.quota_remaining_percent == Some(0) {
+                "retry"
+            } else {
+                "resets"
+            };
+            line.push_str(&format!(" ({event} {at:.0})"));
+        }
+        if let Some(at) = self
+            .route_quota_retry_at_ms
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        {
+            if self.quota_remaining_percent.is_some() {
+                line.push_str("; route quota empty");
+            }
+            line.push_str(&format!(" (retry {at:.0})"));
+        }
+        line.push_str(&format!("; {}", self.check_outcome.as_str()));
+        if let Some(error) = &self.failure_error {
+            line.push_str(&format!(": {error}"));
+        }
+        if !self.action.is_empty() {
+            line.push_str(&format!("; {}", self.action));
+        }
+        line
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessCheckOutcome {
-    NotChecked,
-    Passed,
+    NotUsedYet,
+    Inconclusive,
+    Works,
     Failed,
 }
 
 impl HarnessCheckOutcome {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::NotChecked => crate::OUTCOME_NOT_CHECKED,
-            Self::Passed => crate::OUTCOME_PASSED,
-            Self::Failed => crate::OUTCOME_FAILED,
+            Self::NotUsedYet => "not used yet",
+            Self::Inconclusive => "no successful turn yet",
+            Self::Works => "works",
+            Self::Failed => "starts fail",
         }
     }
 }
 
-/// Cached harness check readback for daemon status. Status needs no probe.
+/// Last used version, without polling installations on status reads.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessCheckStatus {
     pub harness: String,
     pub version: String,
     pub outcome: HarnessCheckOutcome,
     pub checked_at: Option<i64>,
+    pub failure_error: Option<String>,
 }
 
 /// An explicit profile command whose executable is absent.
@@ -473,102 +493,6 @@ impl ProfileCommandIssue {
     }
 }
 
-impl DoctorHarnessEntry {
-    pub fn validate(&self) -> Result<()> {
-        text(&self.harness, "doctor harness")?;
-        text(&self.doc_section, "doctor doc section")?;
-        if let Some(version) = &self.version {
-            text(version, "doctor version")?;
-        }
-        if let Some(checked) = &self.checked_version {
-            text(checked, "doctor checked version")?;
-        }
-        if let Some(at) = self.checked_at
-            && at < 0
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor check time is invalid",
-            ));
-        }
-        if let Some(profile) = &self.check_profile {
-            text(profile, "doctor check profile")?;
-        }
-        if let Some(agent) = &self.check_agent {
-            crate::parse_agent_id(agent)?;
-        }
-        match self.check_outcome {
-            HarnessCheckOutcome::NotChecked => {
-                if self.checked_version.is_some()
-                    || self.checked_at.is_some()
-                    || self.failure_step.is_some()
-                    || self.failure_error.is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "doctor unchecked harness carries no check record",
-                    ));
-                }
-                if let Some(reason) = &self.not_checked_reason
-                    && reason != crate::NOT_CHECKED_NEW_VERSION
-                    && reason != crate::NOT_CHECKED_QUOTA
-                    && reason != crate::NOT_CHECKED_NO_CHEAP_PROFILE
-                    && reason != crate::NOT_CHECKED_ROUTE_UNAVAILABLE
-                    && reason != crate::NOT_CHECKED_TRANSIENT
-                    && reason != crate::NOT_CHECKED_UNCONFIRMED
-                    && reason != crate::NOT_CHECKED_ATTEMPT_LIMIT
-                {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "doctor unchecked reason is invalid",
-                    ));
-                }
-            }
-            HarnessCheckOutcome::Passed => {
-                if self.checked_version.is_none()
-                    || self.checked_at.is_none()
-                    || self.not_checked_reason.is_some()
-                    || self.failure_step.is_some()
-                    || self.failure_error.is_some()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "doctor passed check needs its version and time",
-                    ));
-                }
-            }
-            HarnessCheckOutcome::Failed => {
-                if self.checked_version.is_none()
-                    || self.checked_at.is_none()
-                    || self.not_checked_reason.is_some()
-                    || self.failure_step.is_none()
-                    || self.failure_error.is_none()
-                {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "doctor failed check needs its step and vendor error",
-                    ));
-                }
-                if let Some(step) = &self.failure_step
-                    && !crate::CHECK_STEPS.contains(&step.as_str())
-                {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "doctor failure step is invalid",
-                    ));
-                }
-                if let Some(error) = &self.failure_error {
-                    message_text(error, "check failure")?;
-                }
-            }
-        }
-        if let Some(mismatch) = &self.contract_mismatch {
-            message_text(mismatch, "contract mismatch")?;
-        }
-        Ok(())
-    }
-}
-
 /// Request for `harness.doctor`. Empty object: no parameters.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -588,125 +512,19 @@ impl HarnessDoctorRequest {
         }
         let mut seen = std::collections::HashSet::new();
         for entry in &reply.harnesses {
-            entry.validate()?;
+            text(&entry.harness, "doctor harness")?;
             if !seen.insert(entry.harness.as_str()) {
                 return Err(Error::new(ErrorCode::Invalid, "doctor harnesses repeat"));
             }
         }
-        ProfileCommandIssue::validate_list(&reply.profile_command_issues)?;
-        let mut files = std::collections::HashSet::new();
-        if reply.owner_rules_drift.len() > MAX_DOCTOR_HARNESSES
-            || (reply.owner_rules_check_unavailable && !reply.owner_rules_drift.is_empty())
-            || reply.owner_rules_drift.iter().any(|file| {
-                !super::is_supported_harness(&file.harness)
-                    || file.path.trim().is_empty()
-                    || file.path.chars().any(char::is_control)
-                    || !files.insert((file.harness.as_str(), file.path.as_str()))
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor owner rules check is invalid",
-            ));
-        }
-        if reply.goal_check_deadlines.len() > super::goals::MAX_GOAL_CHECK_DEADLINE_STATUS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor check history is oversized",
-            ));
-        }
-        if let Some(checks) = &reply.project_checks {
-            checks.validate()?;
-        }
         Ok(())
     }
 }
 
-/// Read-only per-harness installation, version and contract report.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessDoctorResponse {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub retained_records: std::collections::BTreeMap<String, i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rpc_latency: Option<super::RpcLatencyReport>,
     pub harnesses: Vec<DoctorHarnessEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub profile_command_issues: Vec<ProfileCommandIssue>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub profile_cyber_access_program_issues: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub profile_first_calls: Vec<super::usage::ProfileFirstCallInput>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub profile_first_calls_truncated: bool,
-    #[serde(default)]
-    pub profile_native_child_usage: Vec<super::usage::ProfileNativeChildUsage>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub profile_native_child_usage_truncated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub goal_check_deadlines: Vec<super::goals::GoalCheckDeadlineStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owner_rules_drift: Vec<OwnerRulesGlobalFile>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub owner_rules_check_unavailable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_checks: Option<ProjectCheckConfiguration>,
-}
-
-/// Coverage of configured project checks, independently of launch or run history.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ProjectCheckConfiguration {
-    Available {
-        registered: usize,
-        configured: usize,
-        unconfigured_projects: Vec<String>,
-    },
-    Unavailable,
-}
-
-impl ProjectCheckConfiguration {
-    fn validate(&self) -> Result<()> {
-        if let Self::Available {
-            registered,
-            configured,
-            unconfigured_projects,
-        } = self
-            && (registered
-                .checked_sub(*configured)
-                .map(|missing| missing.min(MAX_UNCONFIGURED_PROJECT_CHECKS))
-                != Some(unconfigured_projects.len())
-                || unconfigured_projects
-                    .iter()
-                    .any(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
-                || unconfigured_projects
-                    .windows(2)
-                    .any(|pair| pair[0] >= pair[1]))
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor project check coverage is invalid",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Metadata-only comparison of a harness's global instruction file with the
-/// current Swarm owner rules.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnerRulesGlobalFile {
-    pub harness: String,
-    pub path: String,
-    pub status: OwnerRulesGlobalFileStatus,
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OwnerRulesGlobalFileStatus {
-    Match,
-    Different,
-    Missing,
-    Unreadable,
+    pub issues: Vec<String>,
 }
 
 /// Bounded per-Agent work summary covering Git progress versus frozen `base_oid`

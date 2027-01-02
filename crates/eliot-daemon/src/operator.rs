@@ -186,6 +186,10 @@ pub fn stand_copy_event_high_water(stand: &Path) -> Result<i64> {
     open_stand_copy(stand)?.high_water()
 }
 
+pub fn stand_copy_doctor(stand: &Path) -> Result<eliot_core::api::HarnessDoctorResponse> {
+    crate::router::Router::doctor_copy(stand, &open_stand_copy(stand)?)
+}
+
 pub fn stand_copy_agents(stand: &Path, request: &AgentListRequest) -> Result<AgentListResponse> {
     request.validate()?;
     let filter = AgentListFilter {

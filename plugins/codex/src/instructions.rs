@@ -1,18 +1,16 @@
-//! Codex-native project and user instruction discovery declarations.
+//! Codex project instruction discovery.
 
 use eliot_core::api::InstructionInventoryPath;
 use eliot_core::api::InstructionReadStatus::Documented;
-use eliot_core::api::harness::{ProjectInstructionRead, UserInstructionFiles};
+use eliot_core::api::harness::ProjectInstructionRead;
 use eliot_plugin::capabilities::{
     check_instruction_path, check_other_instruction_path, duplicate_instruction_error, leak_str,
-    leak_strs,
 };
 use serde_json::{Map, Value};
 
 pub(super) struct Instructions {
     pub inventory: &'static [InstructionInventoryPath],
     pub project_read: Option<ProjectInstructionRead>,
-    pub user_files: Option<UserInstructionFiles>,
 }
 
 pub(super) fn validate_local(settings: &crate::settings::CodexSettings) -> eliot_core::Result<()> {
@@ -72,11 +70,6 @@ pub(super) fn declare(settings: &crate::settings::CodexSettings) -> Instructions
     );
     let paths =
         Box::leak(vec![(agents, Documented), (override_file, Documented)].into_boxed_slice());
-    let user_files = Some(UserInstructionFiles {
-        root_override_env: Some(leak_str(&settings.files.home_env)),
-        home_subdir: leak_str(&settings.files.home_dir),
-        paths: leak_strs([override_file, agents]),
-    });
     Instructions {
         inventory,
         project_read: Some(ProjectInstructionRead {
@@ -84,7 +77,6 @@ pub(super) fn declare(settings: &crate::settings::CodexSettings) -> Instructions
             report_version: false,
             byte_limit: Some(project_doc_max_bytes),
         }),
-        user_files,
     }
 }
 

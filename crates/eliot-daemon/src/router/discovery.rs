@@ -151,7 +151,7 @@ impl Router {
     pub(super) fn profile_command_issues(
         &self,
         missing: Vec<(String, String, String)>,
-        installations: &[(&str, Value)],
+        installations: &[eliot_core::api::HarnessEntry],
     ) -> Vec<ProfileCommandIssue> {
         use eliot_core::api::harness::HarnessCandidate;
 
@@ -161,14 +161,12 @@ impl Router {
             .filter_map(|(profile, harness, configured_cmd)| {
                 let replacement = installations
                     .iter()
-                    .find(|(name, _)| *name == harness)
-                    .and_then(|(_, installation)| {
-                        let cmd = installation.get("cmd")?.as_str()?.to_owned();
-                        let version = installation
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        Some(HarnessCandidate { cmd, version })
+                    .find(|entry| entry.harness == harness)
+                    .and_then(|entry| {
+                        Some(HarnessCandidate {
+                            cmd: entry.cmd.clone()?,
+                            version: entry.version.clone(),
+                        })
                     })
                     .filter(|candidate| !policy.contains_value(&json!(candidate)));
                 let issue = ProfileCommandIssue {

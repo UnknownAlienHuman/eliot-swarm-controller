@@ -90,14 +90,6 @@ pub struct ProjectInstructionRead {
     pub byte_limit: Option<fn(&serde_json::Value) -> u64>,
 }
 
-/// Locations of an adapter's documented user instruction files.
-#[derive(Clone, Copy, Debug)]
-pub struct UserInstructionFiles {
-    pub root_override_env: Option<&'static str>,
-    pub home_subdir: &'static str,
-    pub paths: &'static [&'static str],
-}
-
 /// Bounded launch-time view of project instruction files in the actual execution checkout.
 /// Native reading is documented behavior, not proof that a specific model consumed a file.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]

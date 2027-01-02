@@ -31,16 +31,7 @@ shared pools enter only with their actual callers.
 
 ## Checked versions and `swarm doctor`
 
-One durable fact per harness records the installed version and when that
-version last passed Swarm's own scenario
-(`crates/eliot-store/src/harness_checks.rs`, #932). The fact is not a vendor
-executable pin or a launch gate: a new installed version is always accepted
-and marked "not checked", never refused. `swarm doctor` shows the installed
-version with its self-check record (passed with version and time, failed with
-step and vendor error, or not checked with reason). After a vendor update the
-daemon runs the short scenario itself and reports to the Owner inbox; a failed
-check removes the harness from automatic routing until a later check passes,
-while explicit Owner launches still work.
+`swarm doctor` reports installation, login, quota and [ordinary Agent outcomes](../spec/monitoring.md#heavy-work-and-harness-checks). It never launches a test Agent.
 
 Every profile with an explicitly pinned
 executable path that has disappeared is reported with the configured path, an

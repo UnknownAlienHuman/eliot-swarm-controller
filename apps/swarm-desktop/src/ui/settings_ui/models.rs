@@ -105,17 +105,13 @@ impl DesktopApp {
                 })
                 .collect();
             items.push(KeyedView::new("services", controls::settings_card(rows)));
-            let missing: Vec<&str> = reply
-                .harnesses
-                .iter()
-                .filter(|entry| !entry.installed)
-                .map(|entry| crate::picker::harness_label(&entry.harness))
-                .collect();
-            if !missing.is_empty() {
-                items.push(KeyedView::new(
-                    "missing",
-                    page_ui::quiet(format!("Not installed: {}", missing.join(", "))),
-                ));
+            for entry in &reply.harnesses {
+                if let Some(summary) = &entry.health {
+                    items.push(KeyedView::new(
+                        format!("health:{}", entry.harness),
+                        page_ui::quiet(summary.clone()),
+                    ));
+                }
             }
         }
         column(items)

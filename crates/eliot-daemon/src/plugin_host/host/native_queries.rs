@@ -500,37 +500,6 @@ impl PluginHost {
         source: String,
         deadline: Instant,
     ) -> Result<ModelCatalogue> {
-        self.read_models(
-            profile,
-            environment,
-            workspace,
-            Some(source),
-            deadline,
-            false,
-        )
-        .await
-    }
-
-    pub(crate) async fn qualify_cyber_access_program(
-        &self,
-        profile: Value,
-        environment: Value,
-        deadline: Instant,
-    ) -> Result<()> {
-        self.read_models(profile, environment, None, None, deadline, true)
-            .await?;
-        Ok(())
-    }
-
-    async fn read_models(
-        &self,
-        profile: Value,
-        environment: Value,
-        workspace: Option<String>,
-        source: Option<String>,
-        deadline: Instant,
-        qualify_cyber_access_program: bool,
-    ) -> Result<ModelCatalogue> {
         let Some(harness) = profile
             .get("harness")
             .and_then(Value::as_str)
@@ -547,10 +516,9 @@ impl PluginHost {
             profile,
             workspace,
             part: ModelListPart::Models,
-            qualify_cyber_access_program,
         };
         require_read_time(deadline)?;
-        let registration = self.register_reader(None, source.map(|key| format!("models:{key}")))?;
+        let registration = self.register_reader(None, Some(format!("models:{source}")))?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_model_catalogue(request, deadline, stop_rx).await
         })

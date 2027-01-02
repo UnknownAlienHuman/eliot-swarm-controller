@@ -130,7 +130,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         effort: true,
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::SessionInstructionsFile,
         project_instruction_read: instructions.project_read,
-        user_instruction_files: instructions.user_files,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::Workspace),
         native_delete: true,
         // Verbatim native/eliot-context.ts blobs from ebece3895 and 16319c88e.

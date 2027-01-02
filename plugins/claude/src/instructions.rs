@@ -1,17 +1,15 @@
-//! Claude Code native project and user instruction discovery declarations.
+//! Claude Code project instruction discovery.
 
 use eliot_core::api::InstructionInventoryPath;
 use eliot_core::api::InstructionReadStatus::{Documented, Unknown};
-use eliot_core::api::harness::{ProjectInstructionRead, UserInstructionFiles};
+use eliot_core::api::harness::ProjectInstructionRead;
 use eliot_plugin::capabilities::{
-    check_instruction_path, check_other_instruction_path, duplicate_instruction_error, leak_one,
-    leak_str,
+    check_instruction_path, check_other_instruction_path, duplicate_instruction_error, leak_str,
 };
 
 pub(super) struct Instructions {
     pub inventory: &'static [InstructionInventoryPath],
     pub project_read: Option<ProjectInstructionRead>,
-    pub user_files: Option<UserInstructionFiles>,
 }
 
 fn inventory_paths(settings: &crate::settings::ClaudeSettings) -> [(&'static str, String); 4] {
@@ -112,14 +110,8 @@ pub(super) fn declare(settings: &crate::settings::ClaudeSettings) -> Instruction
         report_version: true,
         byte_limit: None,
     });
-    let user_files = Some(UserInstructionFiles {
-        root_override_env: Some(leak_str(&settings.files.config_dir_env)),
-        home_subdir: leak_str(&settings.files.home_dir),
-        paths: leak_one(claude),
-    });
     Instructions {
         inventory,
         project_read,
-        user_files,
     }
 }

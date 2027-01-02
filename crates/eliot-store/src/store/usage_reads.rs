@@ -116,25 +116,35 @@ pub(crate) fn project_heavy_rollup(
 }
 
 impl Store {
-    /// Newest journal payload for one kind, if any. Used for diagnostic
-    /// readbacks (for example the last `harness_contract_mismatch`); never
-    /// for control flow.
-    pub fn latest_event_data(&self, kind: &str) -> Result<Option<Value>> {
-        let raw: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT data FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT 1",
-                params![kind],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        raw.map(|raw| {
-            serde_json::from_str(&raw)
-                .map_err(|_| Error::new(ErrorCode::Internal, "event data is malformed"))
-        })
-        .transpose()
+    /// Read only the fresh tail of the quota event index.
+    pub fn stream_quotas(
+        &self,
+        now: i64,
+    ) -> Result<std::collections::HashMap<String, core::api::harness::QuotaObservation>> {
+        let since = now - core::api::HARNESS_READ_TTL_MS as i64;
+        let mut stmt = db!(self.connection.prepare_cached(
+            "SELECT e.ts, a.harness, json_extract(e.data,'$.observation')
+             FROM events e JOIN agents a ON a.id=e.agent
+             WHERE e.kind='quota.observed' ORDER BY e.seq DESC"
+        ));
+        let mut rows = db!(stmt.query([]));
+        let mut quotas = std::collections::HashMap::new();
+        while let Some(row) = db!(rows.next()) {
+            if db!(row.get::<_, i64>(0)) < since {
+                break;
+            }
+            let harness: String = db!(row.get(1));
+            if let std::collections::hash_map::Entry::Vacant(slot) = quotas.entry(harness) {
+                let raw: String = db!(row.get(2));
+                let q: core::api::harness::QuotaObservation = decode_typed_json(&raw)?;
+                if q.observed_at_ms >= since {
+                    slot.insert(q);
+                }
+            }
+        }
+        Ok(quotas)
     }
+
     /// Bounded heavy episodes in a window, newest first. The row cap keeps
     /// one pathological fleet from stalling the readback; `truncated` names
     /// the cut. Agent filters carry `"a<num>"` ids validated by the caller.

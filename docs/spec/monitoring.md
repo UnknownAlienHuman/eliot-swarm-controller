@@ -168,7 +168,7 @@ latest finished turn (`turn`) and falls back to cumulative session usage
 
 ## Local RPC latency
 
-`swarm status --json` and `swarm doctor` report local RPC latency and Store
+`swarm status --json` reports local RPC latency and Store
 lock wait separately, in microseconds. Each method keeps up to 128 samples
 from the last five minutes. Only authenticated calls with a written reply
 count. Long polls are excluded. Restarting the daemon clears the samples.
@@ -195,7 +195,4 @@ Swarm observed; unavailable rows have no counts.
 A child process tree qualifies by elapsed time, CPU time or peak RSS.
 See [observation thresholds](configuration.md#observation-thresholds).
 
-`swarm doctor` (`harness.doctor`) shows installed harness versions and check
-results. A new version starts unchecked. The isolated check exercises launch,
-a tool call, steer, stop and resume. A confirmed failure blocks automatic
-selection, not an explicit Owner launch. A passing check restores eligibility.
+`swarm doctor` reads installation, login, quota and real Agent outcomes. A route's quota hold does not zero the harness allowance. Two identical start failures exclude a version from automatic selection until a good turn. New versions and explicit launches remain eligible. No test turns or polling.

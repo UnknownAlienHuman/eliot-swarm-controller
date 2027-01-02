@@ -104,9 +104,7 @@ impl CodexPlugin {
                     json!(store)
                 }
             }
-            "model.list" => {
-                Self::models(client, profile, raw["qualify_cyber_access_program"] == true).await?
-            }
+            "model.list" => Self::models(client).await?,
             "quota.read" => discovery::quota(client).await?,
             "native.archive" => {
                 client
@@ -210,14 +208,8 @@ impl CodexPlugin {
         }
         Ok(result)
     }
-    async fn models(client: &NativeClient, snapshot: &Value, qualify: bool) -> Result<Value> {
+    async fn models(client: &NativeClient) -> Result<Value> {
         let entries = discover_models(client).await?;
-        if qualify
-            && let Some(program) =
-                profile_cyber_access_program(snapshot.get("cyber_access_program"))?
-        {
-            require_cyber_access_program(&entries, snapshot["model"].as_str(), program)?;
-        }
         let default = entries
             .iter()
             .find(|entry| entry.is_default)

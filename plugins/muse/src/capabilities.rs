@@ -63,6 +63,7 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         )),
         instruction_inventory: &[],
         native_route: NativeRoute::FixedCredential("ambient"),
+        manual_login: Some("muse login"),
         profile: ProfileCapabilities {
             fields: profile_fields(&settings),
             named_profile: Some(crate::profile_config::MAPPING),
@@ -108,7 +109,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         native_access_bounds: Some(native_access_bounds),
         owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
         project_instruction_read: instructions,
-        defer_harness_check: true, // #949
         resume_config: true,
         effort: true,
         compact: true,

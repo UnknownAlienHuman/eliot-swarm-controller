@@ -609,10 +609,10 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     }
     for check in &response.harness_checks {
         outln!(
-            "{} {} self-check: {}",
+            "{} {} (last used): {}",
             check.harness,
             check.version,
-            check.outcome.as_str().replace('_', " "),
+            check.outcome.as_str(),
         );
     }
     for worker in &response.automation_tasks {

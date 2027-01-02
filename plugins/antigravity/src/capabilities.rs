@@ -134,7 +134,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             http_keys: leak_strs(&files.mcp_http_keys),
         }),
         owner_rules_delivery: OwnerRulesDeliveryMethod::AntigravitySystemPromptAppend,
-        user_instruction_files: instructions.user_files,
         reader_executable_discovery: true,
         resume_config: true,
         native_delete: true,
@@ -280,20 +279,6 @@ mod tests {
             defaults
                 .files
                 .mcp_http_keys
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-        );
-        let user_files = declaration.user_instruction_files.expect("user files");
-        assert_eq!(
-            user_files.home_subdir,
-            defaults.files.instructions_home_subdir
-        );
-        assert_eq!(
-            user_files.paths.to_vec(),
-            defaults
-                .files
-                .instructions_user_paths
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()

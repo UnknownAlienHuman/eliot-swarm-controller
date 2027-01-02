@@ -134,7 +134,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         effort: true,
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::AppendSystemPromptFile,
         project_instruction_read: instruction_files.project_read,
-        user_instruction_files: instruction_files.user_files,
         resume_config: true,
         compact: true,
         accepts_send_during_native_turn: true,

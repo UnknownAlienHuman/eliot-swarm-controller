@@ -384,19 +384,41 @@ async fn run_inner(cli: Cli) -> ExitCode {
                     Ok(path) => path,
                     Err(error) => return report_failure(Failure::new(1, error.to_string())),
                 };
-                let root_acl_repaired =
-                    match eliot_client::startup::ensure_running(&data_dir, &executable).await {
-                        Ok(repaired) => repaired,
-                        Err(error) => {
-                            if matches!(&command, CliCommand::Doctor)
-                                && eliot_client::startup::repairable_data_dir_acl(&error)
-                                && let Some(report) = doctor_acl_report.as_ref()
-                            {
-                                cli::report_doctor_acl(report, json_output);
-                            }
-                            return report_failure(Failure::from_core(error, false));
+                let root_acl_repaired = match eliot_client::startup::ensure_running(
+                    &data_dir,
+                    &executable,
+                )
+                .await
+                {
+                    Ok(repaired) => repaired,
+                    // Broken TOML also invalidates discovery. Do not report
+                    // installed programs as missing or echo the file's contents.
+                    Err(error)
+                        if matches!(&command, CliCommand::Doctor)
+                            && error.code == eliot_core::ErrorCode::ProfileError =>
+                    {
+                        let reason = error
+                            .message
+                            .lines()
+                            .next()
+                            .unwrap_or("Invalid configuration");
+                        return report_failure(Failure::new(
+                            1,
+                            format!(
+                                "{reason}. Repair config.toml or restore it from backup, then run swarm doctor."
+                            ),
+                        ));
+                    }
+                    Err(error) => {
+                        if matches!(&command, CliCommand::Doctor)
+                            && eliot_client::startup::repairable_data_dir_acl(&error)
+                            && let Some(report) = doctor_acl_report.as_ref()
+                        {
+                            cli::report_doctor_acl(report, json_output);
                         }
-                    };
+                        return report_failure(Failure::from_core(error, false));
+                    }
+                };
                 if root_acl_repaired {
                     render::diagnostic(format_args!("data directory ACL repaired during startup"));
                 }

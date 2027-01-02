@@ -107,7 +107,6 @@ pub struct Files {
     pub agents_file: String,
     pub skills_dir: String,
     pub private_config_dir: String,
-    pub config_fallback_dir: String,
     pub plugins_dir: String,
     pub project_config_files: Vec<String>,
     pub project_dir: String,

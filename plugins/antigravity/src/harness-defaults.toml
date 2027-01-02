@@ -96,13 +96,6 @@ mcp_redirect_keys = ["entries", "inherits"]
 mcp_servers_key = "mcpServers"
 mcp_disabled_key = "disabled"
 mcp_http_keys = ["serverUrl", "url", "httpUrl"]
-instructions_home_subdir = ".gemini"
-instructions_user_paths = [
-    "AGENTS.md",
-    "GEMINI.md",
-    "config/AGENTS.md",
-    "config/GEMINI.md",
-]
 instructions_project_path = "GEMINI.md"
 hooks_dir = ".agents"
 hooks_file = "hooks.json"

@@ -510,7 +510,7 @@ pub(in crate::router) fn quota_read_error(
             "environment"
         };
         response.details = Some(
-            serde_json::json!({"state":"error","origin":origin,"error":"quota read failed; no values available"}),
+            serde_json::json!({"state":"error","origin":origin,"code":error.code,"error":"quota read failed; no values available"}),
         );
         response.note = Some(match error.code.as_str() {
             "auth_required" => "The vendor CLI requires sign-in.".to_owned(),
@@ -611,6 +611,28 @@ impl CatalogCache {
         Ok(())
     }
 
+    pub(in crate::router) fn doctor_quota(
+        &self,
+        harness: &str,
+        now: i64,
+        stream_at: Option<i64>,
+    ) -> (bool, Option<QuotaProjection>) {
+        let Some(response) = self
+            .quotas
+            .values()
+            .filter(|q| q.harness == harness && stream_at.is_none_or(|at| q.fetched_at_ms >= at))
+            .max_by_key(|q| q.fetched_at_ms)
+            .filter(|q| quota_fresh(q.fetched_at_ms, q.ttl_ms, now))
+        else {
+            return (false, None);
+        };
+        let signed_out = response
+            .details
+            .as_ref()
+            .is_some_and(|d| d["code"] == "auth_required");
+        (signed_out, quota_projection(response, None, now))
+    }
+
     fn get_quota(
         &self,
         key: &QuotaCacheKey,
@@ -681,9 +703,18 @@ pub(crate) fn projected_quota(
     model: Option<&str>,
     now: i64,
 ) -> Option<QuotaProjection> {
-    let response = &quota.response;
-    if !quota.route_verified
-        || response.status != eliot_core::api::HARNESS_QUOTA_SUPPORTED
+    if !quota.route_verified {
+        return None;
+    }
+    quota_projection(&quota.response, model, now)
+}
+
+fn quota_projection(
+    response: &HarnessQuotaResponse,
+    model: Option<&str>,
+    now: i64,
+) -> Option<QuotaProjection> {
+    if response.status != eliot_core::api::HARNESS_QUOTA_SUPPORTED
         || !quota_fresh(response.fetched_at_ms, response.ttl_ms, now)
     {
         return None;

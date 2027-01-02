@@ -850,8 +850,8 @@ impl Router {
                 let mut route_errors = Vec::new();
                 for (revision, route) in routes {
                     let binding = match self.task_candidate_binding(&route, revision).await {
-                        Ok(binding) => binding,
-                        Err(error) => {
+                        Ok((binding, None)) => binding,
+                        Ok((_, Some(error))) | Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));
                             continue;
                         }
@@ -941,22 +941,24 @@ impl Router {
         &self,
         route: &RouteDefinition,
         routes_rev: i64,
-    ) -> Result<AcceptedRouteBinding> {
+    ) -> Result<(AcceptedRouteBinding, Option<Error>)> {
         let (revision, mut profile) = self.task_route_profile(route)?;
+        let candidate = crate::adhoc::resolve_profile_command(
+            &route.id,
+            &route.harness,
+            profile["cmd"].as_str(),
+        )
+        .await?;
+        self.check_automatic_harness_admission(&route.harness, candidate.version.as_deref())?;
         profile["model"] = json!(route.model);
-        if let Some(error) = self
+        let reserve = self
             .quota_reserve_wait(
                 &route.id,
                 &profile,
                 std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
-            .await
-        {
-            return Err(error);
-        }
-        crate::adhoc::resolve_profile_command(&route.id, &route.harness, profile["cmd"].as_str())
-            .await?;
-        Ok(route.binding(routes_rev, revision))
+            .await;
+        Ok((route.binding(routes_rev, revision), reserve))
     }
 
     fn task_route_matches(

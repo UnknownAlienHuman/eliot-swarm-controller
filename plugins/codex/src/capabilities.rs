@@ -213,7 +213,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         route_client_key_env_selector: Some(is_route_selector_env_name),
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::DeveloperInstructions,
         project_instruction_read: instructions.project_read,
-        user_instruction_files: instructions.user_files,
         requires_pass_env: true,
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",

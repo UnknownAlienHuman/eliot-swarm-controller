@@ -107,10 +107,8 @@ impl PluginHost {
         // state; a failure refuses this start with the program's own last
         // line, and the ordinary route rules take it from there. A server
         // that died since the last start is started again by the same call.
-        if !agent.is_harness_check() {
-            crate::local_model::up_for_agent(&self.state.store, &agent.profile_snapshot).await?;
-        }
-        let deadlines = if capabilities.agent_runtime_deadlines && !agent.is_harness_check() {
+        crate::local_model::up_for_agent(&self.state.store, &agent.profile_snapshot).await?;
+        let deadlines = if capabilities.agent_runtime_deadlines {
             let limits = self
                 .state
                 .store
@@ -266,10 +264,9 @@ impl PluginHost {
         }
         // Another startup may have registered while this one waited for the gate.
         reject_running()?;
-        if !agent.is_harness_check()
-            && target_environment
-                .get(eliot_client::AGENT_DATA_SCOPE_ENV)
-                .is_some()
+        if target_environment
+            .get(eliot_client::AGENT_DATA_SCOPE_ENV)
+            .is_some()
         {
             crate::platform::data_dir::write_agent_root_locator(&root, &self.state.data_root)?;
         }

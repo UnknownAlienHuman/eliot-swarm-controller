@@ -127,7 +127,7 @@ pub(crate) enum CliCommand {
     /// List installed harness executables with versions. Starts no model
     /// turn and performs no inference.
     Harnesses,
-    /// Report harness self-checks and missing profile executables. Read-only;
+    /// Show harness health and current repairs. Read-only;
     /// starts no model turn and performs no inference.
     Doctor,
     /// Read heavy child-process episodes with per-Agent totals over a window.

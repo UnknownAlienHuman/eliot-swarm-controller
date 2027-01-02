@@ -76,13 +76,10 @@ fn current_agent_tree_tx(
         let detached_observer = row.observe_only
             && row.origin == core::AgentOrigin::External
             && row.state == AgentState::Unknown;
-        let check_cleanup = archived.is_none() && row.is_harness_check();
         let allowed = if archived.is_some() {
             idle || row.state.is_terminal() || detached_observer
         } else {
-            matches!(row.state, AgentState::Stopped | AgentState::Failed)
-                || (check_cleanup && row.state == AgentState::Lost)
-                || detached_observer
+            matches!(row.state, AgentState::Stopped | AgentState::Failed) || detached_observer
         };
         if !allowed {
             if archived.is_some()

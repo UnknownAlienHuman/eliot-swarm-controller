@@ -199,27 +199,6 @@ impl Router {
         })
     }
 
-    pub(super) async fn admit_prepared_owner_submission(
-        &self,
-        prepared: PreparedSubmission,
-    ) -> Result<Admission> {
-        let admission = {
-            let _settings = self.inner.store.settings.read().await;
-            let mut store = self.inner.store.admission().await;
-            let admission = self.admit_prepared_submission(
-                &mut store,
-                "owner",
-                prepared,
-                SubmissionContext::default(),
-            )?;
-            self.publish_locked(&admission.events);
-            admission
-        };
-        self.note_and_schedule_admission(&admission);
-        self.signal_progress();
-        Ok(admission)
-    }
-
     /// Admit one prepared submission, grouping it with already-ready
     /// submissions under a single COMMIT when the writer is contended. The
     /// fast path commits alone exactly like the previous single admission;
@@ -392,16 +371,6 @@ impl Router {
         request.args =
             json!(crate::git_integration::freeze(&registration, &definition, caller).await?);
         Ok(())
-    }
-
-    pub(super) async fn prepare_submission(
-        &self,
-        mut request: SubmitCommand,
-        principal: &Principal,
-    ) -> Result<PreparedSubmission> {
-        authorize_command(principal, &mut request)?;
-        self.prepare_submission_with_routing(request, principal, Default::default())
-            .await
     }
 
     pub(super) async fn prepare_submission_with_routing(
@@ -810,6 +779,9 @@ impl Router {
                 )
             })
             .await??;
+            if let Some(version) = candidate.version {
+                snapshot["cmd_version"] = json!(version);
+            }
             if explicit_model {
                 snapshot["model_source"] = json!("launch");
             } else if snapshot.get("model").is_some() {
@@ -936,18 +908,6 @@ impl Router {
                     &name, &harness, cmd,
                 ));
             }
-        } else if let Some(candidate) = routing.harness_check_candidate {
-            let version = candidate.version.as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::Unavailable, "installed version is unavailable")
-            })?;
-            if harness_check::check_model_rank(&snapshot).is_none() {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "the check profile has no cheap model",
-                ));
-            }
-            harness_check::configure_check_snapshot(&mut snapshot, &harness, version);
-            crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate.clone())?;
         } else {
             self.freeze_launch_executable(
                 &name,
@@ -956,6 +916,9 @@ impl Router {
                 std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
             .await?;
+        }
+        if routing.automatic(principal) {
+            self.check_automatic_harness_admission(&harness, snapshot["cmd_version"].as_str())?;
         }
         // Reused parent snapshots already carry their frozen default; only
         // freshly resolved child snapshots need a freeze. The label matches
@@ -977,8 +940,6 @@ impl Router {
             let store = self.inner.store.readers().snapshot()?;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
-        self.check_automatic_harness_admission(principal, routing, &harness)
-            .await?;
         Ok(())
     }
 }

@@ -289,7 +289,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm completion <SHELL>` — generate shell completions without connecting to the daemon.
 - `swarm mcp` — serve one generic { method, params } MCP tool over stdio (default) or loopback StreamableHTTP.
 - `swarm status` — read daemon state without starting a daemon.
-- `swarm doctor` — report harness self-checks and missing profile executables.
+- `swarm doctor` — show harness health and current repairs.
 
 **cleanup**
 - `swarm cleanup plan` — list eligible cleanup candidates with measured bytes.

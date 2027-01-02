@@ -148,10 +148,9 @@ pub use update_health::{
 };
 
 pub use goals::{
-    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource, GoalCheckDeadlineStatus, GoalCounters,
-    GoalDefinition, GoalGetRequest, GoalMode, GoalScopeBase, GoalScopeCheckFile,
-    GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalStatus, GoalView,
-    MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS, MAX_GOAL_CHECK_DEADLINE_STATUS,
+    DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCounters, GoalDefinition, GoalGetRequest, GoalMode,
+    GoalScopeBase, GoalScopeCheckFile, GoalScopeCheckIdentity, GoalScopeCheckResolution,
+    GoalScopeStart, GoalStatus, GoalView, MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS,
     MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_GLOBS,
     MAX_GOAL_TEXT_BYTES, MIN_GOAL_CHECK_TIMEOUT_MS,
 };
@@ -205,9 +204,7 @@ pub use observe::{
     DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,
     HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView,
     HeavySummaryView, MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
-    MAX_UNCONFIGURED_PROJECT_CHECKS, ObserveHeavyRequest, ObserveHeavyResponse,
-    OwnerRulesGlobalFile, OwnerRulesGlobalFileStatus, ProfileCommandIssue,
-    ProjectCheckConfiguration, WorkSummaryView,
+    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, WorkSummaryView,
 };
 pub use organization::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,
@@ -243,7 +240,6 @@ pub use usage::{
     AgentUsageTurn, AttemptUsage, AttemptUsageTotals, FirstCallInput, MAX_ASSIGNMENT_USAGE_PAGE,
     MAX_ATTEMPT_USAGE_TURNS, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
     MAX_USAGE_ATTEMPTS, MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, NativeChildUsageTurn,
-    PROFILE_FIRST_CALL_WINDOW, ProfileFirstCallInput, ProfileNativeChildUsage,
     ProjectAssignmentUsageRequest, ProjectAssignmentUsageResponse, SessionCostTotal, SessionFacts,
     TaskUsageView, TurnCounterTotals, TurnExpenditure, UsageCost, UsageRoleSummary,
     UsageRoleTotals, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,

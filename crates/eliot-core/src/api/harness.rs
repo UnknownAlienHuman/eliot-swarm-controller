@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 pub mod profile_blocks;
 
-pub use super::instructions::{ProjectInstructionRead, UserInstructionFiles};
+pub use super::instructions::ProjectInstructionRead;
 
 /// The native and remote execution adapters the controller supports.
 pub const SUPPORTED_HARNESSES: &[&str] = &[
@@ -433,6 +433,8 @@ pub struct HarnessCapabilities {
     pub task_caller_identity: Option<(&'static str, &'static str)>,
     pub native_route: NativeRoute,
     pub native_auth: Option<NativeAuthCapability>,
+    /// Sign-in instruction when the desktop cannot open a login session.
+    pub manual_login: Option<&'static str>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,
     /// `None` when the adapter has no ad-hoc effort mapping.
@@ -513,10 +515,6 @@ pub struct HarnessCapabilities {
     pub project_instruction_read: Option<ProjectInstructionRead>,
     /// Project instruction candidates contributed to the composed inventory.
     pub instruction_inventory: &'static [InstructionInventoryPath],
-    /// User instruction files that doctor may compare with committed owner rules.
-    pub user_instruction_files: Option<UserInstructionFiles>,
-    /// The adapter is waiting on a route repair before unattended checks.
-    pub defer_harness_check: bool,
     /// Writes a prepared MCP configuration before start.
     pub prepared_mcp_config: Option<NativeMcpSources>,
     pub skill_wrapper: Option<NativeSkillWrapper>,
@@ -1003,6 +1001,9 @@ pub struct HarnessEntry {
     /// Bounded `<exe> --version` first line, or null when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Same short diagnosis as doctor on the Models page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
     /// Machine-readable failure code when not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,

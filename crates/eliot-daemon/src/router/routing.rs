@@ -13,7 +13,6 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_source: Option<&'a Agent>,
     pub(super) switch_reuse_source_checkout: bool,
     pub(super) switch_allows_other_profiles: bool,
-    pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
 }
 
 impl LaunchRouting<'_> {
@@ -179,19 +178,11 @@ impl Router {
                 &route.model,
                 &route.family,
             );
-            let Ok((revision, mut profile)) = self.task_route_profile(&route) else {
+            let Ok((binding, reserve)) = self.task_candidate_binding(&route, routes_rev).await
+            else {
                 continue;
             };
-            profile["model"] = json!(route.model);
-            let reserve_until = self
-                .quota_reserve_wait(
-                    &route.id,
-                    &profile,
-                    std::time::Instant::now() + crate::adhoc::discovery_budget(),
-                )
-                .await
-                .and_then(|error| error.launch_wait()?.retry_at);
-            let binding = route.binding(routes_rev, revision);
+            let reserve_until = reserve.and_then(|error| error.launch_wait()?.retry_at);
             candidates.push(eliot_store::TaskAnalysisRoute {
                 binding,
                 independence,
@@ -307,23 +298,24 @@ impl Router {
         .await
     }
 
-    pub(super) async fn check_automatic_harness_admission(
+    pub(super) fn check_automatic_harness_admission(
         &self,
-        principal: &Principal,
-        mode: LaunchRouting<'_>,
         harness: &str,
+        version: Option<&str>,
     ) -> Result<()> {
-        if !mode.automatic(principal) {
-            return Ok(());
-        }
-        if self
-            .inner
-            .store
-            .read(|snapshot| snapshot.harness_check_blocks_automatic(harness))?
+        if let Some(version) = version
+            && let Some(status) = self
+                .inner
+                .store
+                .read(|s| s.harness_health(harness, version))?
+            && let Some(error) = status.failure_error
         {
             return Err(Error::new(
                 ErrorCode::HarnessCheckFailed,
-                RouteSkipReason::HarnessCheckFailed.user_message(),
+                format!(
+                    "{harness} {version}: {error}; {}",
+                    RouteSkipReason::HarnessCheckFailed.user_message()
+                ),
             ));
         }
         Ok(())
@@ -747,16 +739,6 @@ impl Router {
             }
         };
         let harness = required_text(&snapshot, "harness")?.to_owned();
-        // A failed self-check removes the harness from automatic routing until
-        // a later check passes (#932 item 3). Explicit Owner launches bypass
-        // routing, so they still work.
-        if self
-            .inner
-            .store
-            .read(|snapshot| snapshot.harness_check_blocks_automatic(&harness))?
-        {
-            return Ok(Err(RouteSkipReason::HarnessCheckFailed));
-        }
         if let Some(parent) = parent {
             hierarchy::inherit_child_launch_bindings(&mut snapshot, parent);
         }
@@ -854,6 +836,14 @@ impl Router {
                 return Ok(Err(RouteSkipReason::MissingProfileCommand));
             }
             return Ok(Err(RouteSkipReason::NotInstalled));
+        }
+        if let Err(error) =
+            self.check_automatic_harness_admission(&harness, snapshot["cmd_version"].as_str())
+        {
+            if error.code == ErrorCode::HarnessCheckFailed {
+                return Ok(Err(RouteSkipReason::HarnessCheckFailed));
+            }
+            return Err(error);
         }
         if !command_bound {
             self.resolve_launch_default(&harness, name, &mut snapshot, deadline)

@@ -893,7 +893,7 @@ macro_rules! swarm_methods {
                 checked, "Read the windowed heavy-work episode rollup per Agent generation.", {};
             HarnessDoctor: "harness.doctor", $crate::api::HarnessDoctorRequest => $crate::api::HarnessDoctorResponse,
                 false, [Owner], false, 30, direct harness_doctor(request, principal),
-                "Read installed-vs-verified harness versions, contract markers and missing profile executables.", {};
+                "Read harness versions, sign-in, quota, real Agent outcomes and current repairs.", {};
             UsageSummary: "usage.summary", $crate::api::UsageSummaryRequest => $crate::api::UsageSummaryResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct usage_summary(request, principal),
                 checked, "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"};

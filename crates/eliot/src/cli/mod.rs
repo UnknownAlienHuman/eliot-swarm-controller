@@ -108,6 +108,11 @@ pub(crate) fn read_only_stand(
         ));
     }
     match command {
+        CliCommand::Doctor => {
+            let report =
+                eliot_daemon::operator::stand_copy_doctor(data_dir).map_err(Failure::for_read)?;
+            reads::print_doctor(&report, json_output);
+        }
         CliCommand::Status => {
             let high_water = eliot_daemon::operator::stand_copy_event_high_water(data_dir)
                 .map_err(Failure::for_read)?;
@@ -138,7 +143,7 @@ pub(crate) fn read_only_stand(
         _ => {
             return Err(Failure::new(
                 3,
-                "read-only Store stands support status and ls",
+                "read-only Store stands support status, doctor and ls",
             ));
         }
     }

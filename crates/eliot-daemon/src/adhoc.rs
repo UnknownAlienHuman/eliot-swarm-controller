@@ -341,8 +341,7 @@ fn validate_profile_cmd(profile: &str, harness: &str, cmd: &str) -> core::Result
     Ok(cmd)
 }
 
-/// Resolve an installed command without executing it. Diagnostic version
-/// reads are kept in the inventory path, not on the launch path.
+/// Resolve an installed command without executing it.
 pub(crate) async fn discover_cmd_until(
     harness: &str,
     deadline: Instant,
@@ -431,23 +430,38 @@ pub(crate) fn has_ranked_install_candidates(harness: &str) -> bool {
         .is_ok_and(|decl| matches!(decl.strategy, InstallStrategy::NewestVerified))
 }
 
-/// Probe all candidates from a ranked adapter, newest and parseable versions
-/// first. Failed or unparseable probes remain in the candidate list as
-/// unverified entries, matching Claude's existing inventory behavior.
-pub(crate) fn discover_ranked_candidates(
+/// Report the launch path even when its version timed out. Only the list
+/// of alternatives is sorted by reported version.
+pub(crate) fn ranked_installation(
     harness: &str,
     deadline: Instant,
-) -> Vec<core::api::HarnessCandidate> {
-    let Ok(decl) = discovery_for(harness) else {
-        return Vec::new();
+) -> (Value, Vec<core::api::HarnessCandidate>) {
+    let decl = match discovery_for(harness) {
+        Ok(decl) => decl,
+        Err(error) => return (installation_error(harness, error), Vec::new()),
     };
-    if !matches!(decl.strategy, InstallStrategy::NewestVerified) {
-        return Vec::new();
-    }
-    let paths = (decl.candidates)().unwrap_or_default();
-    probe_candidate_paths_with(paths, |cmd| {
-        probe_native_version(cmd, deadline).ok().flatten()
-    })
+    let paths = match (decl.candidates)() {
+        Ok(paths) => paths,
+        Err(error) => return (installation_error(harness, error), Vec::new()),
+    };
+    let selected = paths.first().cloned();
+    let candidates = probe_candidate_paths_with(paths, |cmd| {
+        let cmd = resolve_native_executable(cmd, harness).ok()?;
+        probe_native_version(&cmd, deadline).ok().flatten()
+    });
+    let entry = match candidates
+        .iter()
+        .find(|c| Some(Path::new(&c.cmd)) == selected.as_deref())
+    {
+        Some(c) => {
+            json!({"harness": harness, "installed": true, "cmd": c.cmd, "version": c.version})
+        }
+        None => installation_error(
+            harness,
+            (decl.not_found)(selected.is_some(), &(decl.searched)()),
+        ),
+    };
+    (entry, candidates)
 }
 
 pub(crate) fn is_latest_selector(cmd: &str) -> bool {
@@ -592,7 +606,8 @@ pub(crate) async fn resolve_profile_command_until(
         };
         let cmd = resolve_native_executable(&selected, &harness)
             .map_err(|_| missing_profile_command_refusal(&profile, &harness, &selected))?;
-        Ok(core::api::HarnessCandidate { cmd, version: None })
+        let version = resolved_reader_version(&cmd, &harness, deadline)?;
+        Ok(core::api::HarnessCandidate { cmd, version })
     })
     .await?
 }
@@ -613,37 +628,6 @@ fn shell_quote_settings_arg(value: &str) -> String {
     }
 }
 
-/// Inventory entry derived from the same ranked candidates displayed to the caller.
-pub(crate) fn ranked_installation(
-    harness: &str,
-    candidates: &[core::api::HarnessCandidate],
-) -> Value {
-    let decl = match discovery_for(harness) {
-        Ok(decl) => decl,
-        Err(error) => return installation_error(harness, error),
-    };
-    if !matches!(decl.strategy, InstallStrategy::NewestVerified) {
-        return installation_error(
-            harness,
-            core::Error::new(
-                ErrorCode::Unsupported,
-                "native install declaration does not rank candidates",
-            ),
-        );
-    }
-    if let Some(best) = candidates.first() {
-        let version = best.version.clone().map_or(Value::Null, Value::String);
-        json!({
-            "harness": harness,
-            "installed": true,
-            "cmd": best.cmd.clone(),
-            "version": version,
-        })
-    } else {
-        let error = (decl.not_found)(!candidates.is_empty(), &(decl.searched)());
-        installation_error(harness, error)
-    }
-}
 /// Resolve an explicit command or PATH entry without executing it.
 fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
     let decl = discovery_for(harness)?;
@@ -720,21 +704,6 @@ fn resolved_reader_version(
     Ok(version)
 }
 
-/// Async `harness_installation` for Tokio handlers: the blocking inventory
-/// read runs on the blocking pool. An interrupted pool (runtime shutdown)
-/// reports the harness as not installed with its cause, like a failed
-/// discovery, instead of stalling the handler.
-pub(crate) async fn harness_installation_async(harness: &str) -> Value {
-    let owned = harness.to_owned();
-    let deadline = Instant::now() + discovery_budget();
-    blocking_discovery(deadline, move || harness_installation(&owned, deadline))
-        .await
-        .unwrap_or_else(|error| installation_error(harness, error))
-}
-
-mod check_inventory;
-pub(crate) use check_inventory::CheckInventory;
-
 fn installation_error(harness: &str, error: core::Error) -> Value {
     json!({"harness": harness, "installed": false, "cmd": null, "version": null,
         "error": error.message, "code": error.code})
@@ -790,16 +759,7 @@ pub(crate) fn installation_fingerprint(
     })
 }
 
-/// Memoized `<exe> --version` first lines: one passive discovery pass
-/// (harness list, catalogue pages, routing checks) reuses the same
-/// executable identity instead of relaunching every native CLI per page.
-/// Entries expire after `VERSION_CACHE_TTL`; a changed installation is
-/// re-probed on the next miss, so the refresh path stays deliberate without
-/// starting native CLIs on every cached read.
-const VERSION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-/// Bound on memoized executable identities.
-const VERSION_CACHE_MAX: usize = 64;
-
+/// Executable file stamp shared by version reads and catalogue invalidation.
 #[derive(Clone, Hash, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VersionKey {
     program: String,
@@ -835,12 +795,11 @@ impl VersionKey {
 }
 
 type VersionResult = core::Result<Option<String>>;
-type VersionCache = std::collections::HashMap<VersionKey, (Option<String>, Instant)>;
+type VersionCache = std::collections::HashMap<VersionKey, Option<String>>;
 
 #[derive(Default)]
 struct VersionProbes {
     cache: VersionCache,
-    failures: std::collections::HashMap<VersionKey, DiscoveryFailure>,
     inflight: std::collections::HashMap<VersionKey, std::sync::Arc<InflightVersionProbe>>,
 }
 
@@ -854,7 +813,7 @@ struct InflightVersionProbe {
 }
 
 enum VersionProbeRole {
-    Cached(VersionResult),
+    Cached(Option<String>),
     Leader(std::sync::Arc<InflightVersionProbe>),
     Follower(std::sync::Arc<InflightVersionProbe>),
 }
@@ -867,35 +826,24 @@ fn probe_native_version(program: &str, deadline: Instant) -> VersionResult {
     }
     let key = VersionKey::read(program).ok_or_else(native_cmd_unavailable)?;
     let leader = match version_inflight_join(&key) {
-        VersionProbeRole::Cached(result) => return result,
+        VersionProbeRole::Cached(version) => return Ok(version),
         VersionProbeRole::Leader(probe) => probe,
         VersionProbeRole::Follower(probe) => return version_inflight_wait(&probe, deadline),
     };
     let result = probe_version_uncached(&key, deadline);
-    // A caller that used up its own budget should not suppress a later probe.
-    // The version command's own timeout still backs off.
-    let caller_timed_out = result
-        .as_ref()
-        .is_err_and(|error| caller_discovery_timed_out(error, deadline));
-    version_inflight_finish(key, &leader, result.clone(), caller_timed_out);
+    version_inflight_finish(key, &leader, result.clone());
     result
 }
 
 fn version_inflight_join(key: &VersionKey) -> VersionProbeRole {
     let mut probes = VERSION_PROBES.lock_recover();
-    if let Some((version, at)) = probes.cache.get(key)
-        && at.elapsed() < VERSION_CACHE_TTL
-    {
-        return VersionProbeRole::Cached(Ok(version.clone()));
-    }
-    if let Some(failure) = probes.failures.get(key)
-        && Instant::now() < failure.until
-    {
-        return VersionProbeRole::Cached(Err(failure.error.clone()));
+    if let Some(version) = probes.cache.get(key) {
+        return VersionProbeRole::Cached(version.clone());
     }
     if let Some(probe) = probes.inflight.get(key) {
         return VersionProbeRole::Follower(probe.clone());
     }
+    probes.cache.retain(|old, _| old.program != key.program);
     let probe = std::sync::Arc::new(InflightVersionProbe::default());
     probes.inflight.insert(key.clone(), probe.clone());
     VersionProbeRole::Leader(probe)
@@ -916,40 +864,12 @@ fn version_inflight_wait(probe: &InflightVersionProbe, deadline: Instant) -> Ver
     }
 }
 
-fn version_inflight_finish(
-    key: VersionKey,
-    probe: &InflightVersionProbe,
-    result: VersionResult,
-    caller_timed_out: bool,
-) {
+fn version_inflight_finish(key: VersionKey, probe: &InflightVersionProbe, result: VersionResult) {
     let mut probes = VERSION_PROBES.lock_recover();
     probes.inflight.remove(&key);
+    // A timeout belongs to this read, not to the executable.
     if let Ok(version) = &result {
-        probes.failures.remove(&key);
-        if probes.cache.len() >= VERSION_CACHE_MAX {
-            probes
-                .cache
-                .retain(|_, (_, at)| at.elapsed() < VERSION_CACHE_TTL);
-            if probes.cache.len() >= VERSION_CACHE_MAX {
-                probes.cache.clear();
-            }
-        }
-        probes.cache.insert(key, (version.clone(), Instant::now()));
-    } else if let Err(error) = &result
-        && !caller_timed_out
-    {
-        let failure = DiscoveryFailure::next(probes.failures.get(&key), error.clone());
-        if !probes.failures.contains_key(&key)
-            && probes.failures.len() >= VERSION_CACHE_MAX
-            && let Some(oldest) = probes
-                .failures
-                .iter()
-                .min_by_key(|(_, failure)| failure.until)
-                .map(|(key, _)| key.clone())
-        {
-            probes.failures.remove(&oldest);
-        }
-        probes.failures.insert(key, failure);
+        probes.cache.insert(key, version.clone());
     }
     *probe.state.lock_recover() = Some(result);
     probe.ready.notify_all();

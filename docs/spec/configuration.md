@@ -397,14 +397,6 @@ The committed native association of the exact rules-bearing send records
 `delivered=true`. Rejection or interruption records `not_delivered` so the
 next eligible input can carry the rules.
 
-`swarm doctor` compares known global instruction files with the current source after
-removing a leading UTF-8 BOM, converting CRLF to LF, and ignoring trailing LF
-characters. It reports the harness, path and match status. Symlinks, reparse points,
-non-regular files, read failures and files beyond its fixed read bound report
-`unreadable`. The bound derives from the 64 KiB owner-rules byte cap and leaves room for
-CRLF expansion, an optional BOM and trailing newlines, so line-ending normalization
-does not truncate equivalent text. The comparison makes zero configuration writes.
-
 ## Launch model selection on a saved route
 
 `swarm launch --profile P --model M --effort E` selects a model, an effort,
@@ -457,8 +449,8 @@ never falls back silently. A new launch from an omitted-`cmd` profile discovers
 again; an existing generation keeps its captured executable.
 
 The shared resolver applies adapter-specific rules: Codex uses its installed
-`codex` resolution; Claude considers native versioned roots and selects the
-newest candidate that passes its bounded version check; OpenCode resolves its
+`codex` resolution; Claude takes the first installed native candidate (newest
+versioned roots first), regardless of probe results; OpenCode resolves its
 package shim to the native executable; Muse follows the installed launcher
 selection (or the native Unix payload); Antigravity selects the `agy` CLI and
 never substitutes its IDE executable. Each harness page owns the candidate
@@ -469,10 +461,7 @@ and `swarm doctor` give the discovered replacement path when available and ask
 the Owner to remove the exact `profiles.<name>.cmd` setting to restore automatic
 discovery. Human `swarm status` identifies the affected profile, harness, missing
 configured path and setting; it does not probe installations, so it points to
-`swarm doctor` for expected-version and installed-candidate findings. `swarm doctor`
-shows the adapter's expected version and either the discovered installed candidate
-path/version or that no candidate was found. A detected install whose replacement path
-is unavailable is reported separately from no install. Repair removes the profile's
+`swarm doctor` for a replacement. Repair removes the profile's
 `cmd` key and saves the Profiles section; the next launch follows the installed vendor
 executable, while an existing Agent generation retains its frozen executable. Automatic
 profiles with no installed executable remain visible in doctor's per-harness installed
@@ -985,9 +974,7 @@ only a server whose PID it recorded. `up_wait_secs` bounds one `up` call,
 `call_wait_secs` bounds `models`, `unload` and `down` (each 1 to 86,400). The
 `local.run` method and the `swarm local models|load|unload|stop` commands run
 the same program for the window and the Owner.
-`swarm doctor` shows each installed harness version with its self-check record
-(installed version plus when that version last passed Swarm's own scenario,
-#932) without blocking launch; no version gate pins executable selection.
+`swarm doctor` shows the installed version and results of ordinary Agent turns.
 It also reports every profile whose explicitly
 pinned executable is missing, with the configured path, current replacement
 path/version when available, and the exact `profiles.<name>.cmd` setting to remove.
@@ -2113,7 +2100,9 @@ values); unreferenced proxy tables are left behind.
 
 `swarm stand up --read-only-copy DATA_DIR` copies committed SQLite state without
 importing config, native sessions or process custody. The offline copy is opened
-through SQLite read-only connections for `status` and `ls`. The copied rows are
+through SQLite read-only connections for `status`, `doctor` and `ls`.
+Doctor compares local installations with retained Agent and provider facts; the
+copy has no source configuration or live quota cache. The copied rows are
 snapshot data and cannot admit Agents, perform cleanup against the source's
 workspaces or start a daemon.
 

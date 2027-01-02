@@ -287,6 +287,7 @@ pub fn as_catalog(
         harnesses: vec![HarnessEntry {
             harness: reply.harness.clone(),
             installed: true,
+            health: None,
             cmd: None,
             version: None,
             code: None,

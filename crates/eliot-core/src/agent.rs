@@ -2,9 +2,8 @@
 
 use crate::api::AgentConfigView;
 use crate::{
-    CommandVerb, Error, ErrorCode, HARNESS_CHECK_LAUNCH_ARG, NativeChildActivity,
-    RemoteCallContext, Result, RoutingDecision, TurnUsage, WorkspacePhase, api, context,
-    empty_object, ids,
+    CommandVerb, Error, ErrorCode, NativeChildActivity, RemoteCallContext, Result, RoutingDecision,
+    TurnUsage, WorkspacePhase, api, context, empty_object, ids,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -194,29 +193,6 @@ impl Agent {
                 self.state,
                 AgentState::Idle | AgentState::Busy | AgentState::Waiting
             )
-    }
-
-    /// A daemon-owned harness self-check Agent (#932 item 3): a root chat
-    /// with no project, carrying the check's harness and installed version
-    /// in its frozen snapshot. It owns no production
-    /// work and is deleted when its check ends.
-    pub fn is_harness_check(&self) -> bool {
-        self.chat
-            && !self.observe_only
-            && self.project.is_empty()
-            && self.parent.is_none()
-            && self
-                .profile_snapshot
-                .get(HARNESS_CHECK_LAUNCH_ARG)
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(|marker| {
-                    marker.get("harness").and_then(serde_json::Value::as_str)
-                        == Some(self.harness.as_str())
-                        && marker
-                            .get("version")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|version| !version.trim().is_empty())
-                })
     }
 
     pub fn new(

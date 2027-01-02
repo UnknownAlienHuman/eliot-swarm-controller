@@ -74,7 +74,7 @@ pub(super) fn swarm_created_session_agent(agent: &Agent) -> bool {
     !agent.observe_only && matches!(agent.origin, eliot_core::AgentOrigin::Eliot)
 }
 
-pub(in crate::router) fn needs_owner_native_subtree(agent: &Agent) -> bool {
+fn needs_owner_native_subtree(agent: &Agent) -> bool {
     let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
     swarm_created_session_agent(agent)
         && agent.state.is_terminal()
