@@ -292,20 +292,15 @@ impl Store {
         Ok(Some((accepted.routes_rev, route)))
     }
 
-    pub fn select_initial_task_executor_route(
+    pub fn session_executor_route(
         &self,
-        definition: &TaskDefinition,
+        project: &str,
+        profiles: &[String],
     ) -> Result<Option<(i64, RouteDefinition)>> {
         self.ensure_committed_reads()?;
-        first_available_executor_on(
-            &self.connection,
-            class_routes_on(
-                &self.connection,
-                &definition.project_id,
-                definition.class.unwrap_or_default(),
-                None,
-            )?,
-        )
+        Ok(profile_routes_on(&self.connection, project, profiles)?
+            .into_iter()
+            .next())
     }
 
     pub fn select_task_executor_routes(
@@ -430,19 +425,6 @@ impl Store {
             return Err(Error::new(
                 ErrorCode::StaleSubject,
                 "Claim Gate admission basis changed",
-            ));
-        }
-        // A pending adoption names its session owner. A Gate for a different
-        // harness or account cannot bind, so refuse it here as at claim.
-        if request.reject.is_none()
-            && let TaskGateSubject::Claim { route_binding } = &gate.view.subject
-            && let Some(retained) = Self::pending_adoption_claim_on(tx, &request.task_id)?
-            && Self::adoption_route_mismatch(&retained, route_binding)
-        {
-            return Err(Error::new(
-                ErrorCode::StaleSubject,
-                "Pending Task adoption names a session owned by a different harness or account; \
-                 cancel the Task and adopt again",
             ));
         }
         gate.view.state = if request.reject.is_some() {
@@ -601,11 +583,11 @@ fn executor_routes_on(
     project: &str,
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
-    // An explicit launch selects the first executor only. Subsequent claims
-    // have their own authority. In-place resume uses the Attempt's binding.
+    // Keep the launch route through failed starts until the session is bound.
     if proposal.is_none()
-        && task_summary(conn, task)?.r#gen == 0
-        && let Some(binding) = tasks::task_launch_binding_on(conn, task)?.and_then(|l| l.route)
+        && let Some(launch) = tasks::task_launch_binding_on(conn, task)?
+        && (launch.resume_from.is_some() || task_summary(conn, task)?.r#gen == 0)
+        && let Some(binding) = launch.route
     {
         return Ok(project_route_on(conn, project, &binding.route_id)?
             .into_iter()
@@ -663,24 +645,6 @@ fn executor_routes_on(
         tasks::task_class_on(conn, task)?,
         after.as_deref(),
     )
-}
-
-/// Pick the first route in priority order that has no active hold or full account.
-pub(super) fn first_available_executor_on(
-    conn: &Connection,
-    candidates: Vec<(i64, RouteDefinition)>,
-) -> Result<Option<(i64, RouteDefinition)>> {
-    for (rev, route) in candidates {
-        // Adoption selects before a profile has been resolved. Its claim
-        // checks the exact route Hold once the session binding is known.
-        if !task_route_on_hold(conn, &route)?
-            && super::providers::task_account_capacity_blocker_on(conn, &route.account, None)?
-                .is_none()
-        {
-            return Ok(Some((rev, route)));
-        }
-    }
-    Ok(None)
 }
 
 fn initial_manager_routes_on(

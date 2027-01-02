@@ -231,6 +231,23 @@ pub(crate) fn dispatch(
         }
         CliCommand::Project(args) => Box::pin(rules::run_project(args, data_dir, json_output, id)),
         CliCommand::Discover(args) => Box::pin(agents::run_discover(args, data_dir, json_output)),
+        CliCommand::Adopt {
+            session,
+            goal,
+            chat,
+        } => Box::pin(async move {
+            use support::print_value;
+            support::mutate_and_print!(
+                &data_dir,
+                json_output,
+                eliot_core::api::TaskAdoptRequest {
+                    session,
+                    goal,
+                    chat,
+                    profile: None
+                }
+            )
+        }),
         CliCommand::Harnesses => Box::pin(agents::run_harnesses(data_dir, json_output)),
         CliCommand::Models(args) => Box::pin(agents::run_models(args, data_dir, json_output)),
         CliCommand::Quota(args) => Box::pin(agents::run_quota(args, data_dir, json_output)),

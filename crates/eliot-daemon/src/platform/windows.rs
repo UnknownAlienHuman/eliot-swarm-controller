@@ -436,6 +436,28 @@ pub(crate) struct LocalPeer {
 /// compares the basename, so this carries the same strength. Unknown or
 /// exited pids read as None.
 fn toolhelp_image_file_name(pid: u32) -> Option<String> {
+    find_process(|entry| (entry.th32ProcessID == pid).then(|| image_name(entry))).flatten()
+}
+
+fn image_name(entry: &PROCESSENTRY32W) -> Option<String> {
+    let name = entry.szExeFile.split(|&unit| unit == 0).next()?;
+    String::from_utf16(name).ok().filter(|s| !s.is_empty())
+}
+
+pub(super) fn session_open(image: &str, session: &str) -> bool {
+    find_process(|entry| {
+        if !image_name(entry)?.eq_ignore_ascii_case(image) {
+            return None;
+        }
+        let pid = entry.th32ProcessID;
+        let identity = process_identity(pid).ok()?;
+        let argv = recorded_process_argv(pid, identity.start_time).ok()?;
+        super::names_session(&argv, session).then_some(())
+    })
+    .is_some()
+}
+
+fn find_process<T>(inspect: impl Fn(&PROCESSENTRY32W) -> Option<T>) -> Option<T> {
     // SAFETY: the snapshot handle is closed on every path below; the entry is
     // caller-owned and sized before the first enumeration call.
     unsafe {
@@ -448,13 +470,8 @@ fn toolhelp_image_file_name(pid: u32) -> Option<String> {
         let mut found = None;
         if Process32FirstW(snapshot, &mut entry) != 0 {
             loop {
-                if entry.th32ProcessID == pid {
-                    let len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&unit| unit == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    found = String::from_utf16(&entry.szExeFile[..len]).ok();
+                found = inspect(&entry);
+                if found.is_some() {
                     break;
                 }
                 if Process32NextW(snapshot, &mut entry) == 0 {
@@ -463,7 +480,7 @@ fn toolhelp_image_file_name(pid: u32) -> Option<String> {
             }
         }
         CloseHandle(snapshot);
-        found.filter(|name| !name.is_empty())
+        found
     }
 }
 

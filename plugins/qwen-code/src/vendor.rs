@@ -32,6 +32,7 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     model_list,
     native_delete,
     quota_read: None,
+    inventory: None,
     hooks: None,
     settings: driver_settings,
 };

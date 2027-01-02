@@ -54,6 +54,19 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         files.plugins_dir.as_str(),
     ]);
     HarnessCapabilities {
+        discovery_store: Some(|profile, env| {
+            if profile.get("local_provider").is_some() {
+                return Err(eliot_core::Error::new(
+                    eliot_core::ErrorCode::ProfileError,
+                    "OpenCode local providers use a private store. Select a native-login profile for external sessions.",
+                ));
+            }
+            let keys = crate::settings::load()?.env;
+            Ok(serde_json::json!([
+                env[&keys.database],
+                env[&keys.xdg_data_home]
+            ]))
+        }),
         task_caller_identity: Some((
             leak_str(&settings.protocol.session_id_meta),
             leak_str(&env.session_id),

@@ -122,6 +122,43 @@ pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     }
 }
 
+// A CLI can be idle while its session is still open via --resume ID.
+fn names_session(argv: &[String], session: &str) -> bool {
+    argv.iter()
+        .any(|arg| arg == session || arg.split_once('=').is_some_and(|(_, id)| id == session))
+}
+
+pub(crate) fn session_open(command: &str, session: &str) -> bool {
+    let Some(image) = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        windows::session_open(image, session)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unix::enumerate_process_sweep().is_ok_and(|sweep| {
+            sweep.entries.iter().any(|(pid, stat)| {
+                std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .ok()
+                    .and_then(|path| path.file_name().map(|name| name == image))
+                    == Some(true)
+                    && inspect_process_node(*pid, stat.start_ticks)
+                        .is_some_and(|p| names_session(&p.argv, session))
+            })
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (image, session);
+        false
+    }
+}
+
 /// Bounded live metadata for one inspected process node.
 #[derive(Clone, Debug)]
 pub(crate) struct ProcessNodeInfo {

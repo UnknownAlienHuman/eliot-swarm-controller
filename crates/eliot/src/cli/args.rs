@@ -124,6 +124,14 @@ pub(crate) enum CliCommand {
     Project(ProjectArgs),
     /// Discover one page of native sessions through an explicit profile.
     Discover(DiscoverArgs),
+    /// Continue a discovered session as a Task in its Project or as a chat.
+    Adopt {
+        session: String,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        chat: bool,
+    },
     /// List installed harness executables with versions. Starts no model
     /// turn and performs no inference.
     Harnesses,
@@ -523,15 +531,6 @@ pub(crate) struct DiscoverArgs {
     pub(crate) after: Option<String>,
     #[arg(long)]
     pub(crate) archived: bool,
-    /// Recheck this session on the selected inventory page for Task adoption.
-    #[arg(long, value_name = "NATIVE_REF", requires_all = ["scope", "project", "route"])]
-    pub(crate) check_adoption: Option<String>,
-    /// Registered Project for the read-only adoption preflight.
-    #[arg(long, value_name = "PROJECT", requires = "check_adoption")]
-    pub(crate) project: Option<String>,
-    /// Accepted Task route for the read-only adoption preflight.
-    #[arg(long, value_name = "ROUTE", requires = "check_adoption")]
-    pub(crate) route: Option<String>,
     #[command(flatten)]
     pub(crate) page: PageArgs,
 }
@@ -1040,12 +1039,6 @@ pub(crate) enum TaskCommand {
             required_unless_present = "definition"
         )]
         definition_json: Option<String>,
-    },
-    /// Admit a released Muse session using a JSON request with a retained adoption ID.
-    Adopt {
-        /// Read the complete request from FILE. Use - to read stdin.
-        #[arg(value_name = "FILE")]
-        request: PathBuf,
     },
     /// Start a manager Attempt to plan an aggregate Task.
     ManagerStart {

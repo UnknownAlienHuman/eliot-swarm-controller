@@ -178,6 +178,7 @@ impl PluginHost {
     pub(crate) async fn discover(
         &self,
         profile: Value,
+        environment: Value,
         native_scope: Option<String>,
         cursor: Option<String>,
         archived: bool,
@@ -202,17 +203,6 @@ impl PluginHost {
                 ));
             }
         }
-        if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
-            .native_discovery
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "profile does not support discovery",
-            ));
-        }
-        // Resolved values are transported only to this owned process. No Agent
-        // credentials or Store rows are created by discovery.
-        let environment = Value::Object(build_process_environment(&profile)?);
         let registration = self.register_metadata_reader()?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_subject_page(
@@ -1111,7 +1101,7 @@ impl PluginHost {
             };
         };
         let opened = self
-            .open_discovery_reader(
+            .open_reader_with_cleanup(
                 &AgentKey {
                     id: "discovery".to_owned(),
                     generation: 0,

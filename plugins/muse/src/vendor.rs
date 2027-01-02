@@ -36,6 +36,13 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
+    inventory: Some(|env| {
+        let launch = crate::settings::load()?.launch;
+        Ok((
+            launch.args,
+            session_scope(&env.variables, &launch.scope_prefix)?,
+        ))
+    }),
     prompt_failure: |error, policy| {
         let quota_settings = crate::settings::load_or_defaults().quota;
         let quota = &error["data"]["error"]["quota"];
@@ -174,6 +181,14 @@ fn home_with(env: &[(OsString, OsString)], files: &crate::settings::Files) -> Re
         .ok_or_else(|| Error::new(ErrorCode::ProfileError, "Muse data directory unavailable"))
 }
 
+fn session_scope(env: &[(OsString, OsString)], prefix: &str) -> Result<String> {
+    let mut path = home(env)?.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        path = path.to_lowercase();
+    }
+    Ok(format!("{prefix}{:016x}", eliot_core::fnv1a64(&path)))
+}
+
 fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     let settings = crate::settings::load()?;
     let profile = input.profile()?;
@@ -186,17 +201,7 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     let mcp_policy = McpPolicy::parse_snapshot(profile)?;
     let mcp_allow = eliot_core::parse_snapshot_allow_list(profile)?;
     let (mut env, mcp) = input.environment(profile.get("pass_env"))?;
-    let path = home(&env.variables)?.to_string_lossy().into_owned();
-    let path = if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path
-    };
-    let scope = format!(
-        "{}{:016x}",
-        settings.launch.scope_prefix,
-        eliot_core::fnv1a64(&path)
-    );
+    let scope = session_scope(&env.variables, &settings.launch.scope_prefix)?;
     let resume = input.resume()?;
     if resume.as_ref().is_some_and(|r| r.native_scope != scope) {
         return Err(Error::new(

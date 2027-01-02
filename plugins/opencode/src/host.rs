@@ -40,6 +40,10 @@ static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
+    inventory: Some(|_| {
+        let settings = crate::settings::load()?;
+        Ok((settings.launch.args, settings.archive.native_scope_prefix))
+    }),
     prompt_failure,
     owner_rules_meta: |_, _| Ok(None),
     plan: start::plan,

@@ -676,6 +676,7 @@ pub(super) fn required_result_checks(
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
     // The caller supplies the result's frozen workflow, including on rebuild.
     let current = required_task_checks(conn, workflow_rev)?;
+    // A session launch has no Goal command to pin; it uses the workflow above.
     let intake_check: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
@@ -683,7 +684,8 @@ pub(super) fn required_result_checks(
          WHERE t.id=?1 AND (
              EXISTS (SELECT 1 FROM assignment_admissions source WHERE source.task_id=t.id)
              OR EXISTS (SELECT 1 FROM task_admissions source
-                 WHERE source.id=t.id AND source.method IN (?2,?3))
+                 WHERE source.id=t.id AND source.method IN (?2,?3)
+                   AND json_extract(source.receipt,'$.binding.resume_from') IS NULL)
          )",
             params![
                 task,

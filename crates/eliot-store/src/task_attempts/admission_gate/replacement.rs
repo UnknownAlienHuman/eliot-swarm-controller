@@ -606,10 +606,8 @@ impl Store {
             let proposal = match task.held_reason.as_deref() {
                 Some("provider" | REPLACE_WAIT | "analysis") => replacement_context_on(tx, &task.task_id)?,
                 // Older releases parked a refused resume in a route wait.
-                // An unsent external adoption still needs its original session.
                 Some(reason) if core::TaskRouteWait::from_reason(reason).is_some() =>
                     providers::retained_route_wait_on(tx, &task.task_id)?
-                        .filter(|(_,a)|a.native_work==NativeWorkEvidence::Observed)
                         .map(|intent| ReplacementProposal {
                             prior_attempt_id: intent.1.id,
                             reason: ReplacementReason::RouteChanged,

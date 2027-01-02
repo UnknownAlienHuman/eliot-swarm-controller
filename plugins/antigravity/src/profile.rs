@@ -381,7 +381,7 @@ impl AcpPlan for Plan {
 
 /// Bind the actual inherited/overridden config namespace. This names the
 /// canonical environment selectors, not an invented native database root.
-fn config_scope(
+pub(crate) fn config_scope(
     environment: &[(OsString, OsString)],
     launch: &crate::settings::Launch,
 ) -> Result<String> {

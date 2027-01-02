@@ -207,34 +207,21 @@ pub struct TaskCreateRequest {
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAdoptRequest {
-    /// Caller-retained adoption ID, also the ID of the new Task.
-    pub id: String,
-    pub definition: TaskDefinition,
-    pub route_id: String,
-    pub native: crate::TaskNativeSession,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskAdoptionState {
-    Pending,
-    #[default]
-    Admitted,
-    Refused,
-    Cancelled,
+    pub session: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub chat: bool,
+    /// Settings can restrict discovery to the displayed profile.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskAdoptResponse {
-    pub id: String,
-    pub task_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_id: Option<String>,
-    #[serde(default)]
-    pub state: TaskAdoptionState,
+#[serde(rename_all = "snake_case")]
+pub enum TaskAdoptResponse {
+    Task { task_id: String },
+    Chat { agent: String },
 }
 
 /// The checked human fields, before projecting them onto a Task revision.
@@ -1533,51 +1520,21 @@ impl TaskCreateRequest {
 
 impl TaskAdoptRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        self.definition.validate()?;
-        self.native.validate()?;
-        if self.definition.mode != TaskMode::Direct || !self.definition.depends.is_empty() {
-            return Err(Error::invalid_field(
-                "definition",
-                "a direct Task without dependencies",
-            ));
+        if !valid_text(&self.session) || self.session.len() > 512 {
+            return Err(Error::invalid_field("session", "a native session ID"));
         }
-        if !valid_text(&self.route_id)
-            || self.route_id.len() > 256
-            || self.native.native_ref.len() > 512
-            || self.native.native_scope.len() > 512
-        {
-            return Err(Error::invalid_field(
-                "native",
-                "bounded route and native identifiers",
-            ));
+        if self.goal.as_deref().is_some_and(|goal| !valid_text(goal)) {
+            return Err(Error::invalid_field("goal", "nonblank text"));
         }
         Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskAdoptResponse) -> Result<()> {
-        if reply.id != self.id || reply.task_id != self.id {
-            return Err(invalid_reply());
+        match reply {
+            TaskAdoptResponse::Task { task_id } if !self.chat => validate_ulid(task_id).map(|_| ()),
+            TaskAdoptResponse::Chat { agent } if self.chat && valid_text(agent) => Ok(()),
+            _ => Err(invalid_reply()),
         }
-        let bound = match reply.state {
-            TaskAdoptionState::Pending | TaskAdoptionState::Cancelled => {
-                reply.attempt_id.is_none() && reply.start_id.is_none()
-            }
-            TaskAdoptionState::Admitted | TaskAdoptionState::Refused => {
-                reply
-                    .attempt_id
-                    .as_deref()
-                    .is_some_and(|id| validate_ulid(id).is_ok())
-                    && reply
-                        .start_id
-                        .as_deref()
-                        .is_some_and(|id| validate_ulid(id).is_ok())
-            }
-        };
-        if !bound {
-            return Err(invalid_reply());
-        }
-        Ok(())
     }
 }
 

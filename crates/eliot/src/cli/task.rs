@@ -9,11 +9,11 @@ use super::{
 use crate::task_edit::{TaskFieldEditPreparation, prepare_task_field_edit, read_field_edit_race};
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
-    TaskMoveRequest, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest, TaskMoveRequest,
+    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -350,16 +350,6 @@ async fn run_command(
                 id: mutation_id(supplied_id)?,
                 definition,
             };
-            mutate_and_print!(&data_dir, json_output, request)
-        }
-        TaskCommand::Adopt { request } => {
-            let body = load_text(None, Some(&request))?
-                .ok_or_else(|| Failure::new(2, "An adoption request is required"))?;
-            let request: TaskAdoptRequest = serde_json::from_str(&body)
-                .map_err(|_| Failure::new(2, "The file must contain a valid adoption request"))?;
-            if supplied_id.as_ref().is_some_and(|id| id != &request.id) {
-                return Err(Failure::new(2, "--id must match the adoption request ID"));
-            }
             mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::ManagerStart {

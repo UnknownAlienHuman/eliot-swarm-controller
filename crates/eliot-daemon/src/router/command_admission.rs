@@ -204,7 +204,7 @@ impl Router {
     /// fast path commits alone exactly like the previous single admission;
     /// queued items share one group COMMIT and each caller is acknowledged
     /// only with its own outcome, after that COMMIT.
-    async fn admit_grouped_submission(
+    pub(super) async fn admit_grouped_submission(
         &self,
         principal: &Principal,
         prepared: PreparedSubmission,
@@ -459,7 +459,7 @@ impl Router {
         } else if request.verb == "attach" {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Live Agent attachment has retired. Use swarm discover for inventory or swarm task adopt for controlled work",
+                "Live Agent attachment has retired. Use swarm discover for inventory or swarm adopt to continue a session",
             ));
         } else if matches!(
             request.verb.as_str(),

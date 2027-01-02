@@ -164,13 +164,8 @@ impl PluginHost {
                 "native_scope": native_scope,
                 "native_ref": native_ref,
             }))
-        } else if command.verb == "launch"
-            && HarnessCapabilities::of(&agent.harness).task_external_adoption
-        {
-            self.state
-                .store
-                .read(|s| s.adopted_agent_session(&agent.id))?
-                .map(|native| json!(native))
+        } else if command.verb == "launch" {
+            command.args.get("resume_from").cloned()
         } else {
             None
         };

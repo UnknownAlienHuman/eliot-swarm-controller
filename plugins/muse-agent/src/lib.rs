@@ -108,6 +108,7 @@ pub static VENDOR: AcpVendor = AcpVendor {
     text_quota_hint: None,
     runtime_quota: None,
     quota_read: None,
+    inventory: None,
     hooks: None,
     prompt_failure: |error, policy| {
         let restriction = eliot_core::ProviderRestriction {

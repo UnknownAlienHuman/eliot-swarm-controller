@@ -197,8 +197,9 @@ read the exact turn for its outcome.
 `agent.discover` gives the Owner
 [native session metadata](../../crates/eliot-core/src/api/native_pages.rs),
 not control. Keep the profile, scope and filters fixed when paging. An
-incomplete inventory cannot establish absence. Discovery can check a
-selected session for `task.adopt` without creating a Task.
+incomplete inventory cannot establish absence. The local Owner calls
+`task.adopt` with `session` (the row's `native_ref`), optionally `profile`,
+`goal` and `chat`. The result is `task.task_id` or `chat.agent`.
 
 A new `attach` is `unsupported`. For an external observer, `agent.history`
 reads only the retained native subject of its current generation.

@@ -223,7 +223,7 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
             guard_file,
             binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
-        native_discovery: true,
+        discovery_store: Some(|profile, _| Ok(profile["pass_env_values"].clone())),
         reconcile_unfinished_tools: true,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore),
         native_delete: true,

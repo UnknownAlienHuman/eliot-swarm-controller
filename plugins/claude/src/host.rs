@@ -164,6 +164,10 @@ impl ClaudePlugin {
                     "Claude does not provide read-only quota readback",
                 ));
             }
+            "discover" => {
+                session::ensure_dedicated_reader(self.session.is_some(), "Claude", method)?;
+                crate::history::discover(raw)?
+            }
             "model.list" | "native.delete" => {
                 session::ensure_dedicated_reader(self.session.is_some(), "Claude", method)?;
                 if method == "model.list" {
@@ -283,8 +287,7 @@ impl ClaudePlugin {
                     Error::new(ErrorCode::SourceIntegrity, "Missing Runtime root")
                 })?;
             if let Some(t) = &task
-                && (!session::paths_equal(root, &Path::new(&t.task_data_root).join("plugins"))
-                    || t.verifies_adopted_workspace())
+                && !session::paths_equal(root, &Path::new(&t.task_data_root).join("plugins"))
             {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
@@ -601,7 +604,7 @@ fn claude_manifest() -> PluginManifest {
         eliot_plugin::protocol::ManifestFeatures {
             start_requires_input: false,
             native_children: false,
-            discover: false,
+            discover: true,
             observe: false,
             task_live_edits: false,
         },

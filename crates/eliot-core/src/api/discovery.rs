@@ -689,7 +689,7 @@ macro_rules! swarm_methods {
                 checked, "Commit a new Task under a registered Project. Optional definition.class selects the executor routing list (default, heavy or simple). Omission uses default. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change","class":"simple"}};
             TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
                 true, [Owner], false, 60, direct task_adopt(request, principal),
-                checked, "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
+                checked, "Continue a discovered native session as a Task or chat.", {"session":"019b070f-0000-7000-8000-000000000001"};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager, Agent], true, 30, direct task_edit(request, principal),
                 checked, "Replace a ready, claimed, running, or held Task definition at its expected revision. The definition is complete and keeps its Project.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
@@ -857,7 +857,7 @@ macro_rules! swarm_methods {
                 checked, "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
-                checked, "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
+                checked, "Discover native sessions for a profile.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
             HarnessList: "harness.list", $crate::api::HarnessListRequest => $crate::api::HarnessListResponse,
                 false, [Owner], false, 95, direct harness_list(request, principal),
                 checked, "List installed harness executables with versions.", {};

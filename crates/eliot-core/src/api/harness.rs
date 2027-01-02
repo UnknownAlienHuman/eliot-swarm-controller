@@ -196,6 +196,9 @@ pub type QuotaEvidenceReader = fn(&serde_json::Value, Option<&str>) -> Option<Qu
 /// Adapter-owned identity for a native response route whose withheld responses
 /// must be scoped across profiles.
 pub type ProviderResponseRouteIdentity = fn(&serde_json::Value) -> Option<serde_json::Value>;
+
+/// Profile and process environment inputs selecting the same external inventory.
+pub type DiscoveryStore = fn(&serde_json::Value, &serde_json::Value) -> Result<serde_json::Value>;
 pub type RouteClientKeyEnvSelector = fn(&str) -> bool;
 pub type QuotaUsageWindows = fn(&serde_json::Value, i64) -> Vec<QuotaWindowBounds>;
 
@@ -536,10 +539,7 @@ pub struct HarnessCapabilities {
     pub requires_pass_env: bool,
     /// Profiles that have a frozen store input must carry it.
     pub frozen_store_environment: Option<FrozenStoreEnvironment>,
-    /// Supports discovering existing native sessions through a dedicated reader.
-    pub native_discovery: bool,
-    /// This adapter can verify external writer release and load into a Task Workspace.
-    pub task_external_adoption: bool,
+    pub discovery_store: Option<DiscoveryStore>,
     /// Native archive support and the binding required by its reader.
     pub native_archive: Option<NativeArchiveBinding>,
     /// Native session delete support through the harness's own mechanism.

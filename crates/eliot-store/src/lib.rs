@@ -147,10 +147,10 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch,
-    TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
-    TaskControllerAction, TaskIntegrationRework, TaskStopProof, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch, TaskClaimBlockerTransition,
+    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskControllerAction,
+    TaskIntegrationRework, TaskStopProof, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskWorkspaceHandoff, verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,

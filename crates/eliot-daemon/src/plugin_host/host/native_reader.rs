@@ -85,7 +85,6 @@ impl ReaderOpen {
 enum ReaderPurpose {
     Metadata,
     Catalogue { deadline: Instant },
-    ExternalDiscovery,
 }
 
 impl PluginHost {
@@ -142,24 +141,6 @@ impl PluginHost {
         .await
     }
 
-    pub(super) async fn open_discovery_reader(
-        &self,
-        key: &AgentKey,
-        harness: &str,
-        profile: &Value,
-        environment: &Value,
-    ) -> ReaderOpen {
-        self.open_reader_with_policy(
-            key,
-            None,
-            harness,
-            profile,
-            environment,
-            ReaderPurpose::ExternalDiscovery,
-        )
-        .await
-    }
-
     async fn open_reader_with_policy(
         &self,
         key: &AgentKey,
@@ -177,22 +158,14 @@ impl PluginHost {
         ) {
             return ReaderOpen::failed(error, ReaderCleanup::Confirmed);
         }
-        let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
         let _ = scope;
         let instance_dir = match self.create_instance_dir(key) {
             Ok(dir) => dir,
             Err(error) => return ReaderOpen::failed(error, ReaderCleanup::Confirmed),
         };
         let scratch = Box::new(ReaderScratch(instance_dir.clone()));
-        let credential = if credentialless_discovery {
-            None
-        } else {
-            Some(format!("{}{}", Ulid::generate(), Ulid::generate()))
-        };
-        let mut known = vec![self.state.owner_token.clone()];
-        if let Some(credential) = &credential {
-            known.push(credential.clone());
-        }
+        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
+        let known = vec![self.state.owner_token.clone(), credential.clone()];
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
         // Reader keys are synthetic. Only the instance directory is theirs.
@@ -290,16 +263,14 @@ impl PluginHost {
                     .await;
             }
         });
-        if let Some(credential) = &credential {
-            self.state.secrets.lock_recover().insert(credential.clone());
-        }
+        self.state.secrets.lock_recover().insert(credential.clone());
         ReaderOpen {
             result: Ok(ReaderTransport {
                 child,
                 client,
                 secrets,
                 metadata_secrets,
-                credential: credential.unwrap_or_default(),
+                credential,
                 instance_dir,
                 scope: key.execution_scope(),
                 scratch,
@@ -325,11 +296,6 @@ impl ReaderTransport {
     }
 
     pub(super) async fn initialize(&mut self, harness: &str) -> Result<PluginManifest> {
-        let method = if self.credential.is_empty() {
-            "discover.initialize"
-        } else {
-            "initialize"
-        };
         let params = json!({
             "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
             "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
@@ -340,7 +306,7 @@ impl ReaderTransport {
                 .map(|path| path.to_string_lossy().into_owned()),
             "config": {"harness": harness},
         });
-        let value = self.client.call(method, params).await?;
+        let value = self.client.call("initialize", params).await?;
         super::compatible_manifest(value, harness)
     }
 
@@ -426,9 +392,7 @@ impl ReaderTransport {
             .stderr
             .finish(bounded_deadline(close_until, rpc_grace()))
             .await;
-        if !self.credential.is_empty() {
-            host.remove_plugin_secret(&self.credential);
-        }
+        host.remove_plugin_secret(&self.credential);
         let closed = reaped && empty && drained;
         if closed {
             self.scratch.remove();

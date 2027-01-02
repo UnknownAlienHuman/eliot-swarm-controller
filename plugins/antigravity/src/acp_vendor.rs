@@ -34,6 +34,11 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     plan,
     resolve_configure_target,
     model_list,
+    inventory: Some(|env| {
+        let launch = crate::settings::load()?.launch;
+        let scope = crate::profile::config_scope(&env.variables, &launch)?;
+        Ok((launch.args, scope))
+    }),
     native_delete,
     quota_read: Some(quota_read),
     hooks: Some(HookVendor {

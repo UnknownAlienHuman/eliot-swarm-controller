@@ -279,60 +279,120 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskAdoptResponse>> {
         require_owner(principal)?;
+        use eliot_core::api::{TaskDefinition, TaskMode};
+
         let request = params.decode()?;
         request.validate()?;
-        let principal = principal_name(principal);
-        let policy = self.secret_policy_snapshot();
-        let receipt = || {
-            self.inner
-                .store
-                .read(|s| s.task_adoption_receipt(&principal, &request, &policy, now_ms()))
-        };
-        if let Some(receipt) = receipt()? {
-            return task_reply(receipt);
+        if let Some(existing) = self.inner.store.read(|s| s.session_launch(&request))? {
+            return task_reply(existing);
         }
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "Daemon is shutting down",
-            ));
-        }
-        let scope_admission = self.task_scope_admission(&request.definition).await;
-        let (project, input) = match self.prepare_external_task_adoption(&request).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return match receipt()? {
-                    Some(receipt) => task_reply(receipt),
-                    None => Err(error),
-                };
-            }
+        let (profiles, native_scope, row) = self.external_session(&request).await?;
+        let native = eliot_core::TaskNativeSession {
+            native_scope,
+            native_ref: row.native_ref,
         };
-        self.prepare_task_routing().await?;
-        let change = {
-            let mut store = self.inner.store.control_admission().await;
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "Daemon is shutting down",
-                ));
+        let mut launch = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
+        if request.chat {
+            launch.args = json!({"profile":profiles[0], "chat":true});
+            if let Some(text) = request.goal {
+                launch.args["text"] = json!(text);
             }
-            let scope_admission =
-                Self::bind_task_scope(store.read()?, &request.definition, scope_admission);
-            store.write(|s, now| {
-                s.adopt_external_task(
-                    &principal,
-                    &request,
-                    &input,
-                    &project,
-                    scope_admission,
-                    &policy,
-                    now,
+            authorize_command(principal, &mut launch)?;
+            let mut prepared = self
+                .prepare_submission_with_routing(launch, principal, Default::default())
+                .await?;
+            prepared.request.args["resume_from"] = json!(native);
+            let admission = self
+                .admit_grouped_submission(principal, prepared, SubmissionContext::default())
+                .await?;
+            let agent = admission
+                .command
+                .target
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Chat launch has no Agent"))?;
+            return task_reply(TaskAdoptResponse::Chat { agent });
+        }
+
+        let goal = request
+            .goal
+            .or(row.title)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                Error::invalid_field("goal", "this session has no title; supply --goal")
+            })?;
+        let workspace = row.workspace.ok_or_else(|| {
+            Error::new(
+                ErrorCode::WorkspaceUnavailable,
+                "The session has no working folder. Use --chat to continue without a Project.",
+            )
+        })?;
+        let project = self
+            .resolve_launch_project(principal, std::path::Path::new(&workspace))
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::WorkspaceUnavailable,
+                    "The session folder has no Git Project. Use --chat instead.",
                 )
-            })?
+            })?;
+        self.prepare_task_routing().await?;
+        let (revision, route, workflow) = {
+            let store = self.inner.store.readers().snapshot()?;
+            let (revision, route) = store
+                .session_executor_route(&project.id, &profiles)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        "Enable a profile for this session's store as a Project executor with a model.",
+                    )
+                })?;
+            (
+                revision,
+                route,
+                store.current_workflow_policy()?.workflow_rev,
+            )
         };
-        self.publish_locked(&change.events);
+        launch.args = json!({"profile":route.id, "text":goal});
+        let definition = TaskDefinition {
+            project_id: project.id,
+            source_request: goal.clone(),
+            criteria: vec![format!("C1: {goal}")],
+            goal,
+            scope: vec!["**".into()],
+            constraints: vec![],
+            required_sources: vec![],
+            checks: vec![],
+            depends: vec![],
+            kind: TaskKind::Change,
+            mode: TaskMode::Direct,
+            class: None,
+            review: None,
+        };
+        let create = TaskCreateRequest {
+            id: launch.id.clone(),
+            definition,
+        };
+        create.validate()?;
+        let binding = eliot_store::TaskLaunchBinding {
+            checkout: project.checkout,
+            repo_common_dir: project.repo_common_dir,
+            route: Some(self.task_route_binding(&route, revision)?),
+            resume_from: Some(native),
+            base_oid: None,
+            branch: None,
+        };
+        let goal = GoalLaunch {
+            command: &launch,
+            revisions: (workflow, project.revision),
+            binding: Some(binding),
+            check_binding: None,
+        };
+        let response = self
+            .admit_task_create(create, principal, Some(goal))
+            .await?;
         self.signal_launch_wake();
-        task_reply(change.value)
+        task_reply(TaskAdoptResponse::Task {
+            task_id: response.task_id,
+        })
     }
 
     pub(super) async fn task_edit(
@@ -664,6 +724,7 @@ impl Router {
                 route,
                 base_oid,
                 branch: has_worktree.then(|| requested_branch.to_owned()),
+                resume_from: None,
             })
         } else {
             None

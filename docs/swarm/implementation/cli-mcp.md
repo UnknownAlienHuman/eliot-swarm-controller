@@ -377,7 +377,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.
 - `swarm task blocked [text]` — report a blocker for the authenticated Task Attempt.
 - `swarm task create --project <PROJECT>` — create a Task under a registered Project from a complete JSON definition.
-- `swarm task adopt <FILE>` — admit a released Muse session using a JSON request with a retained adoption ID.
+- `swarm adopt <session> [--goal TEXT] [--chat]` — continue a session from `discover` as a Task or chat.
 - `swarm task edit --task-id <TASK_ID>` — edit fields or replace the complete definition of a ready, claimed, running, or held Task.
 - `swarm task cancel --task-id <TASK_ID> [--expected-rev <EXPECTED_REV>] [--reason <REASON>]` — cancel at the specified revision or the revision just read. The CLI supplies a default reason and always sends both fields. For exact replay, keep the original revision, reason and operation ID.
 - `swarm task stop --task-id <TASK_ID> --expected-rev <EXPECTED_REV> --reason <REASON>` — pause a Task at the expected revision.

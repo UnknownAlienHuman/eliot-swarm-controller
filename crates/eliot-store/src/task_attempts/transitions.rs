@@ -329,20 +329,6 @@ pub(super) fn authorize_edited_attempt_tx(
 
     Ok(())
 }
-pub(super) fn renew_parked_attempt_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    attempt: &TaskAttempt,
-    ttl: i64,
-    now: i64,
-) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_attempts SET deadline_ms=?3 WHERE task_id=?1 AND attempt_id=?2",
-        params![task, attempt.id, now.saturating_add(ttl)],
-    ));
-    Ok(())
-}
-
 pub(super) fn bind_workspace_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,

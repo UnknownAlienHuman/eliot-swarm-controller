@@ -33,6 +33,10 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
     let config_env = leak_str(&settings.files.config_dir_env);
     let home_dir = leak_str(&settings.files.home_dir);
     HarnessCapabilities {
+        discovery_store: Some(|_, env| {
+            let key = crate::settings::load()?.files.config_dir_env;
+            Ok(crate::history::claude_scope(env[&key].as_str()).into())
+        }),
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SteerContextRendering],
         skill_wrapper: Some(eliot_core::api::harness::NativeSkillWrapper {
             directory: leak_str(&settings.files.skill_plugin_dir),

@@ -143,7 +143,7 @@ Remote provider time, Grant/JWT expiry, cron and retention use UTC.
 | `blocked` | исполнитель или менеджер: swarm task blocked [текст] | running, held |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | Подтверждён Hold маршрута или аккаунта; при потере агента исполнителя Task также переходит в `held(provider)`, и следующий разрешённый профиль получает коммиты и незакоммиченные правки | claimed, running |
-| `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |
+| `route_wait` | task controller: local refusal of an unsent retained Start | running |
 | `route_restored` | task controller: the retained route is current and admission permits Start | held |
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |

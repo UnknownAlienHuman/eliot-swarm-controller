@@ -169,9 +169,7 @@ pub(super) fn retained_route_wait_on(
                 AND a.authorized_rev=t.rev AND a.status='parked' AND a.role='executor'
              WHERE t.id=?1 AND t.status='held'
                 AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
-                AND (a.native_work='observed' OR (a.native_work='confirmed_absent' AND EXISTS(
-                    SELECT 1 FROM task_adoption_receipts ar WHERE ar.task_id=t.id AND ar.gen=t.gen
-                      AND ar.attempt_id=a.attempt_id AND ar.state='admitted')))
+                AND a.native_work='observed'
              LIMIT 1",
             [task],
             |row| row.get(0),
@@ -273,22 +271,17 @@ fn continue_task_provider_tx(tx: &Transaction<'_>, task: &str, now: i64) -> Resu
     continue_settled_task_tx(tx, &state, attempt, false, now)
 }
 
-fn continuation_ready_on(
-    conn: &Connection,
-    task: &str,
-    attempt: &TaskAttempt,
-    adopted: bool,
-) -> Result<bool> {
+fn continuation_ready_on(conn: &Connection, task: &str, attempt: &TaskAttempt) -> Result<bool> {
     let blocked: bool = db!(conn.query_row(
-        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempts a
+        "SELECT NOT EXISTS(SELECT 1 FROM task_attempts a
             LEFT JOIN agents g ON g.attempt_id=a.attempt_id
             WHERE a.task_id=?1 AND a.attempt_id=?2
               AND a.native_work='observed' AND a.stop_proof_json IS NOT NULL
-              AND (g.id IS NULL OR g.native_ref IS NOT NULL)))
+              AND (g.id IS NULL OR g.native_ref IS NOT NULL))
           OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
             SELECT 1 FROM json_each(t.depends) dep
             WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
-        params![task, attempt.id, adopted],
+        params![task, attempt.id],
         |row| row.get(0)
     ));
     Ok(!blocked
@@ -304,16 +297,14 @@ fn continue_settled_task_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = state.task_id.as_str();
-    let adopted = retained_route && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
     let provider_hold =
         provider_holds::task_route_hold_on(tx, &attempt.route_binding)?.map(|(scope, _)| scope);
-    if provider_hold.is_some() && (!retained_route || adopted) {
+    if provider_hold.is_some() && !retained_route {
         return Ok(Vec::new());
     }
     // A lost, absent start returns to Ready. Normal claim admission rechecks
     // dependencies and capacity and does not require a prior native session.
-    if attempt.status != AttemptStatus::Lost && !continuation_ready_on(tx, task, attempt, adopted)?
-    {
+    if attempt.status != AttemptStatus::Lost && !continuation_ready_on(tx, task, attempt)? {
         return Ok(Vec::new());
     }
     let scope = CommandScope {
@@ -337,8 +328,5 @@ fn continue_settled_task_tx(
     let mut events = admission_gate::supersede_provider_gate_tx(tx, task, now)?;
     super::tasks::set_provider_wait_tx(tx, task, provider_hold.as_deref())?;
     events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
-    if adopted {
-        transitions::renew_parked_attempt_tx(tx, task, attempt, i64::MAX, now)?;
-    }
     Ok(events)
 }

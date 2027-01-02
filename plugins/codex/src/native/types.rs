@@ -68,6 +68,9 @@ pub(crate) struct NativeThreadListResponse {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeDiscoveryThread {
     pub id: String,
+    pub name: Option<String>,
+    pub preview: Option<String>,
+    pub cwd: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub source: serde_json::Value,

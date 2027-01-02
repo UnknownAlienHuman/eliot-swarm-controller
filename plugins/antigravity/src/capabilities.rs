@@ -47,6 +47,18 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
     let mcp_config_file = leak_str(&files.mcp_config_file);
     let instructions = crate::instructions::declare(&settings);
     HarnessCapabilities {
+        discovery_store: Some(|profile, env| {
+            if profile["mcp"] == "minimal" {
+                return Err(eliot_core::Error::new(
+                    eliot_core::ErrorCode::ProfileError,
+                    "Antigravity minimal profiles use a private store. Select an inherit profile for external sessions.",
+                ));
+            }
+            let keys = crate::settings::load()?.launch.config_scope_env;
+            Ok(Value::Array(
+                keys.iter().map(|key| env[key].clone()).collect(),
+            ))
+        }),
         detached_runtime: true,
         agent_runtime_deadlines: true,
         // Antigravity compacts through native `/compact` prompt text, flagged

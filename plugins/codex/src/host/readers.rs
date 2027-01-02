@@ -37,9 +37,7 @@ impl CodexPlugin {
                 .to_ascii_uppercase()
                 .starts_with("ELIOT_")
         });
-        if !initialized.credential.is_empty() {
-            target.secrets.push(initialized.credential.clone());
-        }
+        target.secrets.push(initialized.credential.clone());
         let cwd = PathBuf::from(
             raw["workspace"]
                 .as_str()
@@ -99,7 +97,7 @@ impl CodexPlugin {
                 let store = reader.store(&config, &env, &cwd)?;
                 if method == "discover" {
                     let params: DiscoverParams = decode(raw, "Invalid discovery request")?;
-                    discovery::discover(client, params, store.native_scope).await?
+                    discovery::discover(client, params, store).await?
                 } else {
                     json!(store)
                 }
