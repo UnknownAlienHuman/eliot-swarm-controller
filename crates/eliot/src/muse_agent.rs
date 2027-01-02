@@ -15,7 +15,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    time::{Duration, Instant, sleep_until},
+    time::{Duration, Instant, timeout_at},
 };
 use ulid::Ulid;
 
@@ -257,12 +257,36 @@ struct Session {
     mail: Mail,
     env: HashMap<String, String>,
     request: Option<(Value, fs::File)>,
-    pickup: Option<Instant>,
+    pickup: Option<(
+        Instant,
+        notify::RecommendedWatcher,
+        tokio::sync::mpsc::Receiver<()>,
+    )>,
     unread_steer: bool,
     pages: HashMap<String, io::BufReader<fs::File>>,
 }
 
 impl Session {
+    fn await_pickup(&mut self, timeout: Duration) -> Result<()> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let root = PathBuf::from(&self.mail.worktree);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event
+                    && !event.kind.is_access()
+                    && event.paths.iter().any(|path| {
+                        path.strip_prefix(&root)
+                            .is_ok_and(|p| !p.starts_with(".git") && !p.starts_with(".swarm"))
+                    })
+                {
+                    let _ = tx.try_send(());
+                }
+            })?;
+        watcher.watch(Path::new(&self.mail.worktree), RecursiveMode::Recursive)?;
+        self.pickup = Some((Instant::now() + timeout, watcher, rx));
+        Ok(())
+    }
+
     fn open(params: &Value, dir: &Path, port: u16) -> Result<Self> {
         let cwd = params["cwd"].as_str().ok_or("Missing worktree")?;
         let Card { id, rev } = card(cwd)?;
@@ -407,7 +431,6 @@ impl Session {
         if ticket != m.ticket {
             return Err("Task changed; use next".into());
         }
-        self.pickup = None;
         if matches!(cmd, Command::Status) {
             return Ok(m.status());
         }
@@ -422,6 +445,7 @@ impl Session {
         if self.request.is_none() || self.unread_steer {
             return Err("Task changed; use next".into());
         }
+        self.pickup = None;
         let (method, text, no_change) = match cmd {
             Command::Read { file } => return self.read(&file, lines),
             Command::Say { text } => {
@@ -460,11 +484,20 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
     let mut session: Option<Session> = None;
     let timeout = Duration::from_secs(settings.pickup_timeout_secs.get().into());
     loop {
-        let pickup = session.as_ref().and_then(|s| s.pickup);
+        let connected = session.is_some();
+        let pickup = session.as_mut().and_then(|s| s.pickup.as_mut());
+        let waiting = pickup.is_some();
         let line = tokio::select! {
             line = stdin.next_line() => line?,
-            _ = async { sleep_until(pickup.unwrap()).await }, if pickup.is_some() => {
+            edited = async {
+                let (deadline, _, edits) = pickup.unwrap();
+                timeout_at(*deadline, edits.recv()).await
+            }, if waiting => {
                 let s = session.as_mut().unwrap();
+                if edited.is_ok() {
+                    s.pickup = None;
+                    continue;
+                }
                 let (id, _) = s.request.take().unwrap();
                 s.finish(dir, None)?;
                 let retry_after = eliot_client::startup::daemon_now_ms() + timeout.as_millis();
@@ -474,7 +507,7 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
                 }}));
                 continue;
             }
-            accepted = listener.accept(), if session.is_some() => {
+            accepted = listener.accept(), if connected => {
                 let (mut socket, _) = accepted?;
                 let mut bytes = Vec::new();
                 socket.read_to_end(&mut bytes).await?;
@@ -519,10 +552,10 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
             method if method == "session/prompt" || method == settings.steer_mechanism => {
                 let s = session.as_mut().ok_or("Missing session")?;
                 let steer = method != "session/prompt";
-                s.prompt(dir, id, params, steer)?;
                 if !steer {
-                    s.pickup = Some(Instant::now() + timeout);
+                    s.await_pickup(timeout)?;
                 }
+                s.prompt(dir, id, params, steer)?;
             }
             _ if !id.is_null() => println!(
                 "{}",

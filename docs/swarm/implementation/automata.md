@@ -103,7 +103,7 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 После доказанного исхода одна Store-транзакция применяет pending по приоритету cancel → edit → owner_stop, сохраняет итог исходной edit-команды и очищает pending_edit_id. Если main не изменён, отсутствие cancel позволяет применить сохранённое definition как rev+1 с export_pending и обычными свежими scope/dependency допусками. Если merge/empty_squash уже доказан, исходная Task остаётся done на прежней rev; без cancel создаётся ровно одна follow-up Task с полной принятой definition, parent исходной Task и id, сохранённым в receipt edit. Owner stop переносится на follow-up. При pending cancel follow-up не создаётся, а edit receipt фиксирует suppressed_by_cancel; опубликованный результат не откатывается. Потеря ответа и повтор reconcile возвращают тот же receipt/follow-up id. Эти правила одинаковы для step_merged, step_empty_squash и reconcile_reachable.
 
 
-Stall detection uses native-event and verified process-family CPU/IO progress under the shared Runtime rule in [runtime.md](runtime.md). Remote provider time, Grant/JWT expiry, cron and retention use UTC.
+Remote provider time, Grant/JWT expiry, cron and retention use UTC.
 
 Группы состояний в таблице: АГЕНТ = claimed, running, checking, review, queued; РАБОЧИЕ = АГЕНТ и integrating; НЕФИНАЛЬНЫЕ = ready, РАБОЧИЕ и held. «=» — состояние не меняется (переход записывается как Stop или Event). «prev» — значение prev\_status. «игнор» — событие принято и записано в Event, состояние не меняется, причина в последней колонке. Строка с gate в режиме owner вместо целевого состояния ведёт в held(gate:\<вид>) и пишет gate\_wait; одобрение выполняет записанный переход. Колонка «Где может прийти» — единственный список допустимых исходных состояний события; вне него событие отклоняется, кроме событий в done/cancelled, которые записываются как проигнорированные.
 
@@ -143,7 +143,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `cancel` | swarm task cancel владельца | НЕФИНАЛЬНЫЕ |
 | `blocked` | исполнитель или менеджер: swarm task blocked [текст] | running, held |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
-| `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
+| `provider_hold` | Подтверждён Hold маршрута или аккаунта; при потере агента исполнителя Task также переходит в `held(provider)`, и следующий разрешённый профиль получает коммиты и незакоммиченные правки | claimed, running |
 | `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |
 | `route_restored` | task controller: the retained route is current and admission permits Start | held |
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
@@ -154,7 +154,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец или менеджер проекта: task.resume | integrating, held |
-| `native_progress_stalled` | Runtime: native silence and no verified process-family CPU/IO growth for the shared 30-minute window | running |
+| `native_progress_stalled` | Runtime: [30 минут без прогресса](runtime.md#progress-and-parking) | running |
 | `no_progress` | детектор | running |
 | `gate_approved` | владелец или auto | held |
 | `gate_rejected` | владелец | held |

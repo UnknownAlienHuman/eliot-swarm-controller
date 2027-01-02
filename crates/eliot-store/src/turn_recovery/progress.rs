@@ -84,9 +84,10 @@ pub(super) fn agent_turn_progress_on(
              AND source.source=owner.source AND source.state='open' AND source.health='ok'
          JOIN events AS activity ON activity.seq=(
              SELECT e.seq FROM events e INDEXED BY events_agent
-             WHERE e.agent=?1 AND e.generation=?2 AND e.native_id IS NOT NULL
-                 AND e.family IN ('turn','message','tool','request')
-                 AND json_extract(e.data,'$.turn_id')=?3
+             WHERE e.agent=?1 AND e.generation=?2 AND (
+                 (e.kind='git.changed' AND e.ts>turn.started_at)
+                 OR (e.native_id IS NOT NULL AND e.family IN ('turn','message','tool','request')
+                     AND json_extract(e.data,'$.turn_id')=?3))
              ORDER BY e.seq DESC LIMIT 1
          )
          WHERE turn.agent=?1 AND turn.generation=?2 AND turn.turn_id=?3 AND turn.state='running'",
@@ -114,7 +115,7 @@ pub(super) fn record_stall_wait(
         reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.into(),
         // No running counter here: the same text is not written again at every sample.
         next_step: format!(
-            "{execution} has no native events or CPU or I/O growth in the family rooted at PID {} (event {event_seq}). Swarm will accept a terminal for the same turn or reconcile its exit.",
+            "{execution} has no native events, worktree changes or CPU or I/O growth in the family rooted at PID {} (event {event_seq}). Swarm will accept a terminal for the same turn or reconcile its exit.",
             evidence.process.pid,
         ),
         next_at_ms: None,

@@ -124,15 +124,26 @@ impl Store {
         let Some(agent) = self.task_agent(&scope.attempt_id)? else {
             return Ok(Vec::new());
         };
-        if !agent.is_terminal()
-            || !self.task_writer_stopped(&scope.attempt_id)?
-            || capacity::startup_resume_pending(
-                &self.connection,
-                parse_agent_id(&agent.id)?,
-                agent.generation,
-                self.startup_recovery.filter(|startup| startup.resume),
-            )?
+        if !agent.is_terminal() || !self.task_writer_stopped(&scope.attempt_id)? {
+            return Ok(Vec::new());
+        }
+        // A held route cannot resume the lost writer, even during startup recovery.
+        if agent.state == AgentState::Lost
+            && let Some(attempt) =
+                load_task_attempt_on(&self.connection, &scope.task, scope.attempt_id.clone())?
+            && attempt.role == AttemptRole::Executor
+            && let Some((route, _)) =
+                provider_holds::task_route_hold_on(&self.connection, &attempt.route_binding)?
         {
+            return self
+                .task_write(|tx| providers::enter_task_provider_hold_tx(tx, scope, &route, now));
+        }
+        if capacity::startup_resume_pending(
+            &self.connection,
+            parse_agent_id(&agent.id)?,
+            agent.generation,
+            self.startup_recovery.filter(|startup| startup.resume),
+        )? {
             return Ok(Vec::new());
         }
         if live_recovery
