@@ -1,12 +1,11 @@
-//! Stop one recorded Runtime. The caller retains drain ownership when it
-//! supplies an already checked namespace or has an attached actor.
+//! Stop a recorded Runtime. An attached actor drains its own source.
 use super::*;
 
 #[derive(PartialEq)]
 pub(super) enum RecordedStop {
     Refused,
     #[cfg(windows)]
-    RootOnly(Option<String>),
+    RootOnly,
     #[cfg(windows)]
     Detached,
 }
@@ -57,8 +56,6 @@ impl PluginHost {
                 local
             }
             #[cfg(windows)]
-            RecordedStop::RootOnly(Some(namespace)) => namespace.clone(),
-            #[cfg(windows)]
             _ => {
                 let Some(recorded) = self
                     .state
@@ -75,7 +72,7 @@ impl PluginHost {
             generation,
         };
         let result = self
-            .terminate_detached_runtime(&scope, &namespace, id, generation, &identity)
+            .terminate_detached_runtime(&scope, &namespace, &identity)
             .await;
         if let Err(error) = result {
             // The stop path already opened the scope's wait. Only custody
@@ -92,7 +89,7 @@ impl PluginHost {
             return Ok(false);
         }
         #[cfg(windows)]
-        if matches!(stop, RecordedStop::RootOnly(_)) {
+        if stop == RecordedStop::RootOnly {
             return Ok(true);
         }
         if let Err(error) = self.drain_retired_runtime(id, generation).await {

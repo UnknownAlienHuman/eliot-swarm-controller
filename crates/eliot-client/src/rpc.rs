@@ -471,10 +471,8 @@ async fn raw_client_call_measured(
     mut timings: Option<&mut CallTimings>,
     read_only: bool,
 ) -> Result<Value> {
-    use eliot_core::rpc::{
-        DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL,
-    };
-    let daemon_protocol = daemon.rpc_protocol.unwrap_or(LEGACY_DAEMON_RPC_PROTOCOL);
+    use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD};
+    let daemon_protocol = daemon.rpc_protocol;
     if daemon_protocol != DAEMON_RPC_PROTOCOL {
         return Err(before_send(Error::new(
             ErrorCode::Unsupported,
@@ -485,22 +483,15 @@ async fn raw_client_call_measured(
         )));
     }
     let mut envelope = serde_json::Map::new();
-    if daemon.supports_rpc_intent {
-        let intent = if read_only {
-            Some(RpcIntent::Read)
-        } else if eliot_core::rpc::requires_explicit_write_intent(method) {
-            Some(RpcIntent::Write)
-        } else {
-            None
-        };
-        if let Some(intent) = intent {
-            envelope.insert(DAEMON_RPC_INTENT_FIELD.to_owned(), json!(intent));
-        }
-    } else if read_only && !is_read_only(method) {
-        return Err(before_send(Error::new(
-            ErrorCode::NotAllowed,
-            "method is not a read-only Swarm operation",
-        )));
+    let intent = if read_only {
+        Some(RpcIntent::Read)
+    } else if eliot_core::rpc::requires_explicit_write_intent(method) {
+        Some(RpcIntent::Write)
+    } else {
+        None
+    };
+    if let Some(intent) = intent {
+        envelope.insert(DAEMON_RPC_INTENT_FIELD.to_owned(), json!(intent));
     }
     let id = auth
         .get("remote_call")
@@ -509,12 +500,10 @@ async fn raw_client_call_measured(
         .unwrap_or_else(|| Value::String(Ulid::generate().to_string()));
     envelope.insert("_auth".to_owned(), auth);
     envelope.insert("_payload".to_owned(), params.clone());
-    if daemon.rpc_protocol.is_some() {
-        envelope.insert(
-            DAEMON_RPC_PROTOCOL_FIELD.to_owned(),
-            json!(DAEMON_RPC_PROTOCOL),
-        );
-    }
+    envelope.insert(
+        DAEMON_RPC_PROTOCOL_FIELD.to_owned(),
+        json!(DAEMON_RPC_PROTOCOL),
+    );
     if timings.is_some() {
         envelope.insert("_timing".to_owned(), Value::Bool(true));
     }

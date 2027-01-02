@@ -9,7 +9,7 @@ use eliot_core::{Event, Result};
 use eliot_store::RetainedGeneration;
 use std::sync::Arc;
 
-/// Verify any required local namespace before probing custody outside the Store lock.
+/// Verify the local namespace before probing custody outside the Store lock.
 pub(crate) async fn probe_custody(
     store: &StoreHandle,
     generation: Arc<RetainedGeneration>,
@@ -17,9 +17,9 @@ pub(crate) async fn probe_custody(
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = store;
     #[cfg(any(windows, target_os = "linux"))]
-    if let Some(namespace) = generation.custody_namespace.as_deref() {
+    {
         let store = store.readers().snapshot()?;
-        crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
+        crate::platform::custody::require_local_namespace(&store, &generation.custody_namespace)?;
     }
     tokio::task::spawn_blocking(move || restart_custody(&generation))
         .await

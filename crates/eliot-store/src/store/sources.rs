@@ -540,10 +540,10 @@ pub(crate) fn validate_git_oid(oid: &str) -> Result<()> {
 
 pub(crate) fn validate_process_identity(identity: &ProcessIdentity) -> Result<i64> {
     require_nonempty(&identity.host_boot_id, "host_boot_id")?;
-    if identity.pid == 0 {
+    if identity.pid == 0 || identity.start_time == 0 {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "process PID must be positive",
+            "process PID and start time must be positive",
         ));
     }
     i64::try_from(identity.start_time).map_err(|_| {

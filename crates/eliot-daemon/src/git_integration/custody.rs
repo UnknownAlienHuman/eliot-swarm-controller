@@ -63,7 +63,7 @@ impl Scratch {
 pub(crate) fn boot_id() -> Result<String> {
     #[cfg(windows)]
     {
-        Ok(crate::platform::windows::legacy_host_boot_id().to_owned())
+        Ok(crate::platform::windows::FILETIME_DOMAIN.to_owned())
     }
     #[cfg(unix)]
     {

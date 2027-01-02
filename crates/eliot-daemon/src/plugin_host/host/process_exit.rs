@@ -20,20 +20,8 @@ pub(super) async fn wait_child(
         .0
 }
 
-/// Wait `leader` for the plugin process, then `family` for its Job to
-/// empty; false when either does not happen in time.
-async fn wait_child_family(
-    child: &mut OwnedChild,
-    leader: Duration,
-    family: Duration,
-    monitoring: &Monitoring,
-    agent: &Agent,
-) -> bool {
-    wait_child_family_with_exit(child, leader, family, monitoring, agent)
-        .await
-        .0
-}
-
+/// Linux keeps the leader unreaped until the process group drains.
+/// Windows waits for the leader and then its entire Job.
 async fn wait_child_family_with_exit(
     child: &mut OwnedChild,
     leader: Duration,
@@ -41,68 +29,36 @@ async fn wait_child_family_with_exit(
     monitoring: &Monitoring,
     agent: &Agent,
 ) -> (bool, Option<eliot_core::ProcessExit>) {
-    wait_owned_plugin_exit(child, leader, family, Some((monitoring, agent))).await
-}
-
-async fn sample_plugin_exit(agent_sample: Option<(&Monitoring, &Agent)>) {
-    if let Some((monitoring, agent)) = agent_sample {
-        let _ = monitoring.sample_generation(agent).await;
-    }
-}
-
-pub(super) async fn wait_owned_plugin_exit(
-    child: &mut OwnedChild,
-    leader: Duration,
-    family: Duration,
-    agent_sample: Option<(&Monitoring, &Agent)>,
-) -> (bool, Option<ProcessExit>) {
     #[cfg(target_os = "linux")]
     {
-        linux_wait_child_family(child, leader, family, agent_sample).await
+        if !matches!(
+            timeout_at(Instant::now() + leader, child.wait_exit_unreaped()).await,
+            Ok(Ok(()))
+        ) {
+            return (false, None);
+        }
+        let _ = monitoring.sample_generation(agent).await;
+        if !linux_drain_owned_group(child, family).await {
+            return (false, None);
+        }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    let leader = family;
+    let Ok(Ok(status)) = timeout_at(Instant::now() + leader, child.wait()).await else {
+        return (false, None);
+    };
+    let exit = Some(ProcessExit::from_code(child.reported_exit_code(status)));
+    let _ = monitoring.sample_generation(agent).await;
+    #[cfg(windows)]
     {
-        legacy_wait_child_family(child, leader, family, agent_sample).await
+        if !matches!(child.wait_family_empty(family).await, Ok(true)) {
+            return (false, exit);
+        }
+        let _ = monitoring.sample_generation(agent).await;
     }
-}
-
-/// Linux family wait: observe the leader exit without reaping while its birth
-/// identity still anchors the group signal, drain the owned group, terminate
-/// what remains, verify the group is empty except the leader, and only then
-/// reap. Returns false unless the leader exited and the group drained; the
-/// caller then terminates and retries. Never signals a bare reused PGID:
-/// every group signal goes through the birth-checked leader identity, which
-/// `wait()` clears only after the group is proven empty.
-#[cfg(target_os = "linux")]
-async fn linux_wait_child_family(
-    child: &mut OwnedChild,
-    leader: Duration,
-    family: Duration,
-    agent_sample: Option<(&Monitoring, &Agent)>,
-) -> (bool, Option<eliot_core::ProcessExit>) {
-    if !matches!(
-        timeout_at(Instant::now() + leader, child.wait_exit_unreaped()).await,
-        Ok(Ok(()))
-    ) {
-        return (false, None);
-    }
-    sample_plugin_exit(agent_sample).await;
-    if !linux_drain_owned_group(child, family).await {
-        return (false, None);
-    }
-    sample_plugin_exit(agent_sample).await;
-    // Reap only after the group is proven empty except the leader: the
-    // numeric PGID cannot be reused between the final observation and this
-    // reap because the exited leader is still unreaped.
-    match timeout_at(Instant::now() + family, child.wait()).await {
-        Ok(Ok(status)) => (
-            true,
-            Some(eliot_core::ProcessExit::from_code(
-                child.reported_exit_code(status),
-            )),
-        ),
-        _ => (false, None),
-    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = family;
+    (true, exit)
 }
 
 /// Linux owned-group drain after the leader exit was observed without
@@ -130,36 +86,6 @@ pub(super) async fn linux_drain_owned_group(child: &mut OwnedChild, family: Dura
         );
     }
     group_empty
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn legacy_wait_child_family(
-    child: &mut OwnedChild,
-    leader: Duration,
-    family: Duration,
-    agent_sample: Option<(&Monitoring, &Agent)>,
-) -> (bool, Option<eliot_core::ProcessExit>) {
-    let Ok(Ok(status)) = timeout_at(Instant::now() + leader, child.wait()).await else {
-        return (false, None);
-    };
-    let exit = eliot_core::ProcessExit::from_code(child.reported_exit_code(status));
-    sample_plugin_exit(agent_sample).await;
-    #[cfg(windows)]
-    {
-        if matches!(child.wait_family_empty(family).await, Ok(true)) {
-            // Consume the OS observer's verified-empty certificate before the
-            // owning Job is dropped; exited database rows alone are not proof.
-            sample_plugin_exit(agent_sample).await;
-            (true, Some(exit))
-        } else {
-            (false, Some(exit))
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = family;
-        (true, Some(exit))
-    }
 }
 
 pub(super) async fn wait_stop_child(
@@ -241,10 +167,11 @@ pub(super) async fn shutdown_and_wait_child(
     // gets `FAMILY_GRACE`, then the Job terminate below ends it.
     let graceful = timeout_at(
         deadlines.custody_until,
-        wait_child_family(child, STOP_GRACE, FAMILY_GRACE, monitoring, agent),
+        wait_child_family_with_exit(child, STOP_GRACE, FAMILY_GRACE, monitoring, agent),
     )
     .await
-    .unwrap_or(false);
+    .unwrap_or_default()
+    .0;
     let mut exited = graceful;
     if !exited {
         let _ = child.terminate();

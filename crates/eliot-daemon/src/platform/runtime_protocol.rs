@@ -10,6 +10,7 @@ const MAX_BOOTSTRAP_BYTES: usize = 16 * 1024;
 pub(crate) struct Bootstrap {
     pub(crate) binding: Binding,
     pub(crate) job_name: String,
+    #[cfg(target_os = "linux")]
     pub(crate) boot_id: String,
     data_scope: String,
     proof_key: String,
@@ -28,7 +29,7 @@ impl Bootstrap {
         job_name: String,
         data_scope: String,
         owner_token: &str,
-        boot_id: String,
+        #[cfg(target_os = "linux")] boot_id: String,
     ) -> Result<Self> {
         let material = serde_json::to_vec(&(
             "runtime attach v1",
@@ -41,6 +42,7 @@ impl Bootstrap {
         Ok(Self {
             binding,
             job_name,
+            #[cfg(target_os = "linux")]
             boot_id,
             data_scope,
             proof_key: eliot_core::task_revision_digest(&material),

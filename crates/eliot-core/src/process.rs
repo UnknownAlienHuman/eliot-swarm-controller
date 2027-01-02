@@ -37,7 +37,7 @@ impl std::hash::Hash for ProcessIdentity {
 
 impl ProcessIdentity {
     /// Canonical identity key for this target. Windows FILETIME is an absolute
-    /// creation timestamp, so its persisted boot estimate is metadata only.
+    /// creation timestamp; only Linux start ticks need a boot epoch.
     pub fn key(&self) -> (&str, u32, u64) {
         #[cfg(windows)]
         let boot = "";

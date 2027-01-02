@@ -74,7 +74,7 @@ impl PluginHost {
                 && !agent.observe_only
                 && agent.generation == key.generation
             {
-                self.stop_recorded_agent_runtime(&agent, RecordedStop::RootOnly(None))
+                self.stop_recorded_agent_runtime(&agent, RecordedStop::RootOnly)
                     .await?;
             }
             Ok(())

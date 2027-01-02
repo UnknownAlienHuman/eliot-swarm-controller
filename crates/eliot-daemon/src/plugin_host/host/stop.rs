@@ -353,7 +353,7 @@ impl PluginHost {
                 #[cfg(windows)]
                 crate::platform::custody::require_local_namespace(
                     &store,
-                    snapshot.retained.custody_namespace.as_deref(),
+                    &snapshot.retained.custody_namespace,
                 )?;
                 snapshot
             };
@@ -402,17 +402,12 @@ impl PluginHost {
             let snapshot = store.failed_generation_exit_snapshot(&agent.id, agent.generation)?;
             crate::platform::custody::require_local_namespace(
                 &store,
-                snapshot.retained.custody_namespace.as_deref(),
+                &snapshot.retained.custody_namespace,
             )?;
             snapshot
         };
-        if let Some(namespace) = snapshot.retained.custody_namespace.as_ref() {
-            self.stop_recorded_agent_runtime(
-                agent,
-                RecordedStop::RootOnly(Some(namespace.clone())),
-            )
+        self.stop_recorded_agent_runtime(agent, RecordedStop::RootOnly)
             .await?;
-        }
         let snapshot = tokio::task::spawn_blocking(move || {
             let generation = &snapshot.retained;
             if generation.processes_truncated {
@@ -421,14 +416,8 @@ impl PluginHost {
                     "retained process identities exceed the readback bound",
                 ));
             }
-            let namespace = generation.custody_namespace.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "failed generation has no named Job",
-                )
-            })?;
             let name = crate::platform::custody::agent_custody_name(
-                namespace,
+                &generation.custody_namespace,
                 &generation.agent,
                 generation.generation,
             );
@@ -511,7 +500,7 @@ impl PluginHost {
                         "generation custody namespace was not recorded",
                     )
                 })?;
-            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
+            crate::platform::custody::require_local_namespace(&store, &namespace)?;
             let guard = ForceStopGuard::new(
                 &self.state,
                 key,
@@ -526,7 +515,7 @@ impl PluginHost {
             .await?;
         if !already_exited
             && !self
-                .stop_recorded_agent_runtime(agent, RecordedStop::RootOnly(Some(namespace.clone())))
+                .stop_recorded_agent_runtime(agent, RecordedStop::RootOnly)
                 .await?
         {
             let name = crate::platform::custody::agent_custody_name(

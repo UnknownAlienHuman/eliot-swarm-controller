@@ -9,11 +9,9 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub(crate) const RUNTIME_TEMP_VARIABLES: [&str; 3] = ["TEMP", "TMP", "TMPDIR"];
-const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(crate) fn apply_environment(
     environment: &mut serde_json::Map<String, Value>,
@@ -51,7 +49,6 @@ pub(crate) fn sweep(
     host: &PluginHost,
     readers: &ProjectionReaders,
 ) -> Result<()> {
-    sweep_update_files(root, policy);
     let plugins = root.join("plugins");
     let mut journals = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     let interrupted = plugins.join("interrupted");
@@ -178,43 +175,6 @@ fn journal_base(name: &str) -> Option<&str> {
         _ => name,
     };
     (base.starts_with("runtime-") && base.ends_with(".journal")).then_some(base)
-}
-
-fn legacy_update_file(name: &str) -> bool {
-    let id = if let Some(tail) = name.strip_prefix(".eliot.db.update-") {
-        tail.split_once(".tmp").and_then(|(id, suffix)| {
-            matches!(suffix, "" | "-wal" | "-shm" | "-journal").then_some(id)
-        })
-    } else {
-        name.strip_prefix("control-backup-")
-            .or_else(|| name.strip_prefix("config.toml.update-"))
-            .and_then(|tail| tail.strip_suffix(".json"))
-    };
-    id.is_some_and(|id| eliot_core::parse_mutation_id(id).is_ok())
-}
-
-fn expired(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| {
-        m.is_file()
-            && !crate::platform::is_reparse_point(&m)
-            && m.modified()
-                .is_ok_and(|t| t.elapsed().unwrap_or_default() >= RETENTION)
-    })
-}
-
-fn sweep_update_files(dir: &Path, policy: &SecretPolicy) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_name().to_str().is_some_and(legacy_update_file)
-            && expired(&path)
-            && let Err(error) = fs::remove_file(&path)
-        {
-            log_failure(policy, &path, error);
-        }
-    }
 }
 
 fn log_failure(policy: &SecretPolicy, path: &Path, error: std::io::Error) {

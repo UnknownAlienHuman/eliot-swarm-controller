@@ -24,7 +24,7 @@ One writable Store connection serializes business transactions. A single transac
 
 Store records controller evidence in the transaction that appends its history. Task waits read the latest blocker per Attempt and reason. A running executor can carry a repeated blocker across an edit, while a held Task shows only its current revision. Dependency authorization uses the original edit admission even after settlement. Manager planning reads child terminal receipts and scoped review and gate rejections from Task rows.
 
-Runtime custody uses a release per Agent generation. A degraded release excludes the legacy Windows fallback. Only an exact restart release can substitute for proof that the native stream drained. A later Stop command fences restart. An interrupt keeps its first ACK on the command and independent native interruption evidence on the turn, so Owner attribution cannot fabricate a native terminal.
+Runtime custody uses a release per Agent generation. Restart Resume requires an exact release. Only an exact restart release can substitute for proof that the native stream drained. A later Stop command fences restart. An interrupt keeps its first ACK on the command and independent native interruption evidence on the turn, so Owner attribution cannot fabricate a native terminal.
 
 An interrupted chat setup can leave the checkout one generation ahead of the Agent. Removal checks each generation against its own admission. The Owner can resolve a removal as failed only when the marker proves Git removal was never dispatched. The same transaction restores the prior settled Workspace phase. Restart repairs older command-only decisions from the exact command and checkout marker. A missing dispatch field is not proof.
 

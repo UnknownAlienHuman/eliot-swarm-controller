@@ -36,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -73,11 +73,10 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -354,49 +353,11 @@ pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result
     }
 }
 
-/// Writes the preexisting marker for ordinary Windows process and daemon records.
-pub(crate) fn legacy_host_boot_id() -> &'static str {
-    static BOOT_MARKER: OnceLock<String> = OnceLock::new();
-    BOOT_MARKER.get_or_init(|| {
-        // SAFETY: GetSystemTimeAsFileTime initializes the writable FILETIME.
-        let mut now = std::mem::MaybeUninit::uninit();
-        unsafe { GetSystemTimeAsFileTime(now.as_mut_ptr()) };
-        let now = filetime_ticks(unsafe { now.assume_init() });
-        let uptime = unsafe { GetTickCount64() }.saturating_mul(10_000);
-        format!(
-            "windows-boot-filetime-estimate:{}",
-            now.saturating_sub(uptime)
-        )
-    })
-}
+// FILETIME is absolute. The shared Store key needs no boot epoch on Windows.
+pub(crate) const FILETIME_DOMAIN: &str = "windows";
 
 pub(crate) fn current_process_birth() -> Result<String> {
-    // Source: v1 donor dc6f70aa, process_group.rs process_creation_filetime /
-    // process_birth_identity; reduced to the current process's birth timestamp.
-    let mut creation = std::mem::MaybeUninit::uninit();
-    let mut exit = std::mem::MaybeUninit::uninit();
-    let mut kernel = std::mem::MaybeUninit::uninit();
-    let mut user = std::mem::MaybeUninit::uninit();
-    // SAFETY: GetCurrentProcess is a valid pseudo-handle and each output points
-    // to one writable FILETIME. The pseudo-handle needs no close.
-    if unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            creation.as_mut_ptr(),
-            exit.as_mut_ptr(),
-            kernel.as_mut_ptr(),
-            user.as_mut_ptr(),
-        )
-    } == 0
-    {
-        return Err(io_error(
-            "read current process birth identity",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: GetProcessTimes initialized creation on success.
-    let creation = unsafe { creation.assume_init() };
-    let birth = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    let birth = process_identity(std::process::id())?.start_time;
     Ok(format!("windows-creation-filetime:{birth}"))
 }
 
@@ -610,11 +571,11 @@ pub(crate) async fn wait_restart_exit(
     if missing != "windows_job_live" {
         return Ok(false);
     }
-    let Some(namespace) = &generation.custody_namespace else {
-        return Ok(false);
-    };
-    let name =
-        super::custody::agent_custody_name(namespace, &generation.agent, generation.generation);
+    let name = super::custody::agent_custody_name(
+        &generation.custody_namespace,
+        &generation.agent,
+        generation.generation,
+    );
     JobMembership::runtime(name.clone()).wait_empty().await?;
     Ok(!named_job_exists(&name)?)
 }
@@ -776,8 +737,7 @@ impl Job {
                 )
             })?
             .0;
-        let (sample, contained) =
-            read_job_process(Some(handle), pid, legacy_host_boot_id(), "", "plugin", 0)?;
+        let (sample, contained) = read_job_process(Some(handle), pid, "", "plugin", 0)?;
         if !contained || sample.record.state != ProcessState::Running {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnknown,
@@ -1005,14 +965,11 @@ fn open_named_job_for_query(name: &str) -> Result<Option<HANDLE>> {
     Ok(Some(handle))
 }
 
-fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<Option<bool>> {
-    let Some(handle) = open_named_job_for_query(name)? else {
-        return Ok(None);
+fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<bool> {
+    let Some(job) = open_named_job_for_query(name)?.map(QueryHandle) else {
+        return Ok(false);
     };
-    let member = process_in_job(process, handle);
-    // SAFETY: this query owns the handle and does not share it.
-    unsafe { CloseHandle(handle) };
-    member.map(Some)
+    process_in_job(process, job.0)
 }
 
 pub(crate) fn named_job_exists(name: &str) -> Result<bool> {
@@ -1031,17 +988,19 @@ fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {
     Ok(member != 0)
 }
 
-/// Whether a process recorded by an earlier daemon (exact creation FILETIME)
-/// is still running. A missing, exited or reused PID is not that process.
-pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
-    let (sample, _) = read_job_process(None, pid, "", "", "", 0)?;
-    if sample.record.state == ProcessState::Exited {
+pub(crate) fn process_identity(pid: u32) -> Result<ProcessIdentity> {
+    let (process, creation, ..) = open_observed_process(pid)?;
+    if observed_process_state(&process)? == ProcessState::Exited {
         return Err(Error::new(
             ErrorCode::ProcessGone,
             "the launched process already exited",
         ));
     }
-    Ok(sample.record.identity.start_time)
+    Ok(ProcessIdentity {
+        host_boot_id: FILETIME_DOMAIN.to_owned(),
+        pid,
+        start_time: filetime_ticks(creation),
+    })
 }
 
 /// Request a graceful close of the recorded desktop only. Keep the process
@@ -1147,14 +1106,6 @@ pub(super) fn process_snapshot_contains_any(identities: &[(u32, u64)]) -> Result
     if identities.is_empty() {
         return Ok(false);
     }
-    if identities
-        .iter()
-        .any(|&(pid, birth)| pid == 0 || birth == 0)
-    {
-        return Err(process_snapshot_error(
-            "recorded process identity is incomplete",
-        ));
-    }
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     let mut capacity: usize = 64 * 1024;
     while capacity <= MAX_BYTES {
@@ -1211,7 +1162,7 @@ fn parse_process_snapshot(mut entries: &[u8], identities: &[(u32, u64)]) -> Resu
     // Check this process against the handle-based reading before using the
     // snapshot as exit evidence. A layout mismatch leaves custody unknown.
     let self_pid = std::process::id();
-    let self_birth = process_start_time(self_pid)?;
+    let self_birth = process_identity(self_pid)?.start_time;
     let mut self_matches = false;
     let mut recorded_alive = false;
     loop {
@@ -1629,8 +1580,6 @@ pub(crate) struct ProcessObserver {
 
 impl ProcessObserver {
     pub(crate) fn runtime(root: ProcessIdentity, name: String) -> Self {
-        // The detached Runtime runs outside its named Job. The Job accounts
-        // for active and exited native processes without the Runtime's own I/O.
         Self {
             query: JobQuery::Runtime(name),
             family_empty_confirmed: Arc::new(AtomicBool::new(false)),
@@ -1682,7 +1631,7 @@ impl ProcessObserver {
                     complete = false;
                     break;
                 }
-                match read_job_process(job, pid, &self.root.host_boot_id, owner, "child", now) {
+                match read_job_process(job, pid, owner, "child", now) {
                     Ok((sample, true)) => samples.push(sample),
                     _ => complete = false,
                 }
@@ -1730,11 +1679,8 @@ impl ProcessObserver {
         self.query.query(|job| {
             let job = job
                 .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?;
-            let (sample, contained) =
-                read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
-            let runtime_root =
-                matches!(self.query, JobQuery::Runtime(_)) && sample.record.identity == self.root;
-            if !(contained || runtime_root) || sample.record.state != ProcessState::Running {
+            let (sample, contained) = read_job_process(Some(job), pid, owner, role, now)?;
+            if !contained || sample.record.state != ProcessState::Running {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "registered process is not running in the owned Job",
@@ -1772,7 +1718,6 @@ impl ProcessObserver {
         match read_job_process(
             job,
             old.record.identity.pid,
-            &old.record.identity.host_boot_id,
             &old.record.owner,
             &old.record.role,
             now,
@@ -1781,12 +1726,6 @@ impl ProcessObserver {
                 exited_sample(old, now)
             }
             Ok((sample, true)) => sample,
-            Ok((sample, false))
-                if matches!(self.query, JobQuery::Runtime(_))
-                    && sample.record.identity == self.root =>
-            {
-                sample
-            }
             Ok((sample, false)) if sample.record.state == ProcessState::Exited => sample,
             Err(error) if error.code == ErrorCode::ProcessGone => exited_sample(old, now),
             _ => unknown_sample(old, now),
@@ -1893,22 +1832,15 @@ fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {
 fn read_job_process(
     job: Option<HANDLE>,
     pid: u32,
-    boot_id: &str,
     owner: &str,
     role: &str,
     now: i64,
 ) -> Result<(ProcessSample, bool)> {
     let (process, creation, kernel, user) = open_observed_process(pid)?;
-    let mut contained = 0;
-    if let Some(job) = job {
-        // SAFETY: compare against this exact private Job, never NULL/any-job membership.
-        if unsafe { IsProcessInJob(process.raw(), job, &mut contained) } == 0 {
-            return Err(io_error(
-                "verify owned Job membership",
-                std::io::Error::last_os_error(),
-            ));
-        }
-    }
+    let contained = match job {
+        Some(job) => process_in_job(&process, job)?,
+        None => false,
+    };
     let state = observed_process_state(&process)?;
     let mut exit_code = 0;
     // SAFETY: read an exit code only after the process object was signalled.
@@ -1944,7 +1876,7 @@ fn read_job_process(
         ProcessSample {
             record: ProcessRecord {
                 identity: ProcessIdentity {
-                    host_boot_id: boot_id.to_owned(),
+                    host_boot_id: FILETIME_DOMAIN.to_owned(),
                     pid,
                     start_time: filetime_ticks(creation),
                 },
@@ -1957,7 +1889,7 @@ fn read_job_process(
             cpu_time_ns,
             rss_bytes,
         },
-        contained != 0,
+        contained,
     ))
 }
 

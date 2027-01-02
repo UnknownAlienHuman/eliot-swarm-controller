@@ -152,7 +152,6 @@ impl PluginHost {
         namespace: &str,
         key: &str,
         generation: i64,
-        #[cfg(windows)] boot_id: String,
     ) -> Result<Bootstrap> {
         #[cfg(windows)]
         let name = crate::platform::custody::agent_custody_name(namespace, key, generation);
@@ -166,6 +165,7 @@ impl PluginHost {
             name,
             eliot_client::identity_data_scope(&self.state.data_root),
             &self.state.owner_token,
+            #[cfg(target_os = "linux")]
             boot_id,
         )
     }
@@ -216,97 +216,53 @@ impl PluginHost {
         &self,
         scope: &ExecutionScope,
         namespace: &str,
-        key: &str,
-        generation: i64,
         identity: &ProcessIdentity,
     ) -> Result<()> {
-        if !matches!(scope, ExecutionScope::AgentGeneration { .. }) {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Task Runtime custody is no longer supported",
-            ));
-        }
         let result = async {
             {
                 let store = self.state.store.readers().snapshot()?;
-                crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
+                crate::platform::custody::require_local_namespace(&store, namespace)?;
             }
             #[cfg(windows)]
             {
-                use eliot_plugin::peer::journal::Binding;
-
-                let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
-                let attached = self.state.agent_custodies.detached_runtime(&job, identity);
-                let legacy_bootstrap = async {
-                    let ExecutionScope::AgentGeneration {
-                        agent_id,
-                        generation,
-                    } = scope
-                    else {
-                        unreachable!("Task Runtime scope was refused above")
-                    };
-                    let binding = self
-                        .state
-                        .store
-                        .read(|snapshot| snapshot.generation_start_command(agent_id, *generation))?
-                        .map(|start| Binding {
-                            scope: scope.clone(),
-                            start_op_id: start.id,
-                            start_rev: None,
-                        })
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::ProcessCustodyUnrecorded,
-                                "Legacy Runtime stop requires its original start binding",
-                            )
-                        })?;
-                    if binding.scope != *scope {
-                        return Err(Error::new(
-                            ErrorCode::ScopeMismatch,
-                            "Legacy Runtime stop named another execution scope",
-                        ));
-                    }
-                    self.runtime_bootstrap(
-                        binding,
-                        namespace,
-                        key,
-                        *generation,
-                        identity.host_boot_id.clone(),
-                    )
+                let ExecutionScope::AgentGeneration {
+                    agent_id,
+                    generation,
+                } = scope
+                else {
+                    return Err(Error::new(ErrorCode::Unsupported, "Expected Agent Runtime"));
                 };
+                let job =
+                    crate::platform::custody::agent_custody_name(namespace, agent_id, *generation);
                 runtime_platform::terminate_retained(
                     identity,
                     &job,
-                    attached,
-                    legacy_bootstrap,
                     Instant::now() + STOP_GRACE + STOP_GRACE,
                 )
                 .await?;
-                if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
-                    let (processes, processes_truncated) = self.state.store.read(|snapshot| {
-                        snapshot.recorded_custody_processes(agent_id, generation)
-                    })?;
-                    let retained = eliot_store::RetainedGeneration {
-                        agent: agent_id.clone(),
-                        generation,
-                        custody_namespace: Some(namespace.to_owned()),
-                        processes,
-                        processes_truncated,
-                    };
-                    if let crate::platform::RestartCustody::Retained { missing } =
-                        crate::platform::restart_custody(&retained)?
-                    {
-                        return Err(Error::new(
-                            ErrorCode::ProcessCustodyUnproven,
-                            format!("Windows Runtime family exit is unproven ({missing})"),
-                        ));
-                    }
+                let (processes, processes_truncated) = self
+                    .state
+                    .store
+                    .read(|snapshot| snapshot.recorded_custody_processes(agent_id, *generation))?;
+                let retained = eliot_store::RetainedGeneration {
+                    agent: agent_id.clone(),
+                    generation: *generation,
+                    custody_namespace: namespace.to_owned(),
+                    processes,
+                    processes_truncated,
+                };
+                if let crate::platform::RestartCustody::Retained { missing } =
+                    crate::platform::restart_custody(&retained)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        format!("Windows Runtime family exit is unproven ({missing})"),
+                    ));
                 }
                 Ok(())
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = (key, generation);
                 if runtime_platform::namespace_ended(identity)? {
                     return Ok(());
                 }
@@ -345,14 +301,12 @@ impl PluginHost {
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         #[cfg(windows)]
         if self.detached_runtime_enabled(harness) {
-            let boot_id =
-                runtime_platform::legacy_boot_id().map_err(AgentSpawnError::NotSpawned)?;
             let bootstrap = self
-                .runtime_bootstrap(binding, namespace, custody_key, generation, boot_id)
+                .runtime_bootstrap(binding, namespace, custody_key, generation)
                 .map_err(AgentSpawnError::NotSpawned)?;
             let mut command = command;
             command.arg("--detached-runtime");
-            let (child, identity) = runtime_platform::spawn_detached(command, &bootstrap.boot_id)?;
+            let (child, identity) = runtime_platform::spawn_detached(command)?;
             return Ok(StartingPlugin::Detached {
                 child: Box::new(child),
                 identity,

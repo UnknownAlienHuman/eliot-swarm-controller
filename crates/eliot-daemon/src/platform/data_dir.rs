@@ -477,7 +477,7 @@ impl DataDir {
         {
             #[cfg(windows)]
             let (boot_id, process_birth) = (
-                super::windows::legacy_host_boot_id().to_owned(),
+                super::windows::FILETIME_DOMAIN.to_owned(),
                 super::windows::current_process_birth()?,
             );
             #[cfg(unix)]
@@ -492,8 +492,7 @@ impl DataDir {
                 process_birth,
                 endpoint: endpoint.to_owned(),
                 diagnostic_version: diagnostic_version.to_owned(),
-                rpc_protocol: Some(eliot_core::rpc::DAEMON_RPC_PROTOCOL),
-                supports_rpc_intent: true,
+                rpc_protocol: eliot_core::rpc::DAEMON_RPC_PROTOCOL,
                 #[cfg(windows)]
                 desktop,
             };

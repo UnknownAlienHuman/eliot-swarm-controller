@@ -152,10 +152,7 @@ pub struct DaemonInfo {
     pub process_birth: String,
     pub endpoint: String,
     pub diagnostic_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rpc_protocol: Option<u64>,
-    #[serde(default)]
-    pub supports_rpc_intent: bool,
+    pub rpc_protocol: u64,
     /// Origin for product replacement only; attaching never adopts a daemon.
     #[cfg(windows)]
     #[serde(default)]

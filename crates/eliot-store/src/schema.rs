@@ -8,6 +8,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../migrations/254.sql"),
     include_str!("../migrations/255.sql"),
     include_str!("../migrations/256.sql"),
+    include_str!("../migrations/257.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

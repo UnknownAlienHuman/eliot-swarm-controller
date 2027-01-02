@@ -10,9 +10,6 @@ use eliot_client::platform::windows::ProcessHandle;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use eliot_plugin::sync::LockExt;
 use tokio::process::{Child, Command};
-use windows_sys::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemTimeOfDayInformation,
-};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -78,11 +75,9 @@ fn custody_error(code: ErrorCode, message: impl Into<String>) -> Error {
 
 /// A detached process pinned by an exact PID/start-time identity and a live
 /// query/synchronize handle. The caller owns the child pipes separately.
-#[derive(Clone)]
 pub(crate) struct DetachedProcess {
     identity: ProcessIdentity,
     handle: Arc<Mutex<ProcessHandle>>,
-    authenticated_legacy_job: Option<String>,
 }
 
 impl DetachedProcess {
@@ -103,7 +98,6 @@ impl DetachedProcess {
         Ok(Self {
             identity,
             handle: Arc::new(Mutex::new(handle)),
-            authenticated_legacy_job: None,
         })
     }
 
@@ -145,27 +139,20 @@ impl DetachedProcess {
         })
     }
 
-    fn named_job_membership(&self, job_name: &str) -> Result<Option<bool>> {
-        super::process_in_named_job(job_name, &self.handle.lock_recover())
-    }
-
-    fn can_terminate(&self, job_name: &str) -> Result<bool> {
-        if self.authenticated_legacy_job.as_deref() == Some(job_name) {
-            return Ok(true);
+    fn require_job(&self, job_name: &str) -> Result<()> {
+        if !super::process_in_named_job(job_name, &self.handle.lock_recover())? {
+            return Err(custody_error(
+                ErrorCode::ProcessCustodyUnproven,
+                "The Windows Runtime is not in its named Job",
+            ));
         }
-        Ok(self.named_job_membership(job_name)? == Some(true))
+        Ok(())
     }
 
     pub(crate) fn terminate(&self, job_name: &str) -> Result<()> {
-        if !self.can_terminate(job_name)? {
-            return Err(custody_error(
-                ErrorCode::ProcessCustodyUnproven,
-                "The Windows Runtime has no Job membership or authenticated attachment",
-            ));
-        }
+        self.require_job(job_name)?;
         let handle = self.handle.lock_recover();
-        // SAFETY: Job membership or the legacy handshake authorized this
-        // exact pinned handle. Clones share that handle without reopening a PID.
+        // SAFETY: this pinned Job member has the recorded PID and creation time.
         if unsafe { TerminateProcess(handle.raw(), 1) } == 0 {
             return Err(io_error(
                 "terminate detached process",
@@ -184,7 +171,6 @@ impl DetachedProcess {
 )]
 pub(crate) fn spawn_detached(
     mut command: Command,
-    boot_id: &str,
 ) -> std::result::Result<(Child, ProcessIdentity), crate::platform::custody::AgentSpawnError> {
     use std::os::windows::process::CommandExt;
 
@@ -234,23 +220,14 @@ pub(crate) fn spawn_detached(
             ),
         ));
     }
-    let start_time = match super::process_start_time(pid) {
-        Ok(value) => value,
+    match super::process_identity(pid) {
+        Ok(identity) => Ok((child, identity)),
         Err(error) => {
+            // SAFETY: the handle is for the exact child awaiting bootstrap.
             let _ = unsafe { TerminateProcess(process, 1) };
-            return Err(crate::platform::custody::AgentSpawnError::Uncertain(error));
+            Err(crate::platform::custody::AgentSpawnError::Uncertain(error))
         }
-    };
-    let identity = ProcessIdentity {
-        pid,
-        host_boot_id: boot_id.to_owned(),
-        start_time,
-    };
-    if let Err(error) = DetachedProcess::open(identity.clone()) {
-        let _ = unsafe { TerminateProcess(process, 1) };
-        return Err(crate::platform::custody::AgentSpawnError::Uncertain(error));
     }
-    Ok((child, identity))
 }
 
 use super::super::runtime_protocol::{Bootstrap, Hello, read_record};
@@ -261,38 +238,6 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Supplies the legacy marker for new Runtime records and hellos, which
-/// older daemons use to recognize detached Runtimes after a rollback.
-pub(crate) fn legacy_boot_id() -> Result<String> {
-    // The SDK describes this 48-byte result as opaque. The first two aligned
-    // LARGE_INTEGERs hold the boot and current times in FILETIME units.
-    #[repr(C, align(8))]
-    #[derive(Default)]
-    struct TimeOfDay {
-        boot_time: i64,
-        current_time: i64,
-        reserved: [u8; 32],
-    }
-    let mut times = TimeOfDay::default();
-    let size = std::mem::size_of::<TimeOfDay>() as u32;
-    let mut written = 0;
-    // SAFETY: the output and length point to initialized, writable storage.
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SystemTimeOfDayInformation,
-            (&raw mut times).cast(),
-            size,
-            &mut written,
-        )
-    };
-    if status != 0 || written != size || !(1..=times.current_time).contains(&times.boot_time) {
-        return Err(Error::new(
-            ErrorCode::ProcessIdentity,
-            format!("Windows did not report a valid kernel boot time (NTSTATUS {status:#010x})"),
-        ));
-    }
-    Ok(format!("windows-kernel-boot-filetime:{}", times.boot_time))
-}
 
 impl Bootstrap {
     fn pipe_name(&self) -> Result<String> {
@@ -308,16 +253,7 @@ impl Bootstrap {
         launched: bool,
     ) -> Result<(NamedPipeClient, DetachedProcess)> {
         let process = DetachedProcess::open(identity.clone())?;
-        self.attach_pinned(process, launched, Instant::now() + ATTACH_TIMEOUT)
-            .await
-    }
-
-    async fn attach_pinned(
-        &self,
-        mut process: DetachedProcess,
-        launched: bool,
-        until: Instant,
-    ) -> Result<(NamedPipeClient, DetachedProcess)> {
+        let until = Instant::now() + ATTACH_TIMEOUT;
         let endpoint = self.pipe_name()?;
         let mut stream = loop {
             match ClientOptions::new().open(&endpoint) {
@@ -343,7 +279,6 @@ impl Bootstrap {
         if process.try_wait()?.is_some() {
             return Err(runtime_exited());
         }
-        let identity = process.identity();
         if pipe_server_pid(&stream)? != identity.pid {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
@@ -356,18 +291,7 @@ impl Bootstrap {
         if process.try_wait()?.is_some() {
             return Err(runtime_exited());
         }
-        let membership = process.named_job_membership(&self.job_name)?;
-        if membership.is_none() || (launched && membership != Some(true)) {
-            return Err(custody_error(
-                ErrorCode::ProcessCustodyUnproven,
-                "The Windows Runtime did not prove its named Job",
-            ));
-        }
-        // Current Runtimes join before serving the pipe and remain members
-        // while alive. A retained nonmember uses the original legacy proof.
-        if membership == Some(false) {
-            process.authenticated_legacy_job = Some(self.job_name.clone());
-        }
+        process.require_job(&self.job_name)?;
         Ok((stream, process))
     }
 }
@@ -388,12 +312,7 @@ where
     let bootstrap: Bootstrap = read_record(&mut tokio::io::stdin()).await?;
     bootstrap.binding.scope.validate()?;
     eliot_core::validate_command_id(&bootstrap.binding.start_op_id)?;
-    let pid = std::process::id();
-    let process = ProcessIdentity {
-        pid,
-        host_boot_id: bootstrap.boot_id.clone(),
-        start_time: super::process_start_time(pid)?,
-    };
+    let process = super::process_identity(std::process::id())?;
     let endpoint = bootstrap.pipe_name()?;
     let job = super::Job::new_named_kill_on_close(&bootstrap.job_name)?;
     job.assign_current_process()?;
@@ -430,44 +349,18 @@ where
     }
 }
 
-/// Stop an exact recorded Runtime. Job members can be signalled directly.
-/// Legacy roots need their original scoped attachment on the pinned handle.
+/// Closing the Runtime's last Job handle ends all its descendants.
 pub(crate) async fn terminate_retained(
     identity: &ProcessIdentity,
     job_name: &str,
-    attached: Option<DetachedProcess>,
-    legacy_bootstrap: impl Future<Output = Result<Bootstrap>>,
     until: Instant,
 ) -> Result<()> {
-    if !super::named_job_exists(job_name)? {
-        return if retained_runtime_exited(identity, job_name)? {
-            Ok(())
-        } else {
-            Err(retained_exit_unproven())
-        };
-    }
-    match attached.map_or_else(|| DetachedProcess::open(identity.clone()), Ok) {
+    match DetachedProcess::open(identity.clone()) {
         Ok(mut root) => {
             if root.try_wait()?.is_none() {
-                let mut attachment = None;
-                if !root.can_terminate(job_name)? {
-                    let bootstrap = legacy_bootstrap.await?;
-                    if bootstrap.job_name != job_name {
-                        return Err(custody_error(
-                            ErrorCode::ScopeMismatch,
-                            "Runtime stop named a different Job than the original start",
-                        ));
-                    }
-                    let (stream, authenticated) = bootstrap
-                        .attach_pinned(root, false, until.min(Instant::now() + ATTACH_TIMEOUT))
-                        .await?;
-                    attachment = Some(stream);
-                    root = authenticated;
-                }
                 // TerminateProcess can fail while another caller is ending the
                 // process. Observe the pinned handle before deciding custody.
                 let termination = root.terminate(job_name);
-                drop(attachment);
                 timeout_at(until, root.wait())
                     .await
                     .map_err(|_| termination.err().unwrap_or_else(retained_exit_unproven))??;

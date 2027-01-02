@@ -81,8 +81,6 @@ type Membership = ();
 struct LiveAgentCustody {
     agent: String,
     membership: Membership,
-    #[cfg(windows)]
-    runtime: Option<(String, super::windows::runtime::DetachedProcess)>,
 }
 
 /// A daemon-local view of owned Agent generations, independent of sampled
@@ -112,23 +110,6 @@ impl Drop for CustodyStart<'_> {
 }
 
 impl AgentCustodies {
-    #[cfg(windows)]
-    pub(crate) fn detached_runtime(
-        &self,
-        job_name: &str,
-        identity: &eliot_core::ProcessIdentity,
-    ) -> Option<super::windows::runtime::DetachedProcess> {
-        self.state
-            .lock_recover()
-            .agents
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find_map(|custody| {
-                let (name, process) = custody.runtime.as_ref()?;
-                (name == job_name && process.identity() == identity).then(|| process.clone())
-            })
-    }
-
     pub(crate) fn spawn(
         &self,
         agent: &str,
@@ -175,13 +156,6 @@ impl AgentCustodies {
         let custody = Arc::new(LiveAgentCustody {
             agent: agent.to_owned(),
             membership,
-            #[cfg(windows)]
-            runtime: match &child.windows {
-                WindowsChild::Runtime { job_name, process } => {
-                    Some((job_name.clone(), process.clone()))
-                }
-                WindowsChild::Owned { .. } => None,
-            },
         });
         {
             let mut state = self.state.lock_recover();
@@ -415,11 +389,7 @@ impl OwnedChild {
             if let WindowsChild::Runtime { process, .. } = &self.windows {
                 return Ok(process.identity().clone());
             }
-            Ok(eliot_core::ProcessIdentity {
-                pid,
-                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
-                start_time: super::windows::process_start_time(pid)?,
-            })
+            super::windows::process_identity(pid)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -796,12 +766,7 @@ impl OwnedChild {
                     "suspended integration child has no process id",
                 )
             })?;
-            record(&eliot_core::ProcessIdentity {
-                pid,
-                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
-                start_time: super::windows::process_start_time(pid)?,
-            })
-            .await
+            record(&super::windows::process_identity(pid)?).await
         }
         .await;
         if let Err(error) = recorded {
@@ -1140,11 +1105,8 @@ pub enum RestartCustody {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) fn require_local_namespace(
-    store: &eliot_store::Store,
-    recorded: Option<&str>,
-) -> Result<()> {
-    if recorded != Some(store.custody_namespace()?.as_str()) {
+pub(crate) fn require_local_namespace(store: &eliot_store::Store, recorded: &str) -> Result<()> {
+    if recorded != store.custody_namespace()? {
         return Err(Error::new(
             ErrorCode::ProcessCustodyForeign,
             "Process custody belongs to another data-directory binding",
@@ -1259,12 +1221,11 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
     }
     #[cfg(windows)]
     {
-        let Some(namespace) = generation.custody_namespace.as_deref() else {
-            return Ok(RestartCustody::Retained {
-                missing: "named_custody_unrecorded",
-            });
-        };
-        let name = agent_custody_name(namespace, &generation.agent, generation.generation);
+        let name = agent_custody_name(
+            &generation.custody_namespace,
+            &generation.agent,
+            generation.generation,
+        );
         if windows_recorded_process_live(generation)? {
             return Ok(RestartCustody::Retained {
                 missing: "windows_process_live",

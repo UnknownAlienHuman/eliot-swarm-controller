@@ -399,13 +399,16 @@ impl Store {
             return Ok(None);
         }
         let owner = format!("agent:{}#{}", input.agent, input.generation);
-        let boot = (!cfg!(windows)).then_some(input.process.host_boot_id.as_str());
         let process_query = tx.query_row(
             "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
              FROM processes WHERE owner = ?1 AND pid = ?2 AND start_time = ?3
-               AND (?4 IS NULL OR host_boot_id = ?4)
-             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
-            params![owner, input.process.pid, start_time, boot],
+               AND host_boot_id = ?4",
+            params![
+                owner,
+                input.process.pid,
+                start_time,
+                input.process.host_boot_id
+            ],
             process_record_from_row,
         );
         let proc_row: Option<ProcessRecord> = process_query.optional().map_err(sql_error!())?;
@@ -418,17 +421,16 @@ impl Store {
         {
             return Ok(None);
         }
-        let boot = (!cfg!(windows)).then_some(input.process.host_boot_id.as_str());
         let already_woken = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM background_process_wakes
              WHERE agent = ?1 AND generation = ?2 AND pid = ?3 AND start_time = ?4
-               AND (?5 IS NULL OR host_boot_id = ?5))",
+               AND host_boot_id = ?5)",
             params![
                 agent_num,
                 input.generation,
                 input.process.pid,
                 start_time,
-                boot,
+                input.process.host_boot_id,
             ],
             |row| row.get(0),
         );
@@ -561,18 +563,16 @@ impl Store {
             .map_err(|_| Error::new(ErrorCode::Invalid, "process start time is out of range"))?;
         let direct_owner = format!("agent:{agent}#{generation}");
         let workspace_owner = format!("workspace:{agent}#{generation}");
-        let boot = (!cfg!(windows)).then_some(identity.host_boot_id.as_str());
         let process = self.connection.query_row(
             "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
              FROM processes WHERE owner IN (?1, ?2) AND pid = ?3 AND start_time = ?4
-               AND (?5 IS NULL OR host_boot_id = ?5)
-             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
+               AND host_boot_id = ?5",
             params![
                 direct_owner,
                 workspace_owner,
                 identity.pid,
                 start_time,
-                boot
+                identity.host_boot_id
             ],
             process_record_from_row,
         );

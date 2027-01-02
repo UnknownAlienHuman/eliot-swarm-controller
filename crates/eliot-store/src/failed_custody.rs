@@ -61,7 +61,7 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
-        if generation.custody_namespace.as_deref() != Some(namespace.as_str()) {
+        if generation.custody_namespace != namespace {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyForeign,
                 "failed generation custody does not belong to this daemon",
@@ -181,7 +181,7 @@ fn require_failed_generation(
     connection: &Connection,
     agent: &str,
     generation: i64,
-) -> Result<Option<String>> {
+) -> Result<String> {
     let num = parse_agent_id(agent)?;
     let mut current = load_agent_record(connection, num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "failed custody Agent was not found"))?;
@@ -205,7 +205,12 @@ fn require_failed_generation(
             "custody resolution requires a Failed generation with closed native sources",
         ));
     }
-    Ok(custody_namespace)
+    custody_namespace.ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProcessCustodyUnrecorded,
+            "Generation has no process custody",
+        )
+    })
 }
 
 fn failed_generation_exit_snapshot(
@@ -298,12 +303,10 @@ pub(super) fn record_failed_exit(
     if failed_generation_exit_basis_tx(tx, agent, generation)?.is_some() {
         return Ok(Vec::new());
     }
-    let closed = processes::close_failed_custody_processes(
+    let closed = processes::close_custody_processes(
         tx,
-        processes::OwnerProcessExit {
-            owner: &format!("agent:{}#{generation}", format_agent_id(agent)),
-            now,
-        },
+        &format!("agent:{}#{generation}", format_agent_id(agent)),
+        now,
     )
     .map_err(sql_error!())?;
     source_state::close_sources(

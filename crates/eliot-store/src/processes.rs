@@ -5,30 +5,15 @@ use eliot_core::api::process_state_name;
 /// The role of an enumerated descendant inside Agent custody.
 const CHILD_ROLE: &str = "child";
 
-pub(super) struct OwnerProcessExit<'a> {
-    pub owner: &'a str,
-    pub now: i64,
-}
-
-pub(super) fn close_restart_custody_processes(
+pub(super) fn close_custody_processes(
     tx: &Transaction<'_>,
-    exit: OwnerProcessExit<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running', 'unknown')",
-        params![exit.now, exit.owner],
-    )
-}
-
-pub(super) fn close_failed_custody_processes(
-    tx: &Transaction<'_>,
-    exit: OwnerProcessExit<'_>,
+    owner: &str,
+    now: i64,
 ) -> rusqlite::Result<usize> {
     tx.execute(
         "UPDATE processes SET state='exited',exit_code=NULL,updated_at=?1
          WHERE owner=?2 AND state IN ('running','unknown')",
-        params![exit.now, exit.owner],
+        params![now, owner],
     )
 }
 
@@ -105,14 +90,9 @@ impl Store {
         let mut exited = false;
         for record in records {
             let start_time = validate_process_identity(&record.identity)?;
-            let old = prior_process_record(&tx, record, start_time, &expected_owner)?;
+            let old = prior_process_record(&tx, record, start_time)?;
             let mut next = record.clone();
             next.updated_at = now;
-            // Reuse a legacy row's stored key for the same Windows process.
-            #[cfg(windows)]
-            if let Some(old) = &old {
-                next.identity.host_boot_id = old.identity.host_boot_id.clone();
-            }
             merge_process_record(old.as_ref(), &mut next, scope, &expected_owner)?;
             if source.state == "closed" && next.state != ProcessState::Exited {
                 return Err(Error::new(
@@ -214,43 +194,19 @@ fn prior_process_record(
     tx: &Transaction<'_>,
     record: &ProcessRecord,
     start_time: i64,
-    expected_owner: &str,
 ) -> Result<Option<ProcessRecord>> {
-    let exact = tx
-        .query_row(
-            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+    tx.query_row(
+        "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
              FROM processes WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3",
-            params![
-                record.identity.host_boot_id,
-                record.identity.pid,
-                start_time
-            ],
-            process_record_from_row,
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if exact.is_some() {
-        return Ok(exact);
-    }
-
-    #[cfg(windows)]
-    {
-        // The owner index bounds the lookup of a legacy PID/FILETIME row.
-        tx.query_row(
-            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-             FROM processes WHERE owner = ?1 AND pid = ?2 AND start_time = ?3
-             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
-            params![expected_owner, record.identity.pid, start_time],
-            process_record_from_row,
-        )
-        .optional()
-        .map_err(sql_error!())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = expected_owner;
-        Ok(None)
-    }
+        params![
+            record.identity.host_boot_id,
+            record.identity.pid,
+            start_time
+        ],
+        process_record_from_row,
+    )
+    .optional()
+    .map_err(sql_error!())
 }
 
 fn validate_process_observation(records: &[ProcessRecord], expected_owner: &str) -> Result<()> {
@@ -262,7 +218,6 @@ fn validate_process_observation(records: &[ProcessRecord], expected_owner: &str)
     }
     let mut identities = HashSet::with_capacity(records.len());
     for record in records {
-        validate_process_identity(&record.identity)?;
         require_nonempty(&record.role, "process role")?;
         if record.owner != expected_owner || !identities.insert(&record.identity) {
             return Err(Error::new(

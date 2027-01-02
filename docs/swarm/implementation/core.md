@@ -29,7 +29,7 @@
 | ProjectAssignment | project_id, manager, epoch | project API / Store | Менеджер хранится в строке проекта. Эпоха назначения не связана с Attempt задачи. |
 | ExecutionScope | discriminated immutable owner identity | runtime supervisor | `AgentGeneration{agent_id,generation}` для обычного чата либо `TaskAttempt{task_id,gen,attempt_id}`; common custody, delivery, journal и capacity path |
 | Runtime authorization | ExecutionScope + acknowledged Task rev | harness supervisor | Task rev может обновиться без смены Attempt owner identity; acknowledged rev advances only after the exact ordinary-input receipt commits; каждый command, delivery и receipt фиксирует собственный frozen rev fence |
-| Runtime | runtime_id | harness supervisor | Один неизменяемый ExecutionScope; local определяется PID, временем старта и boot id, remote — external_ref |
+| Runtime | runtime_id | harness supervisor | Один неизменяемый ExecutionScope; local определяется PID и временем старта (на Linux в пределах загрузки), remote — external_ref |
 | Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
 | Delivery | envelope, адресат, номер доставки, ExecutionScope, frozen fence | Store по квитанции адресата | Адресат, owner identity и применимая rev фиксируются при первой отправке; sending после сбоя становится unknown; квитанция закрывает только этот эффект и различает native accepted и owner seen |
 | Event | seq | Store | Неизменяемый факт в одной транзакции с переходом; wake не заменяет журнал |

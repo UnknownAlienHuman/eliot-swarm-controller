@@ -50,7 +50,7 @@ Within one daemon RPC protocol version, replies may add object fields without ch
 
 ## Проекция возможностей desktop и native auth
 
-Корневой executable `swarm` регистрирует собранные плагины. Каждое объявление адаптера дополняет существующий `harness.list` сериализуемой UI-проекцией: profile fields `key/label/values`, native-subagent policy, provider-label strategy, наличие login и signed-in probe. Это единственный источник словаря UI, без callback/fn pointer и второй vendor table. Core владеет DTO и чистыми функциями над ним, daemon формирует ответ, eliot-client кеширует его по `(canonical_data_dir, daemon.boot_id, daemon.pid, daemon.process_birth, protocol_version)`. Boot id относится к ОС; pid/birth отличают перезапуски демона внутри одной загрузки. Смена identity/protocol сбрасывает кеш. Отсутствующая/несовместимая проекция делает недоступным только зависимый control, без permissive default и без отказа остальных функций проекта. Desktop использует её для профилей, launch effort choices, model/provider labels, usage и native auth; сам UI не регистрирует и не линкует плагины.
+Корневой executable `swarm` регистрирует собранные плагины. Каждое объявление адаптера дополняет существующий `harness.list` сериализуемой UI-проекцией: profile fields `key/label/values`, native-subagent policy, provider-label strategy, наличие login и signed-in probe. Это единственный источник словаря UI, без callback/fn pointer и второй vendor table. Core владеет DTO и чистыми функциями над ним, daemon формирует ответ, eliot-client кеширует его по `(canonical_data_dir, daemon.boot_id, daemon.pid, daemon.process_birth, protocol_version)`. PID и время создания различают процессы; на Linux тики старта относятся к одной загрузке ОС. Смена identity/protocol сбрасывает кеш. Отсутствующая/несовместимая проекция делает недоступным только зависимый control, без permissive default и без отказа остальных функций проекта. Desktop использует её для профилей, launch effort choices, model/provider labels, usage и native auth; сам UI не регистрирует и не линкует плагины.
 
 Vendor-specific разрешение команды входа и классификация ответа native probe остаются в plugin declarations корневого `swarm`. Desktop запускает точный соседний executable как `swarm native-auth-helper --stdio` в текущем Owner environment и интерактивном сеансе. Этот hidden entrypoint читает один bounded JSON request, пишет один typed reply и завершается; daemon auto-start отключён. `NativeAuthHelperRequest { protocol_version, harness, operation: ResolveLogin | Probe, data_dir }` передаёт абсолютный путь выбранного daemon, чтобы OpenCode использовал его базу входа. Ответ содержит `ResolveLogin { protocol_version, invocation: Option<NativeAuthInvocationData> }`, `Probe { protocol_version, state }` либо структурированную ошибку. Несовместимая версия отклоняется до callback или процесса. `NativeAuthInvocationData { executable, args, environment }` содержит абсолютный путь, argv и platform-native переопределения переменных окружения без shell text. Probe запускает native команду через bounded helper `eliot-client`. ResolveLogin возвращает команду для отдельного запуска интерактивным Desktop.
 
@@ -62,7 +62,7 @@ eliot-client зависит из внутренних крейтов тольк�
 
 Открытие существующего data-dir проверяет владельца/права и читает daemon-info и owner token только для владельческого клиента. Создание приватного каталога, ACL, daemon lock, listener и проверка peer принадлежат демону. Общие безопасные операции чтения не дублируются: демон может использовать eliot-client, обратной зависимости нет.
 
-Daemon discovery advertises the major RPC protocol version. The client checks it before sending a request and declares its version in the authenticated envelope. The daemon checks that version before dispatch. Unversioned peers use protocol 1. Releases on the same major may add optional status fields. Required shape or semantic changes need a new major or an explicitly versioned method.
+Daemon discovery advertises the major RPC protocol version. The client checks it before sending a request and declares its version in the authenticated envelope. The daemon checks that version before dispatch. Releases on the same major may add optional status fields. Required shape or semantic changes need a new major or an explicitly versioned method.
 
 CLI передаёт точный путь собственного исполняемого файла; desktop — путь swarm рядом со своим бинарником. Неявного поиска другого swarm через PATH нет. Запуск: `swarm --data-dir <каталог> daemon --foreground`, остановка: `swarm --data-dir <каталог> daemon stop --drain` или `--force`. Desktop ожидает готовность до deadline, закрытие окна не останавливает демон.
 
@@ -189,12 +189,9 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 `cleanup.plan` читает текущее состояние, `maintenance.run` применяет retention.
 
-The local daemon endpoint record advertises `supports_rpc_intent`. A bridge
-uses `_rpc_intent: "read"` for `swarm_read` and discovery. The authenticated
-daemon checks its own method registry before dispatch. Calls to the three
-reclassified methods also require explicit write intent, so an older bridge
-or CLI must be updated to use them against the new daemon. Current clients
-omit the intent field for older daemons and enforce the read restriction locally.
+The bridge sends `_rpc_intent: "read"` for `swarm_read` and discovery. The daemon
+checks its own registry before dispatch and requires explicit write intent for
+reclassified methods.
 
 Признак чтения выводится из реестра, отдельного списка нет: чтение — это запись METHODS с `mutates=false`. `task.list` и `task.get` объявлены чтением, как и `api.methods`/`api.help`, поэтому обнаружение работает и через `swarm_read`. Дескриптор `swarm_read` в списке инструментов несёт `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; дескриптор `swarm_run` не менялся (`readOnlyHint=false`). Разрешённые чтения идут через тот же вызов диспетчера, что и `swarm_run`, поэтому principal, Grant, область проекта и аудит одинаковы для обоих инструментов.
 

@@ -60,7 +60,8 @@ pub enum CapacityIdentity {
 
 const RETAINED_PAGE_SIZE: i64 = 128;
 pub(super) const RESTART_RETAINED_RESERVATION: &str = "a.observe_only=0
-    AND a.state IN ('lost','stopped') AND a.capacity_generation=a.generation";
+    AND a.state IN ('lost','stopped') AND a.capacity_generation=a.generation
+    AND a.custody_namespace IS NOT NULL";
 
 // Both startup Resume and handoff must see these retained process losses.
 macro_rules! restart_loss_reasons {
@@ -201,11 +202,8 @@ fn restart_resume_base_eligibility() -> String {
     AND a.harness IN (SELECT value FROM json_each(?3))
     AND TRIM(COALESCE(a.native_scope, '')) <> ''
     AND TRIM(COALESCE(a.native_ref, '')) <> ''
-    AND COALESCE((SELECT exact FROM generation_releases
-                  WHERE agent=a.id AND generation=a.generation),
-                 {windows_owned_exit} AND EXISTS (
-                     SELECT 1 FROM owned_exits owned
-                     WHERE owned.agent=a.id AND owned.generation=a.generation))
+    AND EXISTS (SELECT 1 FROM generation_releases
+                WHERE agent=a.id AND generation=a.generation AND exact)
     AND NOT EXISTS (
         SELECT 1 FROM commands c
         WHERE c.target = a.id AND c.generation = a.generation
@@ -232,10 +230,6 @@ fn restart_resume_base_eligibility() -> String {
         interrupted_work = RESTART_INTERRUPTED_WORK,
         clean_idle_session = RESTART_CLEAN_IDLE_SESSION,
         undelivered_input = RESTART_UNDELIVERED_INPUT,
-        // Legacy Windows owned Jobs provide exact exit independently of whether
-        // a capacity release event was emitted. Admission still checks OS/source
-        // closure and the recorded family. Honor any explicit degraded release.
-        windows_owned_exit = cfg!(windows),
     )
 }
 
@@ -533,8 +527,8 @@ pub struct RetainedGeneration {
     pub agent: String,
     pub generation: i64,
     /// Namespace committed for this exact generation, independent of the
-    /// current data directory's namespace. None means legacy unnamed custody.
-    pub custody_namespace: Option<String>,
+    /// current data directory's namespace.
+    pub custody_namespace: String,
     /// Custody-relevant records only: processes not yet proven exited, plugin
     /// leaders, and one exited witness per boot identity.
     pub processes: Vec<RecordedProcess>,
@@ -816,7 +810,7 @@ impl Store {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(2)?,
                 ))
             })
             .map_err(sql_error!())?
@@ -853,7 +847,7 @@ impl Store {
             Some(RESTART_RETAINED_RESERVATION),
         )?
         .filter(|row| row.generation == generation)
-        .map(|row| row.custody_namespace);
+        .and_then(|row| row.custody_namespace);
         let Some(custody_namespace) = namespace else {
             return Ok(None);
         };
@@ -1103,11 +1097,8 @@ impl Store {
                 ));
             }
             let owner = format!("agent:{agent}#{generation}");
-            let processes = processes::close_restart_custody_processes(
-                &tx,
-                processes::OwnerProcessExit { owner: &owner, now },
-            )
-            .map_err(sql_error!())?;
+            let processes =
+                processes::close_custody_processes(&tx, &owner, now).map_err(sql_error!())?;
             source_state::close_sources(
                 &tx,
                 now,

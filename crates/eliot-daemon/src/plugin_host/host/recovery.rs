@@ -545,7 +545,7 @@ impl PluginHost {
                 .process_custody_namespace(&agent.id, generation)?
                 .ok_or_else(missing)?;
             #[cfg(windows)]
-            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
+            crate::platform::custody::require_local_namespace(&store, &namespace)?;
             let token = store
                 .get_agent_token(&agent.id, generation)?
                 .ok_or_else(missing)?;
@@ -572,14 +572,8 @@ impl PluginHost {
                     "No journal for the retained Agent start",
                 )
             })?;
-        let bootstrap = self.runtime_bootstrap(
-            binding.clone(),
-            &namespace,
-            &agent.id,
-            generation,
-            #[cfg(windows)]
-            identity.host_boot_id.clone(),
-        )?;
+        let bootstrap =
+            self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
         #[cfg(target_os = "linux")]
         if !runtime_platform::is_retained_runtime(&identity) {
             return Err(missing());
