@@ -4,7 +4,7 @@ use crate::platform::data_dir::{DataDir, sync_directory, validate_private_file};
 use eliot_core::ErrorCode;
 use eliot_core::api::{AgentListRequest, AgentListResponse, AgentListRow};
 use eliot_core::{Error, Result};
-use eliot_store::{AgentListFilter, ProjectionReaders, Store};
+use eliot_store::{AgentListFilter, Store};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -180,22 +180,6 @@ fn open_stand_copy(stand: &Path) -> Result<Store> {
     let path = data.path().join(READ_ONLY_STAND_STORE);
     validate_private_file(&path)?;
     Store::open_read_only(&path)
-}
-
-/// Inspect a Store without taking the daemon lock, starting it, or saving windows.
-pub fn preview_store_retention(
-    root: &Path,
-    request: &eliot_core::api::RetentionPreviewRequest,
-) -> Result<eliot_core::api::RetentionPreviewResponse> {
-    request.validate()?;
-    let preview = |store: &Store| store.preview_retention(request, crate::common::now_ms());
-    if read_only_stand_exists(root)? {
-        return preview(&open_stand_copy(root)?);
-    }
-    crate::daemon::require_local_store_owner("preview")?;
-    let data = DataDir::open_existing(root)?;
-    crate::platform::data_dir::validate_store_files(data.path())?;
-    ProjectionReaders::new(data.path().join("eliot.db")).read(preview)
 }
 
 pub fn stand_copy_event_high_water(stand: &Path) -> Result<i64> {

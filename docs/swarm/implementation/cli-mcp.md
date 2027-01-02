@@ -346,7 +346,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **store**
 - `swarm store compact` — rebuild the Store and enable incremental vacuum after a disk-space preflight.
-- `swarm store retention-preview` — estimate retention effects from a read-only Store snapshot.
 
 **provider**
 - `swarm provider holds` — read one bounded page of durable provider holds.

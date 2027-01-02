@@ -103,6 +103,8 @@ impl RetentionConfig {
 /// processes due batches without restarting exhausted families.
 pub(crate) const RETENTION_TICK_ROW_BUDGET: i64 = 10_000;
 pub(crate) const RETENTION_TICK_TIME_BUDGET: Duration = Duration::from_secs(30);
+// A slow commit must not turn the rest of a catch-up into single-row commits.
+const RETENTION_BATCH: i64 = 16;
 
 pub(crate) fn maintenance_join_error(task: &str, error: &tokio::task::JoinError) -> Error {
     let (code, reason) = if error.is_cancelled() {
@@ -181,7 +183,6 @@ pub(crate) async fn run_sweep(
                     || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
         };
         let mut history = true;
-        let mut history_limit = 16;
         let mut writes = RetentionDrain::new(RetentionFamily::Writes);
         let mut cursor = match retention.commands_days {
             Some(days) => Some(store.write(|s, _| s.begin_command_retention(days, now))?),
@@ -195,16 +196,8 @@ pub(crate) async fn run_sweep(
             // Always give manual maintenance its first ordinary-history pass.
             // Once closing, do not start another producer batch.
             if history && (first_visit || !manual_limit_reached(&total)) {
-                let pass = run_history_pass(
-                    store,
-                    readers,
-                    retention,
-                    &mut cursor,
-                    policy,
-                    now,
-                    &mut history_limit,
-                )
-                .await?;
+                let pass =
+                    run_history_pass(store, readers, retention, &mut cursor, policy, now).await?;
                 history =
                     pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
                 total.pruned_through = total.pruned_through.max(pass.pruned_through);
@@ -234,13 +227,20 @@ pub(crate) async fn run_sweep(
             return Ok(total);
         }
         incomplete = remaining;
-        // No rows went away, so no new freelist pages exist: skip the
-        // bounded vacuum (and its WAL frames) until a pass deletes again.
-        if total.rows_deleted() > 0 {
+        // Free pages also survive interrupted sweeps and index drops.
+        loop {
             let space = store.write(|s, _| RetentionBatch::reclaim_space().apply(s))?;
-            total.pages_reclaimed = space.pages_reclaimed;
+            total.pages_reclaimed += space.pages_reclaimed;
             total.freelist_pages = space.freelist_pages;
             total.auto_vacuum_mode = space.auto_vacuum_mode;
+            if space.freelist_pages == 0 || space.pages_reclaimed == 0 {
+                break;
+            }
+            if manual_limit_reached(&total) || stop_requested() {
+                incomplete = true;
+                break;
+            }
+            tokio::task::yield_now().await;
         }
         Ok(finish_sweep(data_root, policy, total).await)
     }
@@ -345,7 +345,6 @@ fn record_sweep(policy: &SecretPolicy, report: &RetentionReport, incomplete: boo
 struct RetentionDrain {
     family: RetentionFamily,
     pending: bool,
-    limit: i64,
 }
 
 impl RetentionDrain {
@@ -353,7 +352,6 @@ impl RetentionDrain {
         Self {
             family,
             pending: true,
-            limit: 16,
         }
     }
 
@@ -368,16 +366,16 @@ impl RetentionDrain {
         if !self.pending {
             return Ok(());
         }
-        let (family, limit) = (self.family, self.limit);
+        let family = self.family;
         let batch = crate::common::read_snapshot(readers, move |reader| {
-            reader.retention_family_batch(family, now, limit)
+            reader.retention_family_batch(family, now, RETENTION_BATCH)
         })
         .await?;
         let Some(batch) = batch else {
             self.pending = false;
             return Ok(());
         };
-        let report = apply_retention_batch(store, policy, batch, &mut self.limit).await?;
+        let report = apply_retention_batch(store, policy, batch).await?;
         // Another sweep can invalidate all prepared keys. Later keys
         // remain durable and are reconsidered on the next wake.
         self.pending = report.rows_deleted() > 0;
@@ -391,7 +389,6 @@ fn apply_retention_batch<'a>(
     store: &'a crate::store_lock::StoreLock,
     policy: &'a SecretPolicy,
     batch: RetentionBatch<'a>,
-    limit: &'a mut i64,
 ) -> impl Future<Output = Result<RetentionReport>> + 'a {
     let queued = std::time::Instant::now();
     let result = store.write(move |s, _| {
@@ -409,10 +406,7 @@ fn apply_retention_batch<'a>(
                 ("lock_hold_us", hold.as_micros() as u64),
             ],
         );
-        // Preserve the existing writer quantum; never hold across discovery
-        // or shrink another family's batch because this lease was slow.
         if hold >= Duration::from_millis(5) {
-            *limit = (*limit / 2).max(1);
             tokio::task::yield_now().await;
         }
         report
@@ -426,14 +420,12 @@ async fn run_history_pass(
     cursor: &mut Option<eliot_store::CommandRetention>,
     policy: &SecretPolicy,
     now: i64,
-    limit: &mut i64,
 ) -> Result<RetentionReport> {
-    let batch_limit = *limit;
     if let Some(mut plan) = cursor.take() {
         let readers = Arc::clone(readers);
         *cursor = Some(
             tokio::task::spawn_blocking(move || {
-                plan.discover(&readers, batch_limit)?;
+                plan.discover(&readers, RETENTION_BATCH)?;
                 Ok::<_, Error>(plan)
             })
             .await
@@ -442,9 +434,8 @@ async fn run_history_pass(
     }
     let events = retention.events_retention_seconds();
     let processes = retention.processes_seconds;
-    let mail = retention.mail_days;
     let (pruned_through, batches) = crate::common::read_snapshot(readers, move |reader| {
-        reader.retention_batches(events, processes, mail, now, batch_limit)
+        reader.retention_batches(events, processes, now, RETENTION_BATCH)
     })
     .await?;
     let mut pass = RetentionReport {
@@ -453,7 +444,7 @@ async fn run_history_pass(
     };
     let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
     for batch in commands.into_iter().chain(batches) {
-        let report = apply_retention_batch(store, policy, batch, limit).await?;
+        let report = apply_retention_batch(store, policy, batch).await?;
         accumulate_retention_pass(&mut pass, report);
     }
     if !pass.command_scan_more {
@@ -484,7 +475,7 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
     writer.compact_to_incremental().unwrap();
-    // More than one logical pass and far more than four pages of live events.
+    // More than one logical pass and more than one vacuum batch.
     for _ in 0..64 {
         writer
             .commit_observe_event(
@@ -515,8 +506,8 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     .await
     .unwrap();
     assert_eq!(logical.events_deleted, 64);
-    assert!(logical.freelist_pages > 4, "{logical:?}");
-    assert!((1..=4).contains(&logical.pages_reclaimed), "{logical:?}");
+    assert_eq!(logical.freelist_pages, 0, "{logical:?}");
+    assert!(logical.pages_reclaimed > 0, "{logical:?}");
     let holds = || {
         crate::rpc_latency::RpcLatencies::default()
             .report(&store)
@@ -544,8 +535,7 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     let idle_holds = holds();
     assert_eq!(idle.pruned_through, logical.pruned_through);
     assert!(idle.pruned_through > 0);
-    // An empty sweep acquires Mail and ProcessesDisabled only; the bounded
-    // vacuum is skipped when nothing was deleted.
+    // An empty sweep only resets the process cursor and checks free space.
     let idle_acquisitions: u64 = idle_holds
         .iter()
         .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))

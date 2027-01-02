@@ -66,16 +66,6 @@ pub(super) fn delete_acknowledged_messages(
         params![cutoff, candidates])
 }
 
-pub(super) fn delete_legacy_advisory_messages(
-    connection: &Connection,
-    ids: &[i64],
-) -> Result<usize> {
-    Ok(db!(connection.execute(
-        "DELETE FROM messages WHERE read_at IS NULL AND id IN (SELECT value FROM json_each(?1))",
-        [encode_json(&ids)?]
-    )))
-}
-
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 

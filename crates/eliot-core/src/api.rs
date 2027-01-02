@@ -180,10 +180,7 @@ pub use instructions::{
     InstructionDeliveryView, InstructionFileStatus, InstructionFileView, InstructionInventoryPath,
     InstructionReadStatus, InstructionSourceStatus,
 };
-pub use maintenance::{
-    MaintenanceRunRequest, MaintenanceRunResponse, RetentionPreviewRequest,
-    RetentionPreviewResponse, RetentionPreviewRow,
-};
+pub use maintenance::{MaintenanceRunRequest, MaintenanceRunResponse};
 pub use monitor_views::{
     FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
     LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,

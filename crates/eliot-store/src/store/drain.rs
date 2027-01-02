@@ -1,13 +1,5 @@
 use super::*;
 
-/// Legacy subject copies have the daemon's thread and report or recovery
-/// envelope for this recipient. A matching thread alone can be ordinary mail.
-pub(crate) const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
-    "sender IN ('owner', 'swarm') AND thread GLOB 'attention-*-advisory'
-     AND (text GLOB ('Eliot attention report for Agent a' || recipient || ' generation *. Incident *')
-          OR text GLOB ('Eliot attention recovery for Agent a' || recipient || ' generation *. Incident *'))
-     AND text GLOB '*See the structured x.user.agent.attention event for details.'";
-
 // Older generations and cancelled Tasks cannot consume queued input. A
 // future generation may still start, and dispatched work must always settle.
 macro_rules! unsettled_commands {

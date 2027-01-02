@@ -879,15 +879,13 @@ compact_on_start = false
 
 Daemon bootstrap writes this template when both `eliot.db` and `config.toml`
 are absent. Fresh private stands use the same template. The Event window
-defaults to 30 days, and explicit event windows continue to apply. Legacy
-child-process, command-history and advisory-mail windows use the saved
-settings. The daemon reads existing configuration in place.
+defaults to 30 days. The daemon reads existing configuration in place.
 `interval_seconds` defaults to 300. `events_seconds` can specify the event
 window in seconds instead of `events_days`. Set at most one of the two. The event
 and exited-child process windows are positive integers. `interval_seconds` allows
-1 through 86,400 seconds. Optional positive `commands_days` and `mail_days` windows
-enable pruning of closed command trees and expired acknowledged or legacy
-advisory mail, respectively.
+1 through 86,400 seconds. Optional positive `commands_days` enables
+pruning of closed command trees. Saved `mail_days` remains visible in settings
+but does not change the seven-day window for acknowledged mail.
 The [Core retention contract](core.md#retention) defines the protected records.
 The commands window leaves the first Owner message of each Agent tree root
 and chat available, including the original command and its input text.
@@ -897,10 +895,8 @@ receipts use that same fixed seven-day lifetime. Migration 184 preserves the
 old expiry horizon for IDs whose receipts may already have been pruned. The
 Store advances that horizon in the same transaction as receipt deletion, so a
 backward clock cannot revive a pruned ID. An exact retained binding still
-reads back its original result. Mail rows outlive the seven-day retry window
-plus twice that margin regardless of `mail_days`, so a removed delivery reads
-`history_gap` on its own mailbox's read paths; a retried ack over it succeeds
-as already acked.
+reads back its original result. A removed delivery returns `history_gap` on
+mailbox reads; a retried ack succeeds as already acked.
 
 `daemon.status` reports the main and WAL file sizes, retention windows, and
 the retained-event watermark `pruned_through`. New Stores reclaim free pages
@@ -912,13 +908,6 @@ This owner-only local command takes the private DataDir lock, refuses to
 operate while a daemon holds it, and does not start a daemon. Before SQLite
 runs `VACUUM`, it reports the estimated required and available bytes and
 requires free space of about twice the combined current `eliot.db` and WAL size.
-Preview proposed windows with `swarm store retention-preview --events-days 30
---processes-seconds 86400 --commands-days 90 --mail-days 90 --json`. Use
-`--events-seconds` instead of `--events-days` for a sub-day event window.
-A read-only Store stand accepts the same command. The arguments apply only
-to that snapshot forecast. The operation starts no daemon and saves no
-configuration.
-
 `compact_on_start` remains opt-in and defaults to `false`; when enabled, startup
 uses the same preflight before the daemon serves requests. Routine retention
 does not run compaction in the live request path.

@@ -1,20 +1,9 @@
-//! Bounded physical retention: expired event-prefix pruning, leaf-first
-//! command/child-set cleanup, exited child process pruning, and mail pruning
-//! through the one Store writer.
-//!
-//! Owning contract: docs/spec/core.md#retention. Deletion is silent (no events
-//! are emitted) and never replays an effect: event pruning stays below every
-//! pending trigger and before Agent-local source pins, advancing
-//! `rule_history_coverage.pruned_through` in
-//! the same transaction, while command/write pruning keeps open work, the
-//! retry window, and every row a live projection still references. Mail
-//! pruning keeps ordinary unread mail; it also removes only expired legacy
-//! advisory rows for terminal Agents.
+//! Bounded physical retention through the Store writer (docs/spec/core.md#retention).
+//! Deletion is silent. Event gaps and filtered replay coverage are recorded
+//! in the same transaction as removal.
 
 use super::*;
 use eliot_core::ErrorCode;
-
-mod preview;
 
 pub(super) fn advance_rule_history_for_deleted_agents_tx(
     tx: &Transaction<'_>,
@@ -25,12 +14,14 @@ pub(super) fn advance_rule_history_for_deleted_agents_tx(
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
 const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
-/// Event retention amortizes commit overhead over one bounded sequence range.
+/// Keep deletes small even when catching up after a long pause.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 32;
 // Task readers use these immutable decision facts even after the general
 // Event replay floor advances past them. Manager mutation Events bind
 // delegated receipts to their originating identities for readback.
-const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
+const EXPIRED_EVENTS: &str = "ts<=?1
+AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints WHERE pending_event_seq<=events.seq)
+AND kind NOT IN (
     'task.stop','task.stop_confirmed','task.stop_unknown',
     'task.integration_stop_after_merge','task.integration_stop_applied',
     'task.verdict_recorded','task.verdict_gate','task.review_accepted','task.review_rejected',
@@ -40,17 +31,27 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.dependency_proposed','task.dependency_edit_rejected',
     'task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
     'remote.mutation','task.manager_mutation'
-)";
-const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
+)
+AND NOT (kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
-      AND state IN ('dispatched')
-)";
-const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints";
+      AND state='dispatched'
+))
+AND NOT (native_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM source_state s
+    WHERE s.agent=events.agent AND s.generation=events.generation
+      AND s.source=events.source AND s.state='open'
+      AND events.seq>=COALESCE(json_extract(s.last_batch_ack,'$.first_seq'),0)
+))
+AND NOT ((task_id IS NOT NULL OR kind GLOB 'task.*') AND EXISTS (
+    SELECT 1 FROM tasks t WHERE t.status NOT IN ('done','cancelled')
+      AND t.id=COALESCE(events.task_id, json_extract(events.data,'$.scope.task'),
+                        json_extract(events.data,'$.task_id'), json_extract(events.data,'$.start.task'))
+))";
 /// Process, command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
 const RETENTION_BATCH_ENTRIES: i64 = 128;
 /// Incremental auto-vacuum work is page-bounded for fairness with writers.
-const INCREMENTAL_VACUUM_PAGES: i64 = 4;
+const INCREMENTAL_VACUUM_PAGES: i64 = 32;
 /// Stream roots in index order. The plan holds any unfinished tree.
 const PRUNE_COMMAND_CANDIDATES_FIRST: &str =
     "SELECT id, created_at FROM commands INDEXED BY commands_prune_roots
@@ -146,14 +147,12 @@ pub enum RetentionFamily {
 enum RetentionOperation<'a> {
     Events {
         cutoff: i64,
-        end: Option<i64>,
-        released: String,
+        candidates: String,
     },
     Commands(&'a mut CommandRetention),
     Writes(WriteRetentionBatch),
     Mail {
         delivery_cutoff: i64,
-        mail_cutoff: Option<i64>,
         acknowledged: String,
     },
     Processes {
@@ -170,7 +169,6 @@ impl Store {
         &self,
         events_seconds: i64,
         processes_seconds: Option<i64>,
-        mail_days: Option<i64>,
         now: i64,
         limit: i64,
     ) -> Result<(i64, Vec<RetentionBatch<'static>>)> {
@@ -178,62 +176,47 @@ impl Store {
         let limit = limit.clamp(1, RETENTION_BATCH_ENTRIES);
         let event_limit = limit.min(RETENTION_EVENT_BATCH_ENTRIES);
         let _snapshot = self.begin_projection()?;
-        let cutoffs = retention_cutoffs(
-            Some(events_seconds),
-            processes_seconds,
-            None,
-            mail_days,
-            now,
-        )?;
-        let cutoff = cutoffs.events.expect("event window supplied");
+        if events_seconds <= 0 || processes_seconds.is_some_and(|seconds| seconds <= 0) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "event and process retention windows must be positive seconds",
+            ));
+        }
+        let seconds_cutoff =
+            |seconds: i64| now.saturating_sub(seconds.saturating_mul(MS_PER_SECOND));
+        let cutoff = seconds_cutoff(events_seconds);
+        let delivery_cutoff = now.saturating_sub(7 * MS_PER_DAY);
         let conn = &self.connection;
         let floor = coverage_pruned_through(conn)?;
-        let prunable = prunable_event_predicate(&prunable_event_kind());
-        let expired = released_event_predicate(&prunable);
-        let released = db!(conn.query_row(
-            &format!("SELECT json_group_array(seq) FROM (
-                SELECT seq FROM events INDEXED BY events_kind WHERE {expired}
-                ORDER BY seq LIMIT {event_limit})"),
-            rusqlite::named_params! { ":release_end": released_event_end(conn, floor)?, ":release_cutoff": cutoff },
-            |row| row.get(0),
-        ));
-        // Even a protected fresh row blocks the contiguous prefix. Later
-        // timestamps can be older; released IDs below the floor are separate.
-        let end: Option<i64> = db!(conn.query_row(
+        // Agent deletion can advance the replay floor over retained events.
+        // Expiry depends on age and live references, never on that floor.
+        let candidates: String = db!(conn.query_row(
             &format!(
-                "SELECT CASE WHEN (SELECT ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1)<=?3
-                 THEN (SELECT MAX(seq) FROM (SELECT seq FROM events WHERE seq>?1 AND {prunable}
-                       ORDER BY seq LIMIT ?2)) END"
+                "SELECT json_group_array(seq) FROM (
+                SELECT seq FROM events INDEXED BY events_expiry WHERE {EXPIRED_EVENTS}
+                ORDER BY ts LIMIT ?2)"
             ),
-            params![floor, event_limit, cutoff],
+            params![cutoff, event_limit],
             |row| row.get(0),
         ));
-        // The writer rechecks only the frozen prefix bound and release IDs.
-        // With neither, it cannot delete or advance coverage.
-        let event_batch = (end.is_some() || released != "[]").then_some(Events {
-            cutoff,
-            end,
-            released,
-        });
-        let acknowledged = db!(conn.query_row(
+        let acknowledged: String = db!(conn.query_row(
             &format!(
                 "SELECT json_group_array(delivery_id) FROM ({})",
                 coordination::ACKNOWLEDGED_MAIL
             ),
-            params![cutoffs.deliveries, limit],
+            params![delivery_cutoff, limit],
             |row| row.get(0),
         ));
         let batches = [
-            event_batch,
-            Some(Mail {
-                delivery_cutoff: cutoffs.deliveries,
-                mail_cutoff: cutoffs.mail,
+            (candidates != "[]").then_some(Events { cutoff, candidates }),
+            (acknowledged != "[]").then_some(Mail {
+                delivery_cutoff,
                 acknowledged,
             }),
             Some(
-                cutoffs
-                    .processes
-                    .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
+                processes_seconds.map_or(ProcessesDisabled, |seconds| Processes {
+                    cutoff: seconds_cutoff(seconds),
+                }),
             ),
         ];
         Ok((
@@ -270,7 +253,7 @@ impl Store {
 }
 
 impl RetentionBatch<'static> {
-    /// The maintenance owner schedules one bounded reclaim per invocation.
+    /// One bounded reclaim per writer acquisition.
     pub fn reclaim_space() -> Self {
         Self(RetentionOperation::ReclaimSpace, 0)
     }
@@ -284,17 +267,9 @@ impl RetentionBatch<'_> {
         let result = (|| {
             let mut report = RetentionReport::default();
             match self.0 {
-                RetentionOperation::Events {
-                    cutoff,
-                    end,
-                    released,
-                } => {
-                    (report.events_deleted, report.pruned_through) = store.prune_events(
-                        cutoff,
-                        end,
-                        &released,
-                        limit.min(RETENTION_EVENT_BATCH_ENTRIES),
-                    )?;
+                RetentionOperation::Events { cutoff, candidates } => {
+                    (report.events_deleted, report.pruned_through) =
+                        store.prune_events(cutoff, &candidates)?;
                 }
                 RetentionOperation::Commands(plan) => {
                     (report.commands_deleted, report.command_scan_more) =
@@ -305,11 +280,13 @@ impl RetentionBatch<'_> {
                 }
                 RetentionOperation::Mail {
                     delivery_cutoff,
-                    mail_cutoff,
                     acknowledged,
                 } => {
-                    report.mail_deleted =
-                        store.prune_mail(delivery_cutoff, mail_cutoff, &acknowledged, limit)?;
+                    report.mail_deleted = db!(coordination::delete_acknowledged_messages(
+                        &store.connection,
+                        delivery_cutoff,
+                        &acknowledged
+                    )) as i64;
                 }
                 RetentionOperation::Processes { cutoff } => {
                     (
@@ -404,58 +381,6 @@ struct SubtreeMember {
     goal_ref: bool,
     config_ref: bool,
     first_owner_message_ref: bool,
-}
-
-struct RetentionCutoffs {
-    events: Option<i64>,
-    processes: Option<i64>,
-    commands: Option<i64>,
-    mail: Option<i64>,
-    deliveries: i64,
-    writes: i64,
-}
-
-fn retention_cutoffs(
-    events_seconds: Option<i64>,
-    processes_seconds: Option<i64>,
-    commands_days: Option<i64>,
-    mail_days: Option<i64>,
-    now: i64,
-) -> Result<RetentionCutoffs> {
-    if events_seconds
-        .into_iter()
-        .chain(processes_seconds)
-        .any(|seconds| seconds <= 0)
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "event and process retention windows must be positive seconds",
-        ));
-    }
-    let seconds_cutoff = |seconds: i64| now.saturating_sub(seconds.saturating_mul(MS_PER_SECOND));
-    let commands_cutoff = commands_days
-        .map(|days| command_cutoff(days, now))
-        .transpose()?;
-    let mail_cutoff = match mail_days {
-        Some(days) => {
-            if days <= 0 {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "retention windows must be positive days",
-                ));
-            }
-            Some(now.saturating_sub(days.saturating_mul(MS_PER_DAY)))
-        }
-        None => None,
-    };
-    Ok(RetentionCutoffs {
-        events: events_seconds.map(seconds_cutoff),
-        processes: processes_seconds.map(seconds_cutoff),
-        commands: commands_cutoff,
-        mail: mail_cutoff,
-        deliveries: now.saturating_sub(7 * MS_PER_DAY),
-        writes: now.saturating_sub(EXTERNAL_CALL_RETENTION_MS),
-    })
 }
 
 fn command_cutoff(days: i64, now: i64) -> Result<i64> {
@@ -567,76 +492,35 @@ impl Store {
         Ok((frames, checkpointed, busy))
     }
 
-    fn prune_events(
-        &mut self,
-        cutoff: i64,
-        end: Option<i64>,
-        candidates: &str,
-        limit: i64,
-    ) -> Result<(i64, i64)> {
+    fn prune_events(&mut self, cutoff: i64, candidates: &str) -> Result<(i64, i64)> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let pruned_through = coverage_pruned_through(&tx)?;
-        let prunable = prunable_event_predicate(&prunable_event_kind());
-        let released =
-            prune_released_events_tx(&tx, pruned_through, cutoff, &prunable, candidates)?;
-        // A formerly pinned row can become eligible after discovery. Cap the
-        // live prefix again and never extend past the prepared upper bound.
-        let batch_end: Option<i64> = db!(tx.query_row(
+        // Recheck only the prepared keys. Coverage and deletion use the exact same set.
+        let (ids, last): (String, Option<i64>) = db!(tx.query_row(
             &format!(
-                "SELECT MAX(seq) FROM (SELECT seq FROM events
-                WHERE seq>?1 AND seq<=?2 AND {prunable} ORDER BY seq LIMIT ?3)"
+                "SELECT json_group_array(seq),MAX(seq) FROM events NOT INDEXED
+                  WHERE seq IN (SELECT value FROM json_each(?2)) AND {EXPIRED_EVENTS}"
             ),
-            params![pruned_through, end, limit],
-            |row| row.get(0),
+            params![cutoff, candidates],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ));
-        let Some(batch_end) = batch_end else {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released, pruned_through));
-        };
-        let end = event_prune_end(&tx, pruned_through, batch_end, cutoff)?.end;
-        if end <= pruned_through {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released, pruned_through));
-        }
-        let filter = format!("seq > ?1 AND seq <= ?2 AND {prunable}");
-        let last_deleted: Option<i64> = tx
-            .query_row(
-                &format!("SELECT MAX(seq) FROM events WHERE {filter}"),
-                params![pruned_through, end],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        let Some(last_deleted) = last_deleted else {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok((released, pruned_through));
-        };
+        let filter = "seq IN (SELECT value FROM json_each(?1))";
         db!(crate::event_coverage::record_event_pruning_tx(
             &tx,
-            &filter,
-            params![pruned_through, last_deleted],
+            filter,
+            [&ids]
         ));
-        let deleted = db!(delete_events_where_tx(
-            &tx,
-            &filter,
-            params![pruned_through, last_deleted],
+        let deleted = db!(delete_events_where_tx(&tx, filter, [&ids]));
+        let floor = db!(tx.query_row(
+            "UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,?1)
+             WHERE singleton=1 RETURNING pruned_through",
+            [last.unwrap_or(0)],
+            |row| row.get(0),
         ));
-        // The allocator row in sqlite_sequence is deliberately untouched: event
-        // ids are never reused and high-water survives prefix deletion.
-        let advanced = db!(tx.execute(
-            "UPDATE rule_history_coverage SET pruned_through = ?1 WHERE singleton = 1",
-            [last_deleted],
-        ));
-        if advanced != 1 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "rule history coverage disappeared",
-            ));
-        }
         commit_transaction(tx, &self.write_faulted)?;
-        Ok((released + deleted as i64, last_deleted))
+        Ok((deleted as i64, floor))
     }
 
     /// Start a command-retention scan. Discovered trees are rechecked
@@ -768,7 +652,7 @@ impl Store {
         // cannot make this pass scan an arbitrarily long prefix.
         let candidates = {
             let mut statement = tx
-                .prepare(&process_retention_candidates(true))
+                .prepare(PROCESS_RETENTION_CANDIDATES)
                 .map_err(sql_error!())?;
             statement
                 .query_map(params![cutoff, after_time, after_row, limit], |row| {
@@ -800,65 +684,6 @@ impl Store {
             .map(|&(rowid, time, _)| (time, rowid));
         Ok((deleted as i64, examined, more))
     }
-
-    /// Delete one bounded batch of terminal Delivery rows by their ack time,
-    /// then apply the configured legacy mail window to unread advisory rows.
-    /// Unread mail remains available.
-    fn prune_mail(
-        &mut self,
-        delivery_cutoff: i64,
-        legacy_mail_cutoff: Option<i64>,
-        acknowledged: &str,
-        limit: i64,
-    ) -> Result<i64> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let deleted = if acknowledged == "[]" {
-            0
-        } else {
-            db!(coordination::delete_acknowledged_messages(
-                &tx,
-                delivery_cutoff,
-                acknowledged
-            ))
-        };
-        let advisory_limit = (limit as usize).saturating_sub(deleted);
-        let mut advisory_cursor = self.retention_attention_advisory_cursor;
-        let mut advisory_deleted = 0;
-        if let Some(cutoff) = legacy_mail_cutoff.filter(|_| advisory_limit > 0) {
-            let (after_time, after_id) = advisory_cursor.unwrap_or((i64::MIN, i64::MIN));
-            let candidates: Vec<(i64, i64, bool)> = {
-                let mut statement = tx
-                    .prepare(&legacy_advisory_retention_candidates(true))
-                    .map_err(sql_error!())?;
-                statement
-                    .query_map(
-                        params![cutoff, after_time, after_id, advisory_limit as i64],
-                        |row| Ok((row.get(1)?, row.get(0)?, row.get(2)?)),
-                    )
-                    .map_err(sql_error!())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?
-            };
-            let candidate_ids: Vec<i64> = candidates
-                .iter()
-                .filter_map(|&(_, id, eligible)| eligible.then_some(id))
-                .collect();
-            if !candidate_ids.is_empty() {
-                advisory_deleted =
-                    coordination::delete_legacy_advisory_messages(&tx, &candidate_ids)?;
-            }
-            advisory_cursor = candidates
-                .last()
-                .filter(|_| candidates.len() == advisory_limit)
-                .map(|&(time, id, _)| (time, id));
-        }
-        commit_transaction(tx, &self.write_faulted)?;
-        self.retention_attention_advisory_cursor = advisory_cursor;
-        Ok((deleted + advisory_deleted) as i64)
-    }
 }
 
 fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> {
@@ -874,66 +699,26 @@ fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> 
     ))
 }
 
-const PROCESS_AGE: &str = "updated_at < ?1";
-const EXITED_CHILD: &str = "state = 'exited' AND role = 'child'";
-const PROCESS_WITHOUT_RESERVATION: &str = "NOT EXISTS (
-    SELECT 1 FROM agents
-    WHERE id = CAST(substr(processes.owner, 8, instr(processes.owner, '#') - 8) AS INTEGER)
-      AND processes.owner = 'agent:a' || id || '#' || capacity_generation
-)";
-const ADVISORY_TERMINAL_RECIPIENT: &str = "EXISTS (
-    SELECT 1 FROM agents a WHERE a.id = messages.recipient AND a.state IN ('stopped','failed','lost')
-)";
-const MAIL_UNREAD: &str = "read_at IS NULL";
-const UNREAD_AGE: &str = "admitted_at <= ?1";
-
-/// Bound the cursor scan before custody checks. The preview reads the same
-/// classified candidates without the per-pass bound.
-fn process_retention_candidates(bounded: bool) -> String {
-    let window = if bounded {
-        "AND (updated_at, rowid) > (?2, ?3) ORDER BY updated_at, rowid LIMIT ?4"
-    } else {
-        ""
-    };
-    format!(
-        "SELECT rowid, updated_at, {PROCESS_WITHOUT_RESERVATION} AS eligible
-        FROM processes INDEXED BY processes_exited_child_updated
-        WHERE {EXITED_CHILD} AND {PROCESS_AGE} {window}"
-    )
-}
-
-fn legacy_advisory_retention_candidates(bounded: bool) -> String {
-    let window = if bounded {
-        "AND (admitted_at, id) > (?2, ?3) ORDER BY admitted_at, id LIMIT ?4"
-    } else {
-        ""
-    };
-    format!(
-        "SELECT id, admitted_at, {ADVISORY_TERMINAL_RECIPIENT} AS eligible, delivery_id
-        FROM messages INDEXED BY messages_prune_legacy_advisory_unread
-        WHERE {MAIL_UNREAD} AND {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}
-          AND {UNREAD_AGE} {window}"
-    )
-}
+const PROCESS_RETENTION_CANDIDATES: &str = "
+    SELECT rowid, updated_at, NOT EXISTS (
+        SELECT 1 FROM agents
+        WHERE id = CAST(substr(processes.owner, 8, instr(processes.owner, '#') - 8) AS INTEGER)
+          AND processes.owner = 'agent:a' || id || '#' || capacity_generation
+    ) AS eligible
+    FROM processes INDEXED BY processes_exited_child_updated
+    WHERE state = 'exited' AND role = 'child' AND updated_at < ?1
+      AND (updated_at, rowid) > (?2, ?3) ORDER BY updated_at, rowid LIMIT ?4";
 
 fn prunable_tree(members: &[SubtreeMember], cutoff: i64) -> bool {
-    command_set_protection(members, cutoff).is_none()
-        && members.iter().any(|m| !m.first_owner_message_ref)
-}
-
-fn command_set_protection(members: &[SubtreeMember], cutoff: i64) -> Option<&'static str> {
-    if members.iter().any(|m| m.workspace_ref) {
-        Some("custody")
-    } else if members
-        .iter()
-        .any(|m| m.is_open() || m.turn_state.is_some() || m.goal_ref || m.config_ref)
-    {
-        Some("live_projection")
-    } else if members.iter().any(|m| m.created_at > cutoff) {
-        Some("recent_set_member")
-    } else {
-        None
-    }
+    members.iter().any(|m| !m.first_owner_message_ref)
+        && !members.iter().any(|m| {
+            m.workspace_ref
+                || m.is_open()
+                || m.turn_state.is_some()
+                || m.goal_ref
+                || m.config_ref
+                || m.created_at > cutoff
+        })
 }
 
 impl SubtreeMember {
@@ -942,152 +727,6 @@ impl SubtreeMember {
     }
 }
 
-struct EventPruneBoundary {
-    end: i64,
-    blocker: Option<&'static str>,
-}
-
-fn prunable_event_kind() -> String {
-    format!(
-        "{PRUNABLE_EVENT_KIND} AND NOT (kind='task.done_submitted' AND EXISTS (
-            SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id')
-              AND t.done_seq=events.seq AND t.status NOT IN ('done','cancelled')
-              AND json_extract(t.result,'$.kind')='change'
-        )) AND NOT (kind='task.blocked_submitted' AND EXISTS (
-            SELECT 1 FROM tasks t WHERE t.id=json_extract(events.data,'$.task_id') AND t.status IN ('claimed','running')
-              AND t.current_attempt_id=json_extract(events.data,'$.scope.attempt_id') AND t.rev=json_extract(events.data,'$.scope.rev')
-        ))"
-    )
-}
-
-fn prunable_event_predicate(kind: &str) -> String {
-    format!("{kind} AND NOT ({PINNED_INTERRUPT_ACK})")
-}
-
-fn released_event_predicate(prunable: &str) -> String {
-    format!(
-        "kind IN ('command.interrupt_acknowledged','task.done_submitted','task.blocked_submitted')
-         AND source='daemon' AND native_id IS NULL
-         AND seq<=:release_end AND ts<=:release_cutoff
-         AND {prunable}"
-    )
-}
-
-fn released_event_end(db: &Connection, pruned_through: i64) -> Result<i64> {
-    let trigger: Option<i64> = db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
-    Ok(trigger.unwrap_or(pruned_through).min(pruned_through))
-}
-
-fn prune_released_events_tx(
-    tx: &Transaction<'_>,
-    pruned_through: i64,
-    cutoff: i64,
-    prunable: &str,
-    candidates: &str,
-) -> Result<i64> {
-    if pruned_through == 0 || candidates == "[]" {
-        return Ok(0);
-    }
-    let release_end = released_event_end(tx, pruned_through)?;
-    let expired = released_event_predicate(prunable);
-    let filter = format!("seq IN (SELECT value FROM json_each(:candidates)) AND {expired}");
-    let bindings = rusqlite::named_params! {
-        ":release_end": release_end, ":release_cutoff": cutoff, ":candidates": candidates
-    };
-    db!(crate::event_coverage::record_event_pruning_tx(
-        tx, &filter, bindings,
-    ));
-    let deleted = db!(delete_events_where_tx(tx, &filter, bindings));
-    Ok(deleted as i64)
-}
-
-/// Expired contiguous prefix below every live cursor. The blocker explains
-/// the first row that prevents advancing the exclusive replay floor.
-fn event_prune_end(
-    tx: &Connection,
-    pruned_through: i64,
-    batch_end: i64,
-    cutoff: i64,
-) -> Result<EventPruneBoundary> {
-    let mut end = batch_end;
-    let mut blocker = None;
-    {
-        let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
-        if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
-            end = pin;
-            blocker = Some("trigger");
-        }
-    }
-    if end <= pruned_through {
-        return Ok(EventPruneBoundary {
-            end: pruned_through,
-            blocker,
-        });
-    }
-    let ceiling = end;
-    // The prefix must be contiguous: stop before the first unexpired row.
-    let first_fresh: Option<i64> = tx
-        .query_row(
-            "SELECT MIN(seq) FROM events WHERE seq > ?1 AND seq <= ?2 AND ts > ?3",
-            params![pruned_through, ceiling, cutoff],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if let Some(fresh) = first_fresh {
-        end = fresh - 1;
-        blocker = Some("contiguous_prefix");
-    }
-    // Only the latest batch of a source can be re-delivered idempotently: a
-    // new batch replaces only its last-batch acknowledgement, so for an open
-    // source pin only events at or after its latest batch start. Older native
-    // events of an open source may go, and one old native event of a
-    // long-lived source never blocks pruning. Native-bound events of closed
-    // sources may go. A NULL batch start (no batch committed yet) pins from
-    // the source's first native event instead of pinning nothing: the
-    // comparison alone would silently disable the pin for that source.
-    let first_pinned: Option<i64> = tx
-        .query_row(
-            "SELECT MIN(e.seq) FROM events e
-             WHERE e.seq > ?1 AND e.seq <= ?2 AND e.native_id IS NOT NULL
-               AND EXISTS (
-                   SELECT 1 FROM source_state s
-                   WHERE s.agent = e.agent AND s.generation = e.generation
-                     AND s.source = e.source AND s.state = 'open'
-                     AND (json_extract(s.last_batch_ack, '$.first_seq') IS NULL
-                          OR e.seq >= json_extract(s.last_batch_ack, '$.first_seq'))
-               )",
-            params![pruned_through, ceiling],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if let Some(pinned) = first_pinned.filter(|pinned| *pinned - 1 < end) {
-        end = pinned - 1;
-        blocker = Some("source");
-    }
-    {
-        // A pause can park the Attempt while its accepted result still awaits verification.
-        let sql = format!(
-            "SELECT MIN(e.seq) {}
-             AND (t.held_reason='blocked:owner_stop' OR
-                  NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent')))
-             AND e.seq>?1 AND e.seq<=?2",
-            super::tasks::PENDING_TASK_DONE
-        );
-        let first_done: Option<i64> =
-            db!(tx.query_row(&sql, params![pruned_through, end], |row| row.get(0)));
-        if let Some(pinned) = first_done {
-            end = pinned - 1;
-            blocker = Some("task_done_submission");
-        }
-    }
-    Ok(EventPruneBoundary {
-        end: end.max(pruned_through),
-        blocker,
-    })
-}
-
-/// Current `rule_history_coverage.pruned_through` for reports when the events
-/// side is disabled.
 pub(crate) fn coverage_pruned_through(connection: &Connection) -> Result<i64> {
     connection
         .query_row(
@@ -1312,36 +951,29 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
             [event.seq],
         )
         .unwrap();
-    // At cutoff 4_000 the first fresh row blocks even the older one behind it.
-    for ts in [4_001, 4_000] {
-        writer
-            .commit_observe_event(
-                None,
-                None,
-                "agent.restart_resume_blocked",
-                serde_json::json!({}),
-                ts,
-            )
-            .unwrap();
-    }
+    writer
+        .commit_observe_event(
+            None,
+            None,
+            "agent.restart_resume_blocked",
+            serde_json::json!({}),
+            4_001,
+        )
+        .unwrap();
     let readers = ProjectionReaders::new(path);
     let (floor, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, None, 5_000, 16))
+        .read(|reader| reader.retention_batches(1, None, 5_000, 16))
         .unwrap();
     assert_eq!(floor, event.seq);
     let event_batch = batches
         .into_iter()
-        .find(|batch| {
-            matches!(&batch.0,
-                RetentionOperation::Events { end: None, released, .. } if released != "[]"
-            )
-        })
+        .find(|batch| matches!(batch.0, RetentionOperation::Events { .. }))
         .expect("released-only event must reach the writer");
     let applied = event_batch.apply(&mut writer).unwrap();
     assert_eq!(applied.events_deleted, 1);
     assert_eq!(applied.pruned_through, floor);
     let (_, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, None, 5_000, 16))
+        .read(|reader| reader.retention_batches(1, None, 5_000, 16))
         .unwrap();
     assert!(
         batches
@@ -1349,13 +981,13 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
             .all(|batch| !matches!(batch.0, RetentionOperation::Events { .. }))
     );
     let (_, batches) = readers
-        .read(|reader| reader.retention_batches(1, None, None, 5_001, 16))
+        .read(|reader| reader.retention_batches(1, None, 5_001, 16))
         .unwrap();
-    let prefix = batches
+    let expired = batches
         .into_iter()
         .find(|batch| matches!(batch.0, RetentionOperation::Events { .. }))
         .expect("the first row expires at the exact cutoff");
-    assert_eq!(prefix.apply(&mut writer).unwrap().events_deleted, 2);
+    assert_eq!(expired.apply(&mut writer).unwrap().events_deleted, 1);
     drop(readers);
     drop(writer);
     temp.close().unwrap();
