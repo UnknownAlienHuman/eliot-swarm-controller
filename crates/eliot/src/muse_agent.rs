@@ -65,6 +65,8 @@ struct Mail {
     prompt: String,
     ticket: String,
     port: u16,
+    #[serde(default)]
+    pickup_since: Option<u128>,
 }
 
 impl Mail {
@@ -268,6 +270,13 @@ struct Session {
 
 impl Session {
     fn await_pickup(&mut self, timeout: Duration) -> Result<()> {
+        // The prompt is still in the mailbox and no start is saved: work
+        // ended the count before the restart, and the prompt that recovers
+        // the Task does not start it again. finish clears the prompt, so a
+        // new turn starts its own count.
+        if self.mail.pickup_since.is_none() && !self.mail.prompt.is_empty() {
+            return Ok(());
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let root = PathBuf::from(&self.mail.worktree);
         let mut watcher =
@@ -283,7 +292,26 @@ impl Session {
                 }
             })?;
         watcher.watch(Path::new(&self.mail.worktree), RecursiveMode::Recursive)?;
-        self.pickup = Some((Instant::now() + timeout, watcher, rx));
+        // The first unanswered prompt starts the count. Its time is saved
+        // in the mailbox, so a prompt that recovers the Task after a daemon
+        // restart goes on with it instead of starting again.
+        let now = eliot_client::startup::daemon_now_ms();
+        let start = *self.mail.pickup_since.get_or_insert(now);
+        let remaining = (start + timeout.as_millis()).saturating_sub(now);
+        let remaining = Duration::from_millis(remaining.min(u64::MAX as u128) as u64);
+        self.pickup = Some((Instant::now() + remaining, watcher, rx));
+        Ok(())
+    }
+
+    // Work took the Task: the count ends, and its saved start goes with it.
+    fn end_pickup(&mut self, dir: &Path) -> Result<()> {
+        self.pickup = None;
+        if self.mail.pickup_since.take().is_some()
+            && let Some((id, _)) = self.request.take()
+        {
+            let handle = self.mail.publish(dir)?;
+            self.request = Some((id, handle));
+        }
         Ok(())
     }
 
@@ -316,6 +344,7 @@ impl Session {
             prompt: String::new(),
             ticket: String::new(),
             port,
+            pickup_since: None,
         };
         if params["sessionId"].is_string()
             && let Ok(bytes) = fs::read(dir.join(format!("{}.json", mail.task)))
@@ -323,6 +352,7 @@ impl Session {
             let old: Mail = serde_json::from_slice(&bytes)?;
             if old.session == mail.session {
                 mail.prompt = old.prompt;
+                mail.pickup_since = old.pickup_since;
             }
         }
         Ok(Self {
@@ -376,6 +406,7 @@ impl Session {
 
     fn finish(&mut self, dir: &Path, reason: Option<&str>) -> Result<()> {
         self.pickup = None;
+        self.mail.pickup_since = None;
         let m = &mut self.mail;
         if !m.prompt.is_empty() {
             fs::remove_file(dir.join(format!("{}.json", m.task)))?;
@@ -427,25 +458,25 @@ impl Session {
 
     async fn run(&mut self, root: &Path, dir: &Path, lines: usize, bytes: &[u8]) -> Result<String> {
         let (ticket, cmd): (String, Command) = serde_json::from_slice(bytes)?;
-        let m = &self.mail;
-        if ticket != m.ticket {
+        if ticket != self.mail.ticket {
             return Err("Task changed; use next".into());
         }
         if matches!(cmd, Command::Status) {
-            return Ok(m.status());
+            return Ok(self.mail.status());
         }
         if matches!(cmd, Command::Next { .. }) {
-            let card = fs::read_to_string(Path::new(&m.worktree).join(".swarm/task.md"))?;
+            let card = fs::read_to_string(Path::new(&self.mail.worktree).join(".swarm/task.md"))?;
             self.unread_steer = false;
             return Ok(format!(
                 "Task: {}\nWorktree: {}\nSession: {}\n\n{card}\n{}\n",
-                m.task, m.worktree, m.session, m.prompt
+                self.mail.task, self.mail.worktree, self.mail.session, self.mail.prompt
             ));
         }
         if self.request.is_none() || self.unread_steer {
             return Err("Task changed; use next".into());
         }
-        self.pickup = None;
+        self.end_pickup(dir)?;
+        let m = &self.mail;
         let (method, text, no_change) = match cmd {
             Command::Read { file } => return self.read(&file, lines),
             Command::Say { text } => {
@@ -495,7 +526,7 @@ async fn serve(root: &Path, dir: &Path, settings: eliot_plugin_muse_agent::Setti
             }, if waiting => {
                 let s = session.as_mut().unwrap();
                 if edited.is_ok() {
-                    s.pickup = None;
+                    s.end_pickup(dir)?;
                     continue;
                 }
                 let (id, _) = s.request.take().unwrap();
