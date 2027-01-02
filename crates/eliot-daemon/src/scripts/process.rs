@@ -449,18 +449,19 @@ impl IntegrationLease {
 #[derive(Clone)]
 pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
-    #[cfg(any(windows, target_os = "linux"))]
-    DetachedCheck {
+    Check {
         output_limit: u64,
-        deadline_at: i64,
+        #[cfg(target_os = "linux")]
+        store: crate::rpc_latency::StoreHandle,
+        #[cfg(target_os = "linux")]
+        run: Box<eliot_store::TaskCheckRun>,
     },
 }
 
 impl ProcessLease {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
-            #[cfg(any(windows, target_os = "linux"))]
-            Self::DetachedCheck { output_limit, .. } => Some(*output_limit),
+            Self::Check { output_limit, .. } => Some(*output_limit),
             Self::Integration(_) => None,
         }
     }
@@ -472,8 +473,7 @@ impl ProcessLease {
     async fn spawn(&self, command: Command) -> Result<OwnedChild, AgentSpawnError> {
         match self {
             Self::Integration(lease) => lease.spawn(command).await,
-            #[cfg(any(windows, target_os = "linux"))]
-            Self::DetachedCheck { .. } => spawn_process(command),
+            Self::Check { .. } => spawn_process(command),
         }
     }
 
@@ -484,8 +484,9 @@ impl ProcessLease {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
-            // The worker's process group was committed before bootstrap.
-            Self::DetachedCheck { .. } => Ok(()),
+            Self::Check { store, run, .. } => {
+                store.admission().await.record_check_process(run, process)
+            }
         }
     }
 }
@@ -939,26 +940,7 @@ pub(crate) async fn run_check_process(
     lease: Option<ProcessLease>,
     stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
 ) -> ProcessOutcome {
-    // Never invent a TTL or restart a timeout at daemon handoff. Only a
-    // finite deadline already bound to the detached run can expire.
-    let timeout = match &lease {
-        #[cfg(any(windows, target_os = "linux"))]
-        Some(ProcessLease::DetachedCheck { deadline_at, .. }) if *deadline_at != i64::MAX => {
-            let remaining = deadline_at.saturating_sub(crate::common::now_ms());
-            Some(Duration::from_millis(remaining.max(0) as u64))
-        }
-        _ => None,
-    };
-    run_supervised_process(
-        command,
-        stdin,
-        timeout,
-        policy,
-        cancellation,
-        lease,
-        stall_tx,
-    )
-    .await
+    run_supervised_process(command, stdin, None, policy, cancellation, lease, stall_tx).await
 }
 
 #[expect(
@@ -1345,8 +1327,7 @@ async fn run_owned_process_inner(
     running.check_executable = check_executable.clone();
 
     let family_grace = match lease {
-        #[cfg(any(windows, target_os = "linux"))]
-        Some(ProcessLease::DetachedCheck { .. }) => FamilyGrace::CheckExit,
+        Some(ProcessLease::Check { .. }) => FamilyGrace::CheckExit,
         _ => FamilyGrace::CommandDeadline,
     };
     let status = match running

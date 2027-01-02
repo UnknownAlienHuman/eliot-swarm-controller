@@ -51,23 +51,6 @@ fn main() -> ExitCode {
     {
         return eliot::muse_agent::entry(env::args_os().skip(1));
     }
-    #[cfg(any(windows, target_os = "linux"))]
-    if env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == eliot_daemon::CHECK_WORKER_ARG)
-    {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return ExitCode::FAILURE;
-        };
-        return if runtime.block_on(eliot_daemon::run_check_worker()).is_ok() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
     if let Some(status) = env::args_os().nth(1)
         && matches!(
             status.to_str(),

@@ -300,8 +300,6 @@ mod writer {
             is_write_faulted() -> bool;
             launch_task_receipt(launch: &SubmitCommand) -> Result<Option<TaskMutationResponse>>;
             list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
-            local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
-            task_check_is_current(run: &TaskCheckRun) -> Result<bool>;
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
             next_task_done_submission(task: &str, now: i64) -> Result<Option<TaskDoneSubmission>>;
@@ -585,8 +583,8 @@ mod writer {
             background_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str, verb: &str) -> Result<bool>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: &mut TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
-            #[cfg(any(windows, target_os = "linux"))]
-            arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
+            #[cfg(target_os = "linux")]
+            record_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
             cancel_handoff_input(principal: &str, request: &CommandCancelRequest, now: i64) -> Result<Change<CommandCancelResponse>>;
@@ -614,7 +612,7 @@ mod writer {
             expire_parked_restart(restart_id: &str, now: i64) -> Result<Change<Option<Error>>>;
             fail_switch(id: &str, error: &Error, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<SwitchResponse>>;
             fence_refused_runtime(agent: &str, generation: i64, namespace: &str) -> Result<bool>;
-            finish_local_check_cleanup(run: &TaskCheckRun) -> Result<()>;
+            finish_local_check_cleanup(run: &TaskCheckRun, now: i64) -> Result<()>;
             finish_switch(work: &SwitchWork, facts: &BriefFacts, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<SwitchResponse>>;
             group_by_content(principal: &str, request: &ChatGroupRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             handoff(principal: &str, request: &HandoffRequest, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, facts: &BriefFacts, now: i64) -> Result<HandoffAdmission>;
@@ -655,7 +653,6 @@ mod writer {
             record_harness_check_passed(harness: &str, version: &str, profile: &str, now: i64) -> Result<()>;
             record_integration_rebuild(prepared: PreparedIntegrationRebuild, now: i64) -> Result<Vec<Event>>;
             record_launch_owner_rules_delivery(command_id: &str, view: &OwnerRulesDeliveryView) -> Result<bool>;
-            record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome, now: i64) -> Result<()>;
             record_native_child_source_gap(producer: &str, producer_generation: i64, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
             record_native_exit_gaps(agent: &str, generation: i64, reason: &str, preserve_pending: bool, now: i64) -> Result<Vec<Event>>;
             record_native_reader_unavailable(agent: &str, generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
@@ -823,7 +820,6 @@ mod writer {
             block_task_export(task_id: &str, rev: i64, reason: &str, notice_id: &str) -> ();
             claim_release(principal: &str, request: &ClaimReleaseRequest;) -> Change<ClaimReleaseResponse>;
             claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;
-            clear_task_check_stall(id: &str;) -> ();
             clear_task_workspace_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
             close_observed_pr_sender(id: &str, boot: &str, process: Option<&ProcessIdentity>) -> bool;
             commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Event;
@@ -862,7 +858,7 @@ mod writer {
             record_handoff_waiting(candidate: &AutomaticHandoff, message: &str, withheld_routes_blocked: bool, fallback_empty: bool;) -> Vec<Event>;
             record_harness_check_failure(harness: &str, version: &str, profile: &str, failure: HarnessCheckFailure<'_>;) -> ();
             record_launch_instruction_delivery(command_id: &str, facts: &InstructionDeliveryView, expected_text: Option<&str>, delivered_text: Option<&str>;) -> bool;
-            record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> ();
+            record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome) -> ();
             #[allow(clippy::too_many_arguments, reason = "Stall evidence is a flat Owner-visible fact row.")]
             record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;

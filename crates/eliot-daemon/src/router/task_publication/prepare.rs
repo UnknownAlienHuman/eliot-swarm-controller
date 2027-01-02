@@ -469,7 +469,7 @@ impl Router {
             };
             let (run, outcome) = if let Some(run) = run.as_deref().filter(|r| r.running) {
                 let Some(outcome) = self.recover_frozen_check(run).await? else {
-                    break;
+                    return Ok(PublicationProgress::CheckReady);
                 };
                 (run, outcome)
             } else {

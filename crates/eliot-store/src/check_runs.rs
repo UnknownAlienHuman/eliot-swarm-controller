@@ -89,7 +89,7 @@ pub enum TaskDoneObservation {
     },
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub struct TaskCheckRun {
     pub id: String,
     pub check_id: String,
@@ -103,22 +103,16 @@ pub struct TaskCheckRun {
     last: bool,
 }
 
-/// The input and readback of one local CheckRun, bound before a writer is armed.
+/// Local check resources and the result awaiting cleanup.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct TaskCheckReceipt {
     pub job_id: String,
-    pub boot_id: String,
-    pub deadline_at: i64,
     #[serde(default)]
     pub cargo_cache_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_series: Option<TaskCheckFailureSeries>,
     #[serde(default)]
     pub cleanup_pending: bool,
-    #[serde(default)]
-    pub armed: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub detached_worker: bool,
     #[serde(default)]
     pub process: Option<ProcessIdentity>,
     #[serde(default)]
@@ -160,15 +154,6 @@ pub enum TaskCheckOutcome {
     },
     Rejected(String),
     Error(String),
-}
-
-const CHECK_INTERRUPTED: &str =
-    "The check process family stopped without a complete result receipt.";
-
-impl TaskCheckOutcome {
-    pub fn interrupted_without_receipt() -> Self {
-        Self::Error(CHECK_INTERRUPTED.to_owned())
-    }
 }
 
 impl Store {
@@ -556,76 +541,37 @@ impl Store {
         )))
     }
 
-    pub fn arm_detached_task_check(
+    #[cfg(target_os = "linux")]
+    pub fn record_check_process(
         &mut self,
         run: &TaskCheckRun,
         process: &ProcessIdentity,
     ) -> Result<()> {
-        if !self.task_check_is_current(run)? {
-            return Err(Error::new(
-                ErrorCode::StaleSubject,
-                "CheckRun authority changed before worker release",
-            ));
-        }
-        self.write_local_check_receipt(run, |receipt| {
-            if !receipt.detached_worker {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "CheckRun has no detached worker",
-                ));
-            }
-            arm_check_receipt(receipt)?;
-            record_check_process(receipt, process)
-        })
+        self.write_check_field(run, "$.process", &encode_json(process)?)
     }
 
     pub fn record_local_check_outcome(
         &mut self,
         run: &TaskCheckRun,
         outcome: TaskCheckOutcome,
-        now: i64,
     ) -> Result<()> {
-        self.write_local_check_receipt(run, |receipt| {
-            if receipt.completed.is_none() {
-                receipt.completed = Some(require_check_evidence(run, outcome));
-            }
+        self.write_check_field(
+            run,
+            "$.completed",
+            &encode_json(&require_check_evidence(run, outcome))?,
+        )
+    }
+
+    fn write_check_field(&mut self, run: &TaskCheckRun, path: &str, value: &str) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE check_runs SET local_receipt=json_set(local_receipt,?3,json(?4))
+                 WHERE id=?1 AND subject_key=?2 AND status IN ('running','superseded')
+                   AND json_extract(local_receipt,'$.completed') IS NULL",
+                params![run.id, run.subject_key, path, value],
+            ));
             Ok(())
-        })?;
-        self.set_check_custody_wait(&run.id, false, now)
-    }
-
-    pub fn local_check_receipt(&self, run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>> {
-        self.ensure_committed_reads()?;
-        let raw: Option<String> = db!(self.connection.query_row(
-            "SELECT local_receipt FROM check_runs WHERE id=?1 AND subject_key=?2",
-            params![run.id, run.subject_key],
-            |row| row.get(0),
-        ));
-        raw.as_deref().map(decode).transpose()
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub fn detached_check_shutdown_receipts(
-        &self,
-        after: &str,
-        limit: u32,
-    ) -> Result<Vec<(String, TaskCheckReceipt)>> {
-        self.ensure_committed_reads()?;
-        let mut stmt = db!(self.connection.prepare(
-            "SELECT id, local_receipt FROM check_runs WHERE id>?1 AND status IN ('running','superseded')
-               AND json_extract(local_receipt,'$.detached_worker')=1
-               AND json_extract(local_receipt,'$.armed')=1
-               AND json_extract(local_receipt,'$.completed') IS NULL
-             ORDER BY id LIMIT ?2",
-        ));
-        let rows = db!(stmt.query_map(params![after, limit], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }));
-        rows.map(|row| {
-            let (id, receipt) = db!(row);
-            Ok((id, decode(&receipt)?))
         })
-        .collect()
     }
 
     pub fn cargo_check_target_has_writer(&self, cache_key: &str) -> Result<bool> {
@@ -640,10 +586,21 @@ impl Store {
         )))
     }
 
-    pub fn finish_local_check_cleanup(&mut self, run: &TaskCheckRun) -> Result<()> {
-        self.write_local_check_receipt(run, |receipt| {
-            receipt.cleanup_pending = false;
-            Ok(())
+    pub fn finish_local_check_cleanup(&mut self, run: &TaskCheckRun, now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            // A lost child is not a failed check. Keep the frozen input, Step
+            // and Attempt; only a still-running check goes back on the queue.
+            db!(tx.execute(
+                "UPDATE check_runs SET
+                   status=CASE WHEN status='running' AND json_extract(local_receipt,'$.completed') IS NULL
+                               THEN 'queued' ELSE status END,
+                   local_receipt=CASE WHEN json_extract(local_receipt,'$.completed') IS NULL THEN NULL
+                                      ELSE json_set(local_receipt,'$.cleanup_pending',json('false')) END
+                 WHERE id=?1 AND subject_key=?2 AND status IN ('running','superseded')",
+                params![run.id, run.subject_key],
+            ));
+            sync_check_stall_wait_tx(tx, &run.id, None, now)?;
+            sync_check_custody_wait_tx(tx, &run.id, false, now)
         })
     }
 
@@ -683,10 +640,6 @@ impl Store {
         })
     }
 
-    pub fn clear_task_check_stall(&mut self, id: &str, now: i64) -> Result<()> {
-        self.task_write(|tx| sync_check_stall_wait_tx(tx, id, None, now))
-    }
-
     pub fn set_check_cleanup_wait(
         &mut self,
         run: &TaskCheckRun,
@@ -710,14 +663,6 @@ impl Store {
                 now,
             )
         })
-    }
-
-    fn write_local_check_receipt(
-        &mut self,
-        run: &TaskCheckRun,
-        update: impl FnOnce(&mut TaskCheckReceipt) -> Result<()>,
-    ) -> Result<()> {
-        self.task_write(|tx| write_check_receipt_tx(tx, &run.id, &run.subject_key, update))
     }
 
     pub fn settle_task_check(
@@ -1418,7 +1363,7 @@ pub(super) fn retry_task_checks_tx(
                 .as_deref()
                 .map(decode::<TaskCheckReceipt>)
                 .transpose()?
-                && (receipt.cleanup_pending || (receipt.armed && receipt.completed.is_none()))
+                && receipt.cleanup_pending
             {
                 return Err(Error::new(
                     ErrorCode::Busy,
@@ -1995,52 +1940,6 @@ fn read_required_run(
     })
 }
 
-fn arm_check_receipt(receipt: &mut TaskCheckReceipt) -> Result<()> {
-    if receipt.armed || receipt.completed.is_some() {
-        return Err(Error::new(
-            ErrorCode::CustodyUnproven,
-            "CheckRun is already armed or complete",
-        ));
-    }
-    receipt.armed = true;
-    Ok(())
-}
-
-fn record_check_process(receipt: &mut TaskCheckReceipt, process: &ProcessIdentity) -> Result<()> {
-    if !receipt.armed
-        || receipt.process.is_some()
-        || (!cfg!(windows) && receipt.boot_id != process.host_boot_id)
-    {
-        return Err(Error::new(
-            ErrorCode::CustodyUnproven,
-            "CheckRun process identity changed",
-        ));
-    }
-    receipt.process = Some(process.clone());
-    Ok(())
-}
-
-fn write_check_receipt_tx(
-    tx: &Transaction<'_>,
-    id: &str,
-    subject: &str,
-    update: impl FnOnce(&mut TaskCheckReceipt) -> Result<()>,
-) -> Result<()> {
-    let raw: String = db!(tx.query_row(
-        "SELECT local_receipt FROM check_runs WHERE id=?1 AND subject_key=?2
-             AND status IN ('running','superseded')",
-        params![id, subject],
-        |row| row.get(0),
-    ));
-    let mut receipt = decode(&raw)?;
-    update(&mut receipt)?;
-    db!(tx.execute(
-        "UPDATE check_runs SET local_receipt=?3 WHERE id=?1 AND subject_key=?2",
-        params![id, subject, encode_json(&receipt)?]
-    ));
-    Ok(())
-}
-
 fn same_check(current: &TaskCheckRun, run: &TaskCheckRun) -> bool {
     current.id == run.id && current.subject_key == run.subject_key
 }
@@ -2485,13 +2384,9 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     tx.commit().unwrap();
     let receipt = TaskCheckReceipt {
         job_id: "fixture".into(),
-        boot_id: "fixture".into(),
-        deadline_at: i64::MAX,
         cargo_cache_key: None,
         failure_series: None,
         cleanup_pending: false,
-        armed: false,
-        detached_worker: false,
         process: None,
         completed: None,
     };

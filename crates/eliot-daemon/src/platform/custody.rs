@@ -870,17 +870,13 @@ impl OwnedChild {
         {
             let _ = leaf;
             let mut command = command;
-            #[cfg(target_os = "linux")]
-            let group = super::unix::worker_group();
-            #[cfg(not(target_os = "linux"))]
-            let group = 0;
-            command.process_group(group);
+            command.process_group(0);
             let child = command
                 .spawn()
                 .map_err(|error| spawn_io_error("spawn process-group child", error))?;
             let identity = child
                 .id()
-                .and_then(|pid| super::unix::capture_child_identity(pid, group).ok());
+                .and_then(|pid| super::unix::capture_process_group_identity(pid).ok());
             Ok(Self {
                 child: UnixChild::Owned(child),
                 identity,

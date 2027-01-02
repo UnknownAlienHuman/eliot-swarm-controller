@@ -568,33 +568,6 @@ impl PublicationGit {
         Ok(checkout)
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) async fn open_prepared_check(
-        job: &Path,
-        repository: (&str, &str),
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Self> {
-        validate_private_root(job)?;
-        let view = job.join("checkout");
-        ensure_no_reparse_path(&view)?;
-        let dir = view.join(".git");
-        ensure_no_reparse_path(&dir)?;
-        repository_binding(repository.0, repository.1).await?;
-        let mut process = GitProcessContext::new("file")?;
-        process.check = Some(job.to_owned());
-        Ok(Self {
-            endpoint: String::new(),
-            view,
-            shutdown,
-            process,
-        })
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn check_directory(root: &Path, job_id: &str) -> Result<PathBuf> {
-        private_view_path(root, job_id)
-    }
-
     pub(crate) fn check_process_environment(
         root: &Path,
         job_id: &str,

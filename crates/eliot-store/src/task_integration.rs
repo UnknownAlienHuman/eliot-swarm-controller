@@ -759,7 +759,7 @@ impl Store {
             let released_pass = current.local_receipt.as_deref()
                 .zip(run.local_receipt.as_deref())
                 .is_some_and(|(current, original)| {
-                    current.job_id == original.job_id && current.boot_id == original.boot_id
+                    current.job_id == original.job_id
                         && !current.cleanup_pending
                         && matches!(
                             (current.completed.as_ref(), &outcome),

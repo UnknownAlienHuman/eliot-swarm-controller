@@ -1214,12 +1214,7 @@ impl Router {
             )
         };
         if let Some(run) = superseded {
-            if self.recover_frozen_check(&run).await?.is_none() {
-                return Err(Error::new(
-                    ErrorCode::CustodyUnproven,
-                    "Superseded CheckRun custody is unresolved",
-                ));
-            }
+            self.recover_frozen_check(&run).await?;
         } else if let Some(submission) = submission {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
@@ -1354,12 +1349,9 @@ impl Router {
     ) -> Result<()> {
         let completed = match &mut work.step {
             TaskCheckStep::Run(run) if run.running => {
-                let outcome = self.recover_frozen_check(run).await?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::CustodyUnproven,
-                        "Task CheckRun custody is unresolved",
-                    )
-                })?;
+                let Some(outcome) = self.recover_frozen_check(run).await? else {
+                    return Ok(());
+                };
                 Some((&*run, outcome))
             }
             TaskCheckStep::Run(run) => {
@@ -1403,14 +1395,7 @@ impl Router {
                     )
                     .await?
                 else {
-                    return if run.running {
-                        Err(Error::new(
-                            ErrorCode::CustodyUnproven,
-                            "Task CheckRun custody is unresolved",
-                        ))
-                    } else {
-                        Ok(())
-                    };
+                    return Ok(());
                 };
                 Some((&*run, outcome))
             }

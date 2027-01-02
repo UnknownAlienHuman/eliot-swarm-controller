@@ -52,7 +52,7 @@ mod status;
 mod swarm_usage;
 mod switch;
 mod task_card;
-pub(crate) mod task_checks;
+mod task_checks;
 mod task_facts;
 mod task_publication;
 mod task_records;

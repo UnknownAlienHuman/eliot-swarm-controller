@@ -1,14 +1,11 @@
-//! The local execution and receipt path shared by both Task check phases.
+//! Local execution shared by both Task check phases.
 
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
-use crate::git_integration::{boot_id, sender_closed};
-
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) mod worker;
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
     ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, run_check_process,
+    wait_for_cancellation,
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
@@ -60,13 +57,8 @@ impl Router {
         phase: CheckPhase<'_>,
         run: &mut TaskCheckRun,
         input: FrozenCheckInput<'_>,
-        shutdown: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> Result<Option<TaskCheckOutcome>> {
-        if run.running {
-            return self.recover_frozen_check(run).await;
-        }
-        // Defer through the caller's retry path before arming the CheckRun.
-        // An empty successful result would immediately requeue Task work.
         if let Some(detail) = self
             .disk_reserve_blocker(Some(std::path::Path::new(input.checkout)))
             .await?
@@ -79,8 +71,7 @@ impl Router {
                 eliot_core::workspace_path_key(input.common_dir).as_bytes(),
             );
             // The target mutex is FIFO. Initial waiters already ahead of a
-            // rebuild yield the permit before arming, then join behind it.
-            // Recovery still goes straight to the target to drain its writer.
+            // rebuild yield the permit, then join behind it.
             let priority = self
                 .inner
                 .workspaces
@@ -124,13 +115,9 @@ impl Router {
         let now = now_ms();
         let mut receipt = TaskCheckReceipt {
             job_id,
-            boot_id: boot_id()?,
-            deadline_at: i64::MAX,
             cargo_cache_key: cargo.as_ref().map(|target| target.key.clone()),
             failure_series: None,
             cleanup_pending: true,
-            armed: false,
-            detached_worker: true,
             process: None,
             completed: None,
         };
@@ -167,23 +154,116 @@ impl Router {
                 }
             }
         }
-        run.running = true;
-        #[cfg(any(windows, target_os = "linux"))]
-        return self
-            .execute_detached_check(
-                phase,
-                run,
-                input,
-                shutdown,
-                cargo.as_ref(),
-                environment_digest,
+        let policy = self.secret_policy_snapshot();
+        let checked: Result<Option<TaskCheckOutcome>> = async {
+            if policy.contains_value(&serde_json::json!(run.command.argv)) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "The check command contains a known credential.",
+                ));
+            }
+            if let Some(cargo) = &cargo {
+                cargo.prepare().await?;
+            }
+            let checkout = PublicationGit::prepare_check_checkout(
+                root,
+                &receipt.job_id,
+                (input.checkout, input.common_dir),
+                input.base,
+                input.tree,
+                input.commit,
+                shutdown.clone(),
             )
-            .await;
-        #[cfg(not(any(windows, target_os = "linux")))]
-        Err(Error::new(
-            ErrorCode::PlatformUnsupported,
-            "Detached checks require Windows or Linux custody",
-        ))
+            .await?;
+            let (program, args) = run
+                .command
+                .argv
+                .split_first()
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "The check command is empty."))?;
+            let mut command = environment.command(program);
+            command.args(args).current_dir(checkout.check_worktree()?);
+            if !self.inner.store.read(|s| s.task_check_is_current(run))? {
+                return Ok(None);
+            }
+            let (cancel, stop) = watch::channel(false);
+            let (stall_tx, mut stalls) = tokio::sync::mpsc::channel(1);
+            let execution = run_check_process(
+                command,
+                Vec::new(),
+                policy.clone(),
+                stop,
+                Some(ProcessLease::Check {
+                    output_limit: run.output_limit,
+                    #[cfg(target_os = "linux")]
+                    store: self.inner.store.clone(),
+                    #[cfg(target_os = "linux")]
+                    run: Box::new(run.clone()),
+                }),
+                Some(stall_tx),
+            );
+            tokio::pin!(execution);
+            let observe = async {
+                let period = Duration::from_secs(1);
+                let mut tick =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                loop {
+                    tokio::select! {
+                        Some(stall) = stalls.recv() => {
+                            self.inner.store.record_task_check_stall(
+                                &run.id, &run.check_id, stall.quiet_ms, stall.cpu_time_ns,
+                                stall.read_bytes, stall.written_bytes, stall.output_bytes,
+                            ).await?;
+                        }
+                        _ = wait_for_cancellation(&mut shutdown) => return Ok(()),
+                        _ = tick.tick() => {
+                            if !self.inner.store.read(|s| s.task_check_is_current(run))? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            };
+            let result = tokio::select! {
+                result = &mut execution => result,
+                stopped = observe => {
+                    cancel.send_replace(true);
+                    execution.await;
+                    return stopped.map(|()| None);
+                }
+            };
+            let capture = match classify_check_run(
+                result,
+                matches!(phase, CheckPhase::Initial(_)),
+                run,
+                &policy,
+            ) {
+                Ok(capture) => capture,
+                Err(outcome) => return Ok(outcome),
+            };
+            checkout
+                .verify_check_checkout(input.base, input.tree, input.commit)
+                .await?;
+            retain_check_output(root, &receipt, run, capture, &policy).map(Some)
+        }
+        .await;
+        // Leave an interrupted run to the normal running/superseded dispatcher.
+        // It releases the checkout after the process group is gone.
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(None);
+        }
+        let Some(outcome) = checked.unwrap_or_else(|error| {
+            Some(TaskCheckOutcome::Error(
+                policy.redact_bounded(&error.message, 4096),
+            ))
+        }) else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .record_local_check_outcome(run, outcome.clone())
+            .await?;
+        self.release_check_resources(run, &receipt).await?;
+        Ok(Some(outcome))
     }
 
     fn cargo_target_path_and_lock(
@@ -282,286 +362,76 @@ impl Router {
         &self,
         run: &TaskCheckRun,
     ) -> Result<Option<TaskCheckOutcome>> {
-        let saved = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.local_check_receipt(run))?;
-        let cargo = match saved.and_then(|receipt| receipt.cargo_cache_key) {
-            Some(key) => Some(self.lock_check_cargo_target(key).await?),
+        let receipt = run.local_receipt.as_deref().ok_or_else(missing_receipt)?;
+        let _cargo = match &receipt.cargo_cache_key {
+            Some(key) => Some(self.lock_check_cargo_target(key.clone()).await?),
             None => None,
         };
-        self.recover_check_outcome(run, cargo.as_ref()).await
-    }
-
-    async fn recover_check_outcome(
-        &self,
-        run: &TaskCheckRun,
-        cargo: Option<&CargoCheckTarget>,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        let saved = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.local_check_receipt(run))?;
-        if let Some(receipt) = saved {
-            if let Some(outcome) = receipt.completed.clone() {
-                return self
-                    .release_check_resources(run, &receipt, outcome, cargo)
-                    .await;
-            }
-            #[cfg(any(windows, target_os = "linux"))]
-            if receipt.detached_worker
-                && receipt.armed
-                && !self.observe_detached_check(run, &receipt).await?
-            {
-                return Ok(None);
-            }
-            let permit = cargo.map(|target| target.permit.clone());
-            if matches!(self.check_writer_stopped(&receipt, permit).await, Ok(true)) {
-                #[cfg(any(windows, target_os = "linux"))]
-                let worker_result = if receipt.detached_worker && receipt.armed {
-                    // Missing, partial and foreign files are all missing proof.
-                    match self.read_detached_check_result(run, &receipt) {
-                        Err(error) if error.code == ErrorCode::SourceIntegrity => None,
-                        result => result?,
-                    }
-                } else {
-                    None
-                };
-                #[cfg(not(any(windows, target_os = "linux")))]
-                let worker_result: Option<TaskCheckOutcome> = None;
-                let settled = {
-                    let mut store = self.inner.store.admission().await;
-                    if let Some(current) = store.local_check_receipt(run)?
-                        && same_check_writer(&receipt, &current)
-                    {
-                        let outcome = if let Some(outcome) = current.completed.clone() {
-                            outcome
-                        } else {
-                            let outcome =
-                                if worker_result.is_some() && store.task_check_is_current(run)? {
-                                    worker_result
-                                } else {
-                                    None
-                                }
-                                .unwrap_or_else(TaskCheckOutcome::interrupted_without_receipt);
-                            store.record_local_check_outcome(run, outcome.clone(), now_ms())?;
-                            outcome
-                        };
-                        Some((current, outcome))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((current, outcome)) = settled {
-                    return self
-                        .release_check_resources(run, &current, outcome, cargo)
-                        .await;
+        if receipt.completed.is_none()
+            && let Some(process) = &receipt.process
+        {
+            // Linux process groups, unlike kill-on-close Jobs, can survive the daemon.
+            #[cfg(target_os = "linux")]
+            if crate::platform::exact_process_alive(process)? {
+                let group = crate::platform::unix::capture_process_group_identity(process.pid)?;
+                if group.identity()? == *process {
+                    crate::platform::unix::terminate_process_group(&group)?;
                 }
             }
+            #[cfg(windows)]
+            if crate::platform::exact_process_alive(process)? {
+                crate::platform::windows::terminate_recorded_process(
+                    process.pid,
+                    process.start_time,
+                )?;
+            }
+            if !crate::git_integration::sender_closed(
+                &receipt.job_id,
+                &process.host_boot_id,
+                true,
+                Some(process),
+            )? {
+                self.inner
+                    .store
+                    .set_check_custody_wait(&run.id, true)
+                    .await?;
+                return Err(Error::new(
+                    ErrorCode::CustodyUnproven,
+                    "Waiting for the check process group to exit",
+                ));
+            }
         }
-        self.inner
-            .store
-            .set_check_custody_wait(&run.id, true)
-            .await?;
-        Ok(None)
-    }
-
-    async fn finish_frozen_check(
-        &self,
-        run: &TaskCheckRun,
-        receipt: &TaskCheckReceipt,
-        outcome: TaskCheckOutcome,
-        cargo: Option<&CargoCheckTarget>,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        self.inner
-            .store
-            .record_local_check_outcome(run, outcome.clone())
-            .await?;
-        self.release_check_resources(run, receipt, outcome, cargo)
-            .await
+        self.release_check_resources(run, receipt).await?;
+        Ok(receipt.completed.clone())
     }
 
     async fn release_check_resources(
         &self,
         run: &TaskCheckRun,
         receipt: &TaskCheckReceipt,
-        outcome: TaskCheckOutcome,
-        cargo: Option<&CargoCheckTarget>,
-    ) -> Result<Option<TaskCheckOutcome>> {
+    ) -> Result<()> {
         let root = self.inner.data_root.clone();
         let job = receipt.job_id.clone();
-        let released = async {
-            tokio::task::spawn_blocking(move || {
-                task_publication::cleanup_check_checkout(&root, &job)
-            })
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::WorkerTaskFailed,
-                    "Check scratch cleanup worker stopped",
-                )
-            })??;
-            if let Some(cargo) = cargo
-                && self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.cargo_check_target_has_writer(&cargo.key))?
-            {
-                return Err(Error::new(
-                    ErrorCode::CustodyUnproven,
-                    "Cargo check target still has an unsettled writer",
-                ));
-            }
-            Ok(())
-        }
-        .await;
+        let released = tokio::task::spawn_blocking(move || {
+            task_publication::cleanup_check_checkout(&root, &job)
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::WorkerTaskFailed,
+                "Check scratch cleanup worker stopped",
+            )
+        })?;
         let mut store = self.inner.store.admission().await;
         if let Err(error) = released {
             let detail = self
                 .secret_policy_snapshot()
                 .redact_bounded(&error.message, 2048);
             store.set_check_cleanup_wait(run, &detail, now_ms())?;
-            return Ok(None);
+            return Err(Error::new(ErrorCode::CustodyUnproven, detail));
         }
-        store.finish_local_check_cleanup(run)?;
-        store.set_check_custody_wait(&run.id, false, now_ms())?;
-        Ok(Some(outcome))
+        store.finish_local_check_cleanup(run, now_ms())
     }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) async fn force_detached_checks(&self) -> Result<()> {
-        let mut after = String::new();
-        loop {
-            let page = self
-                .read_snapshot(move |store| store.detached_check_shutdown_receipts(&after, 64))
-                .await?;
-            let Some((last, _)) = page.last() else {
-                return Ok(());
-            };
-            after = last.clone();
-            // Force has already closed admission. Old receipts can only
-            // settle, never be rebound to another worker under this job ID.
-            let mut jobs = tokio::task::JoinSet::new();
-            for (id, receipt) in page {
-                jobs.spawn_blocking(move || (id, check_writer_stopped_now(&receipt)));
-            }
-            while let Some(outcome) = jobs.join_next().await {
-                let (id, result) = outcome.map_err(|_| {
-                    Error::new(
-                        ErrorCode::WorkerTaskFailed,
-                        "Check shutdown custody worker failed",
-                    )
-                })?;
-                if !matches!(result, Ok(true)) {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "daemon.check_stop_unconfirmed",
-                        &[("check_run", &id)],
-                        result.err().as_ref(),
-                    );
-                }
-            }
-        }
-    }
-
-    pub(super) async fn check_writer_stopped(
-        &self,
-        receipt: &TaskCheckReceipt,
-        cargo_permit: Option<Arc<OwnedMutexGuard<()>>>,
-    ) -> Result<bool> {
-        ulid::Ulid::from_string(&receipt.job_id)
-            .map_err(|_| Error::new(ErrorCode::CustodyUnproven, "Invalid check writer job"))?;
-        // This is a logical key in the existing lock inventory, not a
-        // directory opened or created on disk.
-        let key = self
-            .inner
-            .data_root
-            .join(".check-writer-custody")
-            .join(&receipt.job_id);
-        let key = key.to_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::CustodyUnproven,
-                "Check writer job key is not UTF-8",
-            )
-        })?;
-        let lane = self.inner.workspaces.check_lock(key);
-        let Ok(job_permit) = lane.try_lock_owned() else {
-            return Ok(false);
-        };
-        blocking_check_writer_stopped(receipt.clone(), job_permit, cargo_permit).await
-    }
-}
-
-fn same_check_writer(left: &TaskCheckReceipt, right: &TaskCheckReceipt) -> bool {
-    left.job_id == right.job_id
-        && left.boot_id == right.boot_id
-        && left.armed == right.armed
-        && left.detached_worker == right.detached_worker
-        && left.process == right.process
-        && left.cargo_cache_key == right.cargo_cache_key
-        && left.deadline_at == right.deadline_at
-}
-
-async fn blocking_check_writer_stopped(
-    receipt: TaskCheckReceipt,
-    job_permit: OwnedMutexGuard<()>,
-    cargo_permit: Option<Arc<OwnedMutexGuard<()>>>,
-) -> Result<bool> {
-    tokio::task::spawn_blocking(move || {
-        // Keep both permits through readback even if the async recovery
-        // worker is stopped while the OS call is in flight.
-        let _job_permit = job_permit;
-        let _cargo_permit = cargo_permit;
-        check_writer_stopped_now(&receipt)
-    })
-    .await
-    .map_err(|_| Error::new(ErrorCode::Unknown, "Check writer custody worker stopped"))?
-}
-
-fn check_writer_stopped_now(receipt: &TaskCheckReceipt) -> Result<bool> {
-    if receipt.detached_worker && receipt.armed && receipt.process.is_none() {
-        return Err(Error::new(
-            ErrorCode::CustodyUnproven,
-            "Detached CheckRun has no process identity",
-        ));
-    }
-    let observed = || {
-        sender_closed(
-            &receipt.job_id,
-            &receipt.boot_id,
-            receipt.armed,
-            receipt.process.as_ref(),
-        )
-    };
-    if observed()? {
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        let name = crate::platform::custody::agent_custody_name("integration", &receipt.job_id, 1);
-        if receipt.detached_worker {
-            // A worker can be stopped between identity commit and joining its
-            // Job. Kill its exact recorded birth even if the Job did not exist.
-            if let Some(process) = &receipt.process {
-                crate::platform::windows::terminate_recorded_process(
-                    process.pid,
-                    process.start_time,
-                )?;
-            }
-        }
-        crate::platform::windows::terminate_named_generation_job(&name)?;
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(process) = &receipt.process
-        && boot_id()? == receipt.boot_id
-        && eliot_client::platform::linux_process::recorded_process_alive(
-            process.pid,
-            process.start_time,
-        )?
-    {
-        crate::platform::unix::terminate_recorded_task_group(process.pid, process.start_time)?;
-    }
-    observed()
 }
 
 fn missing_receipt() -> Error {

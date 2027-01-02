@@ -343,7 +343,7 @@ pub(super) fn hold_publication_tx(
     if step.rebuild.is_some()
         && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.running)
     {
-        // Local custody must be reconciled by the check worker.
+        // Wait for the check process to stop.
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
         return Ok(Vec::new());
     }
