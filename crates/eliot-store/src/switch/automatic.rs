@@ -167,9 +167,12 @@ impl Store {
         // Refusals are already verified when the native turn is committed.
         // An Attempt gets its replacement from the Task controller.
         let mut stmt = db!(self.connection.prepare_cached(concat!(
-            "SELECT a.id,a.generation,e.seq,e.kind,b.agent IS NOT NULL,a.state
+            "SELECT a.id,a.generation,e.seq,e.kind,b.id IS NOT NULL,a.state
              FROM agents a
-             LEFT JOIN broken_native_sessions b ON b.agent=a.id AND b.generation=a.generation
+             LEFT JOIN commands b ON b.id=(
+                SELECT id FROM commands WHERE target=a.id AND generation=a.generation
+                  AND state IN ('interrupted','failed','rejected') AND verb IN ('send','compact')
+                  AND json_extract(outcome,'$.native_session_failure')=?6 LIMIT 1)
              LEFT JOIN events e ON e.seq=(
                 SELECT MAX(f.seq) FROM events f INDEXED BY events_handoff_refusals
                  WHERE f.agent=a.id AND f.generation=a.generation
@@ -181,7 +184,7 @@ impl Store {
                AND a.state IN ('idle','failed','lost')
                AND NOT EXISTS(SELECT 1 FROM agent_successors s WHERE s.agent=a.id)
                AND (e.seq IS NOT NULL OR (?1 AND (
-                 b.agent IS NOT NULL OR (a.state='idle' AND EXISTS(SELECT 1 FROM provider_holds
+                 b.id IS NOT NULL OR (a.state='idle' AND EXISTS(SELECT 1 FROM provider_holds
                      WHERE kind IN (SELECT value FROM json_each(?5))))
                  OR (a.state IN ('lost','failed') AND (a.updated_at BETWEEN ?2 AND ?3 OR EXISTS(
                    SELECT 1 FROM events l WHERE l.agent=a.id AND l.generation=a.generation
@@ -197,7 +200,8 @@ impl Store {
                 losses_since,
                 now - LOSS_GRACE_MS,
                 self.startup_recovery.map(|s| s.through),
-                encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?
+                encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?,
+                core::limits::NATIVE_HISTORY_MISSING_TOOL_OUTPUT
             ],
             |r| {
                 let reason = match r.get::<_, Option<String>>(3)?.as_deref() {

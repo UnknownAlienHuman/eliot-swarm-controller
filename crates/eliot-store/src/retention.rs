@@ -1182,8 +1182,7 @@ fn command_tree_query(tree: &str) -> String {
                                          json_extract(c.outcome,'$.code'))
                                 IN ('platform_io','store_io','source_integrity'))))
                   OR EXISTS(SELECT 1 FROM projects p WHERE p.launch_command = c.id)
-                  OR EXISTS(SELECT 1 FROM git_integration_custody j
-                            WHERE j.command_id = c.id AND j.cleaned = 0)),
+                  OR EXISTS(SELECT 1 FROM git_integration_custody j WHERE j.command_id = c.id)),
 
                 EXISTS(
                     SELECT 1 FROM goals g

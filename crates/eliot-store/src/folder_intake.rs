@@ -107,19 +107,17 @@ fn admit_folder_task_tx(
     secrets: &core::SecretPolicy,
     now: i64,
 ) -> Result<tasks::TaskAdmissionOutcome<TaskMutationResponse>> {
-    let existing = assignment::folder_admission_on(tx, &input.assignment_key, &input.brief)?;
-    if let Some(existing) = existing {
-        let Some(task_id) = existing else {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "A legacy Agent already owns this folder brief",
-            ));
-        };
+    if include.is_some_and(|name| name != input.brief) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "assignment brief does not match the requested name",
+        ));
+    }
+    if let Some(task_id) = assignment::folder_task_id(tx, &input.assignment_key, &input.brief)? {
         let response = tasks::folder_task_create_receipt_on(tx, &task_id)?;
         return admission_outcome(response, "trigger.folder_source_replayed", Vec::new());
     }
 
-    assignment::validate_folder_source_on(tx, &input.assignment_key, &input.brief, include)?;
     let request = input.task.as_ref().ok_or_else(|| {
         Error::new(
             ErrorCode::StaleSubject,
@@ -147,13 +145,10 @@ fn admit_folder_task_tx(
         ));
     }
     let created = tasks::create_folder_task_tx(tx, request, workflow_revision, secrets, now)?;
-    assignment::record_folder_source_tx(
-        tx,
-        &input.assignment_key,
-        &input.brief,
-        &created.value.task_id,
-        now,
-    )?;
+    db!(tx.execute(
+        "INSERT INTO assignment_admissions(assignment_key,brief,task_id) VALUES (?1,?2,?3)",
+        params![input.assignment_key, input.brief, created.value.task_id],
+    ));
     admission_outcome(created.value, "trigger.folder_intake", created.events)
 }
 

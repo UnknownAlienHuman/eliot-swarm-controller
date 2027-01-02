@@ -312,8 +312,9 @@ impl Store {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT oid FROM git_committed_oids
-                 WHERE agent = ?1 AND generation = ?2 ORDER BY oid LIMIT ?3",
+                "SELECT DISTINCT json_extract(data,'$.oid') AS oid FROM events
+                 WHERE agent=?1 AND generation=?2 AND source='git' AND kind='git.committed'
+                 ORDER BY oid LIMIT ?3",
             )
             .map_err(sql_error!())?;
         statement
@@ -411,22 +412,23 @@ impl Store {
             events.push(event);
         }
         let view = compute_git_view(&tx, agent_num, generation, snapshot)?;
-        let work_changed = update_git_work_state(
-            &tx,
-            snapshot,
-            baseline.as_ref(),
-            view.head_already_seen,
-            &view.undelivered,
-            &attributed,
-        )?;
+        let head_already_seen = view.head_already_seen;
         persist_git_observation_events(
             &tx,
             agent_num,
             generation,
             snapshot,
             view,
-            attributed,
+            &attributed,
             &mut events,
+        )?;
+        let work_changed = update_git_work_state(
+            &tx,
+            snapshot,
+            baseline.as_ref(),
+            head_already_seen,
+            events.iter().any(|event| event.kind == "git.committed"),
+            &attributed,
         )?;
         if snapshot.complete {
             // Only explicit clean proofs clear attribution, including older generations.
@@ -640,7 +642,6 @@ struct GitView {
     data: Value,
     changed: bool,
     head_already_seen: bool,
-    undelivered: Vec<GitCommit>,
     upstream_moved: Option<core::GitUpstreamMoved>,
 }
 
@@ -726,7 +727,7 @@ fn update_git_work_state(
     snapshot: &GitSnapshot,
     baseline: Option<&GitBaseline>,
     head_already_seen: bool,
-    undelivered: &[GitCommit],
+    new_commit: bool,
     attributed: &[&FileChangeHint],
 ) -> Result<bool> {
     let prior = load_git_work_state(tx, &snapshot.workspace)?;
@@ -774,7 +775,7 @@ fn update_git_work_state(
     };
 
     let head_moved = !head_already_seen && baseline.is_some_and(|old| old.head != snapshot.head);
-    let commit_landed = !undelivered.is_empty()
+    let commit_landed = new_commit
         || (head_moved && commits_ahead.is_some_and(|count| count > 0))
         || (baseline.is_none() && commits_ahead.is_some_and(|count| count > 0))
         || (head_moved && snapshot.base_oid.is_none());
@@ -1264,24 +1265,6 @@ fn compute_git_view(
             &refs,
         );
     }
-    // Keep the exact committed OID in a generation-scoped ledger before
-    // emitting its event. Event retention cannot erase this suppression, and
-    // rewinding within the same generation does not redeliver an OID.
-    let mut undelivered = Vec::new();
-    if snapshot.complete {
-        for commit in &snapshot.commits {
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO git_committed_oids(agent, generation, oid)
-                     VALUES (?1, ?2, ?3)",
-                    params![agent_num, generation, commit.oid],
-                )
-                .map_err(sql_error!())?;
-            if inserted == 1 {
-                undelivered.push(commit.clone());
-            }
-        }
-    }
     let upstream_moved = prior_upstream.as_ref().and_then(|old| {
         let upstream = snapshot.upstream.as_ref()?;
         let branch = snapshot.branch.as_ref()?;
@@ -1312,7 +1295,6 @@ fn compute_git_view(
         data,
         changed,
         head_already_seen,
-        undelivered,
         upstream_moved,
     })
 }
@@ -1323,7 +1305,7 @@ fn persist_git_observation_events(
     generation: i64,
     snapshot: &GitSnapshot,
     view: GitView,
-    attributed: Vec<&FileChangeHint>,
+    attributed: &[&FileChangeHint],
     events: &mut Vec<Event>,
 ) -> Result<()> {
     if view.changed {
@@ -1352,8 +1334,15 @@ fn persist_git_observation_events(
             json!(moved),
         )?);
     }
-    if snapshot.complete {
-        for commit in &view.undelivered {
+    if snapshot.complete && !snapshot.commits.is_empty() {
+        let mut seen = db!(tx.prepare_cached(
+            "SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+             AND source='git' AND kind='git.committed' AND json_extract(data,'$.oid')=?3"
+        ));
+        for commit in &snapshot.commits {
+            if db!(seen.exists(params![agent_num, generation, commit.oid])) {
+                continue;
+            }
             events.push(insert_git_event(
                 tx,
                 agent_num,

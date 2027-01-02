@@ -2,17 +2,6 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-fn assignment_legacy_floor(connection: &Connection, key: &str) -> Result<Option<String>> {
-    connection
-        .query_row(
-            "SELECT cursor FROM assignment_legacy_floors WHERE assignment_key=?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())
-}
-
 fn validate_brief(brief: &str) -> Result<()> {
     if brief.is_empty()
         || brief.len() > 255
@@ -24,11 +13,13 @@ fn validate_brief(brief: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn folder_admission_on(
+pub(super) fn folder_task_id(
     connection: &Connection,
     key: &str,
     brief: &str,
-) -> Result<Option<Option<String>>> {
+) -> Result<Option<String>> {
+    validate_key(key)?;
+    validate_brief(brief)?;
     connection
         .query_row(
             "SELECT task_id FROM assignment_admissions
@@ -38,64 +29,6 @@ pub(super) fn folder_admission_on(
         )
         .optional()
         .map_err(sql_error!())
-}
-
-pub(super) fn validate_folder_source_on(
-    connection: &Connection,
-    key: &str,
-    brief: &str,
-    include: Option<&str>,
-) -> Result<()> {
-    validate_key(key)?;
-    validate_brief(brief)?;
-    if include.is_some_and(|included| included != brief) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "assignment brief does not match the requested name",
-        ));
-    }
-    if folder_admission_on(connection, key, brief)?.is_some() {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "folder brief was already admitted",
-        ));
-    }
-    if assignment_legacy_floor(connection, key)?
-        .is_some_and(|floor| brief <= floor.as_str() && include != Some(brief))
-    {
-        return Err(Error::new(
-            ErrorCode::BriefRequiresInclude,
-            "an older brief requires explicit Owner inclusion",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn record_folder_source_tx(
-    tx: &Transaction<'_>,
-    key: &str,
-    brief: &str,
-    task_id: &str,
-    now: i64,
-) -> Result<()> {
-    validate_key(key)?;
-    validate_brief(brief)?;
-    validate_ulid(task_id)?;
-    tx.execute(
-        "INSERT INTO assignment_admissions(assignment_key,brief,task_id) VALUES (?1,?2,?3)",
-        params![key, brief, task_id],
-    )
-    .map_err(sql_error!())?;
-    tx.execute(
-        "INSERT INTO assignment_legacy_floors(assignment_key,cursor,task_cutover_at)
-         VALUES (?1,'',?2)
-         ON CONFLICT(assignment_key) DO UPDATE SET
-           task_cutover_at=COALESCE(assignment_legacy_floors.task_cutover_at,
-                                    excluded.task_cutover_at)",
-        params![key, now],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
 }
 
 fn validate_key(key: &str) -> Result<()> {
@@ -113,9 +46,7 @@ fn validate_key(key: &str) -> Result<()> {
 impl Store {
     pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
-        validate_key(key)?;
-        validate_brief(brief)?;
-        Ok(folder_admission_on(&self.connection, key, brief)?.flatten())
+        folder_task_id(&self.connection, key, brief)
     }
 
     /// Return the folder-assignment key whose Owner launch created this exact
@@ -153,15 +84,9 @@ impl Store {
         Ok(Some(key))
     }
 
-    pub fn unadmitted_briefs(
-        &self,
-        key: &str,
-        briefs: Vec<String>,
-        include: Option<&str>,
-    ) -> Result<(Vec<String>, bool)> {
+    pub fn unadmitted_briefs(&self, key: &str, briefs: Vec<String>) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         validate_key(key)?;
-        let legacy_floor = assignment_legacy_floor(&self.connection, key)?;
         let mut present = self
             .connection
             .prepare_cached(
@@ -169,20 +94,11 @@ impl Store {
             )
             .map_err(sql_error!())?;
         let mut unadmitted = Vec::new();
-        let mut floor_blocked = false;
         for name in briefs {
-            if present.exists(params![key, name]).map_err(sql_error!())? {
-                continue;
+            if !present.exists(params![key, name]).map_err(sql_error!())? {
+                unadmitted.push(name);
             }
-            if legacy_floor
-                .as_deref()
-                .is_some_and(|floor| name.as_str() <= floor && include != Some(name.as_str()))
-            {
-                floor_blocked = true;
-                continue;
-            }
-            unadmitted.push(name);
         }
-        Ok((unadmitted, floor_blocked))
+        Ok(unadmitted)
     }
 }

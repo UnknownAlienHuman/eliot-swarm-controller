@@ -1271,7 +1271,6 @@ pub(super) fn require_resume_admission_tx(
     explicit_owner_resume: bool,
 ) -> Result<()> {
     let agent_num = parse_agent_id(&agent.id)?;
-    super::native_session_failure::require_usable(tx, agent)?;
     provider_holds::require_unheld_tx(tx, agent)?;
     if agent.archived && !explicit_owner_resume {
         return Err(Error::new(

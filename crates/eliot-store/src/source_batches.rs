@@ -807,11 +807,6 @@ impl Store {
             ));
         }
         let mut views = Vec::with_capacity(names.len());
-        let diagnostic_counts = if generation == current.generation {
-            load_native_diagnostic_counts(&self.connection, &current)?
-        } else {
-            None
-        };
         for source in names {
             let state = load_source_state(&self.connection, agent_num, generation, &source)?
                 .ok_or_else(|| {
@@ -849,9 +844,6 @@ impl Store {
                 "last_batch_id": state.last_batch_id, "last_batch_first_seq": state.last_batch_first_seq,
                 "last_batch_last_seq": state.last_batch_last_seq,
                 "gap_id": state.gap_id, "gap_from": state.gap_from, "gap_to": state.gap_to, "gap_seq": state.gap_seq,
-                "native_diagnostics": if matches!(source.as_str(), "stream" | "observe" | "transcript") {
-                    diagnostic_counts.as_ref()
-                } else { None },
             }));
         }
         if encode_json(&views)?.len() > MAX_PAGE_BYTES {
@@ -927,10 +919,6 @@ impl Store {
             .ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
-        let diagnostic_counts = match self.load_snapshot_agent(agent_num)? {
-            Some(agent) => load_native_diagnostic_counts(&self.connection, &agent)?,
-            None => None,
-        };
         let mut statement = self
             .connection
             .prepare_cached(
@@ -971,7 +959,6 @@ impl Store {
             "last_handoff": state.last_handoff.as_deref().map(decode_json).transpose()?,
             "owners": source_handoff::owner_bindings(&self.connection, agent_num, generation)?,
             "observer_ready": false,
-            "native_diagnostics": diagnostic_counts,
         });
         if encode_json(&state)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
@@ -1885,17 +1872,6 @@ impl Store {
             committed_events.push(stored);
         }
 
-        if dropped_unclassified > 0
-            && let (Some(scope), Some(reference)) =
-                (&projection.native_scope, &projection.native_ref)
-        {
-            db!(tx.execute(
-                "INSERT INTO native_session_unclassified(harness,native_scope,native_ref,admitted,dropped)
-                 VALUES (?1,?2,?3,0,?4)
-                 ON CONFLICT(harness,native_scope,native_ref) DO UPDATE SET dropped=dropped+?4",
-                params![projection.harness, scope, reference, dropped_unclassified]
-            ));
-        }
         let mut ack = committed_ack(&committed_events, batch.cursor, refused);
         ack.dropped_unclassified = dropped_unclassified;
         for command_event in command_events {
@@ -2012,31 +1988,6 @@ fn read_native_wake_cancellation(
         })
     })
     .transpose()
-}
-
-fn load_native_diagnostic_counts(
-    connection: &Connection,
-    agent: &Agent,
-) -> Result<Option<core::api::NativeDiagnosticCounts>> {
-    let (Some(scope), Some(native_ref)) =
-        (agent.native_scope.as_deref(), agent.native_ref.as_deref())
-    else {
-        return Ok(None);
-    };
-    connection
-        .prepare_cached(
-            "SELECT admitted, dropped FROM native_session_unclassified
-         WHERE harness = ?1 AND native_scope = ?2 AND native_ref = ?3",
-        )
-        .map_err(sql_error!())?
-        .query_row(params![agent.harness, scope, native_ref], |row| {
-            Ok(core::api::NativeDiagnosticCounts {
-                unclassified_admitted: row.get(0)?,
-                unclassified_dropped: row.get(1)?,
-            })
-        })
-        .optional()
-        .map_err(sql_error!())
 }
 
 fn source_batch_error(error: Error) -> Error {

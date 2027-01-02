@@ -275,8 +275,11 @@ pub(super) fn failed_generation_exit_basis_tx(
 ) -> Result<Option<String>> {
     connection
         .query_row(
-            "SELECT e.basis FROM failed_generation_exits e JOIN agents a ON a.id=e.agent
-         WHERE e.agent=?1 AND e.generation=?2 AND a.generation=e.generation AND a.state='failed'",
+            "SELECT json_extract(e.data,'$.basis') FROM agents a JOIN events e
+               ON e.agent=a.id AND e.generation=a.generation
+             WHERE a.id=?1 AND a.generation=?2 AND a.state='failed'
+               AND e.source='daemon' AND e.kind='agent.custody_resolved'
+             ORDER BY e.seq DESC LIMIT 1",
             params![agent, generation],
             |row| row.get(0),
         )
@@ -292,14 +295,7 @@ pub(super) fn record_failed_exit(
     reason: &str,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let inserted = tx
-        .execute(
-            "INSERT INTO failed_generation_exits(agent,generation,basis,reason,resolved_at)
-         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(agent,generation) DO NOTHING",
-            params![agent, generation, basis, reason, now],
-        )
-        .map_err(sql_error!())?;
-    if inserted == 0 {
+    if failed_generation_exit_basis_tx(tx, agent, generation)?.is_some() {
         return Ok(Vec::new());
     }
     let closed = processes::close_failed_custody_processes(

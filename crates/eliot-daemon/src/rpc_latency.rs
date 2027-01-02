@@ -843,7 +843,6 @@ mod writer {
             inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Vec<Agent>;
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
-            mark_integration_ref_pending(id: &str, pending: bool) -> ();
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
             track_task_archive(workspace: &TaskWorkspaceCustody, reference: Option<&str>, oid: &str) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;

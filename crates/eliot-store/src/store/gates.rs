@@ -46,7 +46,7 @@ pub(crate) fn repo_git_write_conflicts_tx(
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM git_integration_custody
-                 WHERE common_dir = ?2 AND cleaned = 0 AND command_id <> ?1
+                 WHERE common_dir = ?2 AND command_id <> ?1
              ) OR EXISTS(
              SELECT 1
              FROM commands prior
@@ -228,10 +228,7 @@ const SEND_OUTCOME_GATE_SQL: &str = "SELECT 'turn', turn_id, NULL, state
      FROM commands
      WHERE target = ?1 AND generation = ?2
        AND state = 'dispatched'
-       AND (verb IN ('stop','compact') OR (verb = 'send' AND turn_id IS NULL))
-     UNION ALL
-     SELECT 'session', command_id, NULL, 'broken'
-     FROM broken_native_sessions WHERE agent = ?1 AND generation = ?2";
+       AND (verb IN ('stop','compact') OR (verb = 'send' AND turn_id IS NULL))";
 
 /// Return the exact retained rows that close the durable SEND outcome gate.
 /// `send_outcome_gate_open_except` uses this same projection as its predicate.

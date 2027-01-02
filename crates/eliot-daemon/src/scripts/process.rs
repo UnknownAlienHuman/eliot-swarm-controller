@@ -438,12 +438,6 @@ impl IntegrationLease {
             }
         }
     }
-
-    pub(crate) async fn ref_pending(&self, pending: bool) -> eliot_core::Result<()> {
-        self.store
-            .mark_integration_ref_pending(&self.command_id, pending)
-            .await
-    }
 }
 
 #[derive(Clone)]

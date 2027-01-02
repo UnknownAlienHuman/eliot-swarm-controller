@@ -640,10 +640,6 @@ async fn update_fast_forward(
         Err(_) => return Err(failure("git_integrate_target_checkout_unknown", false)),
     }
 
-    run.lease
-        .ref_pending(true)
-        .await
-        .map_err(|_| failure("git_integrate_target_update_not_started", false))?;
     let reference = format!("refs/heads/{}", target.branch);
     let args = [
         "update-ref",
@@ -652,7 +648,7 @@ async fn update_fast_forward(
         integration_oid,
         &target.expected_oid,
     ];
-    let result = match run_git_effect(git, root, &args, index, run).await {
+    match run_git_effect(git, root, &args, index, run).await {
         Err(_) => Err(failure("git_integrate_target_update_not_started", false)),
         Ok(effect) if !process_cannot_have_effect(&effect) && !process_quiescent(&effect) => {
             Err(failure("git_integrate_target_update_unknown", true))
@@ -716,21 +712,7 @@ async fn update_fast_forward(
                 )),
             }
         }
-    };
-    if (result.is_ok()
-        || result.as_ref().is_err_and(|error| {
-            !error.unknown
-                || matches!(
-                    error.code,
-                    "git_integrate_checkout_race_rolled_back"
-                        | "git_integrate_checkout_race_ref_changed"
-                )
-        }))
-        && run.lease.ref_pending(false).await.is_err()
-    {
-        return result.and_then(|_| Err(failure("git_integrate_ref_custody_unconfirmed", true)));
     }
-    result
 }
 
 pub(crate) async fn execute(

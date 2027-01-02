@@ -36,10 +36,7 @@ impl Router {
         let input =
             match assignment::prepare_trigger_task_source(self, folder, &template, None).await {
                 Ok(input) => input,
-                Err(error)
-                    if error.code == ErrorCode::BriefRequiresInclude
-                        || error.failure_where.as_deref() == Some(assignment::EMPTY_FOLDER) =>
-                {
+                Err(error) if error.failure_where.as_deref() == Some(assignment::EMPTY_FOLDER) => {
                     return Ok(false);
                 }
                 Err(error) => return Err(error),

@@ -362,7 +362,6 @@ error_codes! {
     BranchCheckedOut => "branch_checked_out",
     BranchDeleteRefused => "branch_delete_refused",
     BranchReadFailed => "branch_read_failed",
-    BriefRequiresInclude => "brief_requires_include",
     BriefSettling => "brief_settling",
     Busy => "busy",
     Cancelled => "cancelled",
@@ -492,7 +491,6 @@ error_codes! {
     NativeReadback => "native_readback",
     NativeRejected => "native_rejected",
     NativeScopeUnverified => "native_scope_unverified",
-    NativeSessionBroken => "native_session_broken",
     NativeSessionForeign => "native_session_foreign",
     NativeSessionKept => "native_session_kept",
     NativeSpawn => "native_spawn",
@@ -667,7 +665,6 @@ impl ErrorCode {
         !matches!(
             self,
             Self::BadState
-                | Self::BriefRequiresInclude
                 | Self::Conflict
                 | Self::FrameTooLarge
                 | Self::HandedOff

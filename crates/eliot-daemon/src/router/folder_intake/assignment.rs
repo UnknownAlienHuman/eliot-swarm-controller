@@ -215,14 +215,13 @@ impl QueueObservation {
         readers: &ProjectionReaders,
         key: &str,
         include: Option<&str>,
-    ) -> Result<(Vec<String>, bool)> {
+    ) -> Result<Vec<String>> {
         let root = &self.folder;
         if let Some(name) = include {
             if !exact_brief(root, name)? {
-                return Ok((Vec::new(), false));
+                return Ok(Vec::new());
             }
-            return readers
-                .read(|store| store.unadmitted_briefs(key, vec![name.to_owned()], include));
+            return Ok(vec![name.to_owned()]);
         }
         let stamp = fs::metadata(root).and_then(|m| m.modified()).ok();
         // Take the cache out until success so an error cannot consume a hint.
@@ -235,16 +234,16 @@ impl QueueObservation {
             discovery = stamp.and_then(|stamp| Discovery::start(root, stamp));
             brief_names(root)?
         };
-        let (pending, blocked) = if names.is_empty() {
-            (names, false)
+        let pending = if names.is_empty() {
+            names
         } else {
-            readers.read(|store| store.unadmitted_briefs(key, names, None))?
+            readers.read(|store| store.unadmitted_briefs(key, names))?
         };
-        if !blocked && let Some(mut cache) = discovery {
+        if let Some(mut cache) = discovery {
             cache.pending.clone_from(&pending);
             self.discovery = Some(cache);
         }
-        Ok((pending, blocked))
+        Ok(pending)
     }
 
     fn stable_names(
@@ -310,7 +309,7 @@ fn select_brief(
             ));
         }
     };
-    let (candidates, requires_include) = queue.candidates(readers, key, include)?;
+    let candidates = queue.candidates(readers, key, include)?;
     let mut versions = Vec::with_capacity(candidates.len());
     for name in candidates {
         match fs::symlink_metadata(root.join(&name)) {
@@ -343,17 +342,16 @@ fn select_brief(
         }
         settling = true;
     }
-    selected.ok_or_else(|| match (settling, requires_include && include.is_none()) {
-        (true, _) => Error::new(
-            ErrorCode::BriefSettling,
-            "assignment briefs are still settling",
-        ),
-        (false, true) => Error::new(
-            ErrorCode::BriefRequiresInclude,
-            "an older brief requires explicit Owner inclusion",
-        ),
-        (false, false) => Error::new(ErrorCode::NotFound, "assignment folder has no new brief")
-            .with_where(EMPTY_FOLDER),
+    selected.ok_or_else(|| {
+        if settling {
+            Error::new(
+                ErrorCode::BriefSettling,
+                "assignment briefs are still settling",
+            )
+        } else {
+            Error::new(ErrorCode::NotFound, "assignment folder has no new brief")
+                .with_where(EMPTY_FOLDER)
+        }
     })
 }
 

@@ -58,7 +58,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let mut stmt = db!(self.connection.prepare(
             "SELECT j.command_id FROM git_integration_custody j JOIN commands c ON c.id=j.command_id
-             WHERE j.cleaned=0 AND c.state NOT IN ('dispatched','accepted','queued')
+             WHERE c.state NOT IN ('dispatched','accepted','queued')
                AND (?1 IS NULL OR j.common_dir=?1)"
         ));
         db!(stmt.query_map([common_dir], |row| row.get(0)))
@@ -67,14 +67,10 @@ impl Store {
     }
 
     pub fn integration_cleanup(&mut self, command_id: &str) -> Result<Option<IntegrationCustody>> {
-        self.integration_custody(command_id)
-    }
-
-    fn integration_custody(&self, command_id: &str) -> Result<Option<IntegrationCustody>> {
         self.ensure_committed_reads()?;
         let mut stmt = db!(self.connection.prepare_cached(
             "SELECT command_id,scratch_id,data_root,checkout,common_dir,boot_id,armed,process_identity
-             FROM git_integration_custody WHERE command_id=?1 AND cleaned=0"
+             FROM git_integration_custody WHERE command_id=?1"
         ));
         let mut rows = db!(stmt.query([command_id]));
         let Some(row) = db!(rows.next()) else {
@@ -105,7 +101,7 @@ impl Store {
     pub fn arm_integration_process(&mut self, id: &str) -> Result<()> {
         self.integration_write(
             "UPDATE git_integration_custody SET armed=1,process_identity=NULL
-             WHERE command_id=?1 AND armed=0 AND cleaned=0",
+             WHERE command_id=?1 AND armed=0",
             [id],
         )
     }
@@ -117,7 +113,7 @@ impl Store {
     ) -> Result<()> {
         self.integration_write(
             "UPDATE git_integration_custody SET process_identity=?2
-             WHERE command_id=?1 AND armed=1 AND cleaned=0 AND process_identity IS NULL",
+             WHERE command_id=?1 AND armed=1 AND process_identity IS NULL",
             params![id, encode_json(identity)?],
         )
     }
@@ -125,33 +121,16 @@ impl Store {
     pub fn clear_integration_process(&mut self, id: &str) -> Result<()> {
         self.integration_write(
             "UPDATE git_integration_custody SET armed=0,process_identity=NULL
-             WHERE command_id=?1 AND cleaned=0",
+             WHERE command_id=?1",
             [id],
         )
     }
 
-    pub fn mark_integration_ref_pending(&mut self, id: &str, pending: bool) -> Result<()> {
-        self.integration_write(
-            "UPDATE git_integration_custody SET ref_pending=?2 WHERE command_id=?1 AND cleaned=0",
-            params![id, pending],
-        )
-    }
-
     pub fn complete_integration_cleanup(&mut self, id: &str) -> Result<()> {
-        self.task_write(|tx| {
-            if db!(tx.execute(
-                "UPDATE git_integration_custody SET cleaned=1,armed=0,process_identity=NULL
-                 WHERE command_id=?1 AND cleaned=0",
-                [id],
-            )) != 1
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "integration custody changed",
-                ));
-            }
-            Ok(())
-        })
+        self.integration_write(
+            "DELETE FROM git_integration_custody WHERE command_id=?1",
+            [id],
+        )
     }
 
     fn integration_write(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<()> {

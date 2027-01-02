@@ -196,8 +196,6 @@ fn restart_resume_base_eligibility() -> String {
     AND {RESTART_CHECKOUT_ELIGIBLE}
     AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
     AND a.state IN ('lost', 'stopped') AND a.active_turn IS NULL
-    AND NOT EXISTS (SELECT 1 FROM broken_native_sessions b
-                    WHERE b.agent = a.id AND b.generation = a.generation)
     AND (({interrupted_work}) OR ({clean_idle_session}) OR ({undelivered_input}))
     AND a.capacity_generation IS NULL
     AND a.harness IN (SELECT value FROM json_each(?3))

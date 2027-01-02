@@ -119,7 +119,6 @@ mod agent_edits;
 mod agent_lifecycle;
 mod auth_login;
 mod native_events;
-mod native_session_failure;
 mod observer;
 mod owner_decisions;
 mod owner_inbox;

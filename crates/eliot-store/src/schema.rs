@@ -3,7 +3,10 @@ use eliot_core::ErrorCode;
 
 const BASE: i64 = 252;
 // Append one SQL batch per version, starting at BASE + 1. Never edit a shipped step.
-const UPGRADES: &[&str] = &[include_str!("../migrations/253.sql")];
+const UPGRADES: &[&str] = &[
+    include_str!("../migrations/253.sql"),
+    include_str!("../migrations/254.sql"),
+];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     checked_schema_version(connection)

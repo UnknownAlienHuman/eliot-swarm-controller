@@ -565,8 +565,8 @@ fn project_supervisor_waits(
                 OR subject GLOB 'disk-reserve:*' OR subject GLOB 'store-writer:*'
                 OR subject GLOB 'turn-stall:task:*' OR subject GLOB 'turn-stall:agent:*'
                 OR subject GLOB 'task-check-stall:*' OR (subject GLOB 'git-integration:*' AND EXISTS (
-                   SELECT 1 FROM git_integration_custody j WHERE j.cleaned=0
-                     AND j.command_id=substr(subject,length('git-integration:')+1))))
+                   SELECT 1 FROM git_integration_custody j
+                   WHERE j.command_id=substr(subject,length('git-integration:')+1))))
          UNION ALL
          SELECT 'git:retention:'||json_extract(body,'$.op_id'),min(coalesce(json_extract(body,'$.wait_since'),json_extract(body,'$.created_at'),0)),json_extract(body,'$.wait')
          FROM git_resources WHERE json_valid(body) AND cleanup_state<>'removed'

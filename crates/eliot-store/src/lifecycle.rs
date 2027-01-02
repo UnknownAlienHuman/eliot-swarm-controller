@@ -361,13 +361,6 @@ impl Store {
             id,
             json!({"command_id": id, "state": state_name, "outcome": outcome}),
         )?);
-        events.extend(super::native_session_failure::record_broken_session(
-            tx,
-            &record,
-            state,
-            outcome.as_ref(),
-            now,
-        )?);
         if state == CommandState::Applied {
             super::restart_queue::settle_applied_resume_tx(tx, &record, now, &mut events)?;
         }
