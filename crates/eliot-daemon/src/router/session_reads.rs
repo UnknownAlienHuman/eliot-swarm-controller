@@ -162,7 +162,7 @@ impl Router {
         };
         if route.harness != page.harness
             || !route.has_task_model()
-            || route.process_profile_id() != profile
+            || route.id != profile
             || (!project.profiles.is_empty()
                 && !project.profiles.iter().any(|name| name == profile))
         {

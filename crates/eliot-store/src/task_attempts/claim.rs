@@ -41,14 +41,7 @@ impl Store {
         input: &TaskClaimInput,
         digest: &[u8],
     ) -> Result<Option<TaskClaimOutcome>> {
-        super::tasks::replay_with(
-            conn,
-            &input.op_id,
-            "task-scheduler",
-            "task.claim",
-            digest,
-            decode_legacy_task_claim_value,
-        )
+        super::tasks::replay(conn, &input.op_id, "task-scheduler", "task.claim", digest)
     }
 
     pub(crate) fn claim_task_tx(

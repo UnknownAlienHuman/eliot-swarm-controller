@@ -313,9 +313,9 @@ impl Router {
                 )?
             {
                 crate::config::require_definition_safe(&update.definition, &policy)?;
-                self.inner.store.write(|store, _| {
-                    store.bootstrap_definitions(None, Some(update), false, None)
-                })?;
+                self.inner
+                    .store
+                    .write(|store, _| store.bootstrap_definitions(None, Some(update), None))?;
                 self.signal_task_policy();
             }
             self.inner

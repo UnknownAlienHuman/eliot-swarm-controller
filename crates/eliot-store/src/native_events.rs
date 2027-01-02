@@ -436,9 +436,7 @@ fn interrupt_ack_terminal_on(
     else {
         return Ok(None);
     };
-    Ok(Some(turn.outcome.unwrap_or_else(|| {
-        TurnOutcome::classify_legacy_status(turn.status.as_deref())
-    })))
+    Ok(turn.outcome)
 }
 
 fn settle_acknowledged_interrupt_tx(
@@ -617,12 +615,7 @@ pub(super) fn persist_effects(
                     *completed_at,
                 )?);
                 if native_event.kind == "turn.completed" && *state == TurnState::Completed {
-                    let terminal_outcome = outcome.unwrap_or_else(|| {
-                        TurnOutcome::classify_legacy_status_for_harness(
-                            &next_agent.harness,
-                            status.as_deref(),
-                        )
-                    });
+                    let terminal_outcome = outcome.unwrap_or(TurnOutcome::Interrupted);
                     if terminal_outcome == TurnOutcome::Success
                         && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
                     {

@@ -28,22 +28,16 @@ macro_rules! sql_error {
 }
 
 // Store rows are read by column name so point and page queries share the
-// same decoder, including on read-only snapshots from older releases.
+// same decoder.
 macro_rules! stored_row {
-    ($record:ident, $read:ident, { $($(#[$meta:meta])* $field:ident: $ty:ty,)* }
-        legacy_defaults { $($later:ident: $later_ty:ty,)* }) => {
+    ($record:ident, $read:ident, { $($(#[$meta:meta])* $field:ident: $ty:ty,)* }) => {
         pub(crate) struct $record {
             $($(#[$meta])* pub(crate) $field: $ty,)*
-            $(pub(crate) $later: $later_ty,)*
         }
 
         pub(crate) fn $read(row: &rusqlite::Row<'_>) -> rusqlite::Result<$record> {
             Ok($record {
                 $($field: row.get(stringify!($field))?,)*
-                $($later: match row.get(stringify!($later)) {
-                    Err(rusqlite::Error::InvalidColumnName(_)) => Default::default(),
-                    value => value?,
-                },)*
             })
         }
     };

@@ -261,6 +261,7 @@ impl WorkspaceManager {
     )]
     pub(crate) async fn freeze_launch(
         &self,
+        project: &str,
         repo: &str,
         explicit_branch: Option<&str>,
         base_ref: Option<&str>,
@@ -301,7 +302,7 @@ impl WorkspaceManager {
             .await?;
         let frozen_setup = setup::freeze(profile, Path::new(&frozen.repo_path))?;
         let input = WorkspacePreparationInput {
-            project: frozen.repo_path.clone(),
+            project: project.to_owned(),
             repo_path: frozen.repo_path,
             repo_common_dir: frozen.repo_common_dir,
             requested_branch: frozen.requested_branch,

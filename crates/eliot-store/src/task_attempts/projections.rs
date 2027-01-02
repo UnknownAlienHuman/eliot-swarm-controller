@@ -134,7 +134,7 @@ pub(crate) fn owner_inbox_task_waits(
             )| {
                 let outcome = receipt
                     .as_deref()
-                    .map(decode_legacy_task_claim_outcome)
+                    .map(serde_json::from_str::<TaskClaimOutcome>)
                     .transpose()
                     .map_err(|_| {
                         Error::new(
@@ -253,7 +253,7 @@ impl Store {
             ).optional().map_err(sql_error!())?;
                 receipt
                     .as_deref()
-                    .map(decode_legacy_task_claim_outcome)
+                    .map(serde_json::from_str::<TaskClaimOutcome>)
                     .transpose()
                     .map_err(|_| {
                         Error::new(

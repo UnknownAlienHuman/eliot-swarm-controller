@@ -11,16 +11,9 @@ struct GoalStatePersist {
     counters: GoalCounters,
     #[serde(default)]
     transferred_turns: i64,
-    cadence_anchor_ms: Option<i64>,
     paused_reason: Option<String>,
     blocked_reason: Option<String>,
     scope_base: Option<core::api::GoalScopeBase>,
-    cost_base: Option<GoalCostBase>,
-}
-
-#[derive(Deserialize)]
-struct GoalCostBase {
-    observed_at: Option<i64>,
 }
 
 struct GoalRow {
@@ -53,7 +46,6 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
             .transferred_turns
             .saturating_add(turn_count.saturating_sub(counters.turns_at_set)),
     );
-    let cost_status = goal_cost_status(&row.definition, &counters);
     Ok(GoalView {
         agent: format!("a{}", row.agent_num),
         mode: if row.mode == "eliot" {
@@ -63,7 +55,6 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
         },
         generation: row.generation,
         revision: row.revision,
-        cadence_anchor_ms: row.state.cadence_anchor_ms,
         status: row.state.status,
         paused_reason: row.state.paused_reason,
         blocked_reason: row.state.blocked_reason,
@@ -74,12 +65,6 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
             .scope_base
             .as_ref()
             .map(core::api::GoalScopeBase::start),
-        cost_status,
-        cost_baseline_observed_at: row
-            .state
-            .cost_base
-            .as_ref()
-            .and_then(|base| base.observed_at),
         last_round_key: row.last_round_key,
         updated_at: row.updated_at,
     })
@@ -142,21 +127,6 @@ fn count_turns(connection: &Connection, agent_num: i64, generation: i64) -> Resu
             |row| row.get(0),
         )
         .map_err(sql_error!())
-}
-
-fn goal_cost_status(definition: &GoalDefinition, counters: &GoalCounters) -> String {
-    let Some(limit) = &definition.max_cost else {
-        return "untracked".to_owned();
-    };
-    match counters.cost_spent_micros {
-        Some(spent) => format!(
-            "last recorded cost {}.{:06} {} (accounting only)",
-            spent / 1_000_000,
-            spent % 1_000_000,
-            limit.unit
-        ),
-        None => "no retained cost observation (accounting only)".to_owned(),
-    }
 }
 
 fn require_eliot_mode(mode: &str) -> Result<()> {

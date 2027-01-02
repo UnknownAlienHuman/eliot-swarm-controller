@@ -401,16 +401,11 @@ impl Router {
     pub(super) fn turn_entry_status(turn: &Turn) -> &'static str {
         match turn.state {
             TurnState::Running => "still_running",
-            TurnState::Completed => {
-                let outcome = turn
-                    .outcome
-                    .unwrap_or_else(|| TurnOutcome::classify_legacy_status(turn.status.as_deref()));
-                match outcome {
-                    TurnOutcome::Success => "succeeded",
-                    TurnOutcome::Failure => "failed",
-                    TurnOutcome::Interrupted => "interrupted",
-                }
-            }
+            TurnState::Completed => match turn.outcome.unwrap_or(TurnOutcome::Interrupted) {
+                TurnOutcome::Success => "succeeded",
+                TurnOutcome::Failure => "failed",
+                TurnOutcome::Interrupted => "interrupted",
+            },
         }
     }
 

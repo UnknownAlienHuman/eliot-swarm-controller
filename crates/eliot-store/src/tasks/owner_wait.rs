@@ -306,13 +306,8 @@ pub(crate) fn task_owner_wait_on(
         "analysis" => task_result_wait_on(conn, task, &["task.checks_red", "task.false_done"])?,
         _ => None,
     };
-    if let Some((rev, mut detail)) = result_evidence {
-        if detail.starts_with(LEGACY_SCOPE_FINDING) {
-            if reason == "infra" {
-                let scope = task_scope_at_revision(conn, task, rev)?;
-                detail.push_str(&format!("\nTask write scope: {}", scope.join(", ")));
-                wait.next_step = "Wait for a corrected Task write scope.".to_owned();
-            }
+    if let Some(detail) = result_evidence {
+        if detail.starts_with("Task result changes paths outside its write scope") {
             let action = "Edit the Task if its write scope is incorrect.";
             wait.owner_action = Some(match wait.owner_action {
                 Some(next) => format!("{action} {next}"),

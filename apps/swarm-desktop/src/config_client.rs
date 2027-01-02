@@ -53,8 +53,7 @@ pub async fn save_preferences(
     settings::save_preferences(data_dir, preferences).await
 }
 
-/// Every settings section, its revision and history; imports the legacy
-/// per-user preferences file once when `[desktop]` is absent.
+/// Every settings section, its revision and history.
 pub async fn read_settings(data_dir: &Path) -> Result<SettingsReadResponse> {
     settings::read(data_dir).await
 }

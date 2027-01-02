@@ -27,7 +27,6 @@ pub const AGENT_DATA_SCOPE_ENV: &str = "ELIOT_AGENT_DATA_SCOPE";
 pub const TASK_CREDENTIAL_ENV: &str = "ELIOT_TASK_CREDENTIAL";
 pub const TASK_DATA_SCOPE_ENV: &str = "ELIOT_TASK_DATA_SCOPE";
 pub const SHELL_IDENTITY_DISABLED_ENV: &str = "ELIOT_SHELL_IDENTITY_DISABLED";
-const LEGACY_RUN_IDENTITY_ENV: [&str; 2] = ["ELIOT_RUN_COMMAND_ID", "ELIOT_RUN_TOKEN"];
 const OWNER_IDENTITY_ENV: [&str; 3] = [
     "ELIOT_OWNER_ID",
     "ELIOT_OWNER_TOKEN",
@@ -132,7 +131,6 @@ pub(crate) fn caller_identity_for_target(target: &Path) -> Result<ClientIdentity
             std::env::var_os(TASK_CREDENTIAL_ENV),
             std::env::var_os(TASK_DATA_SCOPE_ENV),
         ],
-        LEGACY_RUN_IDENTITY_ENV.map(std::env::var_os),
         OWNER_IDENTITY_ENV.map(std::env::var_os),
     )?;
     if matches!(identity, ClientIdentity::Owner)
@@ -180,19 +178,12 @@ fn caller_identity_from(
     agent_data_dir: Option<std::ffi::OsString>,
     agent_data_scope: Option<std::ffi::OsString>,
     task_values: [Option<std::ffi::OsString>; 2],
-    legacy_run_values: [Option<std::ffi::OsString>; 2],
     owner_values: [Option<std::ffi::OsString>; 3],
 ) -> Result<ClientIdentity> {
     let has_agent = agent_values.iter().any(Option::is_some)
         || agent_data_dir.is_some()
         || agent_data_scope.is_some();
     let has_task = task_values.iter().any(Option::is_some);
-    if legacy_run_values.iter().any(Option::is_some) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "legacy Run credentials are no longer accepted",
-        ));
-    }
     let has_owner = owner_values.iter().any(Option::is_some);
     let managed_roles = [has_agent, has_task]
         .into_iter()
@@ -292,11 +283,10 @@ fn caller_identity_from(
     Ok(ClientIdentity::Owner)
 }
 
-/// The offline owner tools refuse inherited managed or legacy Run contexts.
+/// The offline owner tools refuse inherited managed contexts.
 pub fn inherited_non_owner_context() -> bool {
     AGENT_IDENTITY_ENV
         .iter()
-        .chain(&LEGACY_RUN_IDENTITY_ENV)
         .any(|name| std::env::var_os(name).is_some())
         || std::env::var_os(AGENT_DATA_DIR_ENV).is_some()
         || std::env::var_os(AGENT_DATA_SCOPE_ENV).is_some()

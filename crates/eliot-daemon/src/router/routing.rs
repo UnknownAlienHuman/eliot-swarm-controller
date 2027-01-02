@@ -179,13 +179,13 @@ impl Router {
                 &route.model,
                 &route.family,
             );
-            let Ok((revision, mut profile)) = self.task_route_profile(&route, None) else {
+            let Ok((revision, mut profile)) = self.task_route_profile(&route) else {
                 continue;
             };
             profile["model"] = json!(route.model);
             let reserve_until = self
                 .quota_reserve_wait(
-                    route.process_profile_id(),
+                    &route.id,
                     &profile,
                     std::time::Instant::now() + crate::adhoc::discovery_budget(),
                 )
@@ -470,11 +470,11 @@ impl Router {
         let Some(source) = routes.route.iter().find(|route| route.id == refused_route) else {
             return Ok(Vec::new());
         };
-        let refused_program = self.profile_cyber_access_program(source.process_profile_id());
+        let refused_program = self.profile_cyber_access_program(&source.id);
         Ok(source
             .fallback_routes(&routes.route)
             .filter(|route| {
-                self.profile_cyber_access_program(route.process_profile_id())
+                self.profile_cyber_access_program(&route.id)
                     .is_some_and(|program| {
                         program != CyberAccessProgram::Standard && Some(program) != refused_program
                     })
@@ -558,7 +558,7 @@ impl Router {
         let candidates: Vec<String> = self
             .cyber_policy_fallbacks(refused_route)?
             .into_iter()
-            .map(|route| route.process_profile_id().to_owned())
+            .map(|route| route.id.clone())
             .filter(|profile| profile != &source.profile)
             .collect();
         if candidates.is_empty() {

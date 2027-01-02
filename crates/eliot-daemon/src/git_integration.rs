@@ -94,7 +94,6 @@ pub(crate) async fn freeze(
         branches,
         caller,
         fast_forward,
-        legacy_timeout_ms: (),
     };
     frozen.validate()?;
     Ok(frozen)

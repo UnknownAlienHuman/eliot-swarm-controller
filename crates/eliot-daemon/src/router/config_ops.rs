@@ -300,7 +300,7 @@ impl Router {
                 let has_route = routes
                     .route
                     .iter()
-                    .any(|route| route.process_profile_id() == name && route.has_task_model());
+                    .any(|route| route.id.as_str() == name && route.has_task_model());
                 if has_route {
                     remaining.retain(|project| !project.allows_profile(name));
                     if remaining.is_empty() {

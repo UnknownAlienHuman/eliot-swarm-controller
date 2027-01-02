@@ -143,7 +143,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         configure_requires_idle_turn: true,
         executable_stems: leak_one(&settings.install.exe_stem),
         version_prefixes: leak_strs(&settings.install.version_prefixes),
-        legacy_result_status: Some(terminal_outcome),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         ..HarnessCapabilities::default()
     }

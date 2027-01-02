@@ -164,10 +164,7 @@ pub(super) fn status(goal: &GoalView) -> (&'static str, Option<String>) {
 /// The goal's state in a few words, for the dialog's context line.
 fn status_words(goal: &GoalView) -> String {
     let (state, reason) = status(goal);
-    let rounds = match goal.definition.max_rounds {
-        Some(max) => format!("round {} of {max}", goal.counters.rounds),
-        None => format!("round {}", goal.counters.rounds),
-    };
+    let rounds = format!("round {}", goal.counters.rounds);
     // The reason is its own sentence after the state and the rounds.
     match reason {
         Some(reason) => format!("{state} · {rounds}. {}.", reason.trim_end_matches('.')),

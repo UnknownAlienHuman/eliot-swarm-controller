@@ -32,13 +32,7 @@ fn edit_task_execution_tx(
     let runtime = if state.status == TaskStatus::Held {
         let aggregate = definition.mode == TaskMode::Aggregate;
         let text = "Read the revised Task definition before continuing.".to_owned();
-        let result_rework = match state.held_reason.as_deref() {
-            Some("infra") if !aggregate => {
-                tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?
-            }
-            _ => false,
-        };
-        let resume = if !aggregate && state.held_edit_can_resume(result_rework) {
+        let resume = if !aggregate && state.held_edit_can_resume() {
             task_held_resume_on(
                 tx,
                 &state,
@@ -52,7 +46,6 @@ fn edit_task_execution_tx(
         };
         Some(TaskEditRuntime::Held {
             aggregate,
-            result_rework,
             resume,
             stop_op_id: format!("edit-stop-{}", request.id),
         })

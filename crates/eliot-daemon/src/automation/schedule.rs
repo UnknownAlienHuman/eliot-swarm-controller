@@ -38,61 +38,7 @@ fn parse_cron_expression(expression: &str) -> Result<Cron, Error> {
     if expression.split_whitespace().count() != 5 {
         return Err(invalid("cron must contain exactly five fields"));
     }
-    let cron = if expression.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-        parse_legacy_cron_expression(expression)
-    } else {
-        Cron::from_str(expression)
-    };
-    cron.map_err(|_| invalid("cron expression is invalid"))
-}
-
-fn parse_legacy_cron_expression(expression: &str) -> Result<Cron, croner::errors::CronError> {
-    // Croner 4 substituted aliases across all fields and read SUN-SUN as 0-7.
-    // Normalize before parsing to retain the slots of persisted expressions.
-    let mut normalized = expression.to_uppercase().replace("-SUN", "-7");
-    for (index, name) in ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
-        .into_iter()
-        .enumerate()
-    {
-        normalized = normalized.replace(name, &index.to_string());
-    }
-    for (index, name) in [
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        normalized = normalized.replace(name, &(index + 1).to_string());
-    }
-    let mut fields: Vec<&str> = normalized.split_whitespace().collect();
-    let (modifier, weekday_field) = fields[4]
-        .strip_prefix('+')
-        .map_or(("", fields[4]), |weekdays| ("+", weekdays));
-    let weekdays: Vec<&str> = weekday_field.split(',').collect();
-    if !weekdays.contains(&"L") {
-        return Cron::from_str(&normalized);
-    }
-
-    // Bare L historically selected no weekday. Preserve that empty weekday
-    // component when the other days are omitted, including its DOM/DOW OR.
-    let days = weekdays
-        .into_iter()
-        .filter(|day| !matches!(*day, "L" | ""))
-        .collect::<Vec<_>>();
-    if matches!(days.as_slice(), ["*" | "?"]) {
-        return Cron::from_str(&normalized);
-    }
-    let weekday_field = if days.is_empty() {
-        format!("{modifier}1")
-    } else {
-        format!("{modifier}{}", days.join(","))
-    };
-    fields[4] = &weekday_field;
-    let mut cron = Cron::from_str(&fields.join(" "))?;
-    if days.is_empty() {
-        cron.pattern.days_of_week = croner::CronPattern::new("").days_of_week;
-    }
-    Ok(cron)
+    Cron::from_str(expression).map_err(|_| invalid("cron expression is invalid"))
 }
 
 fn parse_timezone(name: &str) -> Result<TimeZone, Error> {

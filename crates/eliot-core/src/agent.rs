@@ -477,8 +477,7 @@ pub enum TurnState {
 
 /// Canonical task outcome of one terminal turn, kept separate from its
 /// lifecycle (`TurnState`). Decided at the plugin boundary from the adapter's
-/// native terminal vocabulary; rows written before outcomes existed classify
-/// explicitly from their legacy status and never default to success.
+/// native terminal vocabulary.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOutcome {
@@ -513,25 +512,6 @@ impl TurnOutcome {
             _ => None,
         }
     }
-
-    /// Classify older rows whose native status predates canonical outcomes.
-    pub fn classify_legacy_status(status: Option<&str>) -> Self {
-        match status {
-            Some("completed") => Self::Success,
-            Some("failed") | Some("error") => Self::Failure,
-            _ => Self::Interrupted,
-        }
-    }
-
-    /// Decode a retained native result using its adapter's historical vocabulary.
-    pub fn classify_legacy_status_for_harness(harness: &str, status: Option<&str>) -> Self {
-        api::HarnessCapabilities::of(harness)
-            .legacy_result_status
-            .map_or_else(
-                || Self::classify_legacy_status(status),
-                |decode| decode(status),
-            )
-    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -546,9 +526,7 @@ pub struct Turn {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub usage: Option<TurnUsage>,
-    /// Canonical outcome. Legacy native
-    /// statuses are classified by [`TurnOutcome::classify_legacy_status_for_harness`].
-    /// Trailing field so existing positional wire order stays stable.
+    /// Canonical outcome for a completed turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<TurnOutcome>,
     /// Raw native terminal reason preserved next to the canonical outcome

@@ -571,7 +571,7 @@ fn assignment(root: &std::path::Path) -> (Store, CommandScope, SubmitCommand) {
     let harness = core::api::SUPPORTED_HARNESSES[0];
     let routes=serde_json::from_value(json!({"account":{"a":{"max_live":3,"reserve":0}},
         "route":[{"id":"r","harness":harness,"model":"m","family":"fixture","account":"a","priority":0,
-        "fallback":[],"price":"unknown","verified_version":"1"}]})).unwrap();
+        "fallback":[],"price":"unknown"}]})).unwrap();
     store
         .bootstrap_definitions(
             Some(&WorkflowDefinition::default()),
@@ -579,7 +579,6 @@ fn assignment(root: &std::path::Path) -> (Store, CommandScope, SubmitCommand) {
                 expected_rev: 0,
                 definition: routes,
             }),
-            false,
             None,
         )
         .unwrap();
@@ -592,7 +591,7 @@ fn assignment(root: &std::path::Path) -> (Store, CommandScope, SubmitCommand) {
         rev: 1,
     };
     let route = json!({"route_id":"r","routes_rev":1,"account_id":"a","model":"m","harness":harness,
-       "verified_version":"1","process_profile_id":"r","process_profile_rev":core::api::process_profile_revision(&profile,None).unwrap()});
+       "process_profile_id":"r","process_profile_rev":core::api::process_profile_revision(&profile).unwrap()});
     store.connection.execute(
        "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
           budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)

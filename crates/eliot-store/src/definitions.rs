@@ -6,9 +6,8 @@ use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
     NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RoutesDefinition,
     RoutesEditRequest, RoutesGetResponse, TriggerDefinition, TriggersDefinition,
-    TriggersEditRequest, TriggersEditResponse, TriggersGetResponse, UNVERIFIED_ROUTE_VERSION,
-    WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
-    default_legacy_profile_account_id, seeded_profile_route_id,
+    TriggersEditRequest, TriggersEditResponse, TriggersGetResponse, WorkflowDefinition,
+    WorkflowEditRequest, WorkflowGetResponse, profile_account_id, seeded_profile_route_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -129,21 +128,7 @@ impl Store {
             request.expected_rev,
             &request.definition,
             now,
-            |tx, revision, definition| {
-                definition.validate()?;
-                if definition
-                    .route
-                    .iter()
-                    .any(|route| route.legacy_profile.is_some())
-                {
-                    let previous = routes(tx)?.definition;
-                    definition.require_retained_profile_routes(previous.as_ref())?;
-                }
-                if revision == 1 {
-                    capacity::migrate_account_bindings_tx(tx, definition)?;
-                }
-                Ok(())
-            },
+            |_, _, definition| definition.validate(),
         )?;
         let definition = at_revision(&self.connection, ROUTES, rev)?;
         Ok(Change {
@@ -248,7 +233,6 @@ impl Store {
         &mut self,
         workflow: Option<&WorkflowDefinition>,
         routes: Option<SettingsRouteUpdate>,
-        seed_retained_routes: bool,
         config: Option<&ExtensionConfig>,
     ) -> Result<()> {
         if workflow.is_none() && routes.is_none() && config.is_none() {
@@ -272,18 +256,12 @@ impl Store {
             insert_definition(&tx, CONFIG, 1, config)?;
         }
         if let Some(update) = routes {
-            let mut routes = update.definition;
+            let routes = update.definition;
             if update.expected_rev != 0 {
                 routes.validate()?;
                 accept_profile_routes_tx(&tx, update.expected_rev, &routes)?;
             } else if revision(&tx, ROUTES)? == 0 {
-                if seed_retained_routes {
-                    seed_retained_profiles(&tx, &mut routes)?;
-                } else {
-                    routes.require_retained_profile_routes(None)?;
-                }
                 routes.validate()?;
-                capacity::migrate_account_bindings_tx(&tx, &routes)?;
                 insert_definition(&tx, ROUTES, 1, &routes)?;
             }
         }
@@ -317,51 +295,6 @@ fn selected_route(conn: &Connection, route_id: &str) -> Result<RouteDefinition> 
         })
 }
 
-fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -> Result<()> {
-    let mut statement = tx
-        .prepare(
-            "SELECT profile, harness, profile_snapshot FROM agents WHERE observe_only = 0
-         AND (capacity_generation IS NOT NULL OR (archived = 0 AND native_ref IS NOT NULL))
-         ORDER BY updated_at DESC, id DESC",
-        )
-        .map_err(sql_error!())?;
-    let agents = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for agent in agents {
-        let (profile, harness, snapshot) = agent.map_err(sql_error!())?;
-        if !core::api::is_supported_harness(&harness) {
-            continue;
-        }
-        let snapshot = decode_json(&snapshot)?;
-        let account = snapshot["account"].as_str();
-        let scope = match account {
-            Some(account) => format!("account:{account}"),
-            None => format!("profile:{profile}"),
-        };
-        let max_live = snapshot["capacity_scopes"].as_array().and_then(|scopes| {
-            scopes
-                .iter()
-                .find(|bound| bound["scope"].as_str() == Some(scope.as_str()))
-                .and_then(|bound| bound["max_live"].as_u64())
-        });
-        routes.seed_profile_route(
-            &profile,
-            &harness,
-            profile_model(&snapshot),
-            account,
-            max_live,
-        );
-    }
-    Ok(())
-}
-
 fn next_revision(current: i64) -> Result<i64> {
     current
         .checked_add(1)
@@ -376,11 +309,9 @@ fn insert_definition(
 ) -> Result<()> {
     let encoded = serde_json::to_string(definition)
         .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be serialized"))?;
-    // The insert trigger rejects non-objects; callers pass object structs.
     tx.execute(
-        "INSERT INTO accepted_definitions(kind, revision, definition, codec_version)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![kind, revision, encoded, DEFINITION_CODEC],
+        "INSERT INTO accepted_definitions(kind, revision, definition) VALUES (?1, ?2, ?3)",
+        params![kind, revision, encoded],
     )
     .map_err(sql_error!())?;
     Ok(())
@@ -411,17 +342,17 @@ fn revision(conn: &Connection, kind: &str) -> Result<i64> {
 }
 
 fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Option<T>)> {
-    let row: Option<(i64, String, i64)> = conn
+    let row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT revision, definition, codec_version FROM accepted_definitions
+            "SELECT revision, definition FROM accepted_definitions
          WHERE kind = ?1 ORDER BY revision DESC LIMIT 1",
             [kind],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
     match row {
-        Some((rev, raw, codec)) => Ok((rev, Some(decode_accepted(kind, rev, codec, &raw)?))),
+        Some((rev, raw)) => Ok((rev, Some(decode_accepted(kind, rev, &raw)?))),
         None => Ok((0, None)),
     }
 }
@@ -476,48 +407,29 @@ fn definition_at_revision<T: DeserializeOwned>(
     kind: &str,
     rev: i64,
 ) -> Result<Option<T>> {
-    let row: Option<(String, i64)> = conn
+    let row: Option<String> = conn
         .query_row(
-            "SELECT definition, codec_version FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
+            "SELECT definition FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
             params![kind, rev],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sql_error!())?;
-    row.map(|(raw, codec)| decode_accepted(kind, rev, codec, &raw))
-        .transpose()
+    row.map(|raw| decode_accepted(kind, rev, &raw)).transpose()
 }
 
-const DEFINITION_CODEC: i64 = 1;
 const DEFINITION_DECODE_LOCATION: &str = "store.definition.decode";
 
-/// Decode failures are scoped to one accepted revision, including future codecs.
+/// Decode failures are scoped to one accepted revision.
 pub fn is_definition_decode_failure(error: &Error) -> bool {
     error.failure_where.as_deref() == Some(DEFINITION_DECODE_LOCATION)
 }
 
-fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &str) -> Result<T> {
-    let decoded = match codec {
-        0 | DEFINITION_CODEC => serde_json::from_str(raw).ok().or_else(|| {
-            if kind != TRIGGERS {
-                return None;
-            }
-            // A firing can still pin a folder definition predating removal
-            // of max_busy. Keep new edits and all other fields strict.
-            let mut value: Value = serde_json::from_str(raw).ok()?;
-            for trigger in value.get_mut("trigger")?.as_array_mut()? {
-                if let Some(folder) = trigger.get_mut("folder") {
-                    folder.as_object_mut()?.remove("max_busy");
-                }
-            }
-            serde_json::from_value(value).ok()
-        }),
-        _ => None,
-    };
-    decoded.ok_or_else(|| {
+fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, raw: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
-            format!("Accepted {kind} revision {rev} (codec {codec}) could not be decoded. Owner can publish a compatible definition with {kind}.edit using expected_rev {rev}. For a pinned revision, use a release that supports that revision."),
+            format!("Accepted {kind} revision {rev} could not be decoded. Owner can publish a compatible definition with {kind}.edit using expected_rev {rev}. For a pinned revision, use a release that supports that revision."),
         )
         .with_where(DEFINITION_DECODE_LOCATION)
     })
@@ -605,15 +517,6 @@ pub(super) fn current_agent_route_alias(
     }
 }
 
-pub(super) fn legacy_account(routes: &RoutesDefinition, harness: &str, legacy: &str) -> String {
-    routes
-        .legacy_account
-        .iter()
-        .find(|entry| entry.harness == harness && entry.legacy_account == legacy)
-        .map(|entry| entry.account.clone())
-        .unwrap_or_else(|| default_legacy_account_id(harness, legacy))
-}
-
 pub(super) fn frozen_binding(agent: &Agent) -> Result<Option<AcceptedRouteBinding>> {
     agent
         .profile_snapshot
@@ -644,18 +547,12 @@ pub(super) fn resolve_route(
     let model = profile_model(&agent.profile_snapshot);
     // Authority changes have their own admission checks.
     let frozen = frozen_binding(agent)?;
-    let process_profile_rev = core::api::process_profile_revision(
-        &agent.profile_snapshot,
-        frozen
-            .as_ref()
-            .map(|binding| binding.process_profile_rev.as_str()),
-    )?;
+    let process_profile_rev = core::api::process_profile_revision(&agent.profile_snapshot)?;
     let bind = |route: &RouteDefinition| AcceptedRouteBinding {
         route_id: route.id.clone(),
         routes_rev,
         harness: route.harness.clone(),
-        verified_version: UNVERIFIED_ROUTE_VERSION.to_owned(),
-        model: if route.legacy_profile.is_some() {
+        model: if route.model == NATIVE_DEFAULT_ROUTE_MODEL {
             model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned()
         } else {
             route.model.clone()
@@ -691,9 +588,15 @@ pub(super) fn resolve_route(
         let mut compatible = routes
             .route
             .iter()
-            .filter(|route| match route.legacy_profile.as_deref() {
-                Some(profile) => profile == agent.profile,
-                None => model.is_some(),
+            .filter(|route| {
+                route.model != NATIVE_DEFAULT_ROUTE_MODEL
+                    || route.id
+                        == seeded_profile_route_id(
+                            &agent.harness,
+                            &agent.profile,
+                            &route.account,
+                            NATIVE_DEFAULT_ROUTE_MODEL,
+                        )
             })
             .map(bind)
             .filter(|candidate| {
@@ -722,51 +625,37 @@ pub(super) fn resolve_route(
     } else {
         None
     };
-    let legacy = retained_account.or_else(|| {
-        agent
-            .profile_snapshot
-            .get("account")
-            .and_then(Value::as_str)
-            .map(|legacy| legacy_account(routes, &agent.harness, legacy))
+    let named = agent.profile_snapshot["account"].as_str();
+    let account = retained_account.or_else(|| {
+        named.map(|name| profile_account_id(&agent.harness, &agent.profile, Some(name)))
     });
-    let legacy_profile_account = legacy
+    let scoped_account = account
         .clone()
-        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
-    let route_matches = |route: &&core::api::RouteDefinition| {
+        .unwrap_or_else(|| profile_account_id(&agent.harness, &agent.profile, None));
+    let matches = |route: &&RouteDefinition| {
         route.harness == agent.harness
-            && route.legacy_profile.is_none()
-            && legacy
+            && account
                 .as_ref()
                 .is_none_or(|account| route.account == *account)
     };
-    let seeded = routes.route.iter().find(|route| {
-        route.legacy_profile.as_deref() == Some(agent.profile.as_str())
-            && route.harness == agent.harness
-            && route.account == legacy_profile_account
-    });
     let find = |id: &str, model: &str| {
         routes
             .route
             .iter()
-            .filter(route_matches)
+            .filter(matches)
             .find(|route| route.id == id && route.model == model)
     };
-    let scoped_route = |model| {
-        let id = seeded_profile_route_id(
-            &agent.harness,
-            &agent.profile,
-            &legacy_profile_account,
-            model,
-        );
+    let scoped = |model| {
+        let id = seeded_profile_route_id(&agent.harness, &agent.profile, &scoped_account, model);
         find(&id, model)
     };
     let route = model
         .and_then(|model| find(&agent.profile, model))
-        .or(seeded)
-        .or_else(|| model.and_then(scoped_route))
+        .or_else(|| scoped(NATIVE_DEFAULT_ROUTE_MODEL))
+        .or_else(|| model.and_then(scoped))
         .or_else(|| {
             let model = model?;
-            let mut matching = routes.route.iter().filter(route_matches).filter(|route| {
+            let mut matching = routes.route.iter().filter(matches).filter(|route| {
                 route.model == model && !core::api::is_scoped_profile_route_id(&route.id)
             });
             let first = matching.next()?;
@@ -1049,11 +938,7 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     drop(store);
     let mut store = Store::open(&path).unwrap();
 
-    assert!(
-        !store
-            .project_in_use(&project.id, &project.checkout)
-            .unwrap()
-    );
+    assert!(!store.project_in_use(&project.id).unwrap());
     let mut edit = ProjectOwnerDecisionEdit {
         id: id(),
         project: project.id.clone(),

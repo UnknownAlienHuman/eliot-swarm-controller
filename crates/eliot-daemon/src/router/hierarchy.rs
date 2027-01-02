@@ -114,7 +114,6 @@ fn ignored_child_snapshot_key(key: &str) -> bool {
             | "child_profiles"
             | "native_subagents"
             | "control"
-            | "capacity_scopes" // Obsolete metadata on retained parents.
             | "native_launch_metadata"
     )
 }

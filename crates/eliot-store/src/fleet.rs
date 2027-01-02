@@ -473,7 +473,7 @@ impl Store {
             concat!(
                 "SELECT a.id AS agent_id, a.generation AS agent_generation, a.task_id,
                     terminal.turn_id AS terminal_id, terminal.outcome AS terminal_outcome,
-                    terminal.status AS terminal_status, terminal.usage AS terminal_usage,
+                    terminal.usage AS terminal_usage,
                     usage.snapshot, w.repo_common_dir,
                     active.turn_id AS active_id, active.tool_calls, active.messages,
                     source.health AS git_health, source.last_store_seq,
@@ -561,12 +561,7 @@ struct FleetPageFacts {
 impl FleetPageFacts {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let terminal = match row.get("terminal_id")? {
-            Some(id) => Some((
-                id,
-                row.get("terminal_outcome")?,
-                row.get("terminal_status")?,
-                row.get("terminal_usage")?,
-            )),
+            Some(id) => Some((id, row.get("terminal_outcome")?, row.get("terminal_usage")?)),
             None => None,
         };
         let turn_counts = if row.get::<_, Option<String>>("active_id")?.is_some() {
@@ -603,20 +598,11 @@ impl FleetPageFacts {
     }
 }
 
-/// Legacy terminal rows classify explicitly, without defaulting to success.
 fn decode_terminal_turn(
-    (turn_id, outcome, status, usage): StoredTerminalTurn,
+    (turn_id, outcome, usage): StoredTerminalTurn,
     harness: &str,
 ) -> Result<LastTerminalTurn> {
-    let outcome = match outcome {
-        Some(value) => TurnOutcome::parse(&value).ok_or_else(|| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("invalid stored turn outcome: {value}"),
-            )
-        })?,
-        None => TurnOutcome::classify_legacy_status_for_harness(harness, status.as_deref()),
-    };
+    let outcome = parse_enum(&outcome, "turn outcome")?;
     let usage = usage
         .map(|value| decode_turn_usage(&value, harness))
         .transpose()?;
@@ -768,7 +754,7 @@ pub struct AgentListPage {
 type LastTerminalTurn = (String, TurnOutcome, Option<TurnUsage>);
 
 /// Stored terminal-turn columns before canonical classification.
-type StoredTerminalTurn = (String, Option<String>, Option<String>, Option<String>);
+type StoredTerminalTurn = (String, String, Option<String>);
 
 #[derive(Clone, Copy)]
 enum AgentListProjection {

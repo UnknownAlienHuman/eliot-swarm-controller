@@ -362,7 +362,6 @@ stored_row!(CommandRecordRaw, command_record_from_row, {
     link_kind: Option<String>,
     ordinal: Option<i64>,
     cause: Option<String>,
-} legacy_defaults {
     assignment_usage: Option<String>,
     children_pruned: bool,
 });

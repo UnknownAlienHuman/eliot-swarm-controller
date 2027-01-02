@@ -1,8 +1,7 @@
 //! Managed launch definitions and historical Agent Goal reads.
 //!
 //! Native Goal mode parses but is refused with `unsupported`: the installed
-//! harness plugins expose no Goal protocol. A money budget (`max_cost`) is
-//! kept only from the Agent's native session cost in its own unit.
+//! harness plugins expose no Goal protocol.
 
 use super::reads::{validate_bounded_text, validate_identifier};
 use crate::ErrorCode;
@@ -24,12 +23,6 @@ pub const MAX_GOAL_CHECK_TIMEOUT_MS: i64 = 600_000;
 pub const DEFAULT_GOAL_CHECK_TIMEOUT_MS: i64 = 60_000;
 /// Upper bound for the internal status view of known Goal checks.
 pub const MAX_GOAL_CHECK_DEADLINE_STATUS: usize = 256;
-/// Upper bound for every Goal turn/round/progress limit.
-pub const MAX_GOAL_LIMIT: i64 = 1_000_000;
-/// Cadence bounds in milliseconds. Below a minute a cadence would spin
-/// checks; above a week the Goal outlives any useful unattended window.
-pub const MIN_GOAL_CADENCE_MS: i64 = 60_000;
-pub const MAX_GOAL_CADENCE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Largest Goal money budget, in millionths of its unit.
 pub const MAX_GOAL_COST_MICROS: i64 = 1_000_000_000_000_000;
 /// Longest native cost unit name.
@@ -87,80 +80,12 @@ crate::wire_enum! {
 pub struct GoalDefinition {
     pub text: String,
     pub check: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_cwd: Option<String>,
-    /// Retired wall-clock bound. Decoded for old goals, never enforced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_timeout_ms: Option<i64>,
-    /// Retired timeout-retry marker. Decoded for old goals, never set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub check_timeout_retry_safe: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_without_progress: Option<i64>,
-    /// Legacy round cadence in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cadence_ms: Option<i64>,
     /// Allowed paths as project-relative globs under the workspace's Git root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<String>,
-    /// When a launch narrows its project policy, paths must match both scope sets.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub policy_scope: Vec<String>,
     /// Protected check inputs, expressed as project-relative globs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_inputs: Vec<String>,
-    /// Retained legacy cost cap in the native unit. Cost is accounting only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost: Option<GoalCostLimit>,
-    /// One Owner-authorized model or effort change, applied once when the
-    /// same failure repeats after the diagnosis step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub escalation: Option<GoalEscalation>,
-}
-
-/// A Goal's one escalation: a `configure` of model and/or effort with the
-/// Owner's stated reason. Never a ladder and never wider rights.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalEscalation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    pub reason: String,
-}
-
-impl GoalEscalation {
-    fn validate(&self) -> Result<()> {
-        if self.model.is_none() && self.effort.is_none() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal escalation needs a model or an effort",
-            ));
-        }
-        for value in [&self.model, &self.effort].into_iter().flatten() {
-            if value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "goal escalation model and effort must be short names",
-                ));
-            }
-        }
-        if self.reason.trim().is_empty()
-            || self.reason.len() > 256
-            || self.reason.chars().any(char::is_control)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal escalation needs a one-line reason of at most 256 bytes",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// A Goal's money budget: millionths of one verbatim native cost unit, such
@@ -217,47 +142,7 @@ impl GoalDefinition {
                 ));
             }
         }
-        if let Some(cwd) = &self.check_cwd
-            && (cwd.trim().is_empty() || cwd.len() > MAX_GOAL_CHECK_ARG_BYTES)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal check cwd must be nonempty and at most 4 KiB",
-            ));
-        }
-        for (name, limit) in [
-            ("max_turns", self.max_turns),
-            ("max_rounds", self.max_rounds),
-            ("max_without_progress", self.max_without_progress),
-        ] {
-            if let Some(limit) = limit
-                && !(1..=MAX_GOAL_LIMIT).contains(&limit)
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("goal {name} must be between 1 and 1000000"),
-                ));
-            }
-        }
-        if let Some(cadence_ms) = self.cadence_ms
-            && !(MIN_GOAL_CADENCE_MS..=MAX_GOAL_CADENCE_MS).contains(&cadence_ms)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cadence must be between 1 minute and 7 days in milliseconds",
-            ));
-        }
-        if let Some(limit) = &self.max_cost {
-            limit.validate()?;
-        }
-        if let Some(escalation) = &self.escalation {
-            escalation.validate()?;
-        }
-        for (name, globs) in [
-            ("scope", &self.scope),
-            ("policy_scope", &self.policy_scope),
-            ("check_inputs", &self.check_inputs),
-        ] {
+        for (name, globs) in [("scope", &self.scope), ("check_inputs", &self.check_inputs)] {
             if globs.len() > MAX_GOAL_SCOPE_GLOBS {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -439,10 +324,6 @@ pub struct GoalView {
     pub mode: GoalMode,
     pub generation: i64,
     pub revision: i64,
-    /// Epoch-millisecond anchor of a cadenced Goal's slots, captured when
-    /// the cadence was set and stable across pause/resume. Absent without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cadence_anchor_ms: Option<i64>,
     pub status: GoalStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_reason: Option<String>,
@@ -453,12 +334,6 @@ pub struct GoalView {
     /// Starting point of a Goal with `scope` or `check_inputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_start: Option<GoalScopeStart>,
-    /// `untracked` without a legacy cost cap; otherwise retained accounting readback.
-    pub cost_status: String,
-    /// Epoch milliseconds of the native snapshot used as the cost baseline.
-    /// Absent for a launch-zero baseline or a Goal without a recorded time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_baseline_observed_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_round_key: Option<String>,
     pub updated_at: i64,
@@ -479,40 +354,8 @@ impl GoalView {
                 "goal revision must be nonnegative",
             ));
         }
-        if self.cadence_anchor_ms.is_some_and(|anchor| anchor < 0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cadence anchor must be nonnegative",
-            ));
-        }
-        if self.definition.cadence_ms.is_none() && self.cadence_anchor_ms.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cadence anchor needs a cadence",
-            ));
-        }
-        if self.definition.cadence_ms.is_some() && self.cadence_anchor_ms.is_none() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "cadenced goal needs its captured anchor",
-            ));
-        }
         self.definition.validate()?;
         self.counters.validate()?;
-        if self
-            .cost_baseline_observed_at
-            .is_some_and(|at| at < 0 || self.definition.max_cost.is_none())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cost baseline observation is invalid",
-            ));
-        }
-        validate_bounded_text(
-            &self.cost_status,
-            256,
-            "goal cost status must be short text",
-        )?;
         Ok(())
     }
 }

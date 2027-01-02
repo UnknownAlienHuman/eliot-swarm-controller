@@ -7,6 +7,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../migrations/253.sql"),
     include_str!("../migrations/254.sql"),
     include_str!("../migrations/255.sql"),
+    include_str!("../migrations/256.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -91,6 +92,94 @@ fn initialize_base(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Native selection and an explicit Task model can share a profile, but not
+// necessarily its account. Convert each pinned route, never look it up by name.
+fn migrate_profile_routes(tx: &Transaction<'_>) -> Result<()> {
+    use eliot_core::api::{
+        NATIVE_DEFAULT_ROUTE_MODEL, profile_account_id, seeded_profile_route_id,
+    };
+    let mut routes = std::collections::HashMap::new();
+    let mut accounts = std::collections::HashMap::new();
+    let mut entries = db!(tx.prepare(
+        "SELECT DISTINCT j.value->>'id', j.value->>'harness', j.value->>'legacy_profile',
+                         j.value->>'account', j.value->>'legacy_account'
+         FROM accepted_definitions d, json_each(d.definition,?1) j WHERE d.kind='routes'"
+    ));
+    for key in ["$.legacy_account", "$.route"] {
+        let mut rows = db!(entries.query([key]));
+        while let Some(row) = db!(rows.next()) {
+            let harness: String = db!(row.get(1));
+            let account: String = db!(row.get(3));
+            if let Some(name) = db!(row.get::<_, Option<String>>(4)) {
+                accounts.insert(account, profile_account_id(&harness, "", Some(&name)));
+            } else if let Some(profile) = db!(row.get::<_, Option<String>>(2)) {
+                let id: String = db!(row.get(0));
+                let account = accounts.get(&account).unwrap_or(&account);
+                routes.insert(
+                    id,
+                    seeded_profile_route_id(
+                        &harness,
+                        &profile,
+                        account,
+                        NATIVE_DEFAULT_ROUTE_MODEL,
+                    ),
+                );
+            }
+        }
+    }
+    for (old, new) in routes.iter().chain(&accounts) {
+        db!(tx.execute("UPDATE accepted_definitions SET definition=replace(definition,json_quote(?1),json_quote(?2))
+            WHERE kind='routes' AND instr(definition,?1)>0", params![old,new]));
+    }
+    for (old, new) in &accounts {
+        db!(tx.execute("UPDATE task_attempts SET route_binding_json=json_set(route_binding_json,'$.account_id',?2)
+            WHERE route_binding_json->>'account_id'=?1", params![old,new]));
+        db!(tx.execute(
+            "UPDATE agents SET routing_account=?2 WHERE routing_account=?1",
+            params![old, new]
+        ));
+        db!(tx.execute(
+            "UPDATE route_limits SET scope='account-id:'||?2 WHERE scope='account-id:'||?1",
+            params![old, new]
+        ));
+    }
+    let mut agents = db!(tx.prepare(
+        "SELECT id,profile_snapshot,profile_snapshot->'accepted_route_binding',task_id
+        FROM agents WHERE json_type(profile_snapshot,'$.accepted_route_binding')='object'"
+    ));
+    let mut rows = db!(agents.query([]));
+    while let Some(row) = db!(rows.next()) {
+        let id: i64 = db!(row.get(0));
+        let mut binding: core::AcceptedRouteBinding =
+            decode_typed_json(&db!(row.get::<_, String>(2)))?;
+        let scope = binding.scope()?;
+        if let Some(route) = routes.get(&binding.route_id) {
+            binding.route_id.clone_from(route);
+        }
+        if let Some(account) = accounts.get(&binding.account_id) {
+            binding.account_id.clone_from(account);
+        }
+        // Task profiles are pinned before executable discovery, not from the Agent snapshot.
+        if db!(row.get::<_, Option<String>>(3)).is_none() {
+            let profile = decode_json(&db!(row.get::<_, String>(1)))?;
+            binding.process_profile_rev = core::api::process_profile_revision(&profile)?;
+        }
+        let current = binding.scope()?;
+        if scope != current {
+            db!(tx.execute(
+                "UPDATE route_limits SET scope=?1 WHERE scope=?2",
+                params![current, scope]
+            ));
+            db!(tx.execute(
+                "UPDATE agents SET profile_snapshot=json_set(profile_snapshot,
+                '$.accepted_route_binding',json(?1)) WHERE id=?2",
+                params![encode_json(&binding)?, id]
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub const SCHEMA_VERSION: i64 = BASE + UPGRADES.len() as i64;
 
@@ -107,6 +196,9 @@ impl Store {
                 let tx = db!(self
                     .connection
                     .transaction_with_behavior(TransactionBehavior::Immediate));
+                if version == 256 {
+                    migrate_profile_routes(&tx)?;
+                }
                 db!(tx.execute_batch(&sql.replace("{group}", &organization::organization_group())));
                 db!(tx.execute(
                     "INSERT INTO schema_migrations(version) VALUES (?1)",

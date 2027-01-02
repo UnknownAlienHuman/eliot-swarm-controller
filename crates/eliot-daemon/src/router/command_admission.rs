@@ -1414,6 +1414,10 @@ impl Router {
             .inner
             .workspaces
             .freeze_launch(
+                request.args["registered_project"]
+                    .as_str()
+                    .or(launch.project.as_deref())
+                    .unwrap_or_default(),
                 freeze_repo,
                 requested,
                 base,
@@ -2300,20 +2304,6 @@ fn validate_plugin_command_args(request: &SubmitCommand) -> Result<()> {
     Ok(())
 }
 
-struct RetainedLaunchProfile {
-    harness: String,
-    snapshot: Value,
-    command_has_harness: bool,
-    command_has_snapshot: bool,
-    profile: String,
-    profile_choice: Option<Value>,
-    workspace: Option<Value>,
-    project: Option<Value>,
-    registered_project: Option<Value>,
-    preparation: Option<Value>,
-    agent_child: bool,
-}
-
 fn install_retained_attach_profile(
     store: &eliot_store::Store,
     request: &mut SubmitCommand,
@@ -2355,106 +2345,6 @@ fn install_retained_attach_profile(
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "attach args must be an object"))?
         .insert("profile_snapshot".to_owned(), snapshot);
     Ok(true)
-}
-
-fn retained_launch_profile(
-    store: &eliot_store::Store,
-    request: &SubmitCommand,
-) -> Result<Option<RetainedLaunchProfile>> {
-    let Some(command) = store.get_command(&request.id)? else {
-        return Ok(None);
-    };
-    if command.verb != "launch" {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "mutation id is bound to another command",
-        ));
-    }
-
-    let command_has_harness = command.args.get("harness").is_some();
-    let command_has_snapshot = command.args.get("profile_snapshot").is_some();
-    let stored_profile = command
-        .args
-        .get("profile")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let profile_choice = command
-        .args
-        .get("profile_choice")
-        .filter(|choice| choice.is_object())
-        .cloned();
-    let workspace = command.args.get("workspace").cloned();
-    let project = command.args.get("project").cloned();
-    let registered_project = command.args.get("registered_project").cloned();
-    let preparation = command.args.get("workspace_preparation").cloned();
-    let agent_child =
-        command.principal.starts_with("agent:") && command.args.get("parent").is_some();
-    let stored_snapshot = command
-        .args
-        .get("profile_snapshot")
-        .filter(|snapshot| snapshot.is_object())
-        .cloned();
-    let stored_harness = command
-        .args
-        .get("harness")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    if let (Some(harness), Some(snapshot)) = (stored_harness, stored_snapshot) {
-        // Profile was required on every admitted launch, so a missing or
-        // non-string field on a retained command is malformed, never a
-        // legacy shape to repair from the Agent row.
-        let profile = stored_profile.ok_or_else(|| {
-            Error::new(
-                ErrorCode::BadState,
-                "retained launch profile field is missing or malformed",
-            )
-        })?;
-        return Ok(Some(RetainedLaunchProfile {
-            harness,
-            snapshot,
-            command_has_harness,
-            command_has_snapshot,
-            profile,
-            profile_choice,
-            workspace,
-            project,
-            registered_project,
-            preparation,
-            agent_child,
-        }));
-    }
-
-    // Older L1 admissions did not keep the resolved route in command.args. Their
-    // Agent row is already the retained source of truth, so reuse it without a
-    // config read and preserve the original command payload for Store id binding.
-    if let Some(target) = command.target.as_deref()
-        && let Some(agent) = store.get_agent(target)?
-    {
-        let profile = stored_profile.ok_or_else(|| {
-            Error::new(
-                ErrorCode::BadState,
-                "retained launch profile field is missing or malformed",
-            )
-        })?;
-        return Ok(Some(RetainedLaunchProfile {
-            harness: agent.harness,
-            snapshot: agent.profile_snapshot,
-            command_has_harness,
-            command_has_snapshot,
-            profile,
-            profile_choice,
-            workspace,
-            project,
-            registered_project,
-            preparation,
-            agent_child,
-        }));
-    }
-
-    Err(Error::new(
-        ErrorCode::BadState,
-        "retained launch has no frozen profile on its Agent row",
-    ))
 }
 
 pub(super) fn install_frozen_profile(
@@ -2504,22 +2394,18 @@ fn install_retained_profile(
     store: &eliot_store::Store,
     request: &mut SubmitCommand,
 ) -> Result<bool> {
-    let Some(retained) = retained_launch_profile(store, request)? else {
+    let Some(command) = store.get_command(&request.id)? else {
         return Ok(false);
     };
-    let RetainedLaunchProfile {
-        harness,
-        snapshot,
-        command_has_harness,
-        command_has_snapshot,
-        profile,
-        profile_choice,
-        workspace,
-        project,
-        registered_project,
-        preparation,
-        agent_child,
-    } = retained;
+    if command.verb != "launch" {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "mutation id is bound to another command",
+        ));
+    }
+    let stored = command.args;
+    let workspace = stored.get("workspace").cloned();
+    let agent_child = command.principal.starts_with("agent:") && stored.get("parent").is_some();
     if request.args.get("chat") == Some(&Value::Bool(true))
         && request.args.get("workspace").is_none()
     {
@@ -2541,33 +2427,24 @@ fn install_retained_profile(
         }
         _ => false,
     };
-    // Match the exact payload shape that Store admitted. This keeps retries of
-    // pre-snapshot L1 commands bound to their original caller arguments.
     let args = request
         .args
         .as_object_mut()
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
-    if command_has_harness {
-        args.insert("harness".to_owned(), Value::String(harness));
-    } else {
-        args.remove("harness");
-    }
-    if command_has_snapshot {
-        args.insert("profile_snapshot".to_owned(), snapshot);
-    } else {
-        args.remove("profile_snapshot");
-    }
-    // Restore the admitted profile only when the retry omits it, so a
-    // no-profile retry hashes to the persisted digest and an explicitly
-    // changed profile stays untouched for the canonical id_conflict check.
+    args.insert("harness".into(), stored["harness"].clone());
+    args.insert(
+        "profile_snapshot".into(),
+        stored["profile_snapshot"].clone(),
+    );
+    // Keep an explicit profile for the mutation-id conflict check.
     if !args.contains_key("profile") {
-        args.insert("profile".to_owned(), Value::String(profile));
-        if let Some(choice) = profile_choice {
-            args.insert("profile_choice".to_owned(), choice);
+        args.insert("profile".into(), stored["profile"].clone());
+        if let Some(choice) = stored.get("profile_choice") {
+            args.insert("profile_choice".into(), choice.clone());
         }
     }
-    if let Some(preparation) = preparation {
-        args.insert("workspace_preparation".to_owned(), preparation);
+    if let Some(preparation) = stored.get("workspace_preparation") {
+        args.insert("workspace_preparation".into(), preparation.clone());
     } else {
         args.remove("workspace_preparation");
     }
@@ -2579,11 +2456,11 @@ fn install_retained_profile(
         if let Some(workspace) = workspace {
             args.insert("workspace".to_owned(), workspace);
         }
-        if let Some(project) = project {
-            args.insert("project".to_owned(), project);
+        if let Some(project) = stored.get("project") {
+            args.insert("project".to_owned(), project.clone());
         }
-        if let Some(project) = registered_project {
-            args.insert("registered_project".to_owned(), project);
+        if let Some(project) = stored.get("registered_project") {
+            args.insert("registered_project".to_owned(), project.clone());
         } else {
             args.remove("registered_project");
         }

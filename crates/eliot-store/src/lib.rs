@@ -345,10 +345,7 @@ mod store_regression_tests {
                 priority: 0,
                 fallback: vec![],
                 price: json!("unknown"),
-                verified_version: "1".into(),
-                legacy_profile: None,
             }],
-            ..RoutesDefinition::default()
         };
         store
             .bootstrap_definitions(
@@ -357,7 +354,6 @@ mod store_regression_tests {
                     expected_rev: 0,
                     definition: routes,
                 }),
-                false,
                 None,
             )
             .unwrap();
@@ -386,7 +382,7 @@ mod store_regression_tests {
             "id": gate_id, "task_id": affected, "rev": 1, "gen": 0,
             "workflow_rev": 1, "policy_rev": 0, "state": "open",
             "subject": {"kind":"claim","route_binding":{
-                "route_id":"fixture","routes_rev":1,"harness":harness,"verified_version":"1",
+                "route_id":"fixture","routes_rev":1,"harness":harness,
                 "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
                 "process_profile_rev":"fixture"
             }},

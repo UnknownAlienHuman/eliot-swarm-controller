@@ -863,8 +863,6 @@ fn inherited_identity_context() -> bool {
         "ELIOT_AGENT_DATA_DIR",
         "ELIOT_AGENT_DATA_SCOPE",
         "ELIOT_SHELL_IDENTITY_DISABLED",
-        "ELIOT_RUN_COMMAND_ID",
-        "ELIOT_RUN_TOKEN",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())

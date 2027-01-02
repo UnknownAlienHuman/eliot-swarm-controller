@@ -199,7 +199,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional());
-        let Some(VerdictReceipt::Recorded { verdict, .. }) =
+        let Some(VerdictReceipt { verdict, .. }) =
             receipt.as_deref().map(tasks::decode).transpose()?
         else {
             return Ok(None);
@@ -255,9 +255,7 @@ impl Store {
                 "Stored review Verdict is invalid",
             )
         })?;
-        let VerdictReceipt::Recorded { verdict, .. } = receipt else {
-            return Ok(None);
-        };
+        let verdict = receipt.verdict;
         Ok(verdict.finding)
     }
 }
@@ -420,18 +418,15 @@ pub(crate) fn apply_review_gate_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = &request.task_id;
-    let mut state = load_task_execution_state_on(tx, task)?;
+    let state = load_task_execution_state_on(tx, task)?;
     let stale = || {
         Error::new(
             ErrorCode::StaleSubject,
             "Review Gate no longer refers to the current result",
         )
     };
-    let legacy_report = state.held_reason.as_deref() == Some("gate")
-        && verdict_id.is_none()
-        && matches!(subject, TaskVerdictSubject::Report { .. });
     if state.status != TaskStatus::Held
-        || (!legacy_report && state.held_reason.as_deref() != Some("gate:accept_review"))
+        || state.held_reason.as_deref() != Some("gate:accept_review")
         || subject.coordinates() != (task.as_str(), state.rev, state.r#gen)
     {
         return Err(stale());
@@ -445,10 +440,6 @@ pub(crate) fn apply_review_gate_tx(
     let review = review_result_on(tx, &state)?;
     if review.subject != *subject {
         return Err(stale());
-    }
-    if legacy_report {
-        // Apply the canonical reducer transition to the verified legacy Gate.
-        state.held_reason = Some("gate:accept_review".to_owned());
     }
     let summary = task_summary(tx, task)?;
     let aggregate = summary.mode == TaskMode::Aggregate;
@@ -468,7 +459,7 @@ pub(crate) fn apply_review_gate_tx(
                 |row| row.get(0),
             )
             .optional());
-        let Some(VerdictReceipt::Recorded { verdict, .. }) = receipt
+        let Some(VerdictReceipt { verdict, .. }) = receipt
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
@@ -666,9 +657,7 @@ pub(crate) fn accepted_code_review_on(
                 "Stored Task Verdict receipt is invalid",
             )
         })?;
-        let VerdictReceipt::Recorded { verdict, .. } = receipt else {
-            continue;
-        };
+        let verdict = receipt.verdict;
         if verdict.request.id != id
             || verdict.request.kind != TaskVerdictKind::Review
             || verdict.request.verdict != TaskVerdictDecision::Accept
@@ -729,12 +718,7 @@ pub(crate) fn resolve_review_stop_tx(
             "Stored review Verdict is invalid",
         )
     })?;
-    let VerdictReceipt::Recorded { verdict, .. } = receipt else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Review stop has no retained Verdict",
-        ));
-    };
+    let verdict = receipt.verdict;
     let review = require_review_input(tx, &state)?;
     if verdict.request.verdict != TaskVerdictDecision::Reject
         || verdict.request.subject != review.subject
@@ -985,11 +969,11 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
     store
-        .bootstrap_definitions(Some(&workflow), None, false, None)
+        .bootstrap_definitions(Some(&workflow), None, None)
         .unwrap();
     let id = || ulid::Ulid::generate().to_string();
     let binding = json!({"route_id":"fixture","routes_rev":1,
-        "harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1","model":"fixture",
+        "harness":core::api::SUPPORTED_HARNESSES[0],"model":"fixture",
         "account_id":"fixture","process_profile_id":"fixture","process_profile_rev":"fixture"});
     let example = "Authorization: Bearer abcdefghijklmnop ";
     let note = format!(
@@ -1083,7 +1067,7 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                 plan_pending_id: None,
                 owner_approval: None,
             };
-            let receipt = VerdictReceipt::Recorded {
+            let receipt = VerdictReceipt {
                 response: TaskMutationResponse {
                     id: verdict_id.clone(),
                     task_id: task.clone(),
@@ -1093,7 +1077,7 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                     plan_ready: false,
                     edit_disposition: None,
                 },
-                verdict: Box::new(verdict),
+                verdict,
             };
             let serialized = serde_json::to_value(&receipt).unwrap();
             assert!(serialized["verdict"]["request"].get("finding").is_none());

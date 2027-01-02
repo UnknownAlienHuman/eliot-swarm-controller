@@ -1169,10 +1169,14 @@ mod rebuild_fifo_tests {
         db.execute(
             "INSERT INTO task_attempts VALUES
              ('task','attempt',1,1,'executor',1,'parked','spent','observed',0,?1,NULL)",
-            [json!({"route_id":"route","routes_rev":1,"harness":"fixture","verified_version":"1",
+            [
+                json!({"route_id":"route","routes_rev":1,"harness":"fixture",
                 "model":"model","account_id":"account","process_profile_id":"profile",
-                "process_profile_rev":"revision"}).to_string()],
-        ).unwrap();
+                "process_profile_rev":"revision"})
+                .to_string(),
+            ],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO integration_steps VALUES
              ('step','task',1,1,'repo','merge_test','done','rebased',?1,?2,'rebuilt')",

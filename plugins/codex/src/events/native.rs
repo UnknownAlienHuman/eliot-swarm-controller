@@ -458,7 +458,7 @@ pub(super) fn turn_status(status: &NativeTurnStatus) -> String {
 /// Canonical outcome for the Codex terminal vocabulary
 /// (`completed` | `failed` | `interrupted`): decided here at the plugin
 /// boundary, with the raw wire status preserved as `native_status`.
-pub(super) fn turn_outcome(status: &NativeTurnStatus) -> &'static str {
+pub(crate) fn turn_outcome(status: &NativeTurnStatus) -> &'static str {
     match status {
         NativeTurnStatus::Completed => "success",
         NativeTurnStatus::Failed => "failure",

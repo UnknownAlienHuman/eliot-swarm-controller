@@ -102,7 +102,6 @@ impl Store {
                 };
                 turn.config = config.clone();
             }
-            self.fill_legacy_turn_readback(agent, &mut turn)?;
             let boundary = response
                 .generation_boundaries
                 .last()

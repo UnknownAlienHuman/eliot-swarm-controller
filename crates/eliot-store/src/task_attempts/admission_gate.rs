@@ -281,8 +281,7 @@ impl Store {
             project.allows_task_route(route)
                 && harness.is_none_or(|value| route.harness == value)
                 && model.is_none_or(|value| route.model == value)
-                && profile
-                    .is_none_or(|value| route.process_profile_id() == value || route.id == value)
+                && profile.is_none_or(|value| route.id == value)
         });
         let Some(route) = matching.next() else {
             return Ok(None);
@@ -590,7 +589,7 @@ fn profile_routes_on(
         .filter_map(|profile| {
             routes
                 .iter()
-                .find(|route| route.process_profile_id() == profile)
+                .find(|route| &route.id == profile)
                 .map(|route| (rev, route.clone()))
         })
         .collect())

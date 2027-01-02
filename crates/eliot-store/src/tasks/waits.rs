@@ -396,17 +396,14 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     }
 }
 
-pub(super) const LEGACY_SCOPE_FINDING: &str = "Task result changes paths outside its write scope";
-
 pub(super) fn task_result_wait_on(
     conn: &Connection,
     task: &str,
     kinds: &[&str],
-) -> Result<Option<(i64, String)>> {
+) -> Result<Option<String>> {
     Ok(db!(conn
         .query_row(
-            "SELECT json_extract(submitted.data,'$.scope.rev'),
-                COALESCE(json_extract(e.data,'$.code') || ': ', '') ||
+            "SELECT COALESCE(json_extract(e.data,'$.code') || ': ', '') ||
                 COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason'))
          FROM tasks t JOIN events submitted ON submitted.seq=t.done_seq
          JOIN events e ON e.seq>submitted.seq
@@ -424,62 +421,7 @@ pub(super) fn task_result_wait_on(
            AND COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason')) IS NOT NULL
          ORDER BY e.seq DESC LIMIT 1",
             params![task, json!(kinds).to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()))
-}
-
-pub(super) fn task_scope_at_revision(
-    conn: &Connection,
-    task: &str,
-    rev: i64,
-) -> Result<Vec<String>> {
-    let raw: String = db!(conn.query_row(
-        "SELECT json_extract(definition,'$.scope') FROM export_pending WHERE task_id=?1 AND rev=?2",
-        params![task, rev],
-        |row| row.get(0),
-    ));
-    decode(&raw)
-}
-
-pub(crate) fn legacy_task_scope_repaired_on(
-    conn: &Connection,
-    task: &str,
-    scope: &[String],
-) -> Result<bool> {
-    let Some((rev, detail)) = task_result_wait_on(conn, task, &["task.result_unavailable"])? else {
-        return Ok(false);
-    };
-    // Only the complete, pre-fix scope finding can release this legacy hold.
-    // The result remains superseded; any new submission is verified normally.
-    let Some((header, paths)) = detail.split_once('\n') else {
-        return Ok(false);
-    };
-    let Some(count) = header
-        .strip_prefix(LEGACY_SCOPE_FINDING)
-        .and_then(|suffix| suffix.strip_prefix(" ("))
-        .and_then(|suffix| suffix.strip_suffix(" paths):"))
-        .and_then(|count| count.parse::<usize>().ok())
-    else {
-        return Ok(false);
-    };
-    let old = task_scope_at_revision(conn, task, rev)?;
-    let covers = |globs: &[String], path| {
-        globs.is_empty()
-            || globs
-                .iter()
-                .any(|glob| eliot_core::api::claim_glob_matches(glob, path))
-    };
-    let paths = paths
-        .lines()
-        .map(|line| line.strip_prefix("- "))
-        .collect::<Option<Vec<_>>>();
-    Ok(paths.is_some_and(|paths| {
-        count > 0
-            && paths.len() == count
-            && paths.iter().any(|path| !covers(&old, path))
-            && paths
-                .iter()
-                .all(|path| *path != ".swarm/task.md" && covers(scope, path))
-    }))
 }

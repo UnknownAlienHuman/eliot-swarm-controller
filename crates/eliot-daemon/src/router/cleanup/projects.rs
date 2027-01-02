@@ -139,5 +139,5 @@ fn check_stale_project(store: &eliot_store::Store, id: &str, path: &str) -> Resu
             ));
         }
     }
-    settings::require_project_unused(store, id, path)
+    settings::require_project_unused(store, id)
 }

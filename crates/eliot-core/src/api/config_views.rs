@@ -332,7 +332,7 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
             _ => crate::empty_object(),
         };
         if name == "daemon" {
-            add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
+            add_attention_settings_defaults(&mut value);
         }
         return Ok(value);
     };
@@ -354,7 +354,7 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
             .or_insert(Value::Bool(true));
     }
     if name == "daemon" {
-        add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
+        add_attention_settings_defaults(&mut value);
     }
     if name == "profiles"
         && let Some(profiles) = value.as_object_mut()
@@ -395,16 +395,12 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
 }
 
 /// Add the validated effective defaults used by the daemon for attention settings.
-fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
+fn add_attention_settings_defaults(value: &mut Value) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
     object.remove("session_growth_ratio_permille");
     object.remove("session_file_bytes");
-    let legacy_secs = object
-        .get("attention_suspicion_secs")
-        .and_then(Value::as_i64)
-        .unwrap_or(legacy_secs);
     let attention = object
         .entry("attention")
         .or_insert_with(|| serde_json::json!({}));
@@ -430,7 +426,7 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
         if timed {
             config
                 .entry("threshold_secs")
-                .or_insert(Value::from(legacy_secs));
+                .or_insert(Value::from(default_attention_suspicion_secs()));
         }
     }
     if let Some(no_progress) = attention

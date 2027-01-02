@@ -206,7 +206,8 @@ impl EventProcessor {
                 let n: NativeTurnCompletedNotification =
                     eliot_plugin::session::decode(p, "Invalid child turn")?;
                 let status = turn_status(&n.turn.status);
-                let mut data = json!({"turn_id":turn,"status":status});
+                let mut data =
+                    json!({"turn_id":turn,"status":status,"outcome":turn_outcome(&n.turn.status)});
                 attach_native_error(&mut data, n.turn.error.as_ref(), &policy);
                 if let Some(model) = &state.thread_model {
                     data["effective_model"] = json!(model);

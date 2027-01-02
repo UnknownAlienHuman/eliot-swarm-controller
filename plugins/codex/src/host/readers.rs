@@ -170,9 +170,9 @@ impl CodexPlugin {
                 {
                     if method == "native.session_history" {
                         reply["turn_id"] = turn["id"].clone();
-                        reply["outcome"] = json!(eliot_core::TurnOutcome::classify_legacy_status(
-                            turn["status"].as_str()
-                        ));
+                        let status = serde_json::from_value(turn["status"].clone())
+                            .unwrap_or(crate::native::types::NativeTurnStatus::Other);
+                        reply["outcome"] = json!(crate::events::turn_outcome(&status));
                         if let Some(message) = turn["items"].as_array().and_then(|items| {
                             items.iter().rfind(|item| {
                                 item["type"] == "agentMessage"

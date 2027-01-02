@@ -68,66 +68,22 @@ impl Store {
         Ok(db!(keys.collect::<rusqlite::Result<_>>()))
     }
 
-    pub fn project_in_use(&self, id: &str, path: &str) -> Result<bool> {
-        let pending = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE principal=?1
-             AND state IN ('accepted','queued','dispatched'))",
-                [format!("project:{id}")],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error!())?;
-        if pending {
-            return Ok(true);
-        }
-        let checkout = cleanup_path(path);
-        let mut query = self
-            .connection
-            .prepare(
-                "SELECT a.project FROM agents a
-              WHERE a.state NOT IN ('stopped','failed')
-                 OR EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id
-                            AND s.state='open' AND s.source NOT IN ('daemon','os','git','workspace_process'))
-                 OR EXISTS(SELECT 1 FROM commands c WHERE c.target=a.id
-                            AND c.state IN ('accepted','queued','dispatched'))
-                 OR EXISTS(SELECT 1 FROM processes p WHERE p.state!='exited'
-                            AND p.owner IN ('agent:a'||a.id||'#'||a.generation,
-                                            'workspace:a'||a.id||'#'||a.generation))",
-            )
-            .map_err(sql_error!())?;
-        let mut registered = self
-            .connection
-            .prepare("SELECT EXISTS(SELECT 1 FROM project_registrations WHERE id=?1)")
-            .map_err(sql_error!())?;
-        let mut rows = query.query([]).map_err(sql_error!())?;
-        while let Some(row) = rows.next().map_err(sql_error!())? {
-            let project: String = row.get(0).map_err(sql_error!())?;
-            if project == id {
-                return Ok(true);
-            }
-            if cleanup_path(&project) != checkout {
-                continue;
-            }
-            let names_registration: bool = registered
-                .query_row([&project], |row| row.get(0))
-                .map_err(sql_error!())?;
-            if !names_registration {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub fn project_in_use(&self, id: &str) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE principal='project:'||?1
+                AND state IN ('accepted','queued','dispatched'))
+             OR EXISTS(SELECT 1 FROM agents a WHERE a.project=?1 AND (
+                a.state NOT IN ('stopped','failed')
+                OR EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id
+                    AND s.state='open' AND s.source NOT IN ('daemon','os','git','workspace_process'))
+                OR EXISTS(SELECT 1 FROM commands c WHERE c.target=a.id
+                    AND c.state IN ('accepted','queued','dispatched'))
+                OR EXISTS(SELECT 1 FROM processes p WHERE p.state!='exited'
+                    AND p.owner IN ('agent:a'||a.id||'#'||a.generation,
+                                    'workspace:a'||a.id||'#'||a.generation))))",
+            [id], |row| row.get(0),
+        ).map_err(sql_error!())
     }
-}
-pub(super) fn cleanup_path(path: &str) -> std::path::PathBuf {
-    #[cfg(windows)]
-    {
-        let path = path.replace('\\', "/");
-        let path = path.strip_prefix("//?/").unwrap_or(&path);
-        std::path::PathBuf::from(path.to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    std::path::PathBuf::from(path)
 }
 // The creating operation owns the row, even when a later publication reuses
 // the same ref name. Only the original operation can bind its readback.

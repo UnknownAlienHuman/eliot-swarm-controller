@@ -508,7 +508,7 @@ pub(crate) fn read_snapshot(
         Some(error) => Err(error.clone()),
         None => toml::Table::deserialize(Deserializer::from(parsed.clone())),
     };
-    let (document, mut table, invalid_sections) = match table {
+    let (document, table, invalid_sections) = match table {
         Ok(table) => (Some(&parsed), table, BTreeMap::new()),
         Err(error) => {
             let offset = error.span().map(|span| span.start);
@@ -549,19 +549,6 @@ pub(crate) fn read_snapshot(
             (None, table, invalid_sections)
         }
     };
-    // Retired daemon keys are not read: drop them before the settings
-    // projection so a stale `attention_suspicion_secs` value cannot
-    // synthesize attention thresholds and a retired
-    // `attention.repeated_command_failure` toggle cannot surface in the read.
-    if let Some(daemon) = table.get_mut("daemon").and_then(toml::Value::as_table_mut) {
-        daemon.remove("attention_suspicion_secs");
-        if let Some(attention) = daemon
-            .get_mut("attention")
-            .and_then(toml::Value::as_table_mut)
-        {
-            attention.remove("repeated_command_failure");
-        }
-    }
     let recovery_blocks = if document.is_none() {
         blocks.as_slice()
     } else {
@@ -853,7 +840,7 @@ pub(crate) async fn save(
         let reader = store.readers().snapshot()?;
         for row in reader.list_project_registrations("owner", None, 1_000)? {
             if !projects.iter().any(|project| project.id == row.id) {
-                require_project_unused(&reader, &row.id, &row.checkout)?;
+                require_project_unused(&reader, &row.id)?;
             }
         }
     }
@@ -887,12 +874,8 @@ pub(crate) async fn save(
 
 /// Reuse the complete Store usage fence for both settings removal and cleanup.
 /// Callers hold the settings publication gate through removal.
-pub(crate) fn require_project_unused(store: &Store, id: &str, path: &str) -> core::Result<()> {
-    let registration = store.get_project_registration("owner", id)?;
-    let checkout = registration
-        .as_ref()
-        .map_or(path, |row| row.checkout.as_str());
-    if store.project_in_use(id, checkout)? {
+pub(crate) fn require_project_unused(store: &Store, id: &str) -> core::Result<()> {
+    if store.project_in_use(id)? {
         return Err(core::Error::new(
             ErrorCode::ProjectInUse,
             "an Agent or unsettled command still uses the registration",

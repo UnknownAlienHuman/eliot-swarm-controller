@@ -291,8 +291,7 @@ impl Store {
         let native_child_turns_truncated = native_child_turns.len() > MAX_NATIVE_CHILD_TURN_MARKERS;
         native_child_turns.truncate(MAX_NATIVE_CHILD_TURN_MARKERS);
         let mut stmt = db!(conn.prepare_cached(&format!(
-            "SELECT 'a'||t.agent,t.generation,t.turn_id,t.state,t.status,t.outcome,
-                    a.harness,t.effective_model,t.usage,
+            "SELECT 'a'||t.agent,t.generation,t.turn_id,t.state,t.outcome,t.effective_model,t.usage,
                     EXISTS(SELECT 1 FROM native_child_registrations r WHERE r.child=t.agent)
              {SCOPED} ORDER BY t.insertion_seq DESC LIMIT ?2"
         )));
@@ -300,24 +299,19 @@ impl Store {
         let mut recent_turns = Vec::new();
         while let Some(r) = db!(rows.next()) {
             let state = parse_enum(&db!(r.get::<_, String>(3)), "turn state")?;
-            let usage = db!(r.get::<_, Option<String>>(8))
+            let usage = db!(r.get::<_, Option<String>>(6))
                 .as_deref()
                 .map(decode_reported_turn_usage)
                 .transpose()?;
             recent_turns.push(AgentUsageTurn {
                 agent: db!(r.get(0)),
                 generation: db!(r.get(1)),
-                native_child: db!(r.get(9)),
+                native_child: db!(r.get(7)),
                 turn: UsageTurn {
                     turn_id: db!(r.get(2)),
                     state,
-                    outcome: decode_turn_outcome(
-                        &db!(r.get::<_, String>(6)),
-                        state,
-                        db!(r.get::<_, Option<String>>(4)).as_deref(),
-                        db!(r.get::<_, Option<String>>(5)).as_deref(),
-                    )?,
-                    model: db!(r.get(7)),
+                    outcome: decode_turn_outcome(db!(r.get::<_, Option<String>>(4)).as_deref())?,
+                    model: db!(r.get(5)),
                     tokens: TurnCounterTotals::from_reported(usage.as_ref()),
                     cost: UsageCost::from_reported(usage.as_ref()),
                 },

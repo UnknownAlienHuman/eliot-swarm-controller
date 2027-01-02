@@ -226,7 +226,6 @@ fn is_configure_authority_field(key: &str) -> bool {
             | "catalog"
             | "quota"
             | "capacity"
-            | "capacity_scopes"
             | "workspace"
             | "worktree"
             | "base"
@@ -665,7 +664,7 @@ fn admit_launch_tx(
     let project = match parent {
         Some(parent) => parent.project.as_str(),
         None if chat => scope,
-        None => registered.clone()?.unwrap_or(scope),
+        None => registered?.unwrap_or(scope),
     };
     let project_scope = (scope != project).then_some(scope);
     if !project.is_empty()
@@ -744,21 +743,6 @@ fn admit_launch_tx(
     let encoded_profile_snapshot = encode_json(profile_snapshot)?;
     let workspace = match preparation {
         Some(input) => {
-            let registered = match parent {
-                Some(parent) => Some(parent.project.as_str()),
-                None => registered?,
-            };
-            let registration = registered
-                .filter(|id| !id.is_empty())
-                .map(|id| projects::project_registration_tx(tx, id))
-                .transpose()?
-                .flatten();
-            let mut matches = input.project == scope
-                || Some(input.project.as_str()) == registered
-                || registration.as_ref().is_some_and(|registered| {
-                    core::workspace_path_key(&input.project)
-                        == core::workspace_path_key(&registered.checkout)
-                });
             if let Some(parent) = parent {
                 let managed = parent
                     .workspace
@@ -766,6 +750,7 @@ fn admit_launch_tx(
                     .map(|path| workspace::load_workspace_by_path(tx, path))
                     .transpose()?
                     .flatten();
+                let registration = projects::project_registration_tx(tx, project)?;
                 let common_dir = managed
                     .as_ref()
                     .map(|workspace| workspace.repo_common_dir.as_str())
@@ -783,12 +768,8 @@ fn admit_launch_tx(
                         "child worktree repository differs from the parent's retained repository",
                     ));
                 }
-                if let Some(managed) = managed.filter(|_| registration.is_none()) {
-                    matches |= core::workspace_path_key(&input.project)
-                        == core::workspace_path_key(&managed.repo_path);
-                }
             }
-            if !matches {
+            if input.project != project && input.project != scope {
                 return Err(Error::new(
                     ErrorCode::Invalid,
                     "workspace project differs from launch",

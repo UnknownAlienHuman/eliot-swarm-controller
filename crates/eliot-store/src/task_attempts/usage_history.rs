@@ -268,15 +268,15 @@ fn task_attempt_usage_turns(
     use eliot_core::api::{
         AttemptUsageTotals, MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn,
     };
-    use eliot_core::{TurnOutcome, TurnState, TurnUsage};
+    use eliot_core::{TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
-        "SELECT turn_id,state,status,outcome,usage,effective_model FROM (
-           SELECT turn_id,state,status,outcome,usage,effective_model,COALESCE(started_at,completed_at,0) AS at
+        "SELECT turn_id,state,outcome,usage,effective_model FROM (
+           SELECT turn_id,state,outcome,usage,effective_model,COALESCE(started_at,completed_at,0) AS at
            FROM turns WHERE agent=?1
            UNION ALL
            SELECT json_extract(data,'$.turn_id'),'completed',
-             json_extract(data,'$.status'),json_extract(data,'$.outcome'),json_extract(data,'$.usage'),
+             json_extract(data,'$.outcome'),json_extract(data,'$.usage'),
              json_extract(data,'$.effective_model'),ts
            FROM events INDEXED BY events_task_turn_progress
            WHERE agent IS NULL AND task_id=?2 AND task_gen=?3 AND attempt_id=?4
@@ -309,9 +309,8 @@ fn task_attempt_usage_turns(
             "running" if active_turn == Some(turn_id.as_str()) => TurnState::Running,
             _ => TurnState::Completed,
         };
-        let status: Option<String> = db!(row.get(2));
-        let saved_outcome: Option<String> = db!(row.get(3));
-        let usage: Option<TurnUsage> = db!(row.get::<_, Option<String>>(4))
+        let outcome = decode_turn_outcome(db!(row.get::<_, Option<String>>(2)).as_deref())?;
+        let usage: Option<TurnUsage> = db!(row.get::<_, Option<String>>(3))
             .map(|value| decode_reported_turn_usage(&value))
             .transpose()?;
         let mut cost = UsageCost::from_reported(usage.as_ref());
@@ -336,18 +335,7 @@ fn task_attempt_usage_turns(
         } else {
             totals.unknown = true;
         }
-        let outcome = (state == TurnState::Completed).then(|| {
-            saved_outcome
-                .as_deref()
-                .and_then(TurnOutcome::parse)
-                .unwrap_or_else(|| {
-                    TurnOutcome::classify_legacy_status_for_harness(
-                        &route.harness,
-                        status.as_deref(),
-                    )
-                })
-        });
-        let model: Option<String> = db!(row.get(5));
+        let model: Option<String> = db!(row.get(4));
         let model = model
             .as_deref()
             .filter(|model| !model.trim().is_empty())

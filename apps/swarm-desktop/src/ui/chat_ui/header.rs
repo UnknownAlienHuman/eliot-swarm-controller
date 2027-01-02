@@ -378,11 +378,8 @@ fn goal_words(goal: &eliot_core::api::GoalView) -> Option<String> {
         GoalStatus::Completed => "Goal met".to_owned(),
         GoalStatus::Blocked => "Goal blocked".to_owned(),
         GoalStatus::Paused => "Goal paused".to_owned(),
-        GoalStatus::Active => match goal.definition.max_rounds {
-            _ if rounds <= 0 => "Goal \u{b7} active".to_owned(),
-            Some(max) => format!("Goal \u{b7} round {rounds} of {max}"),
-            None => format!("Goal \u{b7} round {rounds}"),
-        },
+        GoalStatus::Active if rounds <= 0 => "Goal \u{b7} active".to_owned(),
+        GoalStatus::Active => format!("Goal \u{b7} round {rounds}"),
     })
 }
 

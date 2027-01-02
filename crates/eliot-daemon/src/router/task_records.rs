@@ -534,26 +534,6 @@ impl Router {
         }
         let class = goal_class.or(role);
 
-        if let Some((field, _)) = [
-            ("max_rounds", goal.max_rounds),
-            ("max_turns", goal.max_turns),
-            ("max_without_progress", goal.max_without_progress),
-        ]
-        .into_iter()
-        .find(|(_, bound)| bound.is_some())
-        {
-            return unmapped_goal(&format!(
-                "the Task workflow does not enforce the Goal's {field} limit"
-            ));
-        }
-        if goal.check_cwd.is_some()
-            || goal.cadence_ms.is_some()
-            || goal.max_cost.is_some()
-            || goal.escalation.is_some()
-            || !goal.policy_scope.is_empty()
-        {
-            return unmapped_goal("a legacy Goal override has no exact Task mapping");
-        }
         let (policy, check) = {
             let store = self.inner.store.readers().snapshot()?;
             let policy = store.current_workflow_policy()?;

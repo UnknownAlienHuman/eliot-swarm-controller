@@ -280,16 +280,6 @@ pub(crate) fn record_native_wake_interruption(
         params![generation, id],
     )
 }
-pub(crate) fn set_legacy_routing_account(
-    c: &Connection,
-    account: &str,
-    id: i64,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
-        params![account, id],
-    )
-}
 pub(crate) fn set_accepted_routing_account(
     c: &Connection,
     account: &str,

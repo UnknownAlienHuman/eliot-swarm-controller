@@ -121,7 +121,7 @@ impl Store {
              params![id,target.repo_common_dir,registration.repo_common_dir], |r| r.get(0)
         ));
         if busy
-            || self.project_in_use(id, &registration.checkout)?
+            || self.project_in_use(id)?
             || repo_git_write_conflicts_tx(db, "", &target.repo_common_dir)?
             || workspace::workspace_has_writers(
                 db,

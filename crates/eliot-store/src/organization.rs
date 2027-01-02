@@ -201,7 +201,7 @@ fn organization_roots(conn: &Connection, project: &str, archived: &str) -> Resul
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
-/// Potential independent writers in a registered project. Ambiguous legacy
+/// Potential independent writers in a registered project. Ambiguous workspace
 /// roots are included for every matching project so that absence of a
 /// presentation link cannot make their custody disappear.
 pub(super) fn retained_root_writers(
@@ -210,7 +210,7 @@ pub(super) fn retained_root_writers(
     except: Option<i64>,
     limit: i64,
 ) -> Result<Vec<i64>> {
-    let matches = legacy_project_matches("a");
+    let matches = workspace_projects("a");
     let mut statement = conn
         .prepare_cached(&format!(
             "SELECT a.id FROM agents a WHERE a.parent IS NULL AND a.observe_only=0 AND a.chat=0
@@ -243,8 +243,7 @@ pub(super) fn checkout_key_sql(column: &str) -> String {
     }
 }
 
-fn legacy_project_matches(agent: &str) -> String {
-    let project = checkout_key_sql(&format!("{agent}.project"));
+fn workspace_projects(agent: &str) -> String {
     let workspace = checkout_key_sql(&format!("{agent}.workspace"));
     let checkout = checkout_key_sql("r.checkout");
     let worktree = checkout_key_sql("w.worktree_path");
@@ -252,7 +251,7 @@ fn legacy_project_matches(agent: &str) -> String {
     let registered_common = checkout_key_sql("r.repo_common_dir");
     format!(
         "SELECT r.id FROM project_registrations r
-         WHERE {checkout} IN ({project}, {workspace})
+         WHERE {checkout} = {workspace}
          UNION
          SELECT r.id FROM workspaces w
          CROSS JOIN project_registrations r
@@ -269,7 +268,7 @@ fn legacy_project_matches(agent: &str) -> String {
 /// NULL means no local evidence and permits parent fallback. An empty
 /// result records ambiguity and blocks fallback until the final NULLIF.
 fn local_project(agent: &str) -> String {
-    let matches = legacy_project_matches(agent);
+    let matches = workspace_projects(agent);
     format!(
         "CASE WHEN EXISTS (SELECT 1 FROM project_registrations r WHERE r.id={agent}.project)
          THEN {agent}.project ELSE (

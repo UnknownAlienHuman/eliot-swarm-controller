@@ -11,7 +11,7 @@ mod usage;
 mod warnings;
 
 pub(crate) use handle::{EventConfig, EventHandle, EventStatus, spawn};
-pub(crate) use native::{attach_native_error, failed_turn_origin};
+pub(crate) use native::{attach_native_error, failed_turn_origin, turn_outcome};
 pub(crate) use task_child_usage::TaskChildUsageTracker;
 pub(crate) use task_facts::*;
 pub(crate) use usage::{TurnUsageSnapshots, observe_turn_usage};
@@ -41,8 +41,8 @@ use futures_util::future::BoxFuture;
 use native::{
     command_text, event_id, failed_output_tail, has_non_user_items, is_advisory_notification,
     is_tool_type, native_error_notice_kind, native_message_phase, native_notice_data,
-    raw_turn_status, simple_git_switch_branch, turn_activity_notification, turn_outcome,
-    turn_status, unclassified_native_item, validate_thread_and_turn,
+    raw_turn_status, simple_git_switch_branch, turn_activity_notification, turn_status,
+    unclassified_native_item, validate_thread_and_turn,
 };
 use processor::EventProcessor;
 use serde_json::{Value, json};

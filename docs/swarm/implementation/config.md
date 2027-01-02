@@ -56,14 +56,14 @@ config.toml without config_version uses version 1. Additive settings keep that v
 | --- | --- |
 | Project | id, canonical common-dir, main ref, publish remote (необязателен до назначения change), workflow id, policy. Разные path одного common-dir не создают независимых интеграторов |
 | ProjectPolicy | write_scope; разрешённые check/setup команды. Настройки публикуемой ветки принадлежат владельцу |
-| Account | id, max_live, reserve; id един в пределах Store/data-dir и используется всеми его проектами/routes. Один id связывает явно выбранный владельцем общий quota/billing principal, включая разные harness; разные одноимённые legacy accounts не объединяются автоматически. Это лимит пользователя, а не извлечённая квота подписки |
+| Account | id, max_live, reserve; id един в пределах Store/data-dir и используется всеми его проектами/routes. Один id связывает явно выбранный владельцем общий quota/billing principal, включая разные harness. Это лимит пользователя, а не извлечённая квота подписки |
 | Route | id, harness, model, account, priority, fallback. Native login и external API-key route различаются без обращения к quota.read |
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 
-При выборе локального маршрута демон вычисляет `process_profile_rev` одной функцией: дайджест входов процесса (`cmd`, `pass_env`, `literal_env`, `native_route_identity`, `route_binding`, `setup`) плюс выбранная `cyber_access_program`, когда профиль её задаёт. Та же функция считает ревизию привязки Agent. Устаревшее поле `capacity_scopes` и эволюционирующие поля снимка (версии, значения по умолчанию, привязки, выбор запуска) в ревизию не входят; новые профили `capacity_scopes` не создают. При допуске Store проверяет занятость выбранного Account по текущим `max_live` и `reserve` из принятой ревизии маршрутов. Изменение этих лимитов не меняет ревизию профиля.
+При выборе локального маршрута демон вычисляет `process_profile_rev` одной функцией: дайджест входов процесса (`cmd`, `pass_env`, `literal_env`, `native_route_identity`, `route_binding`, `setup`) плюс выбранная `cyber_access_program`, когда профиль её задаёт. Та же функция считает ревизию привязки Agent. При допуске Store проверяет занятость выбранного Account по текущим `max_live` и `reserve` из принятой ревизии маршрутов. Изменение этих лимитов не меняет ревизию профиля.
 
-При обновлении демон признаёт старую ревизию, пока снимок совпадает с тем, что её выдало: шестипольный дайджест Agent или широкий дайджест Task (с `capacity_scopes` или без). При несовпадении для прежнего Attempt восстановите исходный профиль.
+Для Task нужен маршрут с именем профиля и конкретной моделью. Дополнительные модели и выбор модели самим харнессом (`native-default`) получают отдельные маршруты профиля. Запуск закрепляет выбранную модель и Account.
 
 The named launch profile selects an executable, model and environment allowlist. Ordinary local launches use the Owner's native harness configuration and login. Profile resolution can bind an inherited native home for exact session readback. The harness handles provider availability and sign-in. Private stands can bind their own home for test sessions.
 
@@ -72,9 +72,7 @@ An explicitly adopted proxy or typed local provider uses its selected route and 
 Ordinary profiles use the Owner session. Swarm rejects unsupported isolation when saving a profile: any enabled flag under `process_requirements` (OS, network or detached custody) is an error. Unknown requirements, including the retired shell protection option, are rejected. Launch also rejects unsupported requirements retained in an older snapshot. Verify that saving with each flag enabled fails before the settings revision changes.
 
 **Донор:** `crates/eliot-daemon/src/router/catalog.rs` и `crates/eliot-daemon/src/config.rs`.
-Source inspection verified the `process_profile_rev` calculation in `crates/eliot-core/src/api/definitions.rs:73`, the Attempt comparison in `crates/eliot-daemon/src/router/command/task_execution.rs:1817` and the Account check in `crates/eliot-store/src/capacity.rs:1440`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
-| Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
+Регистрации проектов: `[projects.<id>]` в config.toml. Ёмкость и резерв задаёт `AccountDefinition` в routes.toml.
 
 Публикация использует обычный Git login владельца. Снятые с поддержки параметры Git игнорируются.
 
@@ -176,8 +174,7 @@ daemon_lost_min = 10      # runtime останавливает харнесс, �
 check_output_max_mib = 64 # суммарный очищенный stdout+stderr одной проверки; превышение — error
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
 # Проверки, claim, ревью и интеграция не имеют wall-clock TTL: они кончаются
-# выходом процесса или потерей прогресса. Старые workflow с claim/check/
-# review/integrate_ttl_min декодируются, ключи игнорируются.
+# выходом процесса или потерей прогресса.
 ```
 
 Учёт расхода Attempt описан в [task-controller.md](task-controller.md#учёт-расхода-attempt). Доступность провайдера и смену маршрута определяет [routing.md](routing.md#hold-и-квота).
@@ -216,11 +213,7 @@ unreachable_polls = 3          # N неудачных опросов подря�
 
 ## Проверка и смена конфигурации
 
-Accepted Store rows carry a definition codec version independently of their revision. A head with an unsupported codec or unreadable policy is unavailable at its recorded revision. The daemon still starts and serves Owner RPC. It keeps the accepted revision and skips bootstrap replacement or export for that definition. Unknown policy fields require a compatible release.
-
-Migration 185 removes retired turn and tool timers. Migration 192 repairs route arrays encoded as JSON text by the original migration 185. Verify that the upgrade preserves revision IDs and route order. Both codecs 0 and 1 then read definition objects directly. Pinned folder triggers may still carry the retired `max_busy` field; new edits reject it.
-
-The applicable `routes.get`, `workflow.get`, `triggers.get` or `config.get` error names the blocked revision. The Owner can submit a compatible full definition through the corresponding `*.edit` with that revision as `expected_rev`. Existing Tasks retain their pinned revisions. Reading an incompatible pinned definition requires a release that supports its codec.
+Каждая ревизия хранит одно определение. При ошибке чтения демон продолжает обслуживать Owner RPC, не заменяет и не экспортирует ошибочную ревизию. Владелец может записать полное определение через соответствующий `*.edit` с указанным в ошибке `expected_rev`. Уже закреплённые ревизии сохраняются.
 
 Неизвестный account/route, циклический fallback, отрицательные или неограниченные обязательные пределы, reserve > max_live, неверный gate, незаданная обязательная проверка и неподтверждённый формат команды отклоняются целиком. Единицы явные: конфигурация — минуты/часы, runtime — секунды. Неизвестная цена хранится отдельно от нулевой.
 

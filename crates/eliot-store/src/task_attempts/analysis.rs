@@ -47,13 +47,9 @@ struct ReviewGateApproval {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum VerdictReceipt {
-    Recorded {
-        response: TaskMutationResponse,
-        verdict: Box<RecordedVerdict>,
-    },
-    Legacy(TaskMutationResponse),
+struct VerdictReceipt {
+    response: TaskMutationResponse,
+    verdict: RecordedVerdict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,11 +152,8 @@ impl Store {
         let principal = format!("attempt:{}:{}", scope.attempt_id, scope.rev);
         let digest = canonical::digest(&json!({"scope":scope,"request":request}))?;
         self.task_write(|tx| {
-            if let Some(receipt) = replay(tx,&request.id,&principal,"task.verdict",&digest)? {
-                let value = match receipt {
-                    VerdictReceipt::Recorded { response, .. } | VerdictReceipt::Legacy(response) => response,
-                };
-                return Ok(Change::without_events(value));
+            if let Some(receipt) = replay::<VerdictReceipt>(tx,&request.id,&principal,"task.verdict",&digest)? {
+                return Ok(Change::without_events(receipt.response));
             }
             request.validate()?;
             if verdict_scope_on(tx,credential_digest)? != *scope {
@@ -290,7 +283,7 @@ impl Store {
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
                 status:summary.status,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
-            let receipt = VerdictReceipt::Recorded { response: value.clone(), verdict: Box::new(verdict) };
+            let receipt = VerdictReceipt { response: value.clone(), verdict };
             insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&receipt,now)?;
             Ok(Change {value,events})
         })
@@ -502,62 +495,6 @@ pub(super) fn replacement_proposal_on(
            AND json_extract(s.verdict,'$.gate')='replace_executor'",
         [task], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()))
-}
-
-/// A prior release could close an automatic replacement verdict and publish
-/// Ready before reserving the next Attempt. The closed subject and the
-/// current stopped analyst retain the outcome after event retention.
-pub(super) fn recover_legacy_replacement_tx(
-    tx: &Transaction<'_>,
-    task: &core::api::TaskSummary,
-    now: i64,
-) -> Result<Option<Event>> {
-    if task.status != TaskStatus::Ready
-        || task.mode != core::api::TaskMode::Direct
-        || task.r#gen == 0
-    {
-        return Ok(None);
-    }
-    let pending: Option<(String, String)> = db!(tx.query_row(
-        "SELECT s.packet_digest,s.verdict FROM task_analysis_subjects s
-         JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
-           AND t.current_attempt_id=s.analyst_attempt_id
-         JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.role='analyst' AND a.status='stopped'
-         WHERE s.task_id=?1 AND s.rev=?2 AND s.gen=?3 AND s.closed_at IS NOT NULL
-           AND json_extract(s.verdict,'$.gate') IS NULL
-           AND json_extract(s.verdict,'$.request.verdict') IN ('replace','restart_clean')",
-        params![task.task_id, task.rev, task.r#gen],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional());
-    let Some((packet, raw)) = pending else {
-        return Ok(None);
-    };
-    let verdict: RecordedVerdict = tasks::decode(&raw)?;
-    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
-    let scope = CommandScope {
-        op_id: format!("verdict-stop-{}", verdict.request.id),
-        task: task.task_id.clone(),
-        rev: task.rev,
-        r#gen: task.r#gen,
-        attempt_id: verdict.author_attempt_id,
-    };
-    db!(tx.execute(
-        "UPDATE task_analysis_subjects SET closed_at=NULL WHERE packet_digest=?1",
-        [&packet],
-    ));
-    state.status = TaskStatus::Held;
-    hold_analysis_replacement_tx(tx, &mut state, &packet, now)?;
-    insert_task_event(
-        tx,
-        now,
-        "task.verdict_gate",
-        &scope.task,
-        json!({
-            "scope": scope, "gate": "replace_executor", "verdict_id": verdict.request.id,
-            "subject": verdict.request.subject,
-        }),
-    )
-    .map(Some)
 }
 
 pub(super) fn apply_replacement_proposal_tx(
@@ -1148,13 +1085,10 @@ fn apply_analysis_proposal_tx(
         params![scope.task, scope.rev, scope.r#gen],
         |row| row.get(0),
     ));
-    // Only legacy Edit receipts without a proposal reach this continuation.
     let resume = if !aggregate
         && matches!(
             verdict.request.verdict,
-            TaskVerdictDecision::Continue
-                | TaskVerdictDecision::Edit
-                | TaskVerdictDecision::MarkHard
+            TaskVerdictDecision::Continue | TaskVerdictDecision::MarkHard
         ) {
         analysis_resume_on(tx, scope, &executor_id, &verdict)?
     } else {

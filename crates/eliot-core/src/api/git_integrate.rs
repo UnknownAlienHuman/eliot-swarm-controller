@@ -123,19 +123,6 @@ pub struct FrozenGitIntegrate {
     pub caller: Option<GitIntegrateCaller>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_forward: Option<GitIntegrateTargetPin>,
-    #[serde(
-        default,
-        rename = "timeout_ms",
-        skip_serializing,
-        deserialize_with = "ignore_legacy_timeout"
-    )]
-    pub legacy_timeout_ms: (),
-}
-
-fn ignore_legacy_timeout<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<(), D::Error> {
-    i64::deserialize(d).map(drop)
 }
 
 impl FrozenGitIntegrate {

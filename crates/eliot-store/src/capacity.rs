@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::ErrorCode;
-use eliot_core::api::{AccountDefinition, RoutesDefinition};
+use eliot_core::api::AccountDefinition;
 
 /// Loss labels of one physical event: the plugin process family exited
 /// without a native session terminal. The actor records whichever of root
@@ -1343,40 +1343,6 @@ pub(super) fn require_account_room(
 
 pub fn account_wait(error: &Error) -> Option<core::api::LaunchWaitReason> {
     error.launch_wait().cloned()
-}
-
-pub(super) fn migrate_account_bindings_tx(
-    tx: &Transaction<'_>,
-    routes: &RoutesDefinition,
-) -> Result<()> {
-    let mut select = tx
-        .prepare("SELECT id FROM agents WHERE observe_only = 0 AND routing_account IS NULL")
-        .map_err(sql_error!())?;
-    let records = select
-        .query_map([], |row| row.get(0))
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<i64>>>()
-        .map_err(sql_error!())?;
-    for id in records {
-        let Some(agent) = load_agent_by_num(tx, id)? else {
-            continue;
-        };
-        match definitions::resolve_route(tx, 1, routes, &agent) {
-            Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
-            Err(error) if error.code == ErrorCode::ProfileError => {
-                if let Some(account) = agent.profile_snapshot["account"].as_str() {
-                    set_legacy_routing_account(
-                        tx,
-                        &definitions::legacy_account(routes, &agent.harness, account),
-                        id,
-                    )
-                    .map_err(sql_error!())?;
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 fn bind_agent_account_tx(

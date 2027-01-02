@@ -352,7 +352,6 @@ stored_row!(AgentRecord, agent_record_from_row, {
     custody_namespace: Option<String>,
     native_child_revision: i64,
     instruction_delivery: Option<String>,
-} legacy_defaults {
     owner_rules_delivery: Option<String>,
     routing_account: Option<String>,
     first_owner_command: Option<String>,

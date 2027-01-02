@@ -212,10 +212,7 @@ pub(super) fn role_route_admission_blocker_on(
             && route.matches_binding(binding)
             && project.as_ref().is_some_and(|project| {
                 project.profiles.is_empty()
-                    || project
-                        .profiles
-                        .iter()
-                        .any(|profile| profile == route.process_profile_id())
+                    || project.profiles.iter().any(|profile| profile == &route.id)
             })
     });
     if eligible.is_none() {
@@ -574,7 +571,7 @@ pub(super) fn latest_claim_blocker(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
-    let outcome: TaskClaimOutcome = decode_legacy_task_claim_outcome(&receipt).map_err(|_| {
+    let outcome: TaskClaimOutcome = serde_json::from_str(&receipt).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "stored Task claim receipt is invalid",
@@ -587,69 +584,6 @@ pub(super) fn latest_claim_blocker(
         return Ok(None);
     }
     Ok(outcome.blocker_transition)
-}
-
-pub(super) fn decode_legacy_task_claim_outcome(
-    raw: &str,
-) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
-    serde_json::from_str(raw).and_then(decode_legacy_task_claim_value)
-}
-
-pub(super) fn decode_legacy_task_claim_value(
-    mut value: Value,
-) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
-    let Some(receipt) = value.as_object_mut() else {
-        return serde_json::from_value(value);
-    };
-    // Pre-migration-193 receipts retain the old Attempt charge. Other values
-    // still fail the strict TaskAttempt decode.
-    if let Some(attempt) = receipt.get_mut("attempt").and_then(Value::as_object_mut)
-        && matches!(
-            attempt.get("budget_charge").and_then(Value::as_str),
-            Some("reserved" | "spent" | "released")
-        )
-    {
-        attempt.remove("budget_charge");
-    }
-    if receipt
-        .get("claim_blocker")
-        .is_some_and(retired_budget::<ClaimBlocker>)
-    {
-        receipt.insert("claim_blocker".to_owned(), Value::Null);
-    }
-    if receipt
-        .get("blocker_transition")
-        .is_some_and(retired_budget::<TaskClaimBlockerTransition>)
-    {
-        receipt.insert("blocker_transition".into(), Value::Null);
-    }
-    if let Some(blockers) = receipt
-        .get_mut("claim_blockers")
-        .and_then(Value::as_array_mut)
-    {
-        blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
-    }
-    if let Some(facts) = receipt.get_mut("facts").and_then(Value::as_array_mut) {
-        for fact in facts {
-            if fact["kind"] == "claim_refused"
-                && let Some(blockers) = fact.get_mut("blockers").and_then(Value::as_array_mut)
-            {
-                blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
-            }
-        }
-    }
-    serde_json::from_value(value)
-}
-
-pub(super) fn retired_budget<T: serde::de::DeserializeOwned>(value: &Value) -> bool {
-    if value.get("reason").and_then(Value::as_str) != Some("budget") {
-        return false;
-    }
-    // Validate the old blocker shape using a current reason, then drop only
-    // the retired blocker. A malformed receipt still fails the typed read.
-    let mut probe = value.clone();
-    probe["reason"] = json!("definition");
-    serde_json::from_value::<T>(probe).is_ok()
 }
 
 pub(super) fn same_blocker(previous: &TaskClaimBlockerTransition, next: &ClaimBlocker) -> bool {

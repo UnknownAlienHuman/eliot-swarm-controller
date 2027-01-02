@@ -1844,7 +1844,7 @@ pub struct ProjectDiscoverResponse {
 
 impl ProjectRegistrationView {
     pub fn allows_task_route(&self, route: &super::RouteDefinition) -> bool {
-        route.has_task_model() && self.allows_profile(route.process_profile_id())
+        route.has_task_model() && self.allows_profile(&route.id)
     }
 
     pub fn allows_profile(&self, profile: &str) -> bool {

@@ -571,7 +571,7 @@ impl TaskExecutionState {
                 .is_some_and(TaskBlocker::is_hold)
     }
 
-    pub fn held_edit_can_resume(&self, result_rework: bool) -> bool {
+    pub fn held_edit_can_resume(&self) -> bool {
         self.status == TaskStatus::Held
             && (self.executor_blocked()
                 || matches!(
@@ -584,8 +584,7 @@ impl TaskExecutionState {
                             | "gate:replace_executor"
                             | "gate:analysis_verdict"
                     )
-                )
-                || (self.held_reason.as_deref() == Some("infra") && result_rework))
+                ))
     }
 }
 
@@ -845,8 +844,6 @@ pub enum TaskEditRuntime {
     },
     Held {
         aggregate: bool,
-        #[serde(rename = "legacy_scope_repaired")]
-        result_rework: bool,
         resume: Option<Box<(TaskAttempt, TaskCheckContinuation)>>,
         stop_op_id: String,
     },
@@ -1002,8 +999,6 @@ lifecycle_rules! {
         EDIT_HELD_CLAIM_GATE: [Held] "edit" ["held_claim_gate"] => Some(TaskStatus::Ready);
         EDIT_HELD_GATE_RESUME: [Held] "edit" ["held_gate_resume"] => Some(TaskStatus::Running);
         EDIT_HELD_GATE_READY: [Held] "edit" ["held_gate_ready"] => Some(TaskStatus::Ready);
-        EDIT_HELD_SCOPE_RESUME: [Held] "edit" ["held_legacy_scope_resume"] => Some(TaskStatus::Running);
-        EDIT_HELD_SCOPE_READY: [Held] "edit" ["held_legacy_scope_ready"] => Some(TaskStatus::Ready);
         EDIT_HELD_KEEP: [Held] "edit" ["held_keep"] => None;
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
@@ -1540,7 +1535,6 @@ pub fn reduce_task_execution(
                 TaskStatus::Held => {
                     let Some(TaskEditRuntime::Held {
                         aggregate,
-                        result_rework,
                         resume,
                         stop_op_id,
                     }) = runtime
@@ -1549,11 +1543,9 @@ pub fn reduce_task_execution(
                             "held Task edit requires held runtime facts",
                         ));
                     };
-                    let can_resume = !aggregate && state.held_edit_can_resume(*result_rework);
+                    let can_resume = !aggregate && state.held_edit_can_resume();
                     let rule = match (*aggregate, hold, resume.is_some()) {
                         (true, _, _) => EDIT_HELD_AGGREGATE,
-                        (false, Some("infra"), true) if *result_rework => EDIT_HELD_SCOPE_RESUME,
-                        (false, Some("infra"), false) if *result_rework => EDIT_HELD_SCOPE_READY,
                         (false, Some(reason), retain)
                             if reason == "analysis" || TaskBlocker::is_hold(reason) =>
                         {

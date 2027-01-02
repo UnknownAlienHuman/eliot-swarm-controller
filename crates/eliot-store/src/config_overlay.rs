@@ -291,38 +291,6 @@ impl Store {
 
     pub fn fill_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
         turn.config = self.turn_config_view(agent, turn)?;
-        self.fill_legacy_turn_readback(agent, turn)
-    }
-
-    pub(super) fn fill_legacy_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
-        let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
-        if capabilities.backfill_failed_turn_readback && turn.outcome == Some(TurnOutcome::Failure)
-        {
-            // Older rows predate the retained failure fields. Recover the
-            // exact terminal diagnostic while its event is still available.
-            if turn.native_error_message.is_none() {
-                turn.native_error_message = self
-                    .turn_terminal_event(&turn.agent, turn.generation, &turn.turn_id)?
-                    .and_then(|event| {
-                        event
-                            .data
-                            .pointer("/native_error/message")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
-            }
-            if turn.config_revision == 0
-                && turn.effective_model.is_none()
-                && agent.generation == turn.generation
-            {
-                turn.effective_model = agent
-                    .effective
-                    .as_ref()
-                    .and_then(|effective| effective.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
-        }
         Ok(())
     }
 

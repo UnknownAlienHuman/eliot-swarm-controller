@@ -264,15 +264,8 @@ impl<'a> TaskAdmission<'a> {
             && let Some(applied) = settle_held_integration_tx(tx, &task_id, now)?
         {
             events.push(applied);
-            value = replay_bound_with(
-                tx,
-                id,
-                receipt_principal,
-                method,
-                &digest,
-                serde_json::from_value,
-            )?
-            .ok_or_else(|| receipt_error("Missing settled edit receipt"))?;
+            value = replay_bound(tx, id, receipt_principal, method, &digest)?
+                .ok_or_else(|| receipt_error("Missing settled edit receipt"))?;
         }
         if let Some((fence, scope)) = verified_delegation {
             let outcome =
@@ -669,10 +662,7 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
             priority: 0,
             fallback: vec![],
             price: json!("unknown"),
-            verified_version: "1".into(),
-            legacy_profile: None,
         }],
-        ..RoutesDefinition::default()
     };
     store
         .bootstrap_definitions(
@@ -681,7 +671,6 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
                 expected_rev: 0,
                 definition: routes,
             }),
-            false,
             None,
         )
         .unwrap();

@@ -1108,34 +1108,12 @@ fn goal_lines(goal: &eliot_core::api::GoalView, now: i64) -> Vec<KeyedView> {
     let mut rows = vec![KeyedView::new("state", page_ui::kv_text("State", state))];
     rows.push(KeyedView::new(
         "rounds",
-        page_ui::kv_text(
-            "Rounds",
-            match definition.max_rounds {
-                Some(max) => format!("{} of {max}", counters.rounds),
-                None => counters.rounds.to_string(),
-            },
-        ),
+        page_ui::kv_text("Rounds", counters.rounds.to_string()),
     ));
-    let turns = counters.turns_used;
     rows.push(KeyedView::new(
         "turns",
-        page_ui::kv_text(
-            "Turns",
-            match definition.max_turns {
-                Some(max) => format!("{turns} of {max}"),
-                None => turns.to_string(),
-            },
-        ),
+        page_ui::kv_text("Turns", counters.turns_used.to_string()),
     ));
-    if let Some(max) = definition.max_without_progress {
-        rows.push(KeyedView::new(
-            "progress",
-            page_ui::kv_text(
-                "Same result",
-                format!("{} of {max} rounds", counters.consecutive_same_output),
-            ),
-        ));
-    }
     if !definition.check.is_empty() {
         rows.push(KeyedView::new(
             "check",
@@ -1155,21 +1133,6 @@ fn goal_lines(goal: &eliot_core::api::GoalView, now: i64) -> Vec<KeyedView> {
                 } else {
                     format!("Failed · exit {code}{at}")
                 },
-            ),
-        ));
-    }
-    if goal.cost_status != "none" && !goal.cost_status.is_empty() {
-        rows.push(KeyedView::new(
-            "cost",
-            page_ui::kv_text("Cost", goal.cost_status.replace('_', " ")),
-        ));
-    }
-    if let Some(cadence) = definition.cadence_ms {
-        rows.push(KeyedView::new(
-            "cadence",
-            page_ui::kv_text(
-                "Cadence",
-                format!("every {}", monitor::elapsed_label(cadence)),
             ),
         ));
     }

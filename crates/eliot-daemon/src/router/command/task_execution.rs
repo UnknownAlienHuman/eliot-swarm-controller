@@ -933,7 +933,7 @@ impl Router {
         route: &RouteDefinition,
         routes_rev: i64,
     ) -> Result<AcceptedRouteBinding> {
-        let (revision, _) = self.task_route_profile(route, None)?;
+        let (revision, _) = self.task_route_profile(route)?;
         Ok(route.binding(routes_rev, revision))
     }
 
@@ -942,11 +942,11 @@ impl Router {
         route: &RouteDefinition,
         routes_rev: i64,
     ) -> Result<AcceptedRouteBinding> {
-        let (revision, mut profile) = self.task_route_profile(route, None)?;
+        let (revision, mut profile) = self.task_route_profile(route)?;
         profile["model"] = json!(route.model);
         if let Some(error) = self
             .quota_reserve_wait(
-                route.process_profile_id(),
+                &route.id,
                 &profile,
                 std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
@@ -954,12 +954,8 @@ impl Router {
         {
             return Err(error);
         }
-        crate::adhoc::resolve_profile_command(
-            route.process_profile_id(),
-            &route.harness,
-            profile["cmd"].as_str(),
-        )
-        .await?;
+        crate::adhoc::resolve_profile_command(&route.id, &route.harness, profile["cmd"].as_str())
+            .await?;
         Ok(route.binding(routes_rev, revision))
     }
 
@@ -971,23 +967,22 @@ impl Router {
         if !route.matches_binding(binding) {
             return Ok(false);
         }
-        let (revision, _) = self.task_route_profile(route, Some(&binding.process_profile_rev))?;
+        let (revision, _) = self.task_route_profile(route)?;
         Ok(revision == binding.process_profile_rev)
     }
 
     pub(in crate::router) fn task_route_profile(
         &self,
         route: &RouteDefinition,
-        previous: Option<&str>,
     ) -> Result<(String, Value)> {
-        let snapshot = self.route_profile_snapshot(&route.harness, route.process_profile_id())?;
+        let snapshot = self.route_profile_snapshot(&route.harness, &route.id)?;
         if snapshot["harness"].as_str() != Some(route.harness.as_str()) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Task profile and route name different harnesses",
             ));
         }
-        let revision = eliot_core::api::process_profile_revision(&snapshot, previous)?;
+        let revision = eliot_core::api::process_profile_revision(&snapshot)?;
         Ok((revision, snapshot))
     }
 }

@@ -525,17 +525,6 @@ pub(crate) fn replay<T: serde::de::DeserializeOwned>(
     method: &str,
     digest: &[u8],
 ) -> Result<Option<T>> {
-    replay_with(conn, id, principal, method, digest, serde_json::from_value)
-}
-
-pub(crate) fn replay_with<T>(
-    conn: &Connection,
-    id: &str,
-    principal: &str,
-    method: &str,
-    digest: &[u8],
-    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
-) -> Result<Option<T>> {
     // A delegated receipt can carry `owner`; exact retry belongs to the delegate.
     if principal == "owner" && crate::remote_receipt_on(conn, id, method)? {
         return Err(Error::new(
@@ -543,7 +532,7 @@ pub(crate) fn replay_with<T>(
             "Task operation id is already bound to another principal, method or request",
         ));
     }
-    replay_bound_with(conn, id, principal, method, digest, decode_response)
+    replay_bound(conn, id, principal, method, digest)
 }
 
 fn replay_delegated_task<T: serde::de::DeserializeOwned>(
@@ -569,7 +558,7 @@ fn replay_delegated_task<T: serde::de::DeserializeOwned>(
         return Err(refuse());
     }
     if bound_digest == digest {
-        return replay_bound_with(conn, id, &principal, method, digest, serde_json::from_value);
+        return replay_bound(conn, id, &principal, method, digest);
     }
     Err(Error::new(
         ErrorCode::IdConflict,
@@ -577,13 +566,12 @@ fn replay_delegated_task<T: serde::de::DeserializeOwned>(
     ))
 }
 
-pub(super) fn replay_bound_with<T>(
+pub(super) fn replay_bound<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: &str,
     principal: &str,
     method: &str,
     digest: &[u8],
-    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
 ) -> Result<Option<T>> {
     let binding: Option<(String, String, Vec<u8>, String)> = conn
         .query_row(
@@ -615,7 +603,7 @@ pub(super) fn replay_bound_with<T>(
     } else {
         value
     };
-    Ok(Some(decode_response(value).map_err(|_| {
+    Ok(Some(serde_json::from_value(value).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "Task admission receipt is invalid",

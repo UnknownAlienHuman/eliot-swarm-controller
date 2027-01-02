@@ -175,12 +175,10 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
 
 /// Accepted route identity pinned to a specific effective process profile.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AcceptedRouteBinding {
     pub route_id: String,
     pub routes_rev: i64,
     pub harness: String,
-    pub verified_version: String,
     pub model: String,
     pub account_id: String,
     pub process_profile_id: String,
@@ -192,8 +190,7 @@ impl AcceptedRouteBinding {
 
     pub fn matches_profile(&self, profile: &Value) -> Result<bool> {
         Ok(profile["harness"].as_str() == Some(self.harness.as_str())
-            && crate::api::process_profile_revision(profile, Some(&self.process_profile_rev))?
-                == self.process_profile_rev)
+            && crate::api::process_profile_revision(profile)? == self.process_profile_rev)
     }
 
     pub fn scope(&self) -> Result<String> {
@@ -215,7 +212,7 @@ impl AcceptedRouteBinding {
     }
 
     /// True when both bindings name sessions owned by the same harness and
-    /// account. Model, verified version, profile revision and route identity
+    /// account. Model, profile revision and route identity
     /// drift under profile edits; none of it changes which
     /// harness and account own an adopted native session.
     pub fn same_session_owner(&self, other: &Self) -> bool {

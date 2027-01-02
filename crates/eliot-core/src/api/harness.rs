@@ -482,8 +482,6 @@ pub struct HarnessCapabilities {
     /// Identifies adapter-owned environment names that select the route itself
     /// and therefore cannot also serve as its client credential.
     pub route_client_key_env_selector: Option<RouteClientKeyEnvSelector>,
-    /// Failed turns backfill `native_error_message` / `effective_model` on readback.
-    pub backfill_failed_turn_readback: bool,
     /// The adapter can query historical turns independently of the owning Runtime.
     pub turn_history_readback: bool,
     pub retired_instance_file: Option<super::RetiredInstanceFile>,
@@ -503,8 +501,6 @@ pub struct HarnessCapabilities {
     pub windows_powershell_custody: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
     pub version_prefixes: &'static [&'static str],
-    /// Retained turn status can be a native print result subtype.
-    pub legacy_result_status: Option<fn(Option<&str>) -> crate::TurnOutcome>,
     /// Interpretation of retained input counts before normalization.
     pub input_token_accounting: InputTokenAccounting,
     /// Native output and reasoning counts are disjoint.

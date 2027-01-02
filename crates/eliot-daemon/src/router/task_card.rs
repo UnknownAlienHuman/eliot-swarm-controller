@@ -109,8 +109,8 @@ fn render_task_card(
         })
         .unwrap_or_else(|| "not set".to_owned());
     let scope = goal
-        .filter(|goal| !goal.scope.is_empty() || !goal.policy_scope.is_empty())
-        .map(scope_text)
+        .filter(|goal| !goal.scope.is_empty())
+        .map(|goal| goal.scope.join(", "))
         .or_else(|| {
             brief_field(launch_brief, &["write scope", "scope", "change"]).map(str::to_owned)
         })
@@ -118,12 +118,11 @@ fn render_task_card(
         .unwrap_or_else(|| "not set".to_owned());
     let limits = brief_field(launch_brief, &["limits", "constraints"])
         .map(str::to_owned)
-        .or_else(|| goal.map(limits_text))
         .map(|limits| bounded_field(&limits, LIMITS_BYTES, policy))
         .unwrap_or_else(|| "not set".to_owned());
     let check = goal
         .filter(|goal| !goal.check.is_empty())
-        .map(check_text)
+        .map(|goal| serde_json::to_string(&goal.check).unwrap_or_default())
         .or_else(|| {
             brief_field(launch_brief, &["check", "checks", "verification"]).map(str::to_owned)
         })
@@ -159,52 +158,4 @@ fn bounded_field(text: &str, max_bytes: usize, policy: &SecretPolicy) -> String 
     let ellipsis = "…";
     let end = single_line.floor_char_boundary(max_bytes.saturating_sub(ellipsis.len()));
     format!("{}{}", &single_line[..end], ellipsis)
-}
-
-fn scope_text(goal: &GoalDefinition) -> String {
-    let mut scopes = Vec::new();
-    if !goal.scope.is_empty() {
-        scopes.push(format!("Goal: {}", goal.scope.join(", ")));
-    }
-    if !goal.policy_scope.is_empty() {
-        scopes.push(format!("Policy: {}", goal.policy_scope.join(", ")));
-    }
-    if scopes.is_empty() {
-        "not specified in Goal".to_owned()
-    } else {
-        scopes.join("; ")
-    }
-}
-
-fn limits_text(goal: &GoalDefinition) -> String {
-    let mut limits = Vec::new();
-    if let Some(max_turns) = goal.max_turns {
-        limits.push(format!("turns ≤{max_turns}"));
-    }
-    if let Some(max_rounds) = goal.max_rounds {
-        limits.push(format!("rounds ≤{max_rounds}"));
-    }
-    if let Some(max_without_progress) = goal.max_without_progress {
-        limits.push(format!("no-progress ≤{max_without_progress}"));
-    }
-    if let Some(max_cost) = &goal.max_cost {
-        limits.push(format!(
-            "cost ≤{} micro-{}",
-            max_cost.amount_micros, max_cost.unit
-        ));
-    }
-    if limits.is_empty() {
-        "none configured".to_owned()
-    } else {
-        limits.join("; ")
-    }
-}
-
-fn check_text(goal: &GoalDefinition) -> String {
-    let mut check = serde_json::to_string(&goal.check).unwrap_or_else(|_| "unavailable".to_owned());
-    if let Some(cwd) = &goal.check_cwd {
-        check.push_str("; cwd=");
-        check.push_str(cwd);
-    }
-    check
 }

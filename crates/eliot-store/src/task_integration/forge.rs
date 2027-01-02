@@ -408,12 +408,11 @@ fn pr_plan(
     let outgoing = outgoing_on(step)?;
     // A retained push may have used the FIFO leader or a pre-generation ref.
     // Follow that exact receipt, including its owner's cleanup fence.
-    // Pre-upgrade transports differ only by the retired timeout key.
     let published: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(admissions,'$.forge.head_ref') FROM integration_steps
          WHERE task_id=?1 AND kind='push_branch' AND state='done' AND outcome='published'
-           AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
+           AND input=?2 AND transport=?3 AND new_oid=?4 ORDER BY updated_at DESC,id DESC LIMIT 1",
             params![
                 step.candidate.author.task,
                 encode_json(&step.candidate)?,
@@ -487,7 +486,7 @@ pub(super) fn verify_forge_predecessor(
     let predecessor: Option<String> = db!(conn
         .query_row(
             "SELECT id FROM integration_steps WHERE task_id=?1 AND kind=?2 AND state='done'
-            AND outcome='published' AND input=?3 AND json_remove(transport, '$.timeout_ms')=?4 AND new_oid=?5
+            AND outcome='published' AND input=?3 AND transport=?4 AND new_oid=?5
             ORDER BY id DESC LIMIT 1",
             params![
                 step.candidate.author.task,
@@ -571,7 +570,7 @@ fn pr_remark_target_on(
     let row: Option<(String, String, i64)> = db!(conn
         .query_row(
             "SELECT id,json_extract(admissions,'$.pr_receipt'),updated_at FROM integration_steps
-         WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND json_remove(transport, '$.timeout_ms')=?3
+         WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND transport=?3
            AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
          ORDER BY updated_at DESC,id DESC LIMIT 1",
             params![

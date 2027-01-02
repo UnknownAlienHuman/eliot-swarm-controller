@@ -1329,26 +1329,10 @@ pub enum TaskPlanChild {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         definition: Option<TaskDefinition>,
         criteria: Vec<String>,
-        #[serde(
-            default,
-            skip_serializing,
-            rename = "allocation",
-            deserialize_with = "super::definitions::ignore_retired_field"
-        )]
-        #[schemars(skip)]
-        legacy_allocation: (),
     },
     New {
         definition: TaskDefinition,
         criteria: Vec<String>,
-        #[serde(
-            default,
-            skip_serializing,
-            rename = "allocation",
-            deserialize_with = "super::definitions::ignore_retired_field"
-        )]
-        #[schemars(skip)]
-        legacy_allocation: (),
     },
 }
 

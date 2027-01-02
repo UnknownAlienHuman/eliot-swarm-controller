@@ -1,39 +1,29 @@
 //! Desktop preferences share the daemon settings source and revision guard.
 //!
 //! The theme, window placement and what opens at start live in the daemon's
-//! `[desktop]` section; the desktop keeps no file of its own. A legacy
-//! per-user `swarm-desktop.json` is imported once when `[desktop]` is absent.
+//! `[desktop]` section; the desktop keeps no file of its own.
 //! RPC goes through [`crate::config_client`].
 use eliot_core::ErrorCode;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use eliot_core::api::{
     SettingsClientSource, SettingsReadRequest, SettingsReadResponse, SettingsSaveRequest,
     SettingsSaveResponse, SettingsSection,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
-const MAX_LEGACY_BYTES: usize = 8 * 1024;
 
 /// The window's theme (`[desktop] theme`): System follows Windows between
-/// Light and Dark; High Contrast always follows Windows. The palettes of the
-/// retired Material desktop are still read (brand book §22.5): `purple` as
-/// Light, `amoled`, `neon` and `matrix` as Dark. The next preference save
-/// writes the normalized value through the usual revision-guarded flow. The
-/// only write a read makes is the one-time, revision-guarded import of the
-/// legacy preferences file into `[desktop]` ([`read`]).
+/// Light and Dark; High Contrast always follows Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
     #[default]
     System,
-    #[serde(alias = "purple")]
     Light,
-    #[serde(alias = "amoled", alias = "neon", alias = "matrix")]
     Dark,
 }
 impl ThemeChoice {
@@ -360,97 +350,7 @@ impl Preferences {
 }
 
 pub async fn read(data_dir: &Path) -> eliot_core::Result<SettingsReadResponse> {
-    let request = SettingsReadRequest::default();
-    let mut consistent = None;
-    for attempt in 0..2 {
-        let reply = crate::client::call(data_dir, &request).await?;
-        let source = read_config_source(data_dir)?;
-        if source.as_deref().map(source_revision) == reply.revision {
-            consistent = Some((reply, source));
-            break;
-        }
-        if attempt == 1 {
-            return Err(eliot_core::Error::new(
-                ErrorCode::Conflict,
-                "settings changed while desktop preferences were read",
-            ));
-        }
-    }
-    let (reply, source) = consistent.expect("second read either matches or returns conflict");
-    if !needs_legacy_import(source.as_deref(), reply.revision.as_deref())? {
-        return Ok(reply);
-    }
-
-    let Some(legacy_path) = legacy_path() else {
-        return Ok(reply);
-    };
-    let Ok(bytes) = read_bounded(&legacy_path, MAX_LEGACY_BYTES) else {
-        return Ok(reply);
-    };
-    let Ok(legacy) = serde_json::from_slice::<LegacySettings>(&bytes) else {
-        return Ok(reply);
-    };
-    let migration = SettingsSaveRequest {
-        expected_revision: reply.revision.clone(),
-        sections: [(
-            SettingsSection::Desktop,
-            legacy_desktop_section(legacy.theme),
-        )]
-        .into(),
-        dry_run: false,
-        client: SettingsClientSource::Desktop,
-    };
-    match save(data_dir, &migration).await {
-        Ok(saved) => {
-            // The unified file is authoritative now. If deleting the legacy file
-            // fails, the next read sees [desktop] and will not import it again.
-            let _ = retire_legacy(&legacy_path, saved.saved);
-            crate::client::call(data_dir, &request).await
-        }
-        Err(error) if error.code == ErrorCode::Conflict => {
-            crate::client::call(data_dir, &request).await
-        }
-        // Any other failure (an unwritable config.toml, for one) must not
-        // block start-up on every launch: show the unified settings as read
-        // (no [desktop] section: System), keep the legacy file for the next
-        // attempt, and log why the import did not happen.
-        Err(error) => {
-            #[cfg(windows)]
-            crate::startup::note(&format!(
-                "the legacy desktop preferences were not imported: {}",
-                error.user_message()
-            ));
-            #[cfg(not(windows))]
-            let _ = error;
-            Ok(reply)
-        }
-    }
-}
-
-fn retire_legacy(path: &Path, published: bool) -> std::io::Result<()> {
-    if published {
-        fs::remove_file(path)
-    } else {
-        Ok(())
-    }
-}
-
-fn legacy_desktop_section(theme: ThemeChoice) -> serde_json::Value {
-    serde_json::json!({"theme": theme})
-}
-
-#[derive(Deserialize)]
-#[serde(default)]
-struct LegacySettings {
-    theme: ThemeChoice,
-}
-
-impl Default for LegacySettings {
-    fn default() -> Self {
-        Self {
-            theme: ThemeChoice::System,
-        }
-    }
+    crate::client::call(data_dir, &SettingsReadRequest::default()).await
 }
 
 fn read_config_source(data_dir: &Path) -> eliot_core::Result<Option<String>> {
@@ -474,79 +374,6 @@ fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
         return Err(std::io::Error::other("file exceeds its byte limit"));
     }
     Ok(bytes)
-}
-
-fn source_revision(source: &str) -> String {
-    let digest = Sha256::digest(source.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn needs_legacy_import(
-    source: Option<&str>,
-    observed_revision: Option<&str>,
-) -> eliot_core::Result<bool> {
-    if source.map(source_revision).as_deref() != observed_revision {
-        return Ok(false);
-    }
-    config_has_desktop_section(source.unwrap_or_default()).map(|has_desktop| !has_desktop)
-}
-
-fn config_has_desktop_section(source: &str) -> eliot_core::Result<bool> {
-    let value: toml::Value = toml::from_str(source)
-        .map_err(|_| eliot_core::Error::new(ErrorCode::Invalid, "unified settings are invalid"))?;
-    Ok(value.get("desktop").is_some())
-}
-
-#[allow(
-    unsafe_code,
-    reason = "The legacy Windows settings path requires this narrow native API call."
-)]
-fn legacy_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{
-            FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-        };
-
-        let mut raw: *mut u16 = std::ptr::null_mut();
-        // SAFETY: the GUID and out-pointer are valid; the shell-owned result is freed below.
-        let result = unsafe {
-            SHGetKnownFolderPath(
-                &FOLDERID_RoamingAppData,
-                KF_FLAG_DEFAULT as u32,
-                std::ptr::null_mut(),
-                &mut raw,
-            )
-        };
-        let root = if result >= 0 && !raw.is_null() {
-            // SAFETY: success returns a NUL-terminated UTF-16 string.
-            let len = unsafe { (0..).take_while(|&index| *raw.add(index) != 0).count() };
-            // SAFETY: the measured prefix is initialized UTF-16 data.
-            let text = unsafe { std::slice::from_raw_parts(raw, len) };
-            Some(PathBuf::from(std::ffi::OsString::from_wide(text)))
-        } else {
-            None
-        };
-        if !raw.is_null() {
-            // SAFETY: SHGetKnownFolderPath allocates this pointer with CoTaskMemAlloc.
-            unsafe { CoTaskMemFree(raw.cast::<c_void>()) };
-        }
-        root.map(|root| root.join("Eliot").join("swarm-desktop.json"))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("eliot")
-                    .join("swarm-desktop.json")
-            })
-    }
 }
 
 pub fn theme(reply: &SettingsReadResponse) -> ThemeChoice {

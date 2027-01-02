@@ -2353,12 +2353,12 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
         },
     );
     store
-        .bootstrap_definitions(Some(&workflow), None, false, None)
+        .bootstrap_definitions(Some(&workflow), None, None)
         .unwrap();
     let tx = store.connection.transaction().unwrap();
     let binding = serde_json::json!({
         "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],
-        "verified_version":"1","model":"fixture","account_id":"fixture",
+        "model":"fixture","account_id":"fixture",
         "process_profile_id":"fixture","process_profile_rev":"fixture",
     });
     tx.execute_batch(

@@ -967,16 +967,11 @@ pub(crate) fn response_exit_code(state: CommandState) -> u8 {
 /// success.
 pub(crate) fn turn_exit_code(turn: &CoreTurn) -> u8 {
     match turn.state {
-        TurnState::Completed => {
-            let outcome = turn
-                .outcome
-                .unwrap_or_else(|| TurnOutcome::classify_legacy_status(turn.status.as_deref()));
-            match outcome {
-                TurnOutcome::Success => 0,
-                TurnOutcome::Failure => 1,
-                TurnOutcome::Interrupted => INTERRUPTED_EXIT_CODE,
-            }
-        }
+        TurnState::Completed => match turn.outcome.unwrap_or(TurnOutcome::Interrupted) {
+            TurnOutcome::Success => 0,
+            TurnOutcome::Failure => 1,
+            TurnOutcome::Interrupted => INTERRUPTED_EXIT_CODE,
+        },
         TurnState::Running => 6,
     }
 }

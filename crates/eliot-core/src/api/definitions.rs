@@ -71,81 +71,24 @@ pub struct RoutesEditRequest {
 pub type RoutesEditResponse = RoutesGetResponse;
 
 /// Profile revision covers configured process inputs, never installed file metadata.
-pub fn process_profile_revision(
-    snapshot: &serde_json::Value,
-    previous: Option<&str>,
-) -> Result<String> {
-    let narrow_inputs = serde_json::Value::Array(
-        [
-            "cmd",
-            "pass_env",
-            "literal_env",
-            "native_route_identity",
-            "route_binding",
-            "setup",
-        ]
-        .into_iter()
-        .map(|field| {
-            snapshot
-                .get(field)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-        })
-        .collect(),
-    );
-    let narrow = process_inputs_digest(&narrow_inputs)?;
-    // Profiles without a cyber program keep their previous revision bytes.
-    let revision = match snapshot
-        .get("cyber_access_program")
-        .filter(|program| !program.is_null())
-    {
-        None => narrow.clone(),
-        Some(program) => {
-            let mut inputs = narrow_inputs.as_array().cloned().unwrap_or_default();
-            inputs.push(program.clone());
-            process_inputs_digest(&serde_json::Value::Array(inputs))?
-        }
-    };
-    let Some(previous) = previous else {
-        return Ok(revision);
-    };
-    if previous == revision || previous == narrow {
-        return Ok(previous.to_owned());
+pub fn process_profile_revision(snapshot: &serde_json::Value) -> Result<String> {
+    let mut inputs: Vec<_> = [
+        "cmd",
+        "pass_env",
+        "literal_env",
+        "native_route_identity",
+        "route_binding",
+        "setup",
+    ]
+    .into_iter()
+    .map(|key| &snapshot[key])
+    .collect();
+    if !snapshot["cyber_access_program"].is_null() {
+        inputs.push(&snapshot["cyber_access_program"]);
     }
-    // Pin an existing revision while the snapshot still matches what issued
-    // it: either broad Task digest (with or without the retired
-    // `capacity_scopes`). Never issue a legacy digest on a fresh revision or
-    // trust it after drift.
-    let mut identity = snapshot.clone();
-    if let Some(fields) = identity.as_object_mut()
-        && fields.remove("capacity_scopes").is_some()
-        && previous == profile_metadata_digest(&identity)?
-    {
-        return Ok(previous.to_owned());
-    }
-    if previous == profile_metadata_digest(snapshot)? {
-        return Ok(previous.to_owned());
-    }
-    Ok(revision)
-}
-
-/// Digest over the process inputs. The double SHA-256 preserves previously
-/// issued Agent revisions byte for byte.
-fn process_inputs_digest(value: &serde_json::Value) -> Result<String> {
-    let digest = crate::canonical_json_sha256(value)
+    let digest = crate::canonical_json_sha256(&serde_json::json!(inputs))
         .map_err(|_| Error::new(ErrorCode::Internal, "profile metadata could not be encoded"))?;
     Ok(super::sha256_hex(&digest))
-}
-
-pub fn profile_metadata_digest(value: &serde_json::Value) -> Result<String> {
-    use std::fmt::Write as _;
-    let digest = crate::canonical_json_sha256(value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "profile metadata could not be encoded"))?;
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
 }
 
 /// Platform capabilities explicitly required by the Owner's launch profile.
@@ -318,8 +261,6 @@ pub struct RoutesDefinition {
     pub account: BTreeMap<String, AccountDefinition>,
     #[serde(default)]
     pub route: Vec<RouteDefinition>,
-    #[serde(default)]
-    pub legacy_account: Vec<LegacyAccountMapping>,
 }
 
 /// Encode one accepted definition as TOML from the same serde schema that
@@ -385,12 +326,6 @@ impl RoutesDefinition {
                 "routes must define a bounded set of routes",
             ));
         }
-        if self.legacy_account.len() > MAX_ROUTING_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "too many legacy account mappings",
-            ));
-        }
         for (id, account) in &self.account {
             require_id(id, "account id")?;
             account.validate()?;
@@ -403,17 +338,8 @@ impl RoutesDefinition {
         if fallback.len() != self.route.len() {
             return Err(Error::new(ErrorCode::Invalid, "route ids must be unique"));
         }
-        let mut legacy_profiles = BTreeSet::new();
         for route in &self.route {
             route.validate(&self.account)?;
-            if let Some(profile) = &route.legacy_profile
-                && !legacy_profiles.insert((&route.harness, profile, &route.account))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "duplicate legacy profile route",
-                ));
-            }
             for target in &route.fallback {
                 if !fallback.contains_key(target.as_str()) {
                     return Err(Error::new(
@@ -421,16 +347,6 @@ impl RoutesDefinition {
                         "fallback references an unknown route",
                     ));
                 }
-            }
-        }
-        let mut mappings = BTreeSet::new();
-        for mapping in &self.legacy_account {
-            mapping.validate(&self.account)?;
-            if !mappings.insert((&mapping.harness, &mapping.legacy_account)) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "legacy account mappings must be unique",
-                ));
             }
         }
         fn visit<'a>(
@@ -499,19 +415,6 @@ pub struct RouteDefinition {
     #[serde(default)]
     pub fallback: Vec<String>,
     pub price: serde_json::Value,
-    /// Retired wire metadata. Older Stores may still carry the field, so it
-    /// stays decodable, but the value is discarded on decode and the field is
-    /// never serialized or read again.
-    #[serde(
-        default = "unverified_version",
-        deserialize_with = "discard_verified_version",
-        skip_serializing
-    )]
-    pub verified_version: String,
-    /// A migrated profile retains its native model selection until the Owner
-    /// replaces this route with a concrete definition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_profile: Option<String>,
 }
 
 impl RouteDefinition {
@@ -522,16 +425,12 @@ impl RouteDefinition {
             .filter_map(|id| routes.iter().find(|route| &route.id == id))
     }
 
-    pub fn process_profile_id(&self) -> &str {
-        self.legacy_profile.as_deref().unwrap_or(&self.id)
-    }
-
     pub fn matches_binding(&self, binding: &crate::AcceptedRouteBinding) -> bool {
         self.id == binding.route_id
             && self.harness == binding.harness
             && self.model == binding.model
             && self.account == binding.account_id
-            && self.process_profile_id() == binding.process_profile_id
+            && self.id == binding.process_profile_id
     }
 
     pub fn binding(
@@ -543,19 +442,16 @@ impl RouteDefinition {
             route_id: self.id.clone(),
             routes_rev,
             harness: self.harness.clone(),
-            verified_version: UNVERIFIED_ROUTE_VERSION.to_owned(),
             model: self.model.clone(),
             account_id: self.account.clone(),
-            process_profile_id: self.process_profile_id().to_owned(),
+            process_profile_id: self.id.clone(),
             process_profile_rev,
         }
     }
 
     /// A Task needs a concrete model and a named process profile.
     pub fn has_task_model(&self) -> bool {
-        self.legacy_profile.is_none()
-            && self.model != NATIVE_DEFAULT_ROUTE_MODEL
-            && !is_scoped_profile_route_id(&self.id)
+        self.model != NATIVE_DEFAULT_ROUTE_MODEL && !is_scoped_profile_route_id(&self.id)
     }
 
     fn validate(&self, accounts: &BTreeMap<String, AccountDefinition>) -> Result<()> {
@@ -591,43 +487,21 @@ impl RouteDefinition {
                 ));
             }
         }
-        if let Some(profile) = &self.legacy_profile {
-            require_id(profile, "legacy profile")?;
-        }
         validate_price(&self.price)
     }
 }
 
-pub const UNVERIFIED_ROUTE_VERSION: &str = "unverified";
-fn unverified_version() -> String {
-    UNVERIFIED_ROUTE_VERSION.to_owned()
-}
-
-/// Decode-and-discard for the retired `verified_version` field: any value an
-/// older Store carries is dropped, so it can never influence a comparison or
-/// a binding again.
-fn discard_verified_version<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(UNVERIFIED_ROUTE_VERSION.to_owned())
-}
 pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
 
-pub fn default_legacy_account_id(harness: &str, account: &str) -> String {
-    let digest = super::sha256_hex(format!("{harness}\0{account}").as_bytes());
-    format!("legacy-{digest}")
-}
-
-pub fn default_legacy_profile_account_id(harness: &str, profile: &str) -> String {
-    let digest = super::sha256_hex(format!("{harness}\0{profile}").as_bytes());
-    format!("profile-{digest}")
+pub fn profile_account_id(harness: &str, profile: &str, account: Option<&str>) -> String {
+    let (kind, name) = account.map_or(("profile", profile), |name| ("account", name));
+    let digest = super::sha256_hex(format!("{harness}\0{name}").as_bytes());
+    format!("{kind}-{digest}")
 }
 
 pub fn seeded_profile_route_id(harness: &str, profile: &str, account: &str, model: &str) -> String {
-    let digest = super::sha256_hex(format!("{harness}\0{profile}\0{account}\0{model}").as_bytes());
-    format!("profile-route-{digest}")
+    let key = format!("{harness}\0{profile}\0{account}\0{model}");
+    format!("profile-route-{}", super::sha256_hex(key.as_bytes()))
 }
 
 pub fn is_scoped_profile_route_id(id: &str) -> bool {
@@ -636,72 +510,42 @@ pub fn is_scoped_profile_route_id(id: &str) -> bool {
 }
 
 impl RoutesDefinition {
-    /// Seed a profile and its historical capacity principal, using only
-    /// nonsecret fields. Retained routes stay available under their original IDs.
-    /// A native-default profile still needs its legacy binding so an older
-    /// daemon can dispatch an omitted model after rollback.
     pub fn seed_profile_route(
         &mut self,
         profile: &str,
         harness: &str,
         model: Option<&str>,
-        legacy_account: Option<&str>,
-        max_live: Option<u64>,
+        account: Option<&str>,
     ) {
-        let account = if let Some(name) = legacy_account {
-            if let Some(mapping) = self
-                .legacy_account
-                .iter()
-                .find(|mapping| mapping.harness == harness && mapping.legacy_account == name)
-            {
-                mapping.account.clone()
-            } else {
-                let id = default_legacy_account_id(harness, name);
-                self.legacy_account.push(LegacyAccountMapping {
-                    harness: harness.to_owned(),
-                    legacy_account: name.to_owned(),
-                    account: id.clone(),
-                });
-                id
-            }
-        } else {
-            default_legacy_profile_account_id(harness, profile)
-        };
-        self.account
-            .entry(account.clone())
-            .or_insert(AccountDefinition {
-                max_live: max_live.unwrap_or(i64::MAX as u64),
-                reserve: 0,
-            });
+        let account = profile_account_id(harness, profile, account);
         let family = model
             .and_then(super::model_family)
             .unwrap_or_else(|| harness.to_owned());
-        let native_default = model.is_none();
         let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL);
         let scoped = seeded_profile_route_id(harness, profile, &account, model);
+        let native_id =
+            seeded_profile_route_id(harness, profile, &account, NATIVE_DEFAULT_ROUTE_MODEL);
+        // Native selection already covers the configured model without advertising a Task route.
         if self.route.iter().any(|route| {
-            let same_account = route.harness == harness && route.account == account;
-            if native_default {
-                return same_account && route.legacy_profile.as_deref() == Some(profile);
-            }
             route.id == scoped
-                || same_account
-                    && route.model == model
-                    && (route.id == profile || route.legacy_profile.as_deref() == Some(profile))
+                || (route.harness == harness
+                    && route.account == account
+                    && ((route.id == profile && route.model == model)
+                        || (route.id == native_id && route.model == NATIVE_DEFAULT_ROUTE_MODEL)))
         }) {
             return;
         }
-        let id = if native_default {
-            let digest = super::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
-            format!("legacy-route-{digest}")
-        } else if valid_id(profile)
-            && self.route.iter().all(|route| {
-                route.id != profile && route.legacy_profile.as_deref() != Some(profile)
-            })
-        {
-            profile.to_owned()
-        } else {
+        self.account
+            .entry(account.clone())
+            .or_insert(AccountDefinition {
+                max_live: i64::MAX as u64,
+                reserve: 0,
+            });
+        let native = model == NATIVE_DEFAULT_ROUTE_MODEL;
+        let id = if native || self.route.iter().any(|route| route.id == profile) {
             scoped
+        } else {
+            profile.to_owned()
         };
         self.route.push(RouteDefinition {
             id,
@@ -709,31 +553,10 @@ impl RoutesDefinition {
             model: model.to_owned(),
             family,
             account,
-            priority: i64::from(native_default),
+            priority: i64::from(native),
             fallback: Vec::new(),
             price: serde_json::Value::String("unknown".into()),
-            verified_version: UNVERIFIED_ROUTE_VERSION.into(),
-            legacy_profile: native_default.then(|| profile.to_owned()),
         });
-    }
-
-    /// A fresh publication can carry or remove legacy bindings from its
-    /// predecessor. It cannot introduce or change one.
-    pub fn require_retained_profile_routes(&self, previous: Option<&Self>) -> Result<()> {
-        let retained = |route: &RouteDefinition| {
-            previous.is_some_and(|previous| previous.route.contains(route))
-        };
-        if self
-            .route
-            .iter()
-            .any(|route| route.legacy_profile.is_some() && !retained(route))
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "new or changed routes require an explicit model and account without legacy_profile",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -761,36 +584,6 @@ fn validate_price(value: &serde_json::Value) -> Result<()> {
     }
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyAccountMapping {
-    pub harness: String,
-    pub legacy_account: String,
-    pub account: String,
-}
-
-impl LegacyAccountMapping {
-    fn validate(&self, accounts: &BTreeMap<String, AccountDefinition>) -> Result<()> {
-        require_text(&self.harness, "legacy harness")?;
-        require_id(&self.legacy_account, "legacy account")?;
-        require_id(&self.account, "mapped account")?;
-        if !accounts.contains_key(&self.account) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "legacy mapping references an unknown account",
-            ));
-        }
-        Ok(())
-    }
-}
-
-// Accept the retired key when reading retained definitions or an older file.
-pub(super) fn ignore_retired_field<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<(), D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
@@ -808,15 +601,6 @@ pub struct WorkflowDefinition {
     pub gate: GateDefinition,
     #[serde(default)]
     pub limits: LimitsDefinition,
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "budget",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_budget: (),
 }
 
 impl WorkflowDefinition {
@@ -1045,28 +829,10 @@ pub struct GateDefinition {
     pub merge: String,
     #[serde(default = "auto")]
     pub cleanup: String,
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "deploy",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_deploy: (),
     #[serde(default = "auto")]
     pub analysis_verdict: String,
     #[serde(default = "auto")]
     pub dependency: String,
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "budget_extend",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_budget_extend: (),
 }
 fn auto() -> String {
     "auto".into()
@@ -1079,10 +845,8 @@ impl Default for GateDefinition {
             accept_review: auto(),
             merge: auto(),
             cleanup: auto(),
-            legacy_deploy: (),
             analysis_verdict: auto(),
             dependency: auto(),
-            legacy_budget_extend: (),
         }
     }
 }
@@ -1112,56 +876,6 @@ pub struct LimitsDefinition {
     pub daemon_lost_min: u64,
     #[serde(default = "default_check_output")]
     pub check_output_max_mib: u64,
-    /// Removed wall-clock TTLs, retained only so stored workflow
-    /// definitions that still carry the keys keep decoding under
-    /// `deny_unknown_fields`. Never read, never written: checks, claims,
-    /// integrations and reviews end on process exit or lost progress,
-    /// never on a fixed clock.
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "held_ttl_min",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_held_ttl_min: (),
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "claim_ttl_min",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_claim_ttl_min: (),
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "check_ttl_min",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_check_ttl_min: (),
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "review_ttl_min",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_review_ttl_min: (),
-    #[serde(
-        default,
-        skip_serializing,
-        rename = "integrate_ttl_min",
-        deserialize_with = "ignore_retired_field"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_integrate_ttl_min: (),
     #[serde(default = "default_disk_reserve")]
     pub disk_reserve_mb: u64,
 }
@@ -1179,11 +893,6 @@ impl Default for LimitsDefinition {
         Self {
             daemon_lost_min: default_daemon_lost(),
             check_output_max_mib: default_check_output(),
-            legacy_held_ttl_min: (),
-            legacy_claim_ttl_min: (),
-            legacy_check_ttl_min: (),
-            legacy_review_ttl_min: (),
-            legacy_integrate_ttl_min: (),
             disk_reserve_mb: default_disk_reserve(),
         }
     }

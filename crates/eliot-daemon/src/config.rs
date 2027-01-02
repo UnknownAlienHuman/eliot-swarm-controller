@@ -2205,29 +2205,21 @@ pub(crate) fn bootstrap_definitions(
         None
     };
     let accepted = boot_definition(store.routes_definition(), policy)?;
-    let (routes, seed_retained_routes) = if accepted
-        .as_ref()
-        .is_some_and(|accepted| accepted.routes_rev == 0)
-    {
-        let (definition, seed_retained_routes) =
-            match read_definition_source(data_root, "routes.toml")? {
-                Some(source) => (core::api::RoutesDefinition::from_toml(&source)?, false),
-                None => (seed_configured_routes(data_root)?, true),
+    let routes = match accepted {
+        Some(accepted) if accepted.routes_rev == 0 => {
+            let definition = match read_definition_source(data_root, "routes.toml")? {
+                Some(source) => core::api::RoutesDefinition::from_toml(&source)?,
+                None => seed_configured_routes(data_root)?,
             };
-        (
             Some(eliot_store::SettingsRouteUpdate {
                 expected_rev: 0,
                 definition,
-            }),
-            seed_retained_routes,
-        )
-    } else if let Some(accepted) = accepted {
-        (
-            boot_definition(startup_profile_routes(data_root, store, accepted), policy)?.flatten(),
-            false,
-        )
-    } else {
-        (None, false)
+            })
+        }
+        Some(accepted) => {
+            boot_definition(startup_profile_routes(data_root, store, accepted), policy)?.flatten()
+        }
+        None => None,
     };
     if let Some(workflow) = &workflow {
         require_definition_safe(workflow, policy)?;
@@ -2235,12 +2227,7 @@ pub(crate) fn bootstrap_definitions(
     if let Some(routes) = &routes {
         require_definition_safe(&routes.definition, policy)?;
     }
-    store.bootstrap_definitions(
-        workflow.as_ref(),
-        routes,
-        seed_retained_routes,
-        extension_config.as_ref(),
-    )?;
+    store.bootstrap_definitions(workflow.as_ref(), routes, extension_config.as_ref())?;
     if let Some(accepted) = boot_definition(store.extension_config(), policy)?
         && let Err(error) = settings::export_extension_config(data_root, &accepted.definition)
     {
@@ -2383,7 +2370,7 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
     // Native discovery still runs through ordinary launch preparation.
     for &harness in core::api::SUPPORTED_HARNESSES {
         let profile = crate::adhoc::adhoc_profile_name(harness);
-        routes.seed_profile_route(&profile, harness, None, None, None);
+        routes.seed_profile_route(&profile, harness, None, None);
     }
     Ok(routes)
 }
@@ -2405,13 +2392,13 @@ fn seed_configured_profile(
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    routes.seed_profile_route(name, harness, model, account, None);
+    routes.seed_profile_route(name, harness, model, account);
     for model in profile
         .launch_models
         .iter()
         .filter(|model| !model.is_empty())
     {
-        routes.seed_profile_route(name, harness, Some(model), account, None);
+        routes.seed_profile_route(name, harness, Some(model), account);
     }
 }
 

@@ -152,7 +152,6 @@ pub fn declaration(defaults: bool) -> HarnessCapabilities {
         initial_model_refusal_cleanup: true,
         configure_session_mode: ConfigureSessionMode::Always,
         turn_completed_reports_effective_model: true,
-        backfill_failed_turn_readback: true,
         executable_stems: leak_one(&settings.install.exe_stem),
         detached_runtime: true,
         agent_runtime_deadlines: true,

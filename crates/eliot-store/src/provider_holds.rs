@@ -221,12 +221,8 @@ pub(crate) fn observe_turn_tx(
 ) -> Result<Vec<core::Event>> {
     let data = &event.data;
     let outcome = match event.kind.as_str() {
-        "turn.completed" => serde_json::from_value(data["outcome"].clone()).unwrap_or_else(|_| {
-            core::TurnOutcome::classify_legacy_status_for_harness(
-                &agent.harness,
-                data["status"].as_str(),
-            )
-        }),
+        "turn.completed" => serde_json::from_value(data["outcome"].clone())
+            .unwrap_or(core::TurnOutcome::Interrupted),
         "turn.notice"
             if data["origin"] == "provider"
                 && data["kind"] == "error"

@@ -26,7 +26,6 @@ stored_row!(TurnRecord, turn_record_from_row, {
     start_command_id: Option<String>,
     tool_calls: i64,
     messages: i64,
-} legacy_defaults {
     native_wake_cancel_reason: Option<String>,
 });
 
@@ -56,12 +55,7 @@ pub(crate) fn turn_from_record(record: TurnRecord, harness: &str) -> Result<Turn
         .map(|value| decode_turn_usage(value, harness))
         .transpose()?;
     let state: TurnState = parse_enum(&record.state, "turn state")?;
-    let outcome = decode_turn_outcome(
-        harness,
-        state,
-        record.status.as_deref(),
-        record.outcome.as_deref(),
-    )?;
+    let outcome = decode_turn_outcome(record.outcome.as_deref())?;
     let native_status = record.native_status.filter(|value| !value.is_empty());
     Ok(Turn {
         agent: format_agent_id(record.agent),
@@ -84,22 +78,10 @@ pub(crate) fn turn_from_record(record: TurnRecord, harness: &str) -> Result<Turn
     })
 }
 
-pub(crate) fn decode_turn_outcome(
-    harness: &str,
-    state: TurnState,
-    status: Option<&str>,
-    stored_outcome: Option<&str>,
-) -> Result<Option<TurnOutcome>> {
-    Ok(match stored_outcome {
-        Some(value) => Some(
-            TurnOutcome::parse(value)
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "invalid stored turn outcome"))?,
-        ),
-        None if state == TurnState::Completed => Some(
-            TurnOutcome::classify_legacy_status_for_harness(harness, status),
-        ),
-        None => None,
-    })
+pub(crate) fn decode_turn_outcome(value: Option<&str>) -> Result<Option<TurnOutcome>> {
+    value
+        .map(|value| parse_enum(value, "turn outcome"))
+        .transpose()
 }
 
 pub(crate) fn decode_turn_usage(value: &str, harness: &str) -> Result<TurnUsage> {
@@ -173,10 +155,7 @@ pub(crate) fn load_turn(
 ) -> Result<Option<Turn>> {
     load_turn_record(connection, agent, generation, turn_id)?
         .map(|record| {
-            // Missing agent rows classify legacy outcomes generically.
-            let harness = if record.usage.is_some()
-                || (record.state == "completed" && record.outcome.is_none())
-            {
+            let harness = if record.usage.is_some() {
                 load_agent_record(connection, agent)?
                     .map(|row| row.harness)
                     .unwrap_or_default()
