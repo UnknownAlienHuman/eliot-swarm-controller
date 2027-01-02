@@ -9,7 +9,6 @@ use eliot_core::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskCheckpointInput {
     pub scope: CommandScope,
     pub workspace: TaskCheckpointWatch,
@@ -261,4 +260,20 @@ fn decode_checkpoint<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
             "Invalid retained checkpoint Step",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_checkpoint_of_an_earlier_release() {
+        let scope = r#"{"op_id":"o","task":"t","rev":1,"gen":1,"attempt_id":"a"}"#;
+        let raw = format!(
+            r#"{{"scope":{scope},"tree":"c1","workspace":{{"runtime":{scope},"revision":1,
+            "project_id":"p","registration_revision":1,"repo_path":"r","common_dir":"c",
+            "worktree_path":"w","worktree_identity":"old","comparison_base":"b","head_ref":"h"}}}}"#
+        );
+        assert!(decode_checkpoint::<TaskCheckpointInput>(&raw).is_ok());
+    }
 }

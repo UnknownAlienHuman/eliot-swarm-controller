@@ -617,7 +617,6 @@ pub(crate) fn task_checkpoint_watch_on(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskCheckpointWatch {
     pub runtime: CommandScope,
     pub revision: i64,
