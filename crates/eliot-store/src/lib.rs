@@ -128,7 +128,7 @@ mod retention;
 mod schema;
 mod source_batches;
 mod source_state;
-pub use source_batches::{CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch, ReadyToolBatch};
+pub use source_batches::{CLOSED_SOURCE_BATCH_LOCATION, PreparedSourceBatch};
 mod source_handoff;
 mod source_install;
 mod switch;

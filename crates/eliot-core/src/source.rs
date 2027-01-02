@@ -1,6 +1,6 @@
 //! Native event batches, acknowledgements and gap reports.
 
-use crate::{Error, ErrorCode, Result, canonical_json_sha256, parse_agent_id};
+use crate::{Error, ErrorCode, Result, SecretPolicy, parse_agent_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,17 +12,6 @@ pub struct NativeEvent {
     /// Original native epoch milliseconds, when supplied by a verified producer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<i64>,
-}
-
-impl NativeEvent {
-    pub fn semantic_value(&self) -> Value {
-        let mut value =
-            serde_json::json!({"kind":self.kind,"native_id":self.native_id,"data":self.data});
-        if let Some(ts) = self.ts {
-            value["ts"] = serde_json::json!(ts);
-        }
-        value
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,15 +64,68 @@ pub struct SourceBatch {
 }
 
 impl SourceBatch {
-    /// Headers and cursor have their own binding checks; this is exactly the
-    /// existing canonical event-array digest retained in source_state.
-    pub fn semantic_digest(&self) -> std::result::Result<[u8; 32], serde_json::Error> {
-        canonical_json_sha256(&Value::Array(
-            self.events
-                .iter()
-                .map(NativeEvent::semantic_value)
-                .collect(),
-        ))
+    /// Run at the first durable boundary (Runtime journal or attached host).
+    pub fn sanitize(&mut self, policy: &SecretPolicy) -> Result<Vec<usize>> {
+        let invalid = || {
+            Error::new(
+                ErrorCode::SecretInPayload,
+                "credential in native source identity",
+            )
+        };
+        if [&self.batch_id, &self.agent_id, &self.source]
+            .into_iter()
+            .chain(self.cursor.iter())
+            .any(|value| policy.contains_sensitive_output(value))
+        {
+            return Err(invalid());
+        }
+        let mut refused = Vec::new();
+        for (index, event) in self.events.iter_mut().enumerate() {
+            if policy.contains_sensitive_output(&event.native_id)
+                || policy.contains_sensitive_output(&event.kind)
+            {
+                event.kind = "source.native_field_refused".into();
+                event.native_id = format!("refused:{index}");
+                event.data = serde_json::json!({"source":self.source,"batch_id":self.batch_id,
+                    "position":index,"reason":"credential_in_native_metadata"});
+                refused.push(index);
+            } else if protected_data_has_secret(&event.data, policy, false) {
+                return Err(invalid());
+            } else if policy.redact_values(&mut event.data)
+                && let Some(data) = event.data.as_object_mut()
+            {
+                data.insert("redacted".into(), Value::Bool(true));
+            }
+        }
+        Ok(refused)
+    }
+}
+
+fn protected_data_has_secret(value: &Value, policy: &SecretPolicy, bound: bool) -> bool {
+    match value {
+        Value::Object(values) => values.iter().any(|(key, value)| {
+            policy.contains_sensitive_output(key)
+                || protected_data_has_secret(
+                    value,
+                    policy,
+                    bound
+                        || matches!(
+                            key.as_str(),
+                            "agent_id"
+                                | "command_id"
+                                | "turn_id"
+                                | "request_id"
+                                | "item_id"
+                                | "native_scope"
+                                | "native_ref"
+                        ),
+                )
+        }),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| protected_data_has_secret(value, policy, bound)),
+        Value::String(value) => bound && policy.contains_sensitive_output(value),
+        _ => false,
     }
 }
 

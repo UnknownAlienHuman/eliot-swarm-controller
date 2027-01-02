@@ -579,7 +579,6 @@ fn insert_git_event(
             source: GIT_SOURCE,
             native_id: None,
             cursor: None,
-            payload_digest: None,
             subject: event_subject_for_generation(tx, agent, generation)?,
             cause: None,
             data,

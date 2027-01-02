@@ -115,7 +115,7 @@ pub use native_child::{
 };
 pub use native_data::{
     MAX_NATIVE_WARNING_BYTES, NATIVE_WARNING_CONTENT_PREFIX, NATIVE_WARNING_EVENT, NativeWarning,
-    UNCLASSIFIED_NATIVE_EVENT, is_native_discriminator, validate_unclassified_native_data,
+    UNCLASSIFIED_NATIVE_EVENT, is_native_discriminator,
 };
 pub use native_store::NativeStoreBinding;
 pub use observe::{

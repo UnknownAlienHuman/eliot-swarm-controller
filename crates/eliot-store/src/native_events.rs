@@ -536,9 +536,6 @@ pub(super) fn persist_effects(
             now,
         )?);
     }
-    if native_event.kind == "turn.usage" {
-        persist_late_turn_usage(scope)?;
-    }
     if native_event.kind == "tool.background_ended"
         && native_event.data["native_followup_pending"].as_bool() == Some(false)
     {
@@ -614,7 +611,7 @@ pub(super) fn persist_effects(
                     usage.as_ref(),
                     *completed_at,
                 )?);
-                if native_event.kind == "turn.completed" && *state == TurnState::Completed {
+                if native_event.kind == "turn.completed" {
                     let terminal_outcome = outcome.unwrap_or(TurnOutcome::Interrupted);
                     if terminal_outcome == TurnOutcome::Success
                         && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
@@ -674,17 +671,30 @@ pub(super) fn persist_effects(
     Ok((command_events, provider_events))
 }
 
-fn persist_late_turn_usage(scope: EffectScope<'_, '_>) -> Result<()> {
-    let (turn_id, report) = late_turn_usage(scope.native_event)?;
-    let previous = load_turn_record(scope.tx, scope.agent_num, scope.generation, turn_id)?
-        .filter(|turn| turn.state == "completed")
-        .map(|turn| turn.usage)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Agent usage report has no terminal turn in this generation",
-            )
-        })?;
+pub(super) fn persist_late_turn_usage(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    source: &str,
+    event: &NativeEvent,
+) -> Result<()> {
+    let (turn_id, report) = late_turn_usage(event)?;
+    let previous: Option<String> = db!(tx
+        .query_row(
+            "SELECT t.usage FROM turns t WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3
+         AND t.state='completed' AND EXISTS (
+           SELECT 1 FROM events e WHERE e.agent=?1 AND e.generation=?2 AND e.source=?4
+             AND e.kind='turn.completed' AND json_extract(e.data,'$.turn_id')=?3)",
+            params![agent, generation, turn_id, source],
+            |row| row.get(0)
+        )
+        .optional())
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "usage report has no terminal turn under the original source",
+        )
+    })?;
     let mut usage = previous
         .as_deref()
         .map(serde_json::from_str::<TurnUsage>)
@@ -693,9 +703,9 @@ fn persist_late_turn_usage(scope: EffectScope<'_, '_>) -> Result<()> {
         .unwrap_or_default();
     usage.merge_late(report);
     db!(merge_completed_turn_usage(
-        scope.tx,
-        scope.agent_num,
-        scope.generation,
+        tx,
+        agent,
+        generation,
         turn_id,
         &encode_json(&usage)?
     ));
@@ -823,16 +833,8 @@ fn persist_turn_associated(
             config.effort = Some(resolved.to_owned());
         }
         outcome["config_revision"] = json!(config.revision);
-        outcome["model"] = config
-            .model
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null);
-        outcome["effort"] = config
-            .effort
-            .clone()
-            .map(Value::String)
-            .unwrap_or(Value::Null);
+        outcome["model"] = json!(config.model);
+        outcome["effort"] = json!(config.effort);
     }
     db!(set_command_turn_id(tx, turn_id, command_id));
     update_command_state(
@@ -1039,20 +1041,6 @@ fn persist_request_effect(
         native_event,
         ..
     } = scope;
-    let expected_kind = if pending {
-        "request.opened"
-    } else {
-        "request.resolved"
-    };
-    if native_event.kind != expected_kind
-        || required_string(&native_event.data, "request_id")?.as_str() != request_id
-        || required_string(&native_event.data, "turn_id")?.as_str() != turn_id
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "request effect is not bound to its exact native request and turn",
-        ));
-    }
     if pending && native_event.data.get("command_id").is_none() {
         require_unbound_native_turn(scope, turn_id)?;
         return persist_request_opened(scope, None, request_id, turn_id, kind, details);
@@ -1080,7 +1068,7 @@ fn persist_request_effect(
             details,
         )
     } else {
-        persist_request_resolved(scope, &command, request_id, turn_id, kind, details)
+        persist_request_resolved(scope, &command, request_id, turn_id)
     }
 }
 
@@ -1096,7 +1084,6 @@ fn persist_request_opened(
         tx,
         agent_num,
         generation,
-        next_agent,
         ..
     } = scope;
     if let Some((command, command_id)) = command {
@@ -1114,13 +1101,7 @@ fn persist_request_opened(
             "request.opened is missing its details",
         )
     })?;
-    require_nonempty(kind, "request kind")?;
-    if encode_json(details)?.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "pending request details exceed 64 KiB",
-        ));
-    }
+    let encoded_details = encode_json(details)?;
     if command.is_some_and(|(command, _)| {
         command.command.state != CommandState::Applied
             || command.command.turn_id.as_deref() != Some(turn_id)
@@ -1136,12 +1117,6 @@ fn persist_request_opened(
         kind: kind.to_owned(),
         details: details.clone(),
     };
-    if !next_agent.pending.contains(&projected) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "request.opened is missing from the next Agent projection",
-        ));
-    }
     match load_pending_request(tx, agent_num, generation, request_id)? {
         Some((old, state)) if state == "pending" && old == projected => {}
         Some((old, state))
@@ -1149,12 +1124,10 @@ fn persist_request_opened(
                 && old.turn_id == projected.turn_id
                 && old.kind == projected.kind =>
         {
-            let details = encode_json(details)?;
             db!(tx.execute(
                 "UPDATE pending_requests SET details = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND request_id = ?4
-                   AND turn_id = ?5 AND state = 'pending'",
-                params![details, agent_num, generation, request_id, turn_id],
+                 WHERE agent = ?2 AND generation = ?3 AND request_id = ?4",
+                params![encoded_details, agent_num, generation, request_id],
             ));
         }
         Some(_) => {
@@ -1164,12 +1137,18 @@ fn persist_request_opened(
             ));
         }
         None => {
-            let details = encode_json(details)?;
             db!(tx.execute(
                 "INSERT INTO pending_requests(
                      agent, generation, request_id, turn_id, kind, details, state
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
-                params![agent_num, generation, request_id, turn_id, kind, details],
+                params![
+                    agent_num,
+                    generation,
+                    request_id,
+                    turn_id,
+                    kind,
+                    encoded_details
+                ],
             ));
         }
     }
@@ -1181,22 +1160,13 @@ fn persist_request_resolved(
     command: &CommandRecord,
     request_id: &str,
     turn_id: &str,
-    kind: Option<&str>,
-    details: Option<&Value>,
 ) -> Result<()> {
     let EffectScope {
         tx,
         agent_num,
         generation,
-        next_agent,
         ..
     } = scope;
-    if kind.is_some() || details.is_some() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "request.resolved unexpectedly carries open-request details",
-        ));
-    }
     if !is_request_reply_verb(command.command.verb.as_str())
         || command.command.request_id.as_deref() != Some(request_id)
         || command.command.turn_id.as_deref() != Some(turn_id)
@@ -1213,16 +1183,6 @@ fn persist_request_resolved(
             "request.resolved is not bound to its exact dispatched reply",
         ));
     }
-    if next_agent
-        .pending
-        .iter()
-        .any(|request| request.id.as_str() == request_id && request.turn_id.as_str() == turn_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "request.resolved remains in the next Agent projection",
-        ));
-    }
     settle_pending_request_tx(
         tx,
         agent_num,
@@ -1230,13 +1190,11 @@ fn persist_request_resolved(
         request_id,
         turn_id,
         "request.resolved",
-        "resolution",
-    )?;
-    Ok(())
+    )
 }
 
 /// Settle one exact pending request as resolved: the durable row must still
-/// be `pending` under this turn binding, and exactly one row must flip.
+/// be `pending` under this turn binding.
 fn settle_pending_request_tx(
     tx: &Transaction<'_>,
     agent_num: i64,
@@ -1244,33 +1202,16 @@ fn settle_pending_request_tx(
     request_id: &str,
     turn_id: &str,
     event: &str,
-    stored_detail: &str,
 ) -> Result<()> {
-    let Some((existing, state)) = load_pending_request(tx, agent_num, generation, request_id)?
-    else {
+    let changed = db!(tx.execute(
+        "UPDATE pending_requests SET state='resolved'
+         WHERE agent=?1 AND generation=?2 AND request_id=?3 AND turn_id=?4 AND state='pending'",
+        params![agent_num, generation, request_id, turn_id],
+    ));
+    if changed == 0 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            format!("{event} references no durable pending request"),
-        ));
-    };
-    if state != "pending" || existing.turn_id.as_str() != turn_id {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            format!("{event} does not match its durable pending binding"),
-        ));
-    }
-    let changed = tx
-        .execute(
-            "UPDATE pending_requests SET state = 'resolved'
-             WHERE agent = ?1 AND generation = ?2 AND request_id = ?3
-               AND turn_id = ?4 AND state = 'pending'",
-            params![agent_num, generation, request_id, turn_id],
-        )
-        .map_err(sql_error!())?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            format!("pending request changed before {stored_detail} was stored"),
+            format!("{event} does not match a pending request"),
         ));
     }
     Ok(())
@@ -1285,24 +1226,8 @@ fn persist_request_closed(
         tx,
         agent_num,
         generation,
-        native_event,
-        next_agent,
         ..
     } = scope;
-    if native_event.kind != "request.closed"
-        || native_event.data.get("command_id").is_some()
-        || required_string(&native_event.data, "request_id")?.as_str() != request_id
-        || required_string(&native_event.data, "turn_id")?.as_str() != turn_id
-        || next_agent
-            .pending
-            .iter()
-            .any(|request| request.id.as_str() == request_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "request.closed is not an exact pending-request cleanup",
-        ));
-    }
     settle_pending_request_tx(
         tx,
         agent_num,
@@ -1310,9 +1235,7 @@ fn persist_request_closed(
         request_id,
         turn_id,
         "request.closed",
-        "native cleanup",
-    )?;
-    Ok(())
+    )
 }
 
 fn persist_message_completed(
@@ -1327,12 +1250,6 @@ fn persist_message_completed(
         generation,
         ..
     } = scope;
-    if text.len() > MAX_EVENT_BYTES {
-        return Err(
-            Error::new(ErrorCode::FrameTooLarge, "final message exceeds 64 KiB")
-                .with_where("store.source_batch.message"),
-        );
-    }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
             Error::new(
@@ -1443,14 +1360,6 @@ fn persist_turn_terminal(
         next_agent,
         native_event,
     } = scope;
-    if let Some(text) = final_text
-        && text.len() > MAX_EVENT_BYTES
-    {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "turn final text exceeds 64 KiB",
-        ));
-    }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
             Error::new(
@@ -1536,16 +1445,6 @@ fn persist_turn_terminal(
            AND state = 'pending'",
         params![agent_num, generation, turn_id],
     ));
-    if next_agent
-        .pending
-        .iter()
-        .any(|request| request.turn_id.as_str() == turn_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "terminal turn retains pending requests in the Agent projection",
-        ));
-    }
     context::end_turn_tx(
         tx,
         agent_num,
@@ -1592,12 +1491,6 @@ pub(super) fn persist_session_usage_snapshot(
         ));
     }
     let snapshot = encode_json(usage)?;
-    if snapshot.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "session usage snapshot exceeds 64 KiB",
-        ));
-    }
     let observed_at = usage.observed_at.unwrap_or(now);
     if observed_at < 0 {
         return Err(Error::new(
@@ -1698,29 +1591,7 @@ fn effect_cause_tx(
     effect: &Effect,
 ) -> Result<Option<core::EventCause>> {
     match effect {
-        Effect::CommandTurnAssociated {
-            command_id,
-            turn_id,
-            ..
-        } => {
-            let Some(command) = load_command_record(tx, command_id)? else {
-                return Ok(None);
-            };
-            let bound = command.target == Some(agent_num)
-                && command.command.generation == Some(generation)
-                && command.command.verb == "send"
-                && matches!(command.command.state, CommandState::Dispatched)
-                && command.command.turn_id.is_none()
-                && command
-                    .expected_turn_id
-                    .as_deref()
-                    .is_none_or(|expected| expected == turn_id);
-            if bound {
-                command_cause_tx(tx, command_id)
-            } else {
-                Ok(None)
-            }
-        }
+        Effect::CommandTurnAssociated { command_id, .. } => command_cause_tx(tx, command_id),
         Effect::CommandTurnUnqueued { command_id, .. } => {
             let Some(command) = load_command_record(tx, command_id)? else {
                 return Ok(None);
@@ -1741,41 +1612,24 @@ fn effect_cause_tx(
         }
         Effect::MessageCompleted {
             command_id: Some(command_id),
-            turn_id,
             ..
-        }
-        | Effect::TurnTerminal {
+        } => command_cause_tx(tx, command_id),
+        Effect::TurnTerminal {
             command_id: Some(command_id),
-            turn_id,
             ..
         } => {
             let Some(command) = load_command_record(tx, command_id)? else {
                 return Ok(None);
             };
-            let bound = command.target == Some(agent_num)
-                && command.command.generation == Some(generation)
-                && command.command.verb == "send"
-                && command.command.turn_id.as_deref() == Some(turn_id.as_str())
-                && command.command.state == CommandState::Applied;
-            if bound {
+            if command.command.state == CommandState::Applied {
                 command_cause_tx(tx, command_id)
             } else {
                 Ok(None)
             }
         }
-        Effect::RequestPending {
-            request_id,
-            turn_id,
-            pending: false,
-            ..
-        } => verified_request_reply_cause_tx(
-            tx,
-            agent_num,
-            generation,
-            native_event,
-            request_id,
-            turn_id,
-        ),
+        Effect::RequestPending { pending: false, .. } => {
+            verified_request_reply_cause_tx(tx, native_event)
+        }
         Effect::RequestPending { turn_id, .. }
         | Effect::RequestClosed { turn_id, .. }
         | Effect::TurnTerminal { turn_id, .. } => {
@@ -1791,41 +1645,12 @@ fn effect_cause_tx(
 
 fn verified_request_reply_cause_tx(
     tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
     native_event: &NativeEvent,
-    request_id: &str,
-    turn_id: &str,
 ) -> Result<Option<core::EventCause>> {
-    if native_event.kind != "request.resolved"
-        || native_event.data.get("request_id").and_then(Value::as_str) != Some(request_id)
-        || native_event.data.get("turn_id").and_then(Value::as_str) != Some(turn_id)
-    {
-        return Ok(None);
-    }
     let Some(command_id) = native_event.data.get("command_id").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let Some(command) = load_command_record(tx, command_id)? else {
-        return Ok(None);
-    };
-    let bound = command.target == Some(agent_num)
-        && command.command.generation == Some(generation)
-        && is_request_reply_verb(command.command.verb.as_str())
-        && command.command.request_id.as_deref() == Some(request_id)
-        && command.command.turn_id.as_deref() == Some(turn_id)
-        && matches!(
-            command.state,
-            CommandState::Dispatched
-                | CommandState::Interrupted
-                | CommandState::Applied
-                | CommandState::Failed
-        );
-    if bound {
-        command_cause_tx(tx, command_id)
-    } else {
-        Ok(None)
-    }
+    command_cause_tx(tx, command_id)
 }
 
 fn require_effect_command(

@@ -35,7 +35,6 @@ pub(crate) struct EventInsert<'a> {
     pub(crate) source: &'a str,
     pub(crate) native_id: Option<&'a str>,
     pub(crate) cursor: Option<&'a str>,
-    pub(crate) payload_digest: Option<&'a [u8]>,
     pub(crate) subject: Option<EventSubject>,
     pub(crate) cause: Option<core::EventCause>,
     pub(crate) data: Value,
@@ -298,7 +297,6 @@ pub(crate) fn insert_daemon_event_input(
             source: "daemon",
             native_id: None,
             cursor: None,
-            payload_digest: None,
             subject,
             cause: event.cause,
             data: event.data,
@@ -411,7 +409,6 @@ impl<'a> EventInsert<'a> {
         data: Value,
         family: &'a str,
         cursor: Option<&'a str>,
-        digest: &'a [u8],
         now: i64,
     ) -> Self {
         Self {
@@ -423,23 +420,11 @@ impl<'a> EventInsert<'a> {
             source: &batch.source,
             native_id: Some(&event.native_id),
             cursor,
-            payload_digest: Some(digest),
             subject: None,
             cause: None,
             data,
         }
     }
-}
-
-pub(crate) fn insert_task_native_event(
-    tx: &Transaction<'_>,
-    mut event: EventInsert<'_>,
-    scope: &core::CommandScope,
-    runtime_id: &str,
-    current: bool,
-) -> Result<Event> {
-    bind_task_data(&mut event.data, scope, runtime_id, current)?;
-    insert_bound_task_event(tx, event, scope, runtime_id, current, None)
 }
 
 pub(crate) fn bind_task_data(
@@ -461,20 +446,6 @@ pub(crate) fn bind_task_data(
     Ok(())
 }
 
-pub(crate) fn insert_bound_task_event(
-    tx: &Transaction<'_>,
-    mut event: EventInsert<'_>,
-    scope: &core::CommandScope,
-    runtime_id: &str,
-    current: bool,
-    encoded: Option<&str>,
-) -> Result<Event> {
-    if event.cause.is_none() {
-        event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
-    }
-    insert_event_inner(tx, event, encoded, Some((scope, runtime_id, current)))
-}
-
 pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
     let encoded = encode_json(data)?;
     if encoded.len() > MAX_EVENT_BYTES {
@@ -486,25 +457,7 @@ pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
     Ok(encoded)
 }
 
-pub(crate) fn insert_event(tx: &Transaction<'_>, event: EventInsert<'_>) -> Result<Event> {
-    if matches!(
-        event.kind,
-        "turn.started" | "turn.completed" | "turn.notice"
-    ) && let Some(id) = event.agent
-        && let Some(scope) = task_attempts::agent_task_scope_on(tx, id)?
-    {
-        let current = task_attempts::require_current_task_scope_on(tx, &scope).is_ok();
-        return insert_task_native_event(tx, event, &scope, &scope.op_id, current);
-    }
-    insert_event_inner(tx, event, None, None)
-}
-
-fn insert_event_inner(
-    tx: &Transaction<'_>,
-    mut event: EventInsert<'_>,
-    mut encoded: Option<&str>,
-    task: Option<(&core::CommandScope, &str, bool)>,
-) -> Result<Event> {
+pub(crate) fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Event> {
     let policy = core::SecretPolicy::default();
     // Daemon Task facts feed analyst and manager inputs, not just diagnostics.
     let task_payload = event.source == "daemon" && event.family == Some("task");
@@ -530,16 +483,34 @@ fn insert_event_inner(
             "event binding contains a credential",
         ));
     }
-    if !task_payload && policy.redact_values(&mut event.data) {
-        encoded = None;
+    if !task_payload {
+        policy.redact_values(&mut event.data);
     }
-    let fresh;
-    let data_json = if let Some(data) = encoded {
-        data
+
+    insert_prepared_event(tx, event)
+}
+
+pub(crate) fn insert_prepared_event(
+    tx: &Transaction<'_>,
+    mut event: EventInsert<'_>,
+) -> Result<Event> {
+    let task = if matches!(
+        event.kind,
+        "turn.started" | "turn.completed" | "turn.notice"
+    ) && let Some(id) = event.agent
+        && let Some(scope) = task_attempts::agent_task_scope_on(tx, id)?
+    {
+        let current = task_attempts::require_current_task_scope_on(tx, &scope).is_ok();
+        bind_task_data(&mut event.data, &scope, &scope.op_id, current)?;
+        if event.cause.is_none() {
+            event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
+        }
+        Some((scope, current))
     } else {
-        fresh = encode_event_data(&event.data)?;
-        &fresh
+        None
     };
+    let policy = core::SecretPolicy::default();
+    let data_json = encode_event_data(&event.data)?;
     let subject_json = event.subject.as_ref().map(encode_json).transpose()?;
     if let Some(cause) = &event.cause {
         validate_event_cause_shape(cause, None)?;
@@ -555,72 +526,40 @@ fn insert_event_inner(
             "event subject or cause contains a credential",
         ));
     }
-    // A bound event writes its task columns in the same INSERT; an
-    // unbound event names only the base columns and takes the schema
-    // defaults (task columns NULL, current 1).
-    match task {
-        Some((scope, runtime_id, current)) => {
-            let mut insert = db!(
-                tx.prepare_cached(
-                    "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
-                                    cursor, payload_digest, data, subject, cause,
-                                    task_id, task_rev, task_gen, attempt_id, runtime_id, current)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                         ?13, ?14, ?15, ?16, ?17, ?18)"
-                ),
-                "prepare INSERT INTO events"
-            );
-            db!(
-                insert.execute(params![
-                    event.ts,
-                    event.kind,
-                    event.family,
-                    event.agent,
-                    event.generation,
-                    event.source,
-                    event.native_id,
-                    event.cursor,
-                    event.payload_digest,
-                    data_json,
-                    subject_json,
-                    cause_json,
-                    scope.task,
-                    scope.rev,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    runtime_id,
-                    current,
-                ]),
-                "execute INSERT INTO events"
-            );
-        }
-        None => {
-            let mut insert = db!(
-                tx.prepare_cached(
-                    "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
-                                    cursor, payload_digest, data, subject, cause)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-                ),
-                "prepare INSERT INTO events"
-            );
-            db!(
-                insert.execute(params![
-                    event.ts,
-                    event.kind,
-                    event.family,
-                    event.agent,
-                    event.generation,
-                    event.source,
-                    event.native_id,
-                    event.cursor,
-                    event.payload_digest,
-                    data_json,
-                    subject_json,
-                    cause_json,
-                ]),
-                "execute INSERT INTO events"
-            );
-        }
+    let fields = params![
+        event.ts,
+        event.kind,
+        event.family,
+        event.agent,
+        event.generation,
+        event.source,
+        event.native_id,
+        event.cursor,
+        data_json,
+        subject_json,
+        cause_json
+    ];
+    if let Some((scope, current)) = &task {
+        let binding = params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            scope.op_id,
+            current
+        ];
+        let mut insert = db!(tx.prepare_cached(
+            "INSERT INTO events(ts,kind,family,agent,generation,source,native_id,cursor,data,subject,cause,
+                                task_id,task_rev,task_gen,attempt_id,runtime_id,current)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
+        ));
+        db!(insert.execute(rusqlite::params_from_iter(fields.iter().chain(binding))));
+    } else {
+        let mut insert = db!(tx.prepare_cached(
+            "INSERT INTO events(ts,kind,family,agent,generation,source,native_id,cursor,data,subject,cause)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+        ));
+        db!(insert.execute(fields));
     }
     let seq = tx.last_insert_rowid();
     Ok(Event {

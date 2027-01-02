@@ -902,73 +902,29 @@ fn record_child_unavailable_gap_tx(
     let gap_id = format!(
         "native-child-producer-unavailable:{producer}:{producer_generation}:{child}:{generation}"
     );
-    if state.gap_id.as_deref() == Some(gap_id.as_str()) {
-        if state.gap_seq.is_none_or(|seq| seq <= 0) || state.gap_digest.is_none() {
-            return Err(Error::new(
+    if state.gap_id.as_deref() != Some(&gap_id) {
+        let families = native_child_families_for_harness(child_harness).ok_or_else(|| {
+            Error::new(
                 ErrorCode::SourceIntegrity,
-                "native child unavailable gap acknowledgement is missing",
-            ));
-        }
-        // The first loss reason/from boundary stays canonical when an unknown
-        // reader later becomes confirmed closed, even if its diagnostic changes.
-        return Ok(());
-    }
-    let allowed = native_child_families_for_harness(child_harness).ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "native child harness has no observation grant",
-        )
-    })?;
-    let mut families = allowed.to_vec();
-    families.sort_unstable();
-    let mut data = json!({
-        "gap_id":gap_id, "agent_id":format_agent_id(child), "generation":generation,
-        "source":INITIAL_SOURCE, "families":families, "reason":reason,
-        "from":state.cursor, "to":null,
-    });
-    if encode_json(&data)?.len() > MAX_EVENT_BYTES {
-        // An oversized cursor cannot prevent recording the loss of coverage.
-        data["from"] = Value::Null;
-        if encode_json(&data)?.len() > MAX_EVENT_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "native child unavailable gap exceeds 64 KiB",
-            ));
-        }
-    }
-    let from = data["from"].as_str().map(str::to_owned);
-    let digest = canonical::digest(&data)?;
-    let event = insert_daemon_event(
-        tx,
-        now,
-        "source.gap",
-        "source",
-        Some(child),
-        Some(generation),
-        data,
-    )?;
-    let changed = db!(source_state::record_gap(
-        tx,
-        source_state::GapWrite {
-            id: &gap_id,
-            digest: Some(digest.as_slice()),
-            from: from.as_deref(),
-            to: None,
-            seq: event.seq,
-            updated_at: now,
-            agent: child,
+                "native child harness has no observation grant",
+            )
+        })?;
+        let mut gap = SourceGap {
+            gap_id,
+            agent_id: format_agent_id(child),
             generation,
-            source: INITIAL_SOURCE,
-        },
-        false,
-    ));
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native child stream changed during unavailable commit",
-        ));
+            source: INITIAL_SOURCE.into(),
+            families: families.iter().map(|s| s.to_string()).collect(),
+            reason: reason.into(),
+            from: state.cursor,
+            to: None,
+        };
+        gap.families.sort_unstable();
+        if encode_json(&gap)?.len() > MAX_EVENT_BYTES {
+            gap.from = None;
+        }
+        events.push(source_batches::append_gap(tx, child, &gap, now)?);
     }
-    events.push(event);
     Ok(())
 }
 
@@ -1099,20 +1055,6 @@ fn require_child_identity(
     child: &Agent,
     request: &ChildRegistration,
 ) -> Result<()> {
-    require_child_binding(
-        connection,
-        child,
-        request,
-        child.state == AgentState::Unknown,
-    )
-}
-
-fn require_child_binding(
-    connection: &Connection,
-    child: &Agent,
-    request: &ChildRegistration,
-    state_matches: bool,
-) -> Result<()> {
     let parent =
         load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?.ok_or_else(|| {
             Error::new(
@@ -1126,11 +1068,15 @@ fn require_child_binding(
             "registered native parent generation changed",
         ));
     }
+    require_child_binding(child, request, &parent)
+}
+
+fn require_child_binding(child: &Agent, request: &ChildRegistration, parent: &Agent) -> Result<()> {
     if child.origin != core::AgentOrigin::Native
         || !child.observe_only
         || child.own_identity
         || child.generation != 1
-        || !state_matches
+        || child.state != AgentState::Unknown
         || child.control != AgentControl::Slf
         || child.harness != parent.harness
         || child.native_scope.as_deref() != Some(request.native_scope.as_str())
@@ -1165,59 +1111,12 @@ pub(super) fn require_grant(
         ));
     }
     let request = registration_for_child(connection, (&producer.id, producer.generation), child)?;
-    require_parent(connection, &producer, &request)?;
-    require_child_identity(connection, child, &request)?;
+    let parent = require_parent(connection, &producer, &request)?;
+    require_child_binding(child, &request, &parent)?;
     if source != INITIAL_SOURCE {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "native child only publishes its registered stream",
-        ));
-    }
-    let expected_families = native_child_families_for_harness(&child.harness).ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "native child harness has no observation grant",
-        )
-    })?;
-    let mut owners = connection
-        .prepare(
-            "SELECT family, source, mechanism FROM source_owners WHERE agent = ?1 AND generation = ?2",
-        )
-        .map_err(sql_error!())?;
-    let owners = owners
-        .query_map(params![parse_agent_id(&child.id)?, generation], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
-    if owners.len() != expected_families.len()
-        || owners.iter().any(|(family, owner, mechanism)| {
-            !expected_families.contains(&family.as_str())
-                || owner != INITIAL_SOURCE
-                || mechanism != "stream"
-        })
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native child source plan changed",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn require_families(families: &[String]) -> Result<()> {
-    if families
-        .iter()
-        .any(|family| !core::api::HarnessCapabilities::is_native_child_family(family))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "family is outside the native child observation grant",
         ));
     }
     Ok(())

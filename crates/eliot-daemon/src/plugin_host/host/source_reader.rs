@@ -204,11 +204,11 @@ pub(super) async fn settle_drained_source_exit(
     exited: bool,
     reason: &'static str,
 ) -> Result<()> {
+    let host = state
+        .upgrade()
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
     let settlement = async {
         if reader_closed {
-            let host = state
-                .upgrade()
-                .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
             let replay = if exited {
                 AgentSourceReplay::ProducerExited
             } else {
@@ -220,21 +220,37 @@ pub(super) async fn settle_drained_source_exit(
                     "native reader has frames waiting for producer exit proof",
                 ));
             }
-            record_root_exit_gap(state, key, reason, exited).await?;
-            {
-                let mut store = timeout_at(deadline(), host.store.admission())
-                    .await
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "native reader drain persistence timed out",
-                        )
-                    })?;
-                // The reader fact can arrive before the OS observer proves custody
-                // exit. Store releases capacity only once both are committed.
-                let events = store
+        }
+        let preserve_pending = reader_closed
+            && exited
+            && matches!(
+                reason,
+                "root_exit_without_session_terminal"
+                    | "root_exit_source_failed"
+                    | "root_exit_drain_timeout"
+                    | "stream_eof_without_session_terminal"
+                    | "plugin_owner_closed_without_session_terminal"
+            );
+        {
+            let mut writer = timeout_at(deadline(), host.store.admission())
+                .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "native reader settlement timed out")
+                })?;
+            let events = writer.write(|s, now| {
+                s.record_native_reader_unavailable(
+                    &key.id,
+                    key.generation,
+                    reason,
+                    reader_closed,
+                    preserve_pending,
+                    now,
+                )
+            })?;
+            host.bus.publish(&events);
+            if reader_closed {
+                let events = writer
                     .write(|s, now| s.record_owned_reader_drained(&key.id, key.generation, now))?;
-                // A transferred reservation has no capacity.released event.
                 if events.is_empty() {
                     let _ = host
                         .bus
@@ -242,68 +258,35 @@ pub(super) async fn settle_drained_source_exit(
                         .send((key.id.clone(), key.generation));
                 }
                 host.bus.publish(&events);
+                host.source_readers.lock_recover().remove(key);
             }
-            host.source_readers.lock_recover().remove(key);
-            let children = async {
-                if native_children::has_native_child_grant(&host.store, &key.id)? {
-                    native_children::mark_children_unavailable(
-                        &host.store,
-                        &host.bus,
-                        &key.id,
-                        key.generation,
-                        reason,
-                        reader_closed,
-                    )
-                    .await?;
-                }
-                Ok::<(), Error>(())
-            }
-            .await;
-            if let Err(error) = children {
-                // The parent drain is committed. Child readback cannot undo
-                // it or prevent an observed parent exit from settling.
-                crate::logging::record(
-                    &SecretPolicy::default(),
-                    "daemon.native_child_exit_settlement_failed",
-                    &[("agent", &key.id)],
-                    Some(&error),
-                );
-            }
-            return Ok(());
         }
-        let state = state
-            .upgrade()
-            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-        let events = {
-            let mut store = timeout_at(deadline(), state.store.admission())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "native reader availability persistence timed out",
-                    )
-                })?;
-            store.write(|s, now| {
-                s.record_native_reader_unavailable(
+        let children = async {
+            if native_children::has_native_child_grant(&host.store, &key.id)? {
+                native_children::mark_children_unavailable(
+                    &host.store,
+                    &host.bus,
                     &key.id,
                     key.generation,
                     reason,
                     reader_closed,
-                    now,
                 )
-            })?
-        };
-        state.bus.publish(&events);
-        if native_children::has_native_child_grant(&state.store, &key.id)? {
-            native_children::mark_children_unavailable(
-                &state.store,
-                &state.bus,
-                &key.id,
-                key.generation,
-                reason,
-                reader_closed,
-            )
-            .await?;
+                .await?;
+            }
+            Ok::<(), Error>(())
+        }
+        .await;
+        if let Err(error) = children {
+            if !reader_closed {
+                return Err(error);
+            }
+            // A failed child readback cannot undo the parent's committed drain.
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.native_child_exit_settlement_failed",
+                &[("agent", &key.id)],
+                Some(&error),
+            );
         }
         Ok(())
     }
@@ -336,57 +319,5 @@ pub(super) async fn settle_drained_source_exit(
             "owned custody exit is unconfirmed",
         ));
     }
-    Ok(())
-}
-
-// Drain terminal facts first. Retiring generations close only their own rows;
-// current nonterminal generations also gap the actual native family owners.
-async fn record_root_exit_gap(
-    state: &Weak<HostState>,
-    key: &AgentKey,
-    reason: &str,
-    exited: bool,
-) -> Result<()> {
-    let state = state
-        .upgrade()
-        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-    let mut store = timeout_at(deadline(), state.store.admission())
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "native source exit persistence timed out",
-            )
-        })?;
-    let agent = store
-        .read()?
-        .get_agent(&key.id)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
-    if agent.generation < key.generation {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "exited plugin generation is no longer current",
-        ));
-    }
-    let now = now_ms();
-    if agent.generation == key.generation && !agent.is_terminal() {
-        let preserve_pending = exited
-            && matches!(
-                reason,
-                "root_exit_without_session_terminal"
-                    | "root_exit_source_failed"
-                    | "root_exit_drain_timeout"
-                    | "stream_eof_without_session_terminal"
-                    | "plugin_owner_closed_without_session_terminal"
-            );
-        let events = store.write(|s, _| {
-            s.record_native_exit_gaps(&key.id, key.generation, reason, preserve_pending, now)
-        })?;
-        state.bus.publish(&events);
-    }
-    // A zero-family predecessor still has a transport lifetime to close. A
-    // committed native terminal fact suppresses gaps, never this source cleanup.
-    let events = store.write(|s, _| s.close_native_sources(&key.id, key.generation, now))?;
-    state.bus.publish(&events);
     Ok(())
 }

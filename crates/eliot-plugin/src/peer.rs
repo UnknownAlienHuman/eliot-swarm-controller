@@ -297,6 +297,7 @@ pub struct CommitSink {
     credential: String,
     agent_journal: Option<AgentJournalSource>,
     agent_publication: Option<AgentPublication>,
+    pub(crate) cursors: HashMap<String, u64>,
 }
 
 // The journal is the only batch queue. This watch carries only the prefix
@@ -304,7 +305,7 @@ pub struct CommitSink {
 #[derive(Clone, Default)]
 struct AgentOffer {
     through: u64,
-    wait: Option<([u8; 32], AgentAckExpectation)>,
+    wait: Option<AgentAckExpectation>,
 }
 
 #[derive(Clone, Default)]
@@ -688,6 +689,7 @@ impl CommitSink {
             credential: credential.into(),
             agent_journal: None,
             agent_publication: None,
+            cursors: HashMap::new(),
         }
     }
 
@@ -777,7 +779,7 @@ impl CommitSink {
         if let Some(error) = publication.state.borrow().failure.clone() {
             return Err(error);
         }
-        self.check_batch_events(&mut batch.events)?;
+        Self::bound_terminal_text(&mut batch.events);
         let (frame, _, _) = self.retain_for_publication(source, batch).await?;
         publication.offer.send_replace(AgentOffer {
             through: frame,
@@ -838,17 +840,10 @@ impl CommitSink {
                 };
                 let waiting = frame == offer.through && offer.wait.is_some();
                 let expected = if waiting {
-                    let (expected_digest, expected) = offer
+                    offer
                         .wait
                         .clone()
-                        .expect("synchronous frame has an expectation");
-                    if expected_digest != digest {
-                        return Err(Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "Runtime source receipt ticket digest changed",
-                        ));
-                    }
-                    expected
+                        .expect("synchronous frame has an expectation")
                 } else if is_agent_observation(&batch) {
                     AgentAckExpectation::from_batch(&batch)
                 } else {
@@ -860,12 +855,6 @@ impl CommitSink {
                     ));
                 };
                 let params = batch_params(&batch)?;
-                if journal::digest(&params)? != digest {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Runtime Agent journal batch digest changed",
-                    ));
-                }
                 let ack = self
                     .publish_with_recovery(
                         Some((source, frame)),
@@ -954,17 +943,17 @@ impl CommitSink {
 
     /// Commit one complete event batch and validate its acknowledgement.
     pub async fn commit(&mut self, mut batch: SourceBatch, deadline: Instant) -> Result<BatchAck> {
-        self.check_batch_events(&mut batch.events)?;
+        Self::bound_terminal_text(&mut batch.events);
         let expected = AgentAckExpectation::from_batch(&batch);
         if let (Some(source), Some(publication)) = (&self.agent_journal, &self.agent_publication) {
             let mut state = publication.state.clone();
             if let Some(error) = state.borrow().failure.clone() {
                 return Err(error);
             }
-            let (frame, digest, _) = self.retain_for_publication(source, batch).await?;
+            let (frame, _, _) = self.retain_for_publication(source, batch).await?;
             publication.offer.send_replace(AgentOffer {
                 through: frame,
-                wait: Some((digest, expected)),
+                wait: Some(expected),
             });
             let state = timeout_at(
                 deadline,
@@ -1009,34 +998,11 @@ impl CommitSink {
         source: &AgentJournalSource,
         mut batch: SourceBatch,
     ) -> Result<(u64, [u8; 32], Value)> {
-        let policy = &source.policy;
-        if [&batch.agent_id, &batch.batch_id, &batch.source]
-            .into_iter()
-            .chain(batch.cursor.iter())
-            .any(|field| policy.contains_sensitive_output(field))
-        {
+        if !batch.sanitize(&source.policy)?.is_empty() {
             return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Runtime source binding contains a credential",
+                ErrorCode::SecretInPayload,
+                "credential in Runtime event identity",
             ));
-        }
-        for event in &mut batch.events {
-            if policy.contains_sensitive_output(&event.native_id)
-                || policy.contains_sensitive_output(&event.kind)
-                || policy.contains_native_key(&event.data)
-                || (event.kind == "request.opened"
-                    && ["request_id", "turn_id"].iter().any(|key| {
-                        event.data[*key]
-                            .as_str()
-                            .is_some_and(|id| policy.contains_sensitive_output(id))
-                    }))
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Runtime source metadata contains a credential",
-                ));
-            }
-            policy.redact_values(&mut event.data);
         }
         let params = batch_params(&batch)?;
         let digest = journal::digest(&params)?;
@@ -1124,7 +1090,7 @@ impl CommitSink {
         mut batch: eliot_core::TaskSourceBatch,
         journal: &journal::Journal,
     ) -> Result<()> {
-        self.check_batch_events(&mut batch.events)?;
+        Self::bound_terminal_text(&mut batch.events);
         let digest = journal::digest(&batch_params(&batch)?)?;
         journal.source(journal::Batch::Task(batch), digest).await?;
         Ok(())
@@ -1166,34 +1132,12 @@ impl CommitSink {
         self.client.is_retired()
     }
 
-    fn check_batch_events(&self, events: &mut [eliot_core::NativeEvent]) -> Result<()> {
-        if self.credential.len() > crate::protocol::MAX_CREDENTIAL_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "event credential exceeds its size limit",
-            ));
-        }
+    fn bound_terminal_text(events: &mut [eliot_core::NativeEvent]) {
         for event in events.iter_mut() {
             if event.kind == "turn.completed" && event.data["final_text"].is_string() {
                 bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
             }
-            let encoded_data = serde_json::to_vec(&event.data)
-                .map_err(|_| Error::new(ErrorCode::Internal, "event data could not be encoded"))?;
-            if encoded_data.len() > MAX_EVENT_BYTES {
-                return Err(Error::new(
-                    ErrorCode::FrameTooLarge,
-                    "event data exceeds the 64 KiB persisted-event limit",
-                ));
-            }
         }
-        if events.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "native event batch must contain at least one event",
-            ));
-        }
-
-        Ok(())
     }
 
     async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
@@ -1208,7 +1152,6 @@ impl CommitSink {
 #[derive(Clone)]
 struct AgentAckExpectation {
     offered_count: usize,
-    offered_diagnostics: i64,
     agent_id: String,
     generation: i64,
     request_id: Option<String>,
@@ -1220,11 +1163,6 @@ struct AgentAckExpectation {
 impl AgentAckExpectation {
     fn from_batch(batch: &SourceBatch) -> Self {
         let offered_count = batch.events.len();
-        let offered_diagnostics = batch
-            .events
-            .iter()
-            .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
-            .count() as i64;
         // Freeze control evidence from the offered batch, before producer
         // redaction or transport. A control ACK is not just a seq range.
         let agent_id = batch.agent_id.clone();
@@ -1244,7 +1182,6 @@ impl AgentAckExpectation {
         let expected_cursor = batch.cursor.clone();
         Self {
             offered_count,
-            offered_diagnostics,
             agent_id,
             generation,
             request_id,
@@ -1265,7 +1202,7 @@ impl AgentAckExpectation {
             _ => None,
         };
         let refused_fields = &ack.refused_native_fields;
-        if !(0..=self.offered_diagnostics).contains(&ack.dropped_unclassified)
+        if !(0..=expected_count).contains(&ack.dropped_unclassified)
             || refused_fields
                 .last()
                 .is_some_and(|last| *last >= self.offered_count)

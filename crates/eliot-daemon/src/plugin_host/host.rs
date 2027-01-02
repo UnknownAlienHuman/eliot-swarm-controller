@@ -66,9 +66,8 @@ use crate::{
 #[cfg(any(windows, target_os = "linux"))]
 use eliot_core::AgentState;
 use eliot_core::{
-    Agent, BatchAck, Command, ContextItem, Error, ErrorCode, ExecutionScope, InjectPoint,
-    ProcessExit, ProcessIdentity, Result, SecretPolicy, SourceBatch, SourceGap, SourceGapAck,
-    StderrSource, is_start_verb,
+    Agent, Command, ContextItem, Error, ErrorCode, ExecutionScope, InjectPoint, ProcessExit,
+    ProcessIdentity, Result, SecretPolicy, SourceGap, StderrSource, is_start_verb,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, PluginManifest, StderrCapture, StderrView,

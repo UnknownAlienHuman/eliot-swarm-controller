@@ -2,9 +2,9 @@ use super::{Bus, StoreHandle};
 use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
-    SourceHealthUpdate,
+    Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHealthUpdate,
 };
+use eliot_store::{Change, Store};
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 
@@ -40,38 +40,14 @@ pub(super) async fn record_source_handoff(
     secrets: &[String],
     until: Instant,
 ) -> CoreResult<Value> {
-    let mut handoff = decode_handoff(params)?;
+    let mut handoff: SourceHandoff = serde_json::from_value(params)
+        .map_err(|_| CoreError::new(ErrorCode::Invalid, "source.handoff params are malformed"))?;
     binding.validate(&handoff.agent_id, handoff.generation)?;
-    sanitize_handoff(&mut handoff, secrets)?;
-    // Store rechecks source, family, generation, predecessor ownership, and the
-    // successor fence transactionally. Never hold its lock across an await.
-    let (result, write_faulted) = {
-        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
-            CoreError::new(
-                ErrorCode::Busy,
-                "Store lock deadline elapsed for source.handoff",
-            )
-        })?;
-        let result = store.write(|s, now| s.record_source_handoff(handoff, now));
-        (result, store.is_write_faulted())
-    };
-
-    match result {
-        Ok(change) => {
-            // The Store commit precedes publication and acknowledgement.
-            bus.publish(&change.events);
-            let ack: SourceHandoffAck = change.value;
-            serde_json::to_value(ack).or_json_error(
-                ErrorCode::Unknown,
-                "source.handoff acknowledgement is unavailable",
-            )
-        }
-        Err(_) if write_faulted => Err(CoreError::new(
-            ErrorCode::Unknown,
-            "source.handoff outcome is unknown",
-        )),
-        Err(error) => Err(super::redact_native_error(error, secrets)),
-    }
+    handoff.prepare(&SecretPolicy::new(secrets))?;
+    write_change(store, bus, until, "source.handoff", secrets, |s, now| {
+        s.record_source_handoff(handoff, now)
+    })
+    .await
 }
 
 pub(super) async fn record_source_health(
@@ -85,7 +61,6 @@ pub(super) async fn record_source_health(
     let update: SourceHealthUpdate = serde_json::from_value(params)
         .map_err(|_| CoreError::new(ErrorCode::Invalid, "source.health params are malformed"))?;
     binding.validate(&update.agent_id, update.generation)?;
-    update.validate()?;
     let policy = SecretPolicy::new(secrets);
     if [&update.agent_id, &update.source, &update.health]
         .into_iter()
@@ -96,39 +71,42 @@ pub(super) async fn record_source_health(
             "source.health contains a known secret in immutable metadata",
         ));
     }
-    // Store rechecks source, generation, Agent authority, and the open-row
-    // fence transactionally. Never hold its lock across an await.
-    let (result, faulted) = {
-        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
+    write_change(store, bus, until, "source.health", secrets, |s, now| {
+        s.set_source_health(update, now)
+    })
+    .await
+}
+
+/// Commit once, publish the committed events, then return the stored
+/// acknowledgement; the Store's writer is never held across an await.
+async fn write_change<T: serde::Serialize>(
+    store: &StoreHandle,
+    bus: &Bus,
+    until: Instant,
+    label: &str,
+    secrets: &[String],
+    apply: impl FnOnce(&mut Store, i64) -> CoreResult<Change<T>>,
+) -> CoreResult<Value> {
+    let (result, write_faulted) = {
+        let mut admission = timeout_at(until, store.admission()).await.map_err(|_| {
             CoreError::new(
                 ErrorCode::Busy,
-                "Store lock deadline elapsed for source.health",
+                format!("Store lock deadline elapsed for {label}"),
             )
         })?;
-        let result = store.write(|s, now| s.set_source_health(update, now));
-        (result, store.is_write_faulted())
+        let result = admission.write(apply);
+        (result, admission.is_write_faulted())
     };
     match result {
         Ok(change) => {
             bus.publish(&change.events);
-            serde_json::to_value(change.value).or_json_error(
-                ErrorCode::Unknown,
-                "source.health acknowledgement is unavailable",
-            )
+            serde_json::to_value(change.value)
+                .or_json_error(ErrorCode::Unknown, "source acknowledgement is unavailable")
         }
-        Err(_) if faulted => Err(CoreError::new(
+        Err(_) if write_faulted => Err(CoreError::new(
             ErrorCode::Unknown,
-            "source.health outcome is unknown",
+            format!("{label} outcome is unknown"),
         )),
         Err(error) => Err(super::redact_native_error(error, secrets)),
     }
-}
-
-fn decode_handoff(params: Value) -> CoreResult<SourceHandoff> {
-    serde_json::from_value(params)
-        .map_err(|_| CoreError::new(ErrorCode::Invalid, "source.handoff params are malformed"))
-}
-
-fn sanitize_handoff(handoff: &mut SourceHandoff, secrets: &[String]) -> CoreResult<()> {
-    handoff.prepare(&SecretPolicy::new(secrets))
 }

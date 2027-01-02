@@ -311,7 +311,6 @@ fn insert_process_event(
             source: scope.source(),
             native_id: None,
             cursor: None,
-            payload_digest: None,
             subject: event_subject_for_generation(tx, agent, generation)?,
             cause: None,
             data: json!(record),

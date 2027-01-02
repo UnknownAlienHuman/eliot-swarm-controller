@@ -62,15 +62,9 @@ impl EventProcessor {
             message,
             count: 1,
             truncated,
-            last_batch_id: None
         });
         self.stream_source()
-            .commit_singleton_batch(
-                NATIVE_WARNING_EVENT,
-                id,
-                data,
-                &ulid::Ulid::generate().to_string(),
-            )
+            .commit_event(NATIVE_WARNING_EVENT, id, data)
             .await
     }
 }

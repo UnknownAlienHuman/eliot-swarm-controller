@@ -100,19 +100,13 @@ async fn replay_journal(
     let generation = *generation;
     let mut retained = false;
     for (frame, digest, batch, producer_owned) in pending {
-        let (batch, refused) = match batch {
+        if producer_owned && !producer_exited {
+            retained = true;
+            continue;
+        }
+        let (mut batch, refused) = match batch {
             Batch::Agent { batch, refused } => (batch, refused),
-            Batch::Child { batch, .. } => {
-                if producer_exited {
-                    match replay_exited_child_frame(host, (agent_id, generation), batch).await? {
-                        Some(ack) => journal.ack(frame, digest, &ack).await?,
-                        None => journal.reject(frame, digest).await?,
-                    }
-                } else {
-                    retained = true;
-                }
-                continue;
-            }
+            Batch::Child { batch, .. } => (batch, vec![]),
             Batch::Task(_) => {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -120,131 +114,77 @@ async fn replay_journal(
                 ));
             }
         };
-        let batch = if producer_owned {
-            if !producer_exited {
-                retained = true;
-                continue;
-            }
-            prepare_agent_source_frame(host, agent_id, batch).await?
-        } else {
-            eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
-        };
+        let child = (batch.agent_id != *agent_id).then(|| {
+            (
+                batch.agent_id.clone(),
+                batch.generation,
+                batch.source.clone(),
+            )
+        });
         let diagnostic_only = producer_exited
             && batch
-                .as_batch()
                 .events
                 .iter()
-                .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-        let commit = host.store.write(|s, now| s.put_batch(batch, now));
+                .all(|e| e.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
+        let producer = (agent_id.as_str(), generation);
+        let commit = (|| {
+            let refusal = if producer_owned {
+                let agent = host
+                    .store
+                    .read(|s| s.get_agent(agent_id))?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "journal Agent not found"))?;
+                let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+                let secrets = host
+                    .secrets
+                    .lock_recover()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                source_intake::apply_command_guard(&mut batch, &policy, &secrets)?
+            } else {
+                None
+            };
+            let prepared = eliot_store::PreparedSourceBatch::new(batch, digest, refused, refusal);
+            host.store
+                .write(|s, now| s.put_batch(producer, prepared, now))
+        })();
         match commit {
             Ok(commit) => {
                 host.bus.publish(&commit.events);
-                journal.ack(frame, digest, &commit.ack).await?;
+                journal.ack(frame, digest, &commit.value).await?;
             }
             Err(error)
-                if diagnostic_only
+                if (diagnostic_only || child.is_some())
                     && error.failure_where.as_deref()
                         == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
             {
-                // The Store verified the batch binding and refused new input
-                // on the closed source. Retain the original rejected frame.
+                journal.reject(frame, digest).await?;
+            }
+            Err(error)
+                if !error.is_persistence_failure()
+                    && matches!(
+                        error.code,
+                        ErrorCode::Invalid
+                            | ErrorCode::Unsupported
+                            | ErrorCode::SourceIntegrity
+                            | ErrorCode::SecretInPayload
+                            | ErrorCode::FrameTooLarge
+                            | ErrorCode::BadState
+                            | ErrorCode::NotAllowed
+                            | ErrorCode::StaleGeneration
+                    )
+                    && let Some((id, generation, source)) = child =>
+            {
+                let events = host.store.write(|s, now| {
+                    s.record_unreplayable_child_gap(producer, (&id, generation), &source, now)
+                })?;
+                host.bus.publish(&events);
                 journal.reject(frame, digest).await?;
             }
             Err(error) => return Err(error),
         }
     }
     Ok(!retained)
-}
-
-async fn prepare_agent_source_frame(
-    host: &HostState,
-    producer: &str,
-    mut batch: SourceBatch,
-) -> Result<eliot_store::PreparedSourceBatch> {
-    let agent = host
-        .store
-        .read(|snapshot| snapshot.get_agent(producer))?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Runtime journal's Agent is no longer retained",
-            )
-        })?;
-    let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
-    let secrets = host
-        .secrets
-        .lock_recover()
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
-    eliot_store::PreparedSourceBatch::new(batch, &secrets)
-}
-
-/// An exited child producer cannot supply a replacement for a refused frame.
-/// Preserve its receipt if it committed, otherwise record lost coverage before
-/// settling the journal. Store failures with an unknown outcome stay pending.
-async fn replay_exited_child_frame(
-    host: &HostState,
-    producer: (&str, i64),
-    batch: SourceBatch,
-) -> Result<Option<BatchAck>> {
-    let child_id = batch.agent_id.clone();
-    let child_generation = batch.generation;
-    let source = batch.source.clone();
-    let prepared = prepare_agent_source_frame(host, producer.0, batch).await;
-    let mut store = host.store.admission().await;
-
-    let attempt = match prepared {
-        Ok(prepared) => {
-            if let Some(ack) = store
-                .read()?
-                .restore_agent_source_ack(&prepared, Some(producer))?
-            {
-                return Ok(Some(ack));
-            }
-            store.write(|s, now| s.put_native_child_batch(producer.0, producer.1, prepared, now))
-        }
-        Err(error) => Err(error),
-    };
-    match attempt {
-        Ok(commit) => {
-            host.bus.publish(&commit.events);
-            Ok(Some(commit.ack))
-        }
-        Err(error)
-            if error.failure_where.as_deref()
-                == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
-        {
-            Ok(None)
-        }
-        Err(error)
-            if !error.is_persistence_failure()
-                && matches!(
-                    error.code,
-                    ErrorCode::Invalid
-                        | ErrorCode::Unsupported
-                        | ErrorCode::SourceIntegrity
-                        | ErrorCode::SecretInPayload
-                        | ErrorCode::FrameTooLarge
-                        | ErrorCode::BadState
-                        | ErrorCode::NotAllowed
-                        | ErrorCode::StaleGeneration
-                ) =>
-        {
-            let events = store.write(|s, now| {
-                s.record_unreplayable_child_gap(
-                    producer,
-                    (&child_id, child_generation),
-                    &source,
-                    now,
-                )
-            })?;
-            host.bus.publish(&events);
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 impl PluginHost {

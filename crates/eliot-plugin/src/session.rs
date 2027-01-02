@@ -1645,28 +1645,6 @@ impl StreamSource<'_> {
             .await
     }
 
-    /// Commit one singleton native record under a caller-minted batch nonce.
-    /// The nonce is minted once per observed notice, so an exact resend
-    /// carries the same batch identity while a later notice never does.
-    pub async fn commit_singleton_batch(
-        &mut self,
-        kind: &str,
-        native_id: String,
-        data: Value,
-        nonce: &str,
-    ) -> Result<()> {
-        let batch = self.singleton_batch(
-            vec![NativeEvent {
-                kind: kind.to_owned(),
-                native_id,
-                data,
-                ts: None,
-            }],
-            nonce,
-        );
-        self.record_batch(batch).await.map(|_| ())
-    }
-
     /// Commit one exact native permission ask and return the daemon refusal,
     /// if its frozen project policy matched this request.
     pub async fn commit_request_event(
@@ -1719,37 +1697,16 @@ impl StreamSource<'_> {
         Ok(ack)
     }
 
-    fn singleton_batch(&self, events: Vec<NativeEvent>, nonce: &str) -> SourceBatch {
-        let native_id = &events[0].native_id;
-        let batch_id = if SecretPolicy::default().contains_sensitive_output(nonce) {
-            ulid::Ulid::generate().to_string()
-        } else {
-            format!("{native_id}:batch:{nonce}")
-        };
-        SourceBatch {
-            batch_id,
-            agent_id: self.agent_id.to_owned(),
-            generation: self.generation,
-            source: "stream".to_owned(),
-            events,
-            cursor: None,
-        }
-    }
-
     fn event_batch(&self, events: Vec<NativeEvent>) -> SourceBatch {
-        let native_id = &events[0].native_id;
-        let batch_id = if SecretPolicy::default().contains_sensitive_output(native_id) {
-            ulid::Ulid::generate().to_string()
-        } else {
-            format!("{native_id}:batch")
-        };
         SourceBatch {
-            batch_id,
+            batch_id: ulid::Ulid::generate().to_string(),
             agent_id: self.agent_id.to_owned(),
             generation: self.generation,
             source: "stream".to_owned(),
             events,
-            cursor: None,
+            cursor: Some(
+                (self.sink.cursors.get(self.agent_id).copied().unwrap_or(0) + 1).to_string(),
+            ),
         }
     }
 
@@ -1813,6 +1770,11 @@ impl StreamSource<'_> {
                 return Err(error);
             }
         };
+        *self
+            .sink
+            .cursors
+            .entry(self.agent_id.to_owned())
+            .or_default() += 1;
         Ok(ack)
     }
 

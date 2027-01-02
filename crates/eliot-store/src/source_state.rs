@@ -2,34 +2,6 @@
 
 use rusqlite::{Connection, params, types::Value};
 
-pub(super) struct GapWrite<'a> {
-    pub id: &'a str,
-    pub digest: Option<&'a [u8]>,
-    pub from: Option<&'a str>,
-    pub to: Option<&'a str>,
-    pub seq: i64,
-    pub updated_at: i64,
-    pub agent: i64,
-    pub generation: i64,
-    pub source: &'a str,
-}
-
-pub(super) struct BatchReceiptWrite<'a> {
-    pub cursor: Option<&'a str>,
-    pub last_store_seq: i64,
-    pub batch_id: &'a str,
-    pub batch_digest: &'a [u8],
-    pub first_seq: i64,
-    pub last_seq: i64,
-    pub state: &'a str,
-    pub updated_at: i64,
-    pub agent: i64,
-    pub generation: i64,
-    pub source: &'a str,
-    pub dropped: i64,
-    pub replay: &'a str,
-}
-
 /// Which sources a bulk close targets: exactly one, or all but a set.
 pub(super) enum SourceSet<'a> {
     Only(&'a str),
@@ -102,16 +74,34 @@ pub(super) fn close_sources(
     connection.execute(&sql, rusqlite::params_from_iter(values.iter()))
 }
 
+pub(super) fn close_native(
+    tx: &rusqlite::Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    now: i64,
+) -> super::Result<Vec<String>> {
+    let mut close=db!(tx.prepare(
+        "UPDATE source_state SET state='closed',updated_at=?3 WHERE agent=?1 AND generation=?2
+         AND source NOT IN ('daemon','os','git','workspace_process') AND state='open' RETURNING source"));
+    let rows = db!(close.query_map(params![agent, generation, now], |row| row
+        .get::<_, String>(0)));
+    let mut sources = db!(rows.collect::<rusqlite::Result<Vec<_>>>());
+    sources.sort_unstable();
+    Ok(sources)
+}
+
 pub(super) fn record_gap(
     connection: &Connection,
-    write: GapWrite<'_>,
-    only_open: bool,
+    agent: i64,
+    gap: &eliot_core::SourceGap,
+    digest: &[u8],
+    seq: i64,
+    now: i64,
 ) -> rusqlite::Result<usize> {
     connection.execute(
         "UPDATE source_state SET gap_id=?1, gap_digest=?2, gap_from=?3, gap_to=?4, gap_seq=?5, updated_at=?6
-         WHERE agent=?7 AND generation=?8 AND source=?9 AND (NOT ?10 OR state='open')",
-        params![write.id, write.digest, write.from, write.to, write.seq, write.updated_at,
-                write.agent, write.generation, write.source, only_open],
+         WHERE agent=?7 AND generation=?8 AND source=?9",
+        params![gap.gap_id,digest,gap.from,gap.to,seq,now,agent,gap.generation,gap.source],
     )
 }
 
@@ -197,18 +187,32 @@ pub(super) fn advance_source_seq(
 }
 
 pub(super) fn commit_batch_receipt(
-    connection: &Connection,
-    write: BatchReceiptWrite<'_>,
-) -> rusqlite::Result<usize> {
-    connection.execute(
-        "UPDATE source_state
-         SET cursor = ?1, last_store_seq = COALESCE(NULLIF(?2, 0), last_store_seq), last_batch_id = ?3,
-             last_batch_digest = ?4, last_batch_first_seq = ?5,
-             last_batch_last_seq = ?6, state = ?7, updated_at = ?8,
-             last_batch_dropped = ?12, last_batch_replay = ?13
-         WHERE agent = ?9 AND generation = ?10 AND source = ?11",
-        params![write.cursor, write.last_store_seq, write.batch_id, write.batch_digest, write.first_seq, write.last_seq, write.state, write.updated_at, write.agent, write.generation, write.source, write.dropped, write.replay],
-    )
+    tx: &rusqlite::Transaction<'_>,
+    agent: i64,
+    batch: &super::PreparedSourceBatch,
+    ack: &eliot_core::BatchAck,
+    terminal: bool,
+    now: i64,
+) -> super::Result<()> {
+    let source = batch.as_batch();
+    db!(tx.execute(
+        "UPDATE source_state SET cursor=?1, last_store_seq=CASE WHEN ?2>coalesce(last_store_seq,0) THEN ?2 ELSE last_store_seq END,
+         last_batch_id=?3, last_batch_digest=?4, last_batch_ack=?5, state=?6, updated_at=?7
+         WHERE agent=?8 AND generation=?9 AND source=?10",
+        params![
+            ack.cursor,
+            ack.last_seq,
+            source.batch_id,
+            batch.digest,
+            super::encode_json(ack)?,
+            if terminal { "closed" } else { "open" },
+            now,
+            agent,
+            source.generation,
+            source.source
+        ],
+    ));
+    Ok(())
 }
 
 pub(super) fn record_handoff_receipt(

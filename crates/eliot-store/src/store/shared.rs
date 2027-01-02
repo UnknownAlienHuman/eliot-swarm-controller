@@ -28,14 +28,6 @@ impl<T> Change<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BatchCommit {
-    pub ack: BatchAck,
-    /// The input matched the last retained source receipt.
-    pub replayed: bool,
-    pub events: Vec<Event>,
-}
-
 pub(crate) fn contains_secret_marker(value: &Value) -> bool {
     match value {
         Value::Object(object) => object.iter().any(|(key, child)| {

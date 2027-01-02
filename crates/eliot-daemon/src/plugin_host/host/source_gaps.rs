@@ -33,99 +33,32 @@ pub(super) fn late_batch_error(
     )
 }
 
-pub(super) fn record_store_batch_rejection(
-    credentials: &[String],
-    key: &AgentKey,
-    source: &str,
-    batch_id: &str,
-    event_kind: &str,
-    cause: &str,
-    error: &Error,
-) {
-    let policy = SecretPolicy::new(credentials.iter());
-    let generation = key.generation.to_string();
-    let code = format!("events_put_{}", safe_cause_code(cause));
-    let validation = safe_store_validation_reason(error);
-    let outcome = match error.code.as_str() {
-        "unknown" | "busy" | "not_allowed" | "stale_generation" => error.code.as_str(),
-        _ => "rejected",
-    };
-    let mut safe_error = error.clone();
-    // These Store locations carry fixed diagnostics or a SQLite result code.
-    // Other messages may quote rejected event data.
-    let safe_store_detail = matches!(
-        error.failure_where.as_deref(),
-        Some(
-            "store.sqlite.corruption"
-                | "store.sqlite.constraint"
-                | "store.sqlite.statement"
-                | "store.sqlite.mapping"
-                | "store.source_batch.message"
-                | "store.source_batch.receipt"
-                | "store.writer_fence"
-        )
-    );
-    if !safe_store_detail {
-        *safe_error.message = validation.clone();
+pub(super) fn source_state(source: &EventSource, params: Value) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        agent_id: String,
+        generation: i64,
+        source: String,
     }
-    safe_error.diagnostics.clear();
-    safe_error.origin_evidence = None;
-    crate::logging::record(
-        &policy,
-        code.as_str(),
-        &[
-            ("agent_id", &key.id),
-            ("generation", &generation),
-            ("source", source),
-            ("batch_id", batch_id),
-            ("event_kind", event_kind),
-            ("validation", &validation),
-            ("outcome", outcome),
-        ],
-        Some(&safe_error),
-    );
-}
-
-fn safe_store_validation_reason(error: &Error) -> String {
-    if error.code != ErrorCode::Invalid {
-        return "store_error".to_owned();
-    }
-    let message = error.message.as_str();
-    if message == "native batch must contain an event" {
-        return "empty_batch".to_owned();
-    }
-    if message == "unknown Agent state requires observe_only" {
-        return "unknown_agent_state".to_owned();
-    }
-    if message == "request.closed must not acknowledge a command" {
-        return "request_closed_command_id_present".to_owned();
-    }
-    if message.contains(" requires non-empty string field ") {
-        return "required_field_missing".to_owned();
-    }
-    if message.ends_with(" must be a string") {
-        return "field_not_string".to_owned();
-    }
-    if message.ends_with(" must be an object") || message.ends_with(" must be a usage object") {
-        return "field_shape_invalid".to_owned();
-    }
-    if message.ends_with(" must be a non-empty string") {
-        return "field_value_invalid".to_owned();
-    }
-    "invalid_unclassified".to_owned()
-}
-
-pub(super) fn safe_cause_code(code: &str) -> String {
-    let safe: String = code
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
-        .take(48)
-        .collect();
-    if safe.is_empty() {
-        "store_error".to_owned()
-    } else {
-        safe
-    }
+    let request: Request = serde_json::from_value(params)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "malformed source.state"))?;
+    let key = &source.key;
+    let mut state = source.store.read(|s| {
+        if request.agent_id == key.id && request.generation == key.generation {
+            s.read_source_state(&key.id, key.generation, &request.source)
+        } else {
+            s.read_native_child_source_state(
+                &key.id,
+                key.generation,
+                &request.agent_id,
+                request.generation,
+                &request.source,
+            )
+        }
+    })?;
+    crate::redaction::redact_value(&mut state, &source.source_credentials);
+    Ok(state)
 }
 
 pub(super) async fn record_source_gap(
@@ -149,51 +82,32 @@ pub(super) async fn record_source_gap(
         })?;
     let mut gap: SourceGap = serde_json::from_value(params)
         .map_err(|_| Error::new(ErrorCode::Invalid, "source.gap params are malformed"))?;
-    if gap.agent_id != binding.agent_id || gap.generation != binding.generation {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "source.gap binding does not match this Agent generation",
-        ));
-    }
-    // Redaction changes only reason; immutable binding validation stays above.
     redact_source_gap(&mut gap, credentials)?;
-    let (result, write_faulted, can_continue) = {
-        let mut store = timeout_at(until, store.admission()).await.map_err(|_| {
-            Error::new(
-                ErrorCode::Busy,
-                "Store lock deadline elapsed for source.gap",
-            )
-        })?;
-        let can_continue = match &boundary {
-            Some(boundary) => allow_compaction_gap(store.read()?, &gap, boundary)?,
-            None => false,
-        };
-        let result = store.write(|s, now| s.record_controlled_source_gap(gap, can_continue, now));
-        if let Ok(change) = &result {
-            bus.publish(&change.events);
+    let mut store = timeout_at(until, store.admission())
+        .await
+        .map_err(|_| Error::new(ErrorCode::Busy, "source.gap deadline elapsed"))?;
+    let can_continue = match &boundary {
+        Some(boundary)
+            if gap.agent_id == binding.agent_id && gap.generation == binding.generation =>
+        {
+            allow_compaction_gap(store.read()?, &gap, boundary)?
         }
-        (result, store.is_write_faulted(), can_continue)
+        _ => false,
     };
-    match result {
-        Ok(change) => {
-            let ack: SourceGapAck = change.value;
-            let mut encoded = serde_json::to_value(ack).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "source.gap acknowledgement could not be encoded",
-                )
-            })?;
-            if boundary.is_some() {
-                encoded["can_continue"] = json!(can_continue);
-            }
-            Ok(encoded)
-        }
-        Err(_) if write_faulted => Err(Error::new(
-            ErrorCode::Unknown,
-            "source.gap outcome is unknown",
-        )),
-        Err(error) => Err(redact_native_error(error, credentials)),
+    let change = store.write(|s, now| {
+        s.record_source_gap(
+            (binding.agent_id, binding.generation),
+            gap,
+            (!can_continue).then_some("error"),
+            now,
+        )
+    })?;
+    bus.publish(&change.events);
+    let mut ack = json!(change.value);
+    if boundary.is_some() {
+        ack["can_continue"] = json!(can_continue);
     }
+    Ok(ack)
 }
 
 fn allow_compaction_gap(
@@ -274,49 +188,4 @@ pub(super) fn redact_source_gap(gap: &mut SourceGap, credentials: &[String]) -> 
     }
     gap.reason = policy.redact_text(&gap.reason);
     Ok(())
-}
-
-pub(super) fn source_state_binding(
-    params: &Value,
-    expected_agent: &str,
-    expected_generation: i64,
-) -> Result<String> {
-    let object = params
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state params must be an object"))?;
-    if object
-        .keys()
-        .any(|key| !["agent_id", "generation", "source"].contains(&key.as_str()))
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "source.state contains an unsupported field",
-        ));
-    }
-    let agent = object
-        .get("agent_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires agent_id"))?;
-    if agent != expected_agent {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "source.state is outside this plugin's Agent binding",
-        ));
-    }
-    let generation = object
-        .get("generation")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires generation"))?;
-    if generation != expected_generation {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "source.state generation does not match this plugin instance",
-        ));
-    }
-    object
-        .get("source")
-        .and_then(Value::as_str)
-        .filter(|source| !source.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires source"))
 }

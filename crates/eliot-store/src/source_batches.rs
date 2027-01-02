@@ -3,10 +3,6 @@ use super::*;
 
 pub const CLOSED_SOURCE_BATCH_LOCATION: &str = "store.source_batch.closed";
 use eliot_core::ErrorCode;
-use eliot_core::limits::{
-    MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
-};
-
 const NATIVE_FIELD_REFUSED: &str = "source.native_field_refused";
 const UNCONFIRMED_STREAM: &str = "The native event source could not confirm event delivery";
 
@@ -81,239 +77,65 @@ pub(super) fn stream_input_notice(
     )
 }
 
-/// Warning singleton batch identity: the deterministic per-warning batch,
-/// or one per-notice submission nonce minted by the producer. The nonce is
-/// bounded discriminator text so it stays out of secret bindings.
-fn warning_batch_id(native_id: &str, batch_id: &str) -> bool {
-    if batch_id == format!("{native_id}:batch") {
-        return true;
-    }
-    batch_id
-        .strip_prefix(format!("{native_id}:batch:").as_str())
-        .is_some_and(|nonce| {
-            !nonce.is_empty() && nonce.len() <= 64 && core::is_native_discriminator(nonce)
-        })
-}
-
-fn receipt_seq(seq: Option<i64>, missing: &'static str) -> Result<i64> {
-    seq.ok_or_else(|| {
-        Error::new(ErrorCode::Unknown, missing).with_where("store.source_batch.receipt")
-    })
-}
-
-fn batch_ack(
-    first_seq: i64,
-    last_seq: i64,
-    cursor: Option<String>,
-    refused: Vec<usize>,
-) -> BatchAck {
-    BatchAck {
-        first_seq,
-        last_seq,
-        cursor,
-        dropped_unclassified: 0,
-        refused_native_fields: refused,
-        permission_refusal: None,
-        native_wake_cancel: None,
-    }
-}
-
-// Only native input receipts span the ACK, not derived command or observation events.
-fn committed_ack(events: &[Event], cursor: Option<String>, refused: Vec<usize>) -> BatchAck {
-    batch_ack(
-        events.first().map_or(0, |event| event.seq),
-        events.last().map_or(0, |event| event.seq),
-        cursor,
-        refused,
-    )
-}
-
-/// An exact retained singleton is acknowledged by its original sequence
-/// without a second event or a new source checkpoint.
-fn singleton_replay(seq: i64, refused: Vec<usize>) -> BatchCommit {
-    BatchCommit {
-        ack: batch_ack(seq, seq, None, refused),
-        events: Vec::new(),
-        replayed: true,
-    }
-}
-
-/// The only native event input accepted by the writer. Preparing before
-/// acquiring the writer keeps classification outside the transaction and
-/// gives every direct, observed, child and grouped batch the same digest input.
+/// The journal and Store share the same sanitized source facts. Only the
+/// attached path (no producer journal) prepares them on the host.
 pub struct PreparedSourceBatch {
     batch: SourceBatch,
+    pub(super) digest: [u8; 32],
     refused: Vec<usize>,
-    replay_policy: core::SecretPolicy,
+    permission_refusal: Option<core::PermissionRefusal>,
 }
 
 impl PreparedSourceBatch {
-    pub fn new(mut batch: SourceBatch, exact_secrets: &[String]) -> Result<Self> {
-        // Callers can add run-local exact values. Shape matching is built in.
-        let policy = core::SecretPolicy::new(exact_secrets);
-        if [&batch.batch_id, &batch.agent_id, &batch.source]
-            .into_iter()
-            .chain(batch.cursor.iter())
-            .any(|value| policy.contains_sensitive_output(value))
-        {
-            return Err(secret_in_batch_binding());
-        }
-        let mut refused = Vec::new();
-        let warning_batch =
-            batch.events.len() == 1 && batch.source == "stream" && batch.cursor.is_none();
-        for (index, event) in batch.events.iter_mut().enumerate() {
-            let id = policy.contains_sensitive_output(&event.native_id);
-            let kind = policy.contains_sensitive_output(&event.kind);
-            if id || kind {
-                // Native kind and ID are authority and deduplication inputs.
-                // Keep this batch position as a diagnostic without assigning
-                // a different native identity to a fact that can have effects.
-                event.data = json!({
-                    "source": policy.redact_bounded(&batch.source, 128),
-                    "batch_id": policy.redact_bounded(&batch.batch_id, 128),
-                    "position": index,
-                    "native_id": id.then(|| policy.redact_bounded(&event.native_id, 128)),
-                    "kind": kind.then(|| policy.redact_bounded(&event.kind, 128)),
-                    "reason": "credential_in_native_metadata",
-                });
-                event.native_id = format!("refused:{index}");
-                event.kind = NATIVE_FIELD_REFUSED.to_owned();
-                refused.push(index);
-                continue;
-            }
-            if event
-                .native_id
-                .starts_with(core::NATIVE_WARNING_CONTENT_PREFIX)
-                && !(warning_batch
-                    && event.kind == core::NATIVE_WARNING_EVENT
-                    && core::NativeWarning::has_stable_id_shape(&event.native_id)
-                    && warning_batch_id(&event.native_id, &batch.batch_id))
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "native warning identity requires its exact singleton stream batch",
-                ));
-            }
-            if protected_data_has_secret(&event.data, &policy, false) {
-                return Err(secret_in_batch_binding());
-            }
-            redact_event_data(&policy, &mut event.data)?;
-        }
-        Ok(Self {
+    pub fn new(
+        batch: SourceBatch,
+        digest: [u8; 32],
+        refused: Vec<usize>,
+        permission_refusal: Option<core::PermissionRefusal>,
+    ) -> Self {
+        Self {
             batch,
+            digest,
             refused,
-            replay_policy: policy,
-        })
+            permission_refusal,
+        }
     }
 
     pub fn as_batch(&self) -> &SourceBatch {
         &self.batch
     }
-
-    /// The host retains the same sanitized batch the Store would commit,
-    /// including the positions refused during authenticated preparation.
-    pub fn journal_source(&self) -> (SourceBatch, Vec<usize>) {
-        (self.batch.clone(), self.refused.clone())
-    }
-
-    pub fn from_source_journal(batch: SourceBatch, refused: Vec<usize>) -> Result<Self> {
-        let mut prepared = Self::new(batch, &[])?;
-        if !prepared.refused.is_empty()
-            || refused.windows(2).any(|pair| pair[0] >= pair[1])
-            || prepared
-                .batch
-                .events
-                .iter()
-                .enumerate()
-                .any(|(index, event)| {
-                    let marked = refused.binary_search(&index).is_ok();
-                    marked != (event.kind == NATIVE_FIELD_REFUSED)
-                        || marked && event.native_id != format!("refused:{index}")
-                })
-            || refused
-                .last()
-                .is_some_and(|index| *index >= prepared.batch.events.len())
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Runtime journal has incompatible refused source fields",
-            ));
-        }
-        prepared.refused = refused;
-        Ok(prepared)
-    }
 }
 
-fn redact_event_data(policy: &core::SecretPolicy, value: &mut Value) -> Result<()> {
-    if policy.redact_values(value) {
-        let data = value.as_object_mut().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "redacted native event data must be an object",
-            )
-        })?;
-        data.insert("redacted".to_owned(), Value::Bool(true));
+fn source_agent(
+    tx: &Transaction<'_>,
+    producer: (&str, i64),
+    id: &str,
+    generation: i64,
+    source: &str,
+) -> Result<(i64, Agent)> {
+    let num = parse_agent_id(id)?;
+    let agent = load_agent_by_num(tx, num)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent not found"))?;
+    if producer.0 != id {
+        native_children::require_grant(tx, producer.0, producer.1, &agent, generation, source)?;
+    } else if generation != producer.1 || agent.generation != generation {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "source generation changed",
+        ));
+    } else {
+        observer::require_controlled(&agent)?;
     }
-    Ok(())
+    Ok((num, agent))
 }
 
-fn secret_in_batch_binding() -> Error {
-    Error::new(
-        ErrorCode::SecretInPayload,
-        "native source payload contains a credential in immutable metadata",
-    )
-}
-
-fn protected_data_has_secret(value: &Value, policy: &core::SecretPolicy, bound: bool) -> bool {
-    match value {
-        Value::Object(values) => values.iter().any(|(key, value)| {
-            policy.contains_sensitive_output(key)
-                || protected_data_has_secret(
-                    value,
-                    policy,
-                    bound
-                        || matches!(
-                            key.as_str(),
-                            "agent_id"
-                                | "command_id"
-                                | "turn_id"
-                                | "request_id"
-                                | "item_id"
-                                | "native_scope"
-                                | "native_ref"
-                        ),
-                )
-        }),
-        Value::Array(values) => values
-            .iter()
-            .any(|value| protected_data_has_secret(value, policy, bound)),
-        Value::String(value) => bound && policy.contains_sensitive_output(value),
-        _ => false,
-    }
-}
-
-/// A source batch sized before it waits for the Store writer.
-pub struct ReadyToolBatch {
-    batch: PreparedSourceBatch,
-    encoded_bytes: usize,
-}
-
-impl ReadyToolBatch {
-    pub fn new(batch: PreparedSourceBatch) -> Result<Self> {
-        let encoded_bytes = encode_json(batch.as_batch())?.len();
-        Ok(Self {
-            batch,
-            encoded_bytes,
-        })
-    }
-
-    pub fn encoded_bytes(&self) -> usize {
-        self.encoded_bytes
-    }
-
-    pub fn into_batch(self) -> PreparedSourceBatch {
-        self.batch
-    }
+fn families_on(tx: &Connection, agent: i64, generation: i64, source: &str) -> Result<Vec<String>> {
+    let mut statement = db!(tx.prepare_cached(
+        "SELECT family FROM source_owners
+        WHERE agent=?1 AND generation=?2 AND source=?3 ORDER BY family"
+    ));
+    let rows = db!(statement.query_map(params![agent, generation, source], |row| row.get(0)));
+    Ok(db!(rows.collect::<rusqlite::Result<_>>()))
 }
 
 pub(super) fn provider_response_route_event_tx(
@@ -327,30 +149,25 @@ pub(super) fn provider_response_route_event_tx(
     if agent.observe_only || terminal.kind != "turn.completed" {
         return Ok(None);
     }
-    if terminal.data["outcome"] == "failure"
-        && terminal.data["native_error"]["code"] == core::CYBER_POLICY_REFUSAL
-    {
-        return cyber_policy_refusal_event_tx(tx, agent, terminal, terminal_source, now);
-    }
-    if !core::api::HarnessCapabilities::of(&agent.harness).provider_response_withholding {
-        return Ok(None);
-    }
-    match terminal.data["outcome"].as_str() {
-        Some("success") => {
-            return super::switch::provider_response_restored_event_tx(
-                tx,
-                agent,
-                terminal,
-                terminal_seq,
-                now,
-            );
+    let cyber = terminal.data["outcome"] == "failure"
+        && terminal.data["native_error"]["code"] == core::CYBER_POLICY_REFUSAL;
+    let kind = if cyber {
+        super::switch::PROVIDER_CYBER_POLICY_REFUSED
+    } else if core::api::HarnessCapabilities::of(&agent.harness).provider_response_withholding {
+        match terminal.data["outcome"].as_str() {
+            Some("success") => {
+                return super::switch::provider_response_restored_event_tx(
+                    tx,
+                    agent,
+                    terminal,
+                    terminal_seq,
+                    now,
+                );
+            }
+            Some("failure") => "provider.response_withheld",
+            _ => return Ok(None),
         }
-        Some("failure") => {}
-        _ => return Ok(None),
-    }
-    let Ok(fact) = serde_json::from_value::<core::api::ProviderResponseWithheldFact>(
-        terminal.data["provider_response_withheld_fact"].clone(),
-    ) else {
+    } else {
         return Ok(None);
     };
     let Some(turn_id) = terminal.data["turn_id"]
@@ -378,18 +195,11 @@ pub(super) fn provider_response_route_event_tx(
                         WHERE bound.agent = ?1 AND bound.generation = ?2
                           AND bound.start_command_id = c.id) = 1
                    AND NOT EXISTS(
-                       SELECT 1 FROM events withheld
-                       WHERE withheld.agent = ?1 AND withheld.generation = ?2
-                         AND withheld.kind = 'provider.response_withheld'
-                         AND (json_extract(withheld.data, '$.turn_id') = ?3
-                              OR json_extract(withheld.data, '$.task_command') = c.id)
+                       SELECT 1 FROM events e WHERE e.agent = ?1 AND e.generation = ?2 AND e.kind = ?5
+                         AND (json_extract(e.data, '$.turn_id') = ?3
+                              OR (?5='provider.response_withheld' AND json_extract(e.data, '$.task_command') = c.id))
                    )",
-            params![
-                agent_num,
-                agent.generation,
-                turn_id,
-                terminal.data["command_id"].as_str()
-            ],
+            params![agent_num,agent.generation,turn_id,terminal.data["command_id"].as_str(),kind],
             |row| row.get(0),
         )
         .optional()
@@ -401,101 +211,37 @@ pub(super) fn provider_response_route_event_tx(
         "turn_id": turn_id,
         "task_command": task_command,
         "profile": agent.profile,
-        "route_key": core::provider_response_route_key(&agent.profile_snapshot),
         "terminal_source": terminal_source,
-        "detection": fact.detection,
     });
-    if let Some(reset_at) = fact.reset_at.filter(|reset_at| *reset_at >= 0) {
-        data["reset_at"] = json!(reset_at);
+    if cyber {
+        data["route_id"] =
+            agent.profile_snapshot[core::AcceptedRouteBinding::SNAPSHOT_FIELD]["route_id"].clone();
+        data["code"] = json!(core::CYBER_POLICY_REFUSAL);
+        data["message"] = json!(
+            terminal.data["native_error"]["message"]
+                .as_str()
+                .map(|m| core::bound_chars(m, 1024))
+        );
+    } else {
+        let Ok(fact) = serde_json::from_value::<core::api::ProviderResponseWithheldFact>(
+            terminal.data["provider_response_withheld_fact"].clone(),
+        ) else {
+            return Ok(None);
+        };
+        data["route_key"] = json!(core::provider_response_route_key(&agent.profile_snapshot));
+        data["detection"] = json!(fact.detection);
+        if let Some(reset_at) = fact.reset_at.filter(|reset| *reset >= 0) {
+            data["reset_at"] = json!(reset_at);
+        }
     }
     insert_daemon_event(
         tx,
         now,
-        "provider.response_withheld",
+        kind,
         "provider",
         Some(agent_num),
         Some(agent.generation),
         data,
-    )
-    .map(Some)
-}
-
-/// Record the adapter's structured cyber-policy refusal of the exact latest
-/// applied send, with its route, so automatic handoff can answer it once.
-fn cyber_policy_refusal_event_tx(
-    tx: &Transaction<'_>,
-    agent: &Agent,
-    terminal: &core::NativeEvent,
-    terminal_source: &str,
-    now: i64,
-) -> Result<Option<Event>> {
-    let Some(turn_id) = terminal.data["turn_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-    else {
-        return Ok(None);
-    };
-    let agent_num = parse_agent_id(&agent.id)?;
-    let task_command: Option<String> = tx
-        .query_row(
-            "SELECT c.id FROM turns t JOIN commands c ON c.id = t.start_command_id
-                 WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
-                   AND (?4 IS NULL OR c.id = ?4) AND t.state = 'completed'
-                   AND t.outcome = 'failure'
-                   AND t.insertion_seq = (
-                       SELECT MAX(latest.insertion_seq) FROM turns latest
-                       WHERE latest.agent = t.agent AND latest.generation = t.generation
-                   )
-                   AND c.target = ?1 AND c.generation = ?2 AND c.verb = 'send'
-                   AND c.turn_id = ?3 AND c.state = 'applied'
-                   AND (SELECT COUNT(*) FROM turns bound
-                        WHERE bound.agent = ?1 AND bound.generation = ?2
-                          AND bound.start_command_id = c.id) = 1
-                   AND NOT EXISTS(
-                       SELECT 1 FROM events refused INDEXED BY events_kind
-                       WHERE refused.kind = ?5 AND refused.agent = ?1
-                         AND refused.generation = ?2
-                         AND json_extract(refused.data, '$.turn_id') = ?3
-                   )",
-            params![
-                agent_num,
-                agent.generation,
-                turn_id,
-                terminal.data["command_id"].as_str(),
-                super::switch::PROVIDER_CYBER_POLICY_REFUSED,
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some(task_command) = task_command else {
-        return Ok(None);
-    };
-    let route_id = agent
-        .profile_snapshot
-        .pointer(&format!(
-            "/{}/route_id",
-            core::AcceptedRouteBinding::SNAPSHOT_FIELD
-        ))
-        .and_then(Value::as_str);
-    insert_daemon_event(
-        tx,
-        now,
-        super::switch::PROVIDER_CYBER_POLICY_REFUSED,
-        "provider",
-        Some(agent_num),
-        Some(agent.generation),
-        json!({
-            "turn_id": turn_id,
-            "task_command": task_command,
-            "profile": agent.profile,
-            "route_id": route_id,
-            "code": core::CYBER_POLICY_REFUSAL,
-            "message": terminal.data["native_error"]["message"]
-                .as_str()
-                .map(|message| core::bound_chars(message, 1024)),
-            "terminal_source": terminal_source,
-        }),
     )
     .map(Some)
 }
@@ -516,140 +262,7 @@ fn unclassified_workflow_child(data: &mut Value) {
     data["message"] = json!("Muse workflow child has no proven parent under this Agent scope");
 }
 
-// Freeze the sanitized events, including refused positions, before publication
-// changes their data.
-fn source_replay_payload(batch: &SourceBatch, refused: &[usize]) -> Result<(Value, Vec<Vec<u8>>)> {
-    if batch.events.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "native batch must contain an event",
-        ));
-    }
-    if batch.events.len() > MAX_PAGE_ENTRIES
-        || encode_json(batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES
-    {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "native batch exceeds 1,000 events or 900 KiB",
-        ));
-    }
-    let mut ids = HashSet::with_capacity(batch.events.len());
-    for (index, event) in batch.events.iter().enumerate() {
-        if refused.binary_search(&index).is_ok() {
-            continue;
-        }
-        require_nonempty(&event.kind, "event kind")?;
-        require_nonempty(&event.native_id, "native_id")?;
-        if event.kind == core::UNCLASSIFIED_NATIVE_EVENT {
-            core::validate_unclassified_native_data(&event.data)?;
-        }
-        if !ids.insert(event.native_id.as_str()) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "duplicate native id in batch",
-            ));
-        }
-    }
-    let mut events = Vec::with_capacity(batch.events.len());
-    let mut digests = Vec::with_capacity(batch.events.len());
-    for event in &batch.events {
-        let value = event.semantic_value();
-        digests.push(canonical::digest(&value)?);
-        events.push(value);
-    }
-    Ok((Value::Array(events), digests))
-}
-
 impl Store {
-    /// Read an exact committed ACK without letting backup recovery admit new facts.
-    pub fn restore_agent_source_ack(
-        &self,
-        prepared: &PreparedSourceBatch,
-        native_producer: Option<(&str, i64)>,
-    ) -> Result<Option<BatchAck>> {
-        let batch = prepared.as_batch();
-        if let Some(producer) = native_producer {
-            native_children::require_retained_grant(
-                &self.connection,
-                producer,
-                (&batch.agent_id, batch.generation),
-                &batch.source,
-            )?;
-        }
-        let agent = parse_agent_id(&batch.agent_id)?;
-        if let Some(source) =
-            load_source_state(&self.connection, agent, batch.generation, &batch.source)?
-            && source.last_batch_id.as_deref() == Some(&batch.batch_id)
-        {
-            let digest = batch.semantic_digest().map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "invalid Agent journal batch digest",
-                )
-            })?;
-            let (Some(first_seq), Some(last_seq)) =
-                (source.last_batch_first_seq, source.last_batch_last_seq)
-            else {
-                return Ok(None);
-            };
-            if source.cursor != batch.cursor
-                || source.last_batch_digest.as_deref() != Some(digest.as_slice())
-            {
-                return Ok(None);
-            }
-            return Ok(Some(BatchAck {
-                dropped_unclassified: source.last_batch_dropped,
-                ..batch_ack(
-                    first_seq,
-                    last_seq,
-                    batch.cursor.clone(),
-                    prepared.refused.clone(),
-                )
-            }));
-        }
-        let mut first = None;
-        let mut last = None;
-        let mut dropped = 0;
-        let mut lookup = self
-            .connection
-            .prepare_cached(
-                "SELECT seq, payload_digest, cursor FROM events
-             WHERE agent=?1 AND generation=?2 AND source=?3 AND native_id=?4",
-            )
-            .map_err(sql_error!())?;
-        for (index, event) in batch.events.iter().enumerate() {
-            if prepared.refused.binary_search(&index).is_ok() {
-                return Ok(None);
-            }
-            let retained: Option<(i64, Option<Vec<u8>>, Option<String>)> = lookup
-                .query_row(
-                    params![agent, batch.generation, batch.source, event.native_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some((seq, digest, cursor)) = retained else {
-                if event.kind == core::UNCLASSIFIED_NATIVE_EVENT {
-                    dropped += 1;
-                    continue;
-                }
-                return Ok(None);
-            };
-            if digest.as_deref() != Some(canonical::digest(&event.semantic_value())?.as_slice())
-                || index + 1 == batch.events.len() && cursor != batch.cursor
-                || last.is_some_and(|previous| seq <= previous)
-            {
-                return Ok(None);
-            }
-            first.get_or_insert(seq);
-            last = Some(seq);
-        }
-        Ok(first.zip(last).map(|(first_seq, last_seq)| BatchAck {
-            dropped_unclassified: dropped,
-            ..batch_ack(first_seq, last_seq, batch.cursor.clone(), Vec::new())
-        }))
-    }
-
     /// Project the current stream gate without changing native turn state.
     pub fn agent_input_state(&self, agent: &Agent) -> Result<AgentState> {
         self.input_state(
@@ -691,7 +304,6 @@ impl Store {
                 "invalid session usage sample binding",
             ));
         }
-        usage.validate()?;
         usage.retain_valid_context();
         usage.observed_at.get_or_insert(now);
         let agent_num = parse_agent_id(agent)?;
@@ -806,45 +418,17 @@ impl Store {
                 "source-state view exceeds row bound",
             ));
         }
-        let mut views = Vec::with_capacity(names.len());
+        let owners = source_handoff::owner_bindings(&self.connection, agent_num, generation)?;
+        let mut views = Vec::new();
         for source in names {
-            let state = load_source_state(&self.connection, agent_num, generation, &source)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::SourceIntegrity, "source state disappeared")
-                })?;
-            let mut owners = self
-                .connection
-                .prepare_cached(
-                    "SELECT family, mechanism FROM source_owners
-                 WHERE agent = ?1 AND generation = ?2 AND source = ?3 ORDER BY family LIMIT ?4",
-                )
-                .map_err(sql_error!())?;
-            let rows = owners
-                .query_map(
-                    params![agent_num, generation, source, MAX_PAGE_ENTRIES as i64 + 1],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .map_err(sql_error!())?;
-            let owners = rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            if owners.len() > MAX_PAGE_ENTRIES {
-                return Err(Error::new(
-                    ErrorCode::FrameTooLarge,
-                    "source owner view exceeds row bound",
-                ));
-            }
-            let families: Vec<&str> = owners.iter().map(|(family, _)| family.as_str()).collect();
-            let owners: Vec<Value> = owners.iter().map(|(family, mechanism)|
-                json!({"family": family, "source": source, "mechanism": mechanism})).collect();
-            views.push(json!({
-                "agent_id": agent, "generation": generation, "source": source,
-                "families": families, "owners": owners, "state": state.state, "health": state.health,
-                "cursor": state.cursor, "last_store_seq": state.last_store_seq,
-                "last_batch_id": state.last_batch_id, "last_batch_first_seq": state.last_batch_first_seq,
-                "last_batch_last_seq": state.last_batch_last_seq,
-                "gap_id": state.gap_id, "gap_from": state.gap_from, "gap_to": state.gap_to, "gap_seq": state.gap_seq,
-            }));
+            let (mut view, _) = self.source_view(agent, agent_num, generation, &source)?;
+            view["owners"] = json!(
+                owners
+                    .iter()
+                    .filter(|owner| owner.source == source)
+                    .collect::<Vec<_>>()
+            );
+            views.push(view);
         }
         if encode_json(&views)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
@@ -908,6 +492,35 @@ impl Store {
         Ok((generation, source))
     }
 
+    fn source_view(
+        &self,
+        agent: &str,
+        agent_num: i64,
+        generation: i64,
+        source: &str,
+    ) -> Result<(Value, SourceStateRecord)> {
+        let state = load_source_state(&self.connection, agent_num, generation, source)?
+            .ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
+            })?;
+        let ack = state
+            .last_batch_ack
+            .as_deref()
+            .map(decode_json)
+            .transpose()?
+            .unwrap_or_default();
+        let families = families_on(&self.connection, agent_num, generation, source)?;
+        Ok((
+            json!({
+                "agent_id": agent, "generation":generation, "source":source, "families":families,
+                "state":state.state,"health":state.health,"cursor":state.cursor,"last_store_seq":state.last_store_seq,
+                "last_batch_id":state.last_batch_id,"last_batch_first_seq":ack["first_seq"],"last_batch_last_seq":ack["last_seq"],
+                "gap_id":state.gap_id,"gap_from":state.gap_from,"gap_to":state.gap_to,"gap_seq":state.gap_seq,
+            }),
+            state,
+        ))
+    }
+
     fn source_state_view(
         &self,
         agent: &str,
@@ -915,426 +528,133 @@ impl Store {
         generation: i64,
         source: &str,
     ) -> Result<Value> {
-        let state = load_source_state(&self.connection, agent_num, generation, source)?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
-            })?;
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT family FROM source_owners
-                 WHERE agent = ?1 AND generation = ?2 AND source = ?3
-                 ORDER BY family LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![agent_num, generation, source, MAX_NATIVE_FAMILIES],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql_error!())?;
-        let mut families = Vec::new();
-        for row in rows {
-            families.push(row.map_err(sql_error!())?);
-        }
-        let state = json!({
-            "agent_id": agent,
-            "generation": generation,
-            "source": source,
-            "families": families,
-            "state": state.state,
-            "health": state.health,
-            "cursor": state.cursor,
-            "last_store_seq": state.last_store_seq,
-            "last_batch_id": state.last_batch_id,
-            "last_batch_digest": state.last_batch_digest,
-            "last_batch_first_seq": state.last_batch_first_seq,
-            "last_batch_last_seq": state.last_batch_last_seq,
-            "gap_id": state.gap_id,
-            "gap_digest": state.gap_digest,
-            "gap_from": state.gap_from,
-            "gap_to": state.gap_to,
-            "gap_seq": state.gap_seq,
-            "last_handoff_digest": state.last_handoff_digest,
-            "last_handoff": state.last_handoff.as_deref().map(decode_json).transpose()?,
-            "owners": source_handoff::owner_bindings(&self.connection, agent_num, generation)?,
-            "observer_ready": false,
-        });
-        if encode_json(&state)?.len() > MAX_PAGE_BYTES {
+        let (mut view, state) = self.source_view(agent, agent_num, generation, source)?;
+
+        view["last_batch_digest"] = json!(state.last_batch_digest);
+        view["gap_digest"] = json!(state.gap_digest);
+        view["last_handoff_digest"] = json!(state.last_handoff_digest);
+        view["last_handoff"] = state
+            .last_handoff
+            .as_deref()
+            .map(decode_json)
+            .transpose()?
+            .unwrap_or_default();
+        view["owners"] = json!(source_handoff::owner_bindings(
+            &self.connection,
+            agent_num,
+            generation
+        )?);
+        view["observer_ready"] = Value::Bool(false);
+        if encode_json(&view)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
                 "source state exceeds 900 KiB",
             ));
         }
-        Ok(state)
+        Ok(view)
     }
 
-    /// Commit one source-loss boundary and its retained acknowledgement.
-    pub fn record_source_gap(&mut self, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>> {
-        self.ensure_writer_healthy()?;
-        let result = self.record_source_gap_inner(gap, None, false, false, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    /// Commit a gap from the controlled adapter and close input when it has
-    /// lost its full control stream and no continuation was proved.
-    pub fn record_controlled_source_gap(
+    pub fn record_source_gap(
         &mut self,
-        gap: SourceGap,
-        can_continue: bool,
-        now: i64,
-    ) -> Result<Change<SourceGapAck>> {
-        self.ensure_writer_healthy()?;
-        let full_control_gap = !can_continue
-            && ["session", "turn", "message", "tool", "request"]
-                .iter()
-                .all(|family| gap.families.iter().any(|name| name == family));
-        let result = self.record_source_gap_inner(gap, None, false, full_control_gap, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn record_native_child_source_gap(
-        &mut self,
-        producer: &str,
-        producer_generation: i64,
-        gap: SourceGap,
-        now: i64,
-    ) -> Result<Change<SourceGapAck>> {
-        self.ensure_writer_healthy()?;
-        let result = self.record_source_gap_inner(
-            gap,
-            Some((producer, producer_generation)),
-            false,
-            false,
-            now,
-        );
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    /// Record the coverage lost by a rejected event write and mark the source stale.
-    /// If the rejected batch identifies no owned family, mark the whole source.
-    pub fn record_rejected_batch_gap(
-        &mut self,
-        gap: SourceGap,
         producer: (&str, i64),
+        mut gap: SourceGap,
+        health: Option<&str>,
         now: i64,
     ) -> Result<Change<SourceGapAck>> {
-        self.ensure_writer_healthy()?;
-        let native_producer =
-            (producer != (gap.agent_id.as_str(), gap.generation)).then_some(producer);
-        let result = self.record_source_gap_inner(gap, native_producer, true, false, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn record_source_gap_inner(
-        &mut self,
-        gap: SourceGap,
-        native_producer: Option<(&str, i64)>,
-        mark_stale: bool,
-        block_input: bool,
-        now: i64,
-    ) -> Result<Change<SourceGapAck>> {
-        require_nonempty(&gap.gap_id, "gap_id")?;
-        require_nonempty(&gap.agent_id, "agent_id")?;
-        require_nonempty(&gap.source, "source")?;
-        require_nonempty(&gap.reason, "reason")?;
-        if gap.families.is_empty() && !mark_stale {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "source gap must name a family",
-            ));
-        }
-        if gap.families.len() > MAX_PAGE_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "source gap names more than 1,000 families",
-            ));
-        }
-        if encode_json(&gap)?.len() > MAX_FRAME_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "source gap request exceeds 1 MiB",
-            ));
-        }
-
-        let agent_num = parse_agent_id(&gap.agent_id)?;
-        let mut families = gap.families.clone();
-        for family in &families {
-            require_nonempty(family, "family")?;
-        }
-        families.sort_unstable();
-        if families.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "source gap families must be unique",
-            ));
-        }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        if mark_stale {
-            let owned: Vec<_> = source_handoff::owner_bindings(&tx, agent_num, gap.generation)?
-                .into_iter()
-                .filter(|owner| owner.source == gap.source)
-                .map(|owner| owner.family)
-                .collect();
-            families.retain(|family| owned.contains(family));
-            if families.is_empty() {
-                if owned.is_empty() {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "source owns no families",
-                    ));
-                }
-                families = owned;
-            }
-        }
-        let gap_data = json!({
-            "gap_id": gap.gap_id,
-            "agent_id": gap.agent_id,
-            "generation": gap.generation,
-            "source": gap.source,
-            "families": families,
-            "reason": gap.reason,
-            "from": gap.from,
-            "to": gap.to,
-        });
-        if encode_json(&gap_data)?.len() > MAX_EVENT_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "source gap event data exceeds 64 KiB",
-            ));
-        }
-        let gap_digest = canonical::digest(&gap_data)?;
-
-        let agent = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "source gap Agent was not found"))?;
-        if let Some((producer, generation)) = native_producer {
-            native_children::require_grant(
-                &tx,
-                producer,
-                generation,
-                &agent,
-                gap.generation,
-                &gap.source,
-            )?;
-            native_children::require_families(&families)?;
-        } else if !matches!(
-            gap.source.as_str(),
-            "daemon" | "os" | "git" | "workspace_process"
-        ) {
-            observer::require_controlled(&agent)?;
-        }
-        if agent.generation != gap.generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                format!(
-                    "source gap generation {} does not match Agent generation {}",
-                    gap.generation, agent.generation
-                ),
-            ));
-        }
-        for family in &families {
-            let owner: Option<String> = tx
-                .query_row(
-                    "SELECT source FROM source_owners
-                     WHERE agent = ?1 AND generation = ?2 AND family = ?3",
-                    params![agent_num, gap.generation, family],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if owner.as_deref() != Some(gap.source.as_str()) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!("source {} does not own family {family}", gap.source),
-                ));
-            }
-        }
-        let source_state = load_source_state(&tx, agent_num, gap.generation, &gap.source)?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
-            })?;
-        if source_state.gap_id.as_deref() == Some(gap.gap_id.as_str()) {
-            if source_state.gap_digest.as_deref() == Some(gap_digest.as_slice()) {
-                let seq = source_state.gap_seq.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "source gap acknowledgement is missing its sequence",
-                    )
+        self.commit_source_batch(|tx| {
+            require_nonempty(&gap.gap_id, "gap_id")?;
+            require_nonempty(&gap.reason, "reason")?;
+            let (num, agent) =
+                source_agent(tx, producer, &gap.agent_id, gap.generation, &gap.source)?;
+            let source =
+                load_source_state(tx, num, gap.generation, &gap.source)?.ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
                 })?;
-                commit_transaction(tx, &self.write_faulted)?;
+            if source.gap_id.as_ref() == Some(&gap.gap_id)
+                && let Some(seq) = source.gap_seq
+            {
                 return Ok(Change {
                     value: SourceGapAck {
                         gap_id: gap.gap_id,
                         seq,
                     },
-                    events: Vec::new(),
+                    events: vec![],
                 });
             }
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "the latest gap id was reused with different content",
-            ));
-        }
-        if source_state.state != "open" {
-            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
-        }
-
-        let capabilities = core::api::HarnessCapabilities::of(&agent.harness);
-        let stream_gate = gap.source == "stream" && capabilities.stream_failure_closes_input;
-        let closes_input = block_input && stream_gate;
-        let event = insert_daemon_event(
-            &tx,
-            now,
-            "source.gap",
-            "source",
-            Some(agent_num),
-            Some(gap.generation),
-            gap_data,
-        )?;
-        let changed = source_state::record_gap(
-            &tx,
-            source_state::GapWrite {
-                id: &gap.gap_id,
-                digest: Some(gap_digest.as_slice()),
-                from: gap.from.as_deref(),
-                to: gap.to.as_deref(),
-                seq: event.seq,
-                updated_at: now,
-                agent: agent_num,
-                generation: gap.generation,
-                source: &gap.source,
-            },
-            false,
-        )
-        .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "source state changed before the gap was stored",
-            ));
-        }
-        let ack = SourceGapAck {
-            gap_id: gap.gap_id,
-            seq: event.seq,
-        };
-        let mut events = vec![event];
-        if closes_input && source_state.health != "error" {
-            events.push(observer_live::update_open_source_health(
-                &tx,
-                agent_num,
-                gap.generation,
-                &gap.source,
-                "error",
-                now,
-            )?);
-            events.push(stream_input_notice(&tx, agent_num, gap.generation, now)?);
-        } else if mark_stale
-            && source_state.health != "stale"
-            && !(stream_gate && source_state.health == "error")
-        {
-            events.push(observer_live::update_open_source_health(
-                &tx,
-                agent_num,
-                gap.generation,
-                &gap.source,
-                "stale",
-                now,
-            )?);
-        }
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(Change { value: ack, events })
-    }
-
-    /// Commit one complete native batch, its reducer projections, derived
-    /// command/turn facts, source cursor, and last-batch acknowledgement.
-    pub fn put_batch(&mut self, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit> {
-        self.commit_source_batch(|tx| Self::put_batch_tx(tx, batch, None, now))
-    }
-
-    /// Commit ready tool observations in one FULL-WAL transaction. Each
-    /// source batch keeps its own acknowledgement or rejection in input order.
-    pub fn put_tool_batch_group(
-        &mut self,
-        batches: Vec<ReadyToolBatch>,
-        now: i64,
-    ) -> Vec<Result<BatchCommit>> {
-        let count = batches.len();
-        let result = (|| {
-            self.ensure_writer_healthy()?;
-            let mut keys = HashSet::with_capacity(count.min(MAX_TOOL_BATCHES_PER_GROUP));
-            if !(1..=MAX_TOOL_BATCHES_PER_GROUP).contains(&count)
-                || batches
-                    .iter()
-                    .map(ReadyToolBatch::encoded_bytes)
-                    .sum::<usize>()
-                    > MAX_TOOL_GROUP_BYTES
-                || batches.iter().any(|ready| {
-                    let batch = ready.batch.as_batch();
-                    batch.source != "stream"
-                        || !(1..=MAX_TOOL_EVENTS_PER_BATCH).contains(&batch.events.len())
-                        || batch.events.iter().any(|event| {
-                            !matches!(event.kind.as_str(), "tool.started" | "tool.completed")
-                        })
-                        || !keys.insert((batch.agent_id.as_str(), batch.generation))
-                })
-            {
+            if source.state != "open" {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
+            }
+            let owned = families_on(tx, num, gap.generation, &gap.source)?;
+            if health == Some("stale") {
+                gap.families.retain(|family| owned.contains(family));
+                if gap.families.is_empty() {
+                    gap.families = owned;
+                }
+            } else if gap.families.iter().any(|family| !owned.contains(family)) {
                 return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "invalid ready tool batch group",
+                    ErrorCode::SourceIntegrity,
+                    "source does not own gap family",
                 ));
             }
-            drop(keys);
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!(@ "BEGIN IMMEDIATE"))?;
-            let mut outcomes = Vec::with_capacity(count);
-            for batch in batches {
-                tx.execute_batch("SAVEPOINT ready_tool_batch")
-                    .map_err(sql_error!(@ "SAVEPOINT ready_tool_batch"))?;
-                let outcome = Self::put_batch_tx(&tx, batch.into_batch(), None, now)
-                    .map_err(source_batch_error);
-                if let Err(error) = &outcome {
-                    if error.is_persistence_failure() {
-                        return Err(error.clone());
-                    }
-                    tx.execute_batch("ROLLBACK TO ready_tool_batch")
-                        .map_err(sql_error!(@ "ROLLBACK TO ready_tool_batch"))?;
-                }
-                tx.execute_batch("RELEASE ready_tool_batch")
-                    .map_err(sql_error!(@ "RELEASE ready_tool_batch"))?;
-                outcomes.push(outcome);
+            if gap.families.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "source gap must name an owned family",
+                ));
             }
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(outcomes)
-        })()
-        .map_err(source_batch_error);
-        self.fault_on_persistence_error(&result);
-        match result {
-            Ok(outcomes) => outcomes,
-            Err(error) => (0..count).map(|_| Err(error.clone())).collect(),
-        }
+            gap.families.sort_unstable();
+            gap.families.dedup();
+            let event = append_gap(tx, num, &gap, now)?;
+            let value = SourceGapAck {
+                gap_id: gap.gap_id,
+                seq: event.seq,
+            };
+            let mut events = vec![event];
+            let gate = gap.source == "stream"
+                && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
+            let close = health == Some("error")
+                && gate
+                && gap.agent_id == producer.0
+                && ["session", "turn", "message", "tool", "request"]
+                    .iter()
+                    .all(|f| gap.families.iter().any(|name| name == f));
+            if close && source.health != "error" {
+                events.push(observer_live::update_open_source_health(
+                    tx,
+                    num,
+                    gap.generation,
+                    &gap.source,
+                    "error",
+                    now,
+                )?);
+                events.push(stream_input_notice(tx, num, gap.generation, now)?);
+            } else if health == Some("stale")
+                && source.health != "stale"
+                && !(gate && source.health == "error")
+            {
+                events.push(observer_live::update_open_source_health(
+                    tx,
+                    num,
+                    gap.generation,
+                    &gap.source,
+                    "stale",
+                    now,
+                )?);
+            }
+            Ok(Change { value, events })
+        })
     }
 
-    pub fn put_native_child_batch(
+    pub fn put_batch(
         &mut self,
-        producer: &str,
-        producer_generation: i64,
+        producer: (&str, i64),
         batch: PreparedSourceBatch,
         now: i64,
-    ) -> Result<BatchCommit> {
-        let owner = (producer, producer_generation);
-        self.commit_source_batch(|tx| Self::put_batch_tx(tx, batch, Some(owner), now))
+    ) -> Result<Change<BatchAck>> {
+        self.commit_source_batch(|tx| Self::put_batch_tx(tx, producer, batch, now))
     }
 
-    fn commit_source_batch<T>(
+    pub(super) fn commit_source_batch<T>(
         &mut self,
         write: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -1355,262 +675,33 @@ impl Store {
 
     fn put_batch_tx(
         tx: &Transaction<'_>,
-        prepared: PreparedSourceBatch,
-        native_producer: Option<(&str, i64)>,
+        producer: (&str, i64),
+        mut prepared: PreparedSourceBatch,
         now: i64,
-    ) -> Result<BatchCommit> {
-        let PreparedSourceBatch {
-            mut batch,
-            refused,
-            replay_policy,
-        } = prepared;
-        let observed = native_producer.is_some();
-        require_nonempty(&batch.batch_id, "batch_id")?;
-        require_nonempty(&batch.source, "source")?;
-        // Preparation reserves this prefix for a validated singleton stream batch.
-        // Stamp before hashing so the first insert and exact resends carry the same nonce.
-        let warning_singleton = batch.events.first().is_some_and(|event| {
-            event
-                .native_id
-                .starts_with(core::NATIVE_WARNING_CONTENT_PREFIX)
-        });
-        if warning_singleton && let Some(object) = batch.events[0].data.as_object_mut() {
-            object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
-        }
-        let (replay_payload, event_payload_digests) = source_replay_payload(&batch, &refused)?;
-        let batch_digest = canonical::digest(&replay_payload)?;
-        // Replay is frozen above. Only the published event is stripped, bounded or enriched.
-        let agent_num = parse_agent_id(&batch.agent_id)?;
-        for (index, event) in batch.events.iter_mut().enumerate() {
-            if event.kind == "turn.completed"
-                && let Some(data) = event.data.as_object_mut()
-            {
-                data.remove("worktree");
-                data.remove("project_check");
-            }
-            if refused.binary_search(&index).is_ok()
-                || encode_json(&event.data)?.len() <= MAX_EVENT_BYTES
-            {
-                continue;
-            }
-            if event.kind == "turn.completed" && event.data["final_text"].is_string() {
-                core::limits::bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
-                if encode_json(&event.data)?.len() <= MAX_EVENT_BYTES {
-                    continue;
-                }
-            }
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                format!("event {} data exceeds 64 KiB", event.native_id),
-            ));
-        }
-
-        let mut projection = load_agent_by_num(tx, agent_num)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                format!("Agent {} was not found", batch.agent_id),
-            )
-        })?;
-        let admitted_events = || {
-            batch
-                .events
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| refused.binary_search(index).is_err())
-                .map(|(_, event)| event)
-        };
-        if let Some((producer, generation)) = native_producer {
-            native_children::require_grant(
-                tx,
-                producer,
-                generation,
-                &projection,
-                batch.generation,
-                &batch.source,
-            )?;
-            let families = admitted_events()
-                .map(|event| family_for_kind(&event.kind).map(str::to_owned))
-                .collect::<Result<Vec<_>>>()?;
-            native_children::require_families(&families)?;
-            for event in &batch.events {
-                if event.kind == "session.ready"
-                    && (event.data.get("native_scope").and_then(Value::as_str)
-                        != projection.native_scope.as_deref()
-                        || event.data.get("native_ref").and_then(Value::as_str)
-                            != projection.native_ref.as_deref())
-                {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "native child readiness named another subject",
-                    ));
-                }
-            }
-            for event in &batch.events {
-                if !event.data.is_object()
-                    || ["command_id", "cause", "request_id"]
-                        .iter()
-                        .any(|field| event.data.get(*field).is_some())
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "observed facts cannot carry local command or request settlement",
-                    ));
-                }
-            }
-        } else {
-            observer::require_controlled(&projection)?;
-        }
-        if projection.generation != batch.generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                format!(
-                    "batch generation {} does not match Agent generation {}",
-                    batch.generation, projection.generation
-                ),
-            ));
-        }
+    ) -> Result<Change<BatchAck>> {
+        let batch = &mut prepared.batch;
+        let observed = producer.0 != batch.agent_id;
+        let (agent_num, mut projection) = source_agent(
+            tx,
+            producer,
+            &batch.agent_id,
+            batch.generation,
+            &batch.source,
+        )?;
         let source = load_source_state(tx, agent_num, batch.generation, &batch.source)?
             .ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
-
-        if warning_singleton && !observed && source.state == "open" && !projection.is_terminal() {
-            let event = &batch.events[0];
-            let owner: Option<String> = tx
-                .query_row(
-                    "SELECT source FROM source_owners
-                     WHERE agent=?1 AND generation=?2 AND family='session'",
-                    params![agent_num, batch.generation],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if owner.as_deref() != Some(batch.source.as_str()) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "warning source does not own its family",
-                ));
-            }
-            let incoming: core::NativeWarning = serde::Deserialize::deserialize(&event.data)
-                .map_err(|_| Error::new(ErrorCode::Invalid, "native warning schema is invalid"))?;
-            incoming.validate_for_thread(projection.native_ref.as_deref())?;
-            let retained: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT seq, data FROM events
-                     WHERE agent=?1 AND generation<=?2 AND source='stream' AND kind=?3 AND native_id=?4
-                     ORDER BY seq DESC LIMIT 1",
-                    params![agent_num, batch.generation, core::NATIVE_WARNING_EVENT, event.native_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            // The increment is idempotent per submission: the producer mints
-            // one batch nonce per notice, so an exact resend carries the batch
-            // identity that already incremented the row while a later notice
-            // never does. The identity lives in the retained row itself, so
-            // event retention prunes the record with it.
-            if let Some((seq, data)) = retained {
-                let mut stored = decode_json(&data)?;
-                let retained: core::NativeWarning = serde::Deserialize::deserialize(&stored)
+        if source.last_batch_id.as_ref() == Some(&batch.batch_id) && source.cursor == batch.cursor {
+            let mut ack: BatchAck =
+                serde_json::from_str(source.last_batch_ack.as_deref().unwrap_or_default())
                     .map_err(|_| {
-                        Error::new(ErrorCode::SourceIntegrity, "retained warning is invalid")
+                        Error::new(ErrorCode::SourceIntegrity, "missing source acknowledgement")
                     })?;
-                if retained
-                    .validate_for_thread(projection.native_ref.as_deref())
-                    .is_err()
-                    || !retained.matches_retained_diagnostic(&incoming)
-                {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "warning identity collides with different retained content",
-                    ));
-                }
-                if retained.last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
-                    return Ok(singleton_replay(seq, refused));
-                }
-                // Keep the count and nonce together on the retained row.
-                let total = retained.count.saturating_add(incoming.count);
-                if total > retained.count {
-                    if let Some(object) = stored.as_object_mut() {
-                        object.insert("count".to_owned(), json!(total));
-                        object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
-                    }
-                    let data = encode_json(&stored)?;
-                    update_native_warning_event_tx(tx, &data, seq).map_err(sql_error!())?;
-                }
-                return Ok(singleton_replay(seq, refused));
-            }
-            // First occurrence takes the ordinary insert path below; it
-            // already carries the stamped batch identity, so a resend merges
-            // instead of inserting a second row.
-        }
-        if source.last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
-            if source.cursor == batch.cursor
-                && (source.last_batch_digest.as_deref() == Some(batch_digest.as_slice())
-                    || replay_matches(
-                        tx,
-                        agent_num,
-                        batch.generation,
-                        &batch.source,
-                        &replay_policy,
-                        &replay_payload,
-                    )?)
-            {
-                let mut native_wake_cancel = read_native_wake_cancellation(
-                    tx,
-                    agent_num,
-                    batch.generation,
-                    source.last_batch_first_seq.unwrap_or_default(),
-                    source.last_batch_last_seq.unwrap_or_default(),
-                )?;
-                let mut events = Vec::new();
-                if let Some(cancel) = native_wake_cancel.take_if(|cancel| {
-                    projection.active_turn.as_deref() != Some(cancel.turn_id.as_str())
-                }) {
-                    let already_recorded: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_agent
-                         WHERE agent = ?1 AND generation = ?2 AND kind = 'turn.native_wake_cancel_dropped'
-                           AND json_extract(data, '$.turn_id') = ?3)",
-                        params![agent_num, batch.generation, cancel.turn_id],
-                        |row| row.get(0),
-                    ).map_err(sql_error!())?;
-                    if !already_recorded {
-                        events.push(insert_daemon_event(
-                            tx,
-                            now,
-                            "turn.native_wake_cancel_dropped",
-                            "turn",
-                            Some(agent_num),
-                            Some(batch.generation),
-                            json!({"turn_id": cancel.turn_id, "reason": "wake_no_longer_active",
-                                "cancel_reason": cancel.reason}),
-                        )?);
-                    }
-                }
-                let mut ack = batch_ack(
-                    receipt_seq(
-                        source.last_batch_first_seq,
-                        "source batch ack is missing its first sequence",
-                    )?,
-                    receipt_seq(
-                        source.last_batch_last_seq,
-                        "source batch ack is missing its last sequence",
-                    )?,
-                    source.cursor,
-                    refused,
-                );
-                ack.dropped_unclassified = source.last_batch_dropped;
-                ack.native_wake_cancel = native_wake_cancel;
-                return Ok(BatchCommit {
-                    ack,
-                    events,
-                    replayed: true,
-                });
-            }
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "the last batch id was reused with different content or cursor",
-            ));
+            ack.native_wake_cancel = ack
+                .native_wake_cancel
+                .filter(|c| projection.active_turn.as_ref() == Some(&c.turn_id));
+            return Ok(Change::without_events(ack));
         }
         if source.state != "open" {
             return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
@@ -1622,65 +713,57 @@ impl Store {
                 "native events target a terminal Agent",
             ));
         }
-
-        {
-            let mut source_owner = tx
-                .prepare_cached(
-                    "SELECT source FROM source_owners
-                     WHERE agent = ?1 AND generation = ?2 AND family = ?3",
-                )
-                .map_err(sql_error!())?;
-            let mut native_id_exists = tx
-                .prepare_cached(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM events
-                         WHERE agent = ?1 AND generation = ?2 AND source = ?3 AND native_id = ?4
-                     )",
-                )
-                .map_err(sql_error!())?;
-            for event in admitted_events() {
-                if event.data.get("native_wake_cancel").is_some() {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "native wake cancellation is assigned by Store",
-                    ));
-                }
-                let family = family_for_kind(&event.kind)?;
-                let owner: Option<String> = source_owner
-                    .query_row(params![agent_num, batch.generation, family], |row| {
-                        row.get(0)
-                    })
-                    .optional()
-                    .map_err(sql_error!())?;
-                if owner.as_deref() != Some(batch.source.as_str()) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        format!("source {} does not own family {family}", batch.source),
-                    ));
-                }
-                let exists: bool = native_id_exists
-                    .query_row(
-                        params![agent_num, batch.generation, batch.source, event.native_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
-                if exists {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "batch mixes previously committed native ids with new events",
-                    ));
-                }
+        require_nonempty(&batch.batch_id, "batch_id")?;
+        // Older Runtime journals have no stream cursor. New producers number
+        // batches independently for each Agent, including observed children.
+        let expected = source
+            .cursor
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_add(1));
+        if source.last_batch_id.as_ref() == Some(&batch.batch_id)
+            || match &batch.cursor {
+                None => source.cursor.is_some(),
+                Some(cursor) => expected.is_none_or(|n| cursor != &n.to_string()),
             }
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "source batch is not next",
+            ));
         }
-
         let event_count = batch.events.len();
+        if event_count == 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "native batch must contain an event",
+            ));
+        }
+        if event_count > MAX_PAGE_ENTRIES
+            || encode_json(batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES
+        {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "native batch exceeds 1,000 events or 900 KiB",
+            ));
+        }
+        let owners = families_on(tx, agent_num, batch.generation, &batch.source)?;
+        let mut ack = BatchAck {
+            first_seq: 0,
+            last_seq: 0,
+            cursor: batch.cursor.clone(),
+            dropped_unclassified: 0,
+            refused_native_fields: std::mem::take(&mut prepared.refused),
+            permission_refusal: prepared.permission_refusal.take(),
+            native_wake_cancel: None,
+        };
         let mut committed_events = Vec::with_capacity(event_count);
         let mut command_events = Vec::new();
         let mut provider_events = Vec::new();
-        let mut dropped_unclassified = 0;
-        let events = std::mem::take(&mut batch.events);
-        for (index, mut published) in events.into_iter().enumerate() {
-            if refused.binary_search(&index).is_ok() {
+        for (index, mut published) in std::mem::take(&mut batch.events).into_iter().enumerate() {
+            if ack.refused_native_fields.binary_search(&index).is_ok() {
                 committed_events.push(insert_daemon_event(
                     tx,
                     now,
@@ -1692,9 +775,55 @@ impl Store {
                 )?);
                 continue;
             }
-            if published.kind == core::UNCLASSIFIED_NATIVE_EVENT {
-                dropped_unclassified += 1;
+            let Ok(family) = family_for_kind(&published.kind) else {
+                ack.dropped_unclassified += 1;
                 continue;
+            };
+            if published.kind == core::UNCLASSIFIED_NATIVE_EVENT {
+                ack.dropped_unclassified += 1;
+                continue;
+            }
+            require_nonempty(&published.native_id, "native_id")?;
+            if !owners.iter().any(|owner| owner == family) {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    format!("source does not own family {family}"),
+                ));
+            }
+            if published.data.get("native_wake_cancel").is_some() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "native wake cancellation is assigned by Store",
+                ));
+            }
+            if observed {
+                if published.kind == "session.ready"
+                    && (published.data["native_scope"].as_str()
+                        != projection.native_scope.as_deref()
+                        || published.data["native_ref"].as_str()
+                            != projection.native_ref.as_deref())
+                {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "native child readiness named another subject",
+                    ));
+                }
+                if !published.data.is_object()
+                    || ["command_id", "cause", "request_id"]
+                        .iter()
+                        .any(|key| published.data.get(*key).is_some())
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "observed facts cannot settle local commands or requests",
+                    ));
+                }
+            }
+            if published.kind == "turn.completed"
+                && let Some(data) = published.data.as_object_mut()
+            {
+                data.remove("worktree");
+                data.remove("project_check");
             }
             if !observed
                 && batch.source == "stream"
@@ -1706,6 +835,7 @@ impl Store {
                     native_events::native_wake_cancellation(tx, agent_num, &projection, turn_id)?
             {
                 published.data["native_wake_cancel"] = json!(cancellation);
+                ack.native_wake_cancel = Some(cancellation);
             } else if is_workflow_child(&published) {
                 let parent = if let Some((session, turn)) = workflow_child_parent(&published) {
                     projection.native_ref.as_deref() == Some(session.as_str())
@@ -1719,20 +849,13 @@ impl Store {
             }
             let native_event = &published;
             if native_event.kind == "turn.usage" {
-                let (turn_id, _) = late_turn_usage(native_event)?;
-                let terminal: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
-                       AND source=?3 AND family='turn' AND kind='turn.completed'
-                       AND json_extract(data,'$.turn_id')=?4)",
-                    params![agent_num, batch.generation, batch.source, turn_id],
-                    |row| row.get(0)
-                ));
-                if !terminal {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Agent usage report has no terminal turn under the original source",
-                    ));
-                }
+                native_events::persist_late_turn_usage(
+                    tx,
+                    agent_num,
+                    batch.generation,
+                    &batch.source,
+                    native_event,
+                )?;
             }
             if !observed {
                 validate_resume_ready_subject_tx(
@@ -1757,9 +880,18 @@ impl Store {
             {
                 next.state = core::AgentState::Lost;
             }
-            let family = family_for_kind(&native_event.kind)?;
-            // Deduplication still binds the exact redacted source payload.
-            let event_digest = &event_payload_digests[index];
+            if !observed
+                && event_count == 1
+                && published.kind == core::NATIVE_WARNING_EVENT
+                && published
+                    .native_id
+                    .starts_with(core::NATIVE_WARNING_CONTENT_PREFIX)
+                && let Some(seq) = merge_warning(tx, agent_num, batch, native_event)?
+            {
+                ack.first_seq = seq;
+                ack.last_seq = seq;
+                continue;
+            }
             let cause = if !observed {
                 verified_native_event_cause_tx(
                     tx,
@@ -1777,19 +909,18 @@ impl Store {
             } else {
                 None
             };
-            let stored = insert_event(
+            let stored = insert_prepared_event(
                 tx,
                 EventInsert {
                     agent: Some(agent_num),
                     subject: Some(EventSubject::from(&next)),
                     cause: cause.clone(),
                     ..EventInsert::native(
-                        &batch,
+                        batch,
                         native_event,
                         native_event.data.clone(),
                         family,
                         cursor,
-                        event_digest,
                         now,
                     )
                 },
@@ -1862,7 +993,10 @@ impl Store {
                 stale_generation_requests(tx, agent_num, batch.generation)?;
             }
             if !observed {
-                update_agent_projection(tx, &next)?;
+                // Watch-only tool runs do not change the Agent between events.
+                if family != "tool" || index + 1 == event_count {
+                    update_agent_projection(tx, &next)?;
+                }
                 if batch.source == "stream" {
                     switch::queue_provider_switch_tx(
                         tx,
@@ -1877,8 +1011,10 @@ impl Store {
             committed_events.push(stored);
         }
 
-        let mut ack = committed_ack(&committed_events, batch.cursor, refused);
-        ack.dropped_unclassified = dropped_unclassified;
+        if let (Some(first), Some(last)) = (committed_events.first(), committed_events.last()) {
+            ack.first_seq = first.seq;
+            ack.last_seq = last.seq;
+        }
         for command_event in command_events {
             committed_events.push(command_event.commit(tx, agent_num, batch.generation, now)?);
         }
@@ -1892,107 +1028,81 @@ impl Store {
             )?;
         }
         committed_events.sort_by_key(|event| event.seq);
-        let source_state = if projection.is_terminal() {
-            "closed"
-        } else {
-            "open"
-        };
-        db!(
-            source_state::commit_batch_receipt(
-                tx,
-                source_state::BatchReceiptWrite {
-                    cursor: ack.cursor.as_deref(),
-                    last_store_seq: ack.last_seq,
-                    batch_id: &batch.batch_id,
-                    batch_digest: batch_digest.as_slice(),
-                    first_seq: ack.first_seq,
-                    last_seq: ack.last_seq,
-                    state: source_state,
-                    updated_at: now,
-                    agent: agent_num,
-                    generation: batch.generation,
-                    source: &batch.source,
-                    dropped: ack.dropped_unclassified,
-                    replay: &encode_json(&replay_payload)?,
-                }
-            ),
-            "UPDATE source_state batch receipt"
-        );
-        ack.native_wake_cancel = read_native_wake_cancellation(
+        source_state::commit_batch_receipt(
             tx,
             agent_num,
-            batch.generation,
-            ack.first_seq,
-            ack.last_seq,
+            &prepared,
+            &ack,
+            projection.is_terminal(),
+            now,
         )?;
-        Ok(BatchCommit {
-            ack,
+        Ok(Change {
+            value: ack,
             events: committed_events,
-            replayed: false,
         })
     }
 }
 
-/// A retry can have a different scoped literal set. Compare only the
-/// safe, retained canonical payload, never a digest of unredacted text.
-fn replay_matches(
+pub(super) fn append_gap(
     tx: &Transaction<'_>,
     agent: i64,
-    generation: i64,
-    source: &str,
-    policy: &core::SecretPolicy,
-    incoming: &Value,
-) -> Result<bool> {
-    let stored: Option<String> = tx.query_row(
-        "SELECT last_batch_replay FROM source_state WHERE agent=?1 AND generation=?2 AND source=?3",
-        params![agent, generation, source], |row| row.get(0),
-    ).map_err(sql_error!())?;
-    let Some(stored) = stored else {
-        // Earlier receipts still require the exact original digest.
-        return Ok(false);
-    };
-    let mut stored = decode_json(&stored)?;
-    let invalid_receipt = || {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "native replay receipt is invalid",
-        )
-    };
-    let events = stored.as_array_mut().ok_or_else(invalid_receipt)?;
-    for event in events {
-        let data = event.get_mut("data").ok_or_else(invalid_receipt)?;
-        redact_event_data(policy, data)?;
-    }
-    Ok(&stored == incoming)
+    gap: &SourceGap,
+    now: i64,
+) -> Result<Event> {
+    let data = json!(gap);
+    let digest = canonical::digest(&data)?;
+    let event = insert_daemon_event(
+        tx,
+        now,
+        "source.gap",
+        "source",
+        Some(agent),
+        Some(gap.generation),
+        data,
+    )?;
+    db!(source_state::record_gap(
+        tx, agent, gap, &digest, event.seq, now
+    ));
+    Ok(event)
 }
 
-fn read_native_wake_cancellation(
+// New batch, same diagnostic. Exact retries returned the source ACK above.
+fn merge_warning(
     tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    first_seq: i64,
-    last_seq: i64,
-) -> Result<Option<core::NativeWakeCancellation>> {
-    tx.query_row(
-        "SELECT json_extract(data, '$.native_wake_cancel') FROM events
-         WHERE seq BETWEEN ?1 AND ?2 AND agent = ?3 AND generation = ?4
-           AND source = 'stream' AND kind = 'turn.started'
-           AND json_type(data, '$.native_wake_cancel') = 'object'
+    agent: i64,
+    batch: &SourceBatch,
+    event: &NativeEvent,
+) -> Result<Option<i64>> {
+    let retained: Option<(i64, String)> = db!(tx
+        .query_row(
+            "SELECT seq,data FROM events
+         WHERE agent=?1 AND generation<=?2 AND source=?3 AND kind=?4 AND native_id=?5
          ORDER BY seq DESC LIMIT 1",
-        params![first_seq, last_seq, agent_num, generation],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(sql_error!())?
-    .map(|raw| {
-        serde_json::from_str(&raw).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "retained native wake cancellation is invalid",
-            )
-        })
-    })
-    .transpose()
+            params![
+                agent,
+                batch.generation,
+                batch.source,
+                event.kind,
+                event.native_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        )
+        .optional());
+    let Some((seq, data)) = retained else {
+        return Ok(None);
+    };
+    let mut data = decode_json(&data)?;
+    let count = data["count"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(event.data["count"].as_u64().unwrap_or_default());
+    data["count"] = json!(count);
+    db!(update_native_warning_event_tx(
+        tx,
+        &encode_json(&data)?,
+        seq
+    ));
+    Ok(Some(seq))
 }
 
 fn source_batch_error(error: Error) -> Error {

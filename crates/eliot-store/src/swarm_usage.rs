@@ -97,7 +97,6 @@ fn insert_swarm_mcp_event(
             source: SWARM_MCP_SOURCE,
             native_id: Some(&native_id),
             cursor: None,
-            payload_digest: None,
             subject,
             cause: None,
             data,

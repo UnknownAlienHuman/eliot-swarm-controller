@@ -1,7 +1,5 @@
 use super::*;
 
-pub(crate) const MAX_NATIVE_FAMILIES: i64 = 9;
-
 pub(crate) const INITIAL_SOURCE: &str = "stream";
 pub(crate) const PROCESS_SOURCE: &str = "os";
 const WORKSPACE_PROCESS_SOURCE: &str = "workspace_process";
@@ -753,9 +751,7 @@ pub(crate) struct SourceStateRecord {
     pub(crate) last_store_seq: Option<i64>,
     pub(crate) last_batch_id: Option<String>,
     pub(crate) last_batch_digest: Option<Vec<u8>>,
-    pub(crate) last_batch_first_seq: Option<i64>,
-    pub(crate) last_batch_last_seq: Option<i64>,
-    pub(crate) last_batch_dropped: i64,
+    pub(crate) last_batch_ack: Option<String>,
     pub(crate) state: String,
     pub(crate) health: String,
     pub(crate) gap_id: Option<String>,
@@ -774,32 +770,31 @@ pub(crate) fn load_source_state(
     source: &str,
 ) -> Result<Option<SourceStateRecord>> {
     connection
-        .prepare_cached("SELECT cursor, last_store_seq, last_batch_id, last_batch_digest,
-                    last_batch_first_seq, last_batch_last_seq, state, health,
-                    gap_id, gap_digest, gap_from, gap_to, gap_seq, last_handoff_digest, last_handoff,
-                    last_batch_dropped
-             FROM source_state WHERE agent = ?1 AND generation = ?2 AND source = ?3").map_err(sql_error!())?.query_row(params![agent, generation, source],
-            |row| {
-                Ok(SourceStateRecord {
-                    cursor: row.get(0)?,
-                    last_store_seq: row.get(1)?,
-                    last_batch_id: row.get(2)?,
-                    last_batch_digest: row.get(3)?,
-                    last_batch_first_seq: row.get(4)?,
-                    last_batch_last_seq: row.get(5)?,
-                    state: row.get(6)?,
-                    health: row.get(7)?,
-                    gap_id: row.get(8)?,
-                    gap_digest: row.get(9)?,
-                    gap_from: row.get(10)?,
-                    gap_to: row.get(11)?,
-                    gap_seq: row.get(12)?,
-                    last_handoff_digest: row.get(13)?,
-                    last_handoff: row.get(14)?,
-                    last_batch_dropped: row.get(15)?,
-                })
-            },
+        .prepare_cached(
+            "SELECT cursor, last_store_seq, last_batch_id, last_batch_digest,
+                    last_batch_ack, state, health, gap_id, gap_digest, gap_from, gap_to, gap_seq,
+                    last_handoff_digest, last_handoff
+             FROM source_state WHERE agent = ?1 AND generation = ?2 AND source = ?3",
         )
+        .map_err(sql_error!())?
+        .query_row(params![agent, generation, source], |row| {
+            Ok(SourceStateRecord {
+                cursor: row.get(0)?,
+                last_store_seq: row.get(1)?,
+                last_batch_id: row.get(2)?,
+                last_batch_digest: row.get(3)?,
+                last_batch_ack: row.get(4)?,
+                state: row.get(5)?,
+                health: row.get(6)?,
+                gap_id: row.get(7)?,
+                gap_digest: row.get(8)?,
+                gap_from: row.get(9)?,
+                gap_to: row.get(10)?,
+                gap_seq: row.get(11)?,
+                last_handoff_digest: row.get(12)?,
+                last_handoff: row.get(13)?,
+            })
+        })
         .optional()
         .map_err(sql_error!())
 }

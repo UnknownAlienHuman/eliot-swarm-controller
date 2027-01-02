@@ -1053,8 +1053,8 @@ fn event_prune_end(
                    SELECT 1 FROM source_state s
                    WHERE s.agent = e.agent AND s.generation = e.generation
                      AND s.source = e.source AND s.state = 'open'
-                     AND (s.last_batch_first_seq IS NULL
-                          OR e.seq >= s.last_batch_first_seq)
+                     AND (json_extract(s.last_batch_ack, '$.first_seq') IS NULL
+                          OR e.seq >= json_extract(s.last_batch_ack, '$.first_seq'))
                )",
             params![pruned_through, ceiling],
             |row| row.get(0),

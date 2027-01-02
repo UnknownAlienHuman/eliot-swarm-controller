@@ -12,18 +12,12 @@ const MAX_LABEL_BYTES: usize = 128;
 
 /// An advisory diagnostic for one exact native thread, never a verdict.
 #[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct NativeWarning {
     pub thread_id: String,
     pub code: String,
     pub count: u64,
     pub message: String,
     pub truncated: bool,
-    /// Last submission batch that incremented the retained row. Store merge
-    /// bookkeeping, never producer input: the producer always omits it and
-    /// the Store stamps the committing batch identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_batch_id: Option<String>,
 }
 
 impl NativeWarning {
@@ -48,19 +42,6 @@ impl NativeWarning {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         Ok(format!("{NATIVE_WARNING_CONTENT_PREFIX}{digest}"))
-    }
-
-    pub fn has_stable_id_shape(id: &str) -> bool {
-        id.strip_prefix(NATIVE_WARNING_CONTENT_PREFIX)
-            .is_some_and(|digest| crate::is_lowercase_hex(digest, 64))
-    }
-
-    /// A restarted producer may have a different display count or overflow bucket.
-    pub fn matches_retained_diagnostic(&self, other: &Self) -> bool {
-        self.thread_id == other.thread_id
-            && (self.code == other.code || self.code == "other" || other.code == "other")
-            && self.message == other.message
-            && self.truncated == other.truncated
     }
 
     pub fn validate_data(data: &Value, thread: Option<&str>) -> Result<()> {
@@ -131,27 +112,4 @@ fn is_marker(marker: &str) -> bool {
                     .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
                 && len.parse::<usize>().is_ok_and(|length| length > 0)
         })
-}
-
-/// Fence diagnostic metadata before either controlled or observed publication.
-pub fn validate_unclassified_native_data(data: &Value) -> Result<()> {
-    if data.as_object().is_some_and(|object| {
-        object
-            .keys()
-            .all(|field| matches!(field.as_str(), "site" | "native_tag" | "redacted"))
-            && object
-                .get("site")
-                .and_then(Value::as_str)
-                .is_some_and(is_published_label)
-            && object
-                .get("native_tag")
-                .is_none_or(|tag| tag.is_null() || tag.as_str().is_some_and(is_published_label))
-            && object.get("redacted").is_none_or(Value::is_boolean)
-    }) {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorCode::Invalid,
-        "unclassified native fact must contain only bounded diagnostic metadata",
-    ))
 }

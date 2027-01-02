@@ -74,47 +74,16 @@ impl Store {
                 "native handoff cannot claim daemon monitor sources",
             ));
         }
-        for family in &handoff.families {
-            match family.as_str() {
-                "session" | "turn" | "message" | "tool" | "request" => {}
-                "child" | "goal" | "usage" => {
-                    return Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "handoff family is not implemented",
-                    ));
-                }
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "native handoff cannot claim daemon families",
-                    ));
-                }
-            }
-        }
-        handoff.validate()?;
-        if handoff.families.len() > MAX_NATIVE_FAMILIES as usize {
+        let agent_num = handoff.validate()?;
+        if !handoff.families.iter().all(|f| is_native_family(f)) {
             return Err(Error::new(
-                ErrorCode::Invalid,
-                "handoff family set exceeds its bound",
+                ErrorCode::NotAllowed,
+                "only native families can change sources",
             ));
         }
-        handoff.families.sort_unstable();
         let data = serde_json::to_value(&handoff)
             .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?;
-        if encode_json(&data)?.len() > MAX_EVENT_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "source handoff exceeds its event bound",
-            ));
-        }
         let digest = canonical::digest(&data)?;
-        let gap_data = handoff.gap.as_ref().map(|gap| json!({
-            "gap_id": gap.gap_id, "agent_id": handoff.agent_id, "generation": handoff.generation,
-            "source": handoff.source, "families": handoff.families, "reason": gap.reason,
-            "from": gap.from, "to": gap.to,
-        }));
-        let gap_digest = gap_data.as_ref().map(canonical::digest).transpose()?;
-        let agent_num = parse_agent_id(&handoff.agent_id)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -156,54 +125,21 @@ impl Store {
             ));
         }
         let owners = owner_bindings(&tx, agent_num, handoff.generation)?;
-        let all_predecessor = handoff.families.iter().all(|family| {
-            owners
-                .iter()
-                .any(|owner| owner.family == *family && owner.source == handoff.source)
-        });
-        let all_successor = handoff.families.iter().all(|family| {
-            owners.iter().any(|owner| {
-                owner.family == *family
-                    && owner.source == handoff.successor
-                    && owner.mechanism == handoff.mechanism
-            })
-        });
         if predecessor.last_handoff_digest.as_deref() == Some(digest.as_slice()) {
-            let ack: SourceHandoffAck = predecessor
-                .last_handoff
-                .as_deref()
-                .map(|encoded| {
-                    serde_json::from_str(encoded).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "stored handoff acknowledgement is malformed",
-                        )
-                    })
+            let ack = decode_typed_json(
+                predecessor
+                    .last_handoff
+                    .as_deref()
+                    .ok_or_else(retained_mismatch)?,
+            )?;
+            let all_successor = handoff.families.iter().all(|family| {
+                owners.iter().any(|owner| {
+                    owner.family == *family
+                        && owner.source == handoff.successor
+                        && owner.mechanism == handoff.mechanism
                 })
-                .transpose()?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "handoff acknowledgement is missing",
-                    )
-                })?;
-            handoff
-                .validate_ack(&ack)
-                .map_err(|_| retained_mismatch())?;
-            let boundary_matches = match (&handoff.cursor, &handoff.gap) {
-                (Some(cursor), None) => predecessor.cursor.as_ref() == Some(cursor),
-                (None, Some(gap)) => {
-                    predecessor.gap_id.as_deref() == Some(gap.gap_id.as_str())
-                        && predecessor.gap_digest.as_deref() == gap_digest.as_deref()
-                        && predecessor.gap_from == gap.from
-                        && predecessor.gap_to == gap.to
-                        && predecessor
-                            .gap_seq
-                            .is_some_and(|seq| seq > 0 && seq < ack.seq)
-                }
-                _ => false,
-            };
-            if !all_successor || !boundary_matches || successor.is_none() {
+            });
+            if !all_successor {
                 return Err(retained_mismatch());
             }
             commit_transaction(tx, &self.write_faulted)?;
@@ -212,6 +148,11 @@ impl Store {
                 events: Vec::new(),
             });
         }
+        let all_predecessor = handoff.families.iter().all(|family| {
+            owners
+                .iter()
+                .any(|owner| owner.family == *family && owner.source == handoff.source)
+        });
         if !all_predecessor {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -229,52 +170,20 @@ impl Store {
             ));
         }
         let mut events = Vec::new();
-        let mut gap_seq = None;
-        if let Some(gap) = &handoff.gap {
-            if predecessor.gap_id.as_deref() == Some(gap.gap_id.as_str()) {
-                if predecessor.gap_digest.as_deref() != gap_digest.as_deref() {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "handoff gap_id conflicts with its retained boundary",
-                    ));
-                }
-                gap_seq = predecessor.gap_seq;
-                if gap_seq.is_none_or(|seq| seq <= 0) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "retained gap acknowledgement is missing",
-                    ));
-                }
-            } else {
-                let event = insert_daemon_event(
-                    &tx,
-                    now,
-                    "source.gap",
-                    "source",
-                    Some(agent_num),
-                    Some(handoff.generation),
-                    gap_data.ok_or_else(|| {
-                        Error::new(ErrorCode::Internal, "handoff gap data is missing")
-                    })?,
-                )?;
-                db!(source_state::record_gap(
-                    &tx,
-                    source_state::GapWrite {
-                        id: &gap.gap_id,
-                        digest: gap_digest.as_deref(),
-                        from: gap.from.as_deref(),
-                        to: gap.to.as_deref(),
-                        seq: event.seq,
-                        updated_at: now,
-                        agent: agent_num,
-                        generation: handoff.generation,
-                        source: &handoff.source,
-                    },
-                    false,
-                ));
-                gap_seq = Some(event.seq);
-                events.push(event);
-            }
+        if let Some(gap) = &handoff.gap
+            && predecessor.gap_id.as_ref() != Some(&gap.gap_id)
+        {
+            let gap = SourceGap {
+                agent_id: handoff.agent_id.clone(),
+                generation: handoff.generation,
+                source: handoff.source.clone(),
+                families: handoff.families.clone(),
+                gap_id: gap.gap_id.clone(),
+                reason: gap.reason.clone(),
+                from: gap.from.clone(),
+                to: gap.to.clone(),
+            };
+            events.push(source_batches::append_gap(&tx, agent_num, &gap, now)?);
         }
         if successor.is_none() {
             db!(source_state::open_source(
@@ -288,7 +197,7 @@ impl Store {
                 Some(handoff.generation), json!({"source":handoff.successor,"mechanism":handoff.mechanism,"families":handoff.families}))?);
         }
         for family in &handoff.families {
-            let changed = transfer_source_owner_tx(
+            transfer_source_owner_tx(
                 &tx,
                 SourceOwnerTransfer {
                     agent: agent_num,
@@ -300,12 +209,6 @@ impl Store {
                 },
             )
             .map_err(sql_error!())?;
-            if changed != 1 {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "handoff predecessor changed before transfer",
-                ));
-            }
         }
         let event = insert_daemon_event(
             &tx,
@@ -316,12 +219,6 @@ impl Store {
             Some(handoff.generation),
             data,
         )?;
-        if gap_seq.is_some_and(|seq| seq >= event.seq) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "handoff gap does not precede its acknowledgement",
-            ));
-        }
         let ack = SourceHandoffAck {
             agent_id: handoff.agent_id,
             generation: handoff.generation,
@@ -333,7 +230,7 @@ impl Store {
             gap_id: handoff.gap.map(|gap| gap.gap_id),
             seq: event.seq,
         };
-        let changed = source_state::record_handoff_receipt(
+        source_state::record_handoff_receipt(
             &tx,
             digest.as_slice(),
             &encode_json(&ack)?,
@@ -343,221 +240,89 @@ impl Store {
             &ack.source,
         )
         .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "handoff predecessor changed before acknowledgement",
-            ));
-        }
         events.push(event);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change { value: ack, events })
     }
 
-    /// Record an exiting plugin's uncovered native tail using current owners,
-    /// never a hardcoded predecessor. The Host calls after authoritative drain;
-    /// all source gaps commit together before it publishes any returned event.
-    pub fn record_native_exit_gaps(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        reason: &str,
-        preserve_pending: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result =
-            self.record_native_exit_gaps_inner(agent, generation, reason, preserve_pending, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn record_native_exit_gaps_inner(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        reason: &str,
-        preserve_pending: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        require_nonempty(reason, "native exit gap reason")?;
-        let agent_num = parse_agent_id(agent)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
-        if generation <= 0 || current.generation != generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "exited plugin generation is no longer current",
-            ));
-        }
-        observer::require_controlled(&current)?;
-        // A terminal native fact committed during drainage wins over loss inference.
-        if current.is_terminal() {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Vec::new());
-        }
-        // A worker woken by this gap must see the hold before it sees the
-        // closed input lane. Dispatchable commands retain their original IDs.
-        if preserve_pending {
-            super::restart_queue::park_process_loss(&tx, agent_num, generation)?;
-        }
-        let events = native_exit_gaps_tx(&tx, &current, reason, now)?;
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(events)
-    }
-
-    /// The Host has confirmed reader unavailability, independently of custody.
-    /// A closed reader is a separate fact: false retains open/stale sources;
-    /// true closes their transport lifetime. Neither case settles native work.
+    /// Only the current, unterminated generation can have a missing tail.
+    /// A retiring generation can still close its own transports.
     pub fn record_native_reader_unavailable(
         &mut self,
         agent: &str,
         generation: i64,
         reason: &str,
-        reader_closed: bool,
+        drained: bool,
+        preserve_pending: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = self.record_native_reader_unavailable_inner(
-            agent,
-            generation,
-            reason,
-            reader_closed,
-            now,
-        );
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn record_native_reader_unavailable_inner(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        reason: &str,
-        reader_closed: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        require_nonempty(reason, "native reader unavailable reason")?;
-        let agent_num = parse_agent_id(agent)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                "unavailable reader Agent was not found",
-            )
-        })?;
-        if generation <= 0 || generation > current.generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "native reader generation does not exist",
-            ));
-        }
-        observer::require_controlled(&current)?;
-        let mut events = if generation == current.generation && !current.is_terminal() {
-            native_exit_gaps_tx(&tx, &current, reason, now)?
-        } else {
-            Vec::new()
-        };
-        events.extend(native_unavailable_tx(
-            &tx,
-            agent_num,
-            generation,
-            reader_closed,
-            now,
-        )?);
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(events)
-    }
-
-    /// The Host calls this only after authoritative EOF/drain or confirmed owned
-    /// plugin cleanup. Closing a retiring generation never changes the current
-    /// Agent, credentials, family owners, boundaries or command outcomes.
-    pub fn close_native_sources(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = self.close_native_sources_inner(agent, generation, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn close_native_sources_inner(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        let agent_num = parse_agent_id(agent)?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "native source Agent was not found"))?;
-        if generation <= 0 || generation > current.generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "native source generation does not exist",
-            ));
-        }
-        let mut statement = tx
-            .prepare(
-                "SELECT source FROM source_state WHERE agent = ?1 AND generation = ?2
-             AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open'
-             ORDER BY source LIMIT ?3",
-            )
-            .map_err(sql_error!())?;
-        let sources = statement
-            .query_map(
-                params![agent_num, generation, MAX_PAGE_ENTRIES as i64 + 1],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        drop(statement);
-        if sources.len() > MAX_PAGE_ENTRIES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "native source closure exceeds its row bound",
-            ));
-        }
-        let mut events = Vec::new();
-        for source in sources {
-            db!(source_state::close_sources(
-                &tx,
-                now,
-                agent_num,
-                generation,
-                source_state::SourceClose {
-                    sources: source_state::SourceSet::Only(&source),
-                    state: "closed",
-                    health: None,
-                    only_open: true,
+        self.commit_source_batch(|tx| {
+            let num = parse_agent_id(agent)?;
+            let current = load_agent_by_num(tx, num)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "reader Agent not found"))?;
+            if generation <= 0 || generation > current.generation {
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "reader generation does not exist",
+                ));
+            }
+            let mut events = Vec::new();
+            if current.generation == generation && !current.is_terminal() {
+                observer::require_controlled(&current)?;
+                if preserve_pending {
+                    super::restart_queue::park_process_loss(tx, num, generation)?;
                 }
-            ));
-            events.push(insert_daemon_event(
-                &tx,
-                now,
-                "source.closed",
-                "source",
-                Some(agent_num),
-                Some(generation),
-                json!({"source":source}),
-            )?);
-        }
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(events)
+                let mut groups = BTreeMap::<String, Vec<String>>::new();
+                for owner in owner_bindings(tx, num, generation)? {
+                    if is_native_family(&owner.family) {
+                        groups.entry(owner.source).or_default().push(owner.family);
+                    }
+                }
+                for (source, families) in groups {
+                    let state =
+                        load_source_state(tx, num, generation, &source)?.ok_or_else(|| {
+                            Error::new(ErrorCode::SourceIntegrity, "missing native owner source")
+                        })?;
+                    let gap_id = format!("host-root-exit:{agent}:{generation}:{source}");
+                    // The adapter can report EOF before its process exits.
+                    let reported = state.health == "error" && state.gap_seq > state.last_store_seq;
+                    if state.state == "open" && !reported && state.gap_id.as_ref() != Some(&gap_id)
+                    {
+                        events.push(source_batches::append_gap(
+                            tx,
+                            num,
+                            &SourceGap {
+                                gap_id,
+                                agent_id: agent.into(),
+                                generation,
+                                source,
+                                families,
+                                reason: reason.into(),
+                                from: state.cursor,
+                                to: None,
+                            },
+                            now,
+                        )?);
+                    }
+                }
+            }
+            if drained {
+                for source in source_state::close_native(tx, num, generation, now)? {
+                    events.push(insert_daemon_event(
+                        tx,
+                        now,
+                        "source.closed",
+                        "source",
+                        Some(num),
+                        Some(generation),
+                        json!({"source":source}),
+                    )?);
+                }
+            } else {
+                events.extend(native_unavailable_tx(tx, num, generation, false, now)?);
+            }
+            Ok(events)
+        })
     }
 }
 
@@ -634,104 +399,6 @@ pub(super) fn native_unavailable_tx(
                 json!({"source":source}),
             )?);
         }
-    }
-    Ok(events)
-}
-
-fn native_exit_gaps_tx(
-    tx: &Transaction<'_>,
-    current: &Agent,
-    reason: &str,
-    now: i64,
-) -> Result<Vec<Event>> {
-    let agent = current.id.as_str();
-    let agent_num = parse_agent_id(agent)?;
-    let generation = current.generation;
-    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for owner in owner_bindings(tx, agent_num, generation)? {
-        // Group actual registered native owners by their committed source.
-        // Daemon-monitor family owners (process, git, ...) are not native
-        // facts and stay out of these gaps.
-        if is_native_family(&owner.family) {
-            if reserved_source(&owner.source) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "native family has a daemon source owner",
-                ));
-            }
-            groups.entry(owner.source).or_default().push(owner.family);
-        }
-    }
-    let mut events = Vec::new();
-    for (source, families) in groups {
-        let state = load_source_state(tx, agent_num, generation, &source)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "native owner has no committed source state",
-            )
-        })?;
-        let gap_id = format!("host-root-exit:{agent}:{generation}:{source}");
-        let data = json!({
-            "gap_id":gap_id, "agent_id":agent, "generation":generation,
-            "source":source, "families":families, "reason":reason,
-            "from":state.cursor, "to":null,
-        });
-        if encode_json(&data)?.len() > MAX_EVENT_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "native exit gap exceeds its event bound",
-            ));
-        }
-        let digest = canonical::digest(&data)?;
-        if state.gap_id.as_deref() == Some(gap_id.as_str()) {
-            if state.gap_digest.as_deref() != Some(digest.as_slice())
-                || state.gap_seq.is_none_or(|seq| seq <= 0)
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "native exit gap conflicts with its retained boundary",
-                ));
-            }
-            continue;
-        }
-        if state.state != "open" {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "native owner source is already closed",
-            ));
-        }
-        let event = insert_daemon_event(
-            tx,
-            now,
-            "source.gap",
-            "source",
-            Some(agent_num),
-            Some(generation),
-            data,
-        )?;
-        let changed = source_state::record_gap(
-            tx,
-            source_state::GapWrite {
-                id: &gap_id,
-                digest: Some(digest.as_slice()),
-                from: state.cursor.as_deref(),
-                to: None,
-                seq: event.seq,
-                updated_at: now,
-                agent: agent_num,
-                generation,
-                source: &source,
-            },
-            true,
-        )
-        .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "native source changed before exit gap commit",
-            ));
-        }
-        events.push(event);
     }
     Ok(events)
 }

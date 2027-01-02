@@ -1,26 +1,15 @@
-//! Authenticated source-request intake.
-//!
-//! Owns serve_plugin_requests: credential-checked events.put,
-//! source.* and process.put serving with Store transactions,
-//! redaction and event publication. Shared ordering and generation
-//! ownership stay with super; actor lifecycle lives in actor.
-
+//! Each authenticated connection submits its source facts in order.
 use super::{
-    AgentKey, Bus, EventSource, HostState, PluginConnection, StoreHandle, deadline,
-    fence_runtime_generation, late_batch_error, record_source_gap, record_store_batch_rejection,
-    redact_native_error, redact_source_gap, rpc_grace, safe_cause_code, signal_progress,
-    source_state_binding,
+    EventSource, PluginConnection, StoreHandle, deadline, fence_runtime_generation,
+    late_batch_error, native_children, record_source_gap, redact_native_error, redact_source_gap,
+    rpc_grace, signal_progress, source_handoff, source_state,
 };
-use super::{native_children, source_handoff};
 use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
-use crate::common::{OrJsonError, now_ms, secure_eq};
+use crate::common::{OrJsonError, secure_eq};
 use crate::monitor::Monitoring;
 
-use eliot_core::limits::{
-    MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
-};
 use eliot_core::{Error, PermissionRefusal, Result, SecretPolicy, SourceBatch, SourceGap};
 use eliot_plugin::RpcRequest;
 use eliot_plugin::peer::journal;
@@ -29,199 +18,11 @@ use eliot_plugin::protocol::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_plugin::turn_preview::{PUT as PUT_PREVIEW, TurnPreviewChunk};
-use eliot_store::{BatchCommit, PreparedSourceBatch, ReadyToolBatch, family_for_kind};
+use eliot_store::{PreparedSourceBatch, family_for_kind};
 use serde_json::{Value, json};
-
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use std::sync::Arc;
 use tokio::time::{Instant, timeout_at};
 use ulid::Ulid;
-
-struct BatchIntake<'a> {
-    host: &'a std::sync::Weak<HostState>,
-    monitoring: &'a Monitoring,
-    policy: &'a CommandGuardPolicy,
-    credentials: &'a [String],
-    journal: &'a journal::Journal,
-}
-
-struct RejectedBatchGap {
-    gap: SourceGap,
-    retained_frame: bool,
-}
-
-#[derive(Default)]
-pub(super) struct ReadyToolBatches {
-    queue: Mutex<Vec<QueuedToolBatch>>,
-    streams: Mutex<HashMap<AgentKey, Weak<AsyncMutex<()>>>>,
-}
-
-struct QueuedToolBatch {
-    ticket: Arc<()>,
-    batch: ReadyToolBatch,
-    queued: Instant,
-    deadline: Instant,
-    reply: oneshot::Sender<ToolBatchOutcome>,
-}
-
-enum ToolBatchOutcome {
-    Direct(PreparedSourceBatch),
-    Committed {
-        result: Result<BatchCommit>,
-        wait: Duration,
-        write_timing: Option<SourceWriteTiming>,
-        batches: usize,
-        group_bytes: usize,
-    },
-    Unsettled(Error),
-}
-
-#[derive(Clone, Copy)]
-struct SourceWriteTiming {
-    elapsed: Duration,
-    held: Duration,
-}
-
-impl ReadyToolBatches {
-    /// Keep one FIFO admission lock shared by any overlapping connections for
-    /// this controlled stream. A connection holds it through commit or gap.
-    fn stream_order(&self, key: &AgentKey) -> Arc<AsyncMutex<()>> {
-        let mut streams = self.streams.lock_recover();
-        if let Some(order) = streams.get(key).and_then(Weak::upgrade) {
-            return order;
-        }
-        streams.retain(|_, order| order.strong_count() > 0);
-        let order = Arc::new(AsyncMutex::new(()));
-        streams.insert(key.clone(), Arc::downgrade(&order));
-        order
-    }
-
-    /// A caller that acquires the existing Store lock serves the bounded
-    /// ready queue. Other callers join through their own result channels.
-    /// A full queue uses the original single-batch path.
-    async fn try_submit(
-        &self,
-        store: &StoreHandle,
-        bus: &Bus,
-        batch: ReadyToolBatch,
-        until: Instant,
-    ) -> ToolBatchOutcome {
-        let (reply, mut received) = oneshot::channel();
-        let ticket = Arc::new(());
-        {
-            let mut queue = self.queue.lock_recover();
-            queue.retain(|job| !job.reply.is_closed());
-            let queued_bytes: usize = queue.iter().map(|job| job.batch.encoded_bytes()).sum();
-            if queue.len() >= MAX_TOOL_BATCHES_PER_GROUP
-                || batch.encoded_bytes() > MAX_TOOL_GROUP_BYTES - queued_bytes
-            {
-                return ToolBatchOutcome::Direct(batch.into_batch());
-            }
-            queue.push(QueuedToolBatch {
-                ticket: Arc::clone(&ticket),
-                batch,
-                queued: Instant::now(),
-                deadline: until,
-                reply,
-            });
-        }
-        match timeout_at(until, async {
-            let ready = tokio::select! {
-                biased;
-                result = &mut received => Some(result),
-                writer = store.admission() => {
-                    (|| {
-                        let mut writer = writer;
-                        let queued = std::mem::take(&mut *self.queue.lock_recover());
-                        let acquired = Instant::now();
-                        let mut batches = Vec::with_capacity(queued.len());
-                        let mut replies = Vec::with_capacity(queued.len());
-                        for job in queued {
-                            if job.deadline <= acquired {
-                                let _ = job.reply.send(ToolBatchOutcome::Unsettled(Error::new(
-                                    ErrorCode::Busy,
-                                    "Store lock deadline elapsed for events.put",
-                                )));
-                            } else if !job.reply.is_closed() {
-                                batches.push(job.batch);
-                                replies.push((job.queued, job.reply));
-                            }
-                        }
-                        if batches.is_empty() {
-                            drop(writer);
-                            return;
-                        }
-                        let count = batches.len();
-                        let group_bytes = batches.iter().map(ReadyToolBatch::encoded_bytes).sum();
-let started = Instant::now();
-let results = writer.write(|s, now| Ok(if count == 1 {
-vec![s.put_batch(batches.pop().expect("one ready batch").into_batch(), now)]
-} else {s.put_tool_batch_group(batches, now)}))
-.unwrap_or_else(|e| vec![Err(e); count]);
-                        let elapsed = started.elapsed();
-                        for commit in results.iter().filter_map(|result| result.as_ref().ok()) {
-                            bus.publish(&commit.events);
-                        }
-                        let timing = SourceWriteTiming {
-                            elapsed,
-                            held: acquired.elapsed(),
-                        };
-                        drop(writer);
-                        for ((queued_at, reply), result) in replies.into_iter().zip(results) {
-                            let _ = reply.send(ToolBatchOutcome::Committed {
-                                result,
-                                wait: acquired - queued_at,
-                                write_timing: (count == 1).then_some(timing),
-                                batches: count,
-                                group_bytes,
-                            });
-                        }
-                        if count > 1 && crate::logging::is_debug() {
-                            crate::logging::record_debug(
-                                &SecretPolicy::default(),
-                                "store.source_batch_group",
-                                &[],
-                                &[
-                                    ("store_elapsed_us", timing.elapsed.as_micros() as u64),
-                                    ("lock_hold_us", timing.held.as_micros() as u64),
-                                    ("commit_batches", count as u64),
-                                    ("commit_batch_bytes", group_bytes as u64),
-                                ],
-                            );
-                        }
-                    })();
-                    None
-                }
-            };
-            match ready { Some(result) => result, None => received.await }
-        })
-        .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => ToolBatchOutcome::Unsettled(Error::new(
-                ErrorCode::Unknown,
-                "tool group acknowledgement was not delivered",
-            )),
-            Err(_) => {
-                let mut queue = self.queue.lock_recover();
-                if let Some(index) = queue.iter().position(|job| Arc::ptr_eq(&job.ticket, &ticket)) {
-                    queue.remove(index);
-                    ToolBatchOutcome::Unsettled(Error::new(
-                        ErrorCode::Busy,
-                        "Store lock deadline elapsed for events.put",
-                    ))
-                } else {
-                    ToolBatchOutcome::Unsettled(Error::new(
-                        ErrorCode::Unknown,
-                        "tool group acknowledgement deadline elapsed after dequeue",
-                    ))
-                }
-            }
-        }
-    }
-}
 
 fn runtime_progress_turn(params: &Value) -> Result<&str> {
     params["turn_id"]
@@ -236,18 +37,23 @@ fn runtime_progress_turn(params: &Value) -> Result<&str> {
 }
 
 pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, source: EventSource) {
-    let stream_order = source
-        .state
-        .upgrade()
-        .map(|host| host.tool_batches.stream_order(&source.key));
     let client = connection.client();
     while let Some(request) = connection.next_request().await {
         let request_id = request.id.clone();
-        let reply_deadline = deadline();
-        let (result, unsettled) =
-            dispatch_agent_request(&source, request, reply_deadline, stream_order.as_deref()).await;
-        let result =
-            result.map_err(|error| redact_native_error(error, source.source_credentials.as_ref()));
+        let durable = matches!(
+            request.method.as_str(),
+            "events.put" | "source.gap" | "source.handoff" | "source.health"
+        );
+        let result = dispatch_agent_request(&source, request, deadline())
+            .await
+            .map_err(|error| redact_native_error(error, &source.source_credentials));
+        let unsettled = durable
+            && result.as_ref().is_err_and(|error| {
+                (error.code == ErrorCode::Unknown
+                    && error.failure_where.as_deref()
+                        != Some(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION))
+                    || error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
+            });
         let replied = client.respond(request_id, result).await;
         if unsettled || (replied.is_err() && !client.reader_closed()) {
             let _ = client.close_input(Instant::now() + rpc_grace()).await;
@@ -264,8 +70,7 @@ async fn dispatch_agent_request(
     source: &EventSource,
     request: RpcRequest,
     reply_deadline: Instant,
-    stream_order: Option<&AsyncMutex<()>>,
-) -> (Result<Value>, bool) {
+) -> Result<Value> {
     let EventSource {
         store,
         bus,
@@ -274,8 +79,8 @@ async fn dispatch_agent_request(
         state,
         key,
         expected_credential,
-        command_guard_policy,
         journal,
+        ..
     } = source;
     let generation = key.generation;
     let agent_id = key.id.as_str();
@@ -290,339 +95,175 @@ async fn dispatch_agent_request(
         "usage.sample" => Instant::now() + std::time::Duration::from_millis(150),
         _ => reply_deadline,
     };
-    let mut rejected_batch = None;
-    let mut stream_guard = None;
-    let result = if !matches!(
-        method.as_str(),
-        "events.put"
-            | journal::CAPACITY_REPORT
-            | "usage.sample"
-            | PUT_PREVIEW
-            | "runtime.progress"
-            | "source.gap"
-            | "source.handoff"
-            | "source.health"
-            | "source.state"
-            | "process.put"
-            | "child"
-            | "hook.event"
-    ) {
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "plugin host request method is unsupported",
-        ))
-    } else {
-        let params = request.params;
-        let child_wire = if method == "child" {
-            Some(params.clone())
-        } else {
-            None
-        };
-        let params = match authenticate_plugin_params(params, expected_credential) {
-            Ok(params) => params,
-            Err(error) => return (Err(error), false),
-        };
-        let is_producer = params.get("agent_id").and_then(Value::as_str) == Some(agent_id)
-            && params.get("generation").and_then(Value::as_i64) == Some(generation);
-        let current = || {
-            state
-                .upgrade()
-                .is_some_and(|host| host.running.lock_recover().contains_key(key))
-        };
-        match method.as_str() {
-            journal::CAPACITY_REPORT => {
-                report_journal_full(store, journal, &key.execution_scope(), request_deadline).await
-            }
-            "runtime.progress" => runtime_progress_turn(&params).map(|turn| {
-                monitoring.note_agent_turn_progress(agent_id, generation, turn);
-                Value::Bool(true)
-            }),
-            PUT_PREVIEW => match serde_json::from_value::<TurnPreviewChunk>(params) {
-                Ok(chunk)
-                    if current()
-                        && chunk.agent_id == agent_id
-                        && chunk.generation == generation
-                        && chunk.valid() =>
-                {
-                    monitoring.note_agent_turn_progress(agent_id, generation, &chunk.turn_id);
-                    bus.previews().put(chunk, Arc::clone(source_credentials));
-                    Ok(Value::Bool(true))
-                }
-                _ => Err(Error::new(
-                    ErrorCode::Invalid,
-                    "preview chunk or source binding is invalid",
-                )),
-            },
-            "process.put" | "usage.sample" if !is_producer || !current() => Err(Error::new(
-                ErrorCode::StaleGeneration,
-                format!("{method} does not match the current plugin generation"),
-            )),
-            "process.put" => match (
-                params
-                    .get("pid")
-                    .and_then(Value::as_u64)
-                    .and_then(|pid| u32::try_from(pid).ok())
-                    .filter(|pid| *pid > 0),
-                params.get("role").and_then(Value::as_str),
-            ) {
-                (Some(pid), Some("harness")) => {
-                    match timeout_at(
-                        request_deadline,
-                        monitoring.process_put(agent_id, generation, pid, "harness"),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::new(
-                            ErrorCode::Unknown,
-                            "process.put acknowledgement deadline elapsed",
-                        )),
-                    }
-                }
-                _ => Err(Error::new(
-                    ErrorCode::Invalid,
-                    "process.put requires a nonzero PID and the harness role",
-                )),
-            },
-            "usage.sample" => {
-                put_usage_sample(
-                    store,
-                    monitoring,
-                    params,
-                    agent_id,
-                    generation,
-                    source_credentials,
-                    request_deadline,
-                )
-                .await
-            }
-            "events.put" => {
-                if let Some(order) = stream_order
-                    && params["source"].as_str() == Some("stream")
-                    && is_producer
-                {
-                    match timeout_at(request_deadline, order.lock()).await {
-                        Ok(guard) => stream_guard = Some(guard),
-                        Err(_) => {
-                            // Coverage is unresolved while the earlier batch owns the
-                            // stream. Retirement settles the missing suffix in order.
-                            return (
-                                Err(late_batch_error(
-                                    state,
-                                    agent_id,
-                                    generation,
-                                    "stream_order",
-                                )),
-                                true,
-                            );
-                        }
-                    }
-                }
-                let result = put_events(
-                    store,
-                    bus,
-                    params,
-                    binding,
-                    BatchIntake {
-                        host: state,
-                        monitoring,
-                        credentials: source_credentials,
-                        policy: command_guard_policy,
-                        journal,
-                    },
-                    request_deadline,
-                    &mut rejected_batch,
-                )
-                .await;
-                match result {
-                    Err(error) if error.code == ErrorCode::Unknown => Err(late_batch_error(
-                        state,
-                        agent_id,
-                        generation,
-                        "store_commit",
-                    )),
-                    result => result,
-                }
-            }
-            "source.gap" => {
-                if is_producer {
-                    record_source_gap(
-                        store,
-                        bus,
-                        params,
-                        binding,
-                        source_credentials,
-                        request_deadline,
-                    )
-                    .await
-                } else {
-                    native_children::record_child_gap(
-                        store,
-                        bus,
-                        params,
-                        agent_id,
-                        generation,
-                        source_credentials,
-                        request_deadline,
-                    )
-                    .await
-                }
-            }
-            "source.handoff" => {
-                source_handoff::record_source_handoff(
-                    store,
-                    bus,
-                    params,
-                    binding,
-                    source_credentials,
-                    request_deadline,
-                )
-                .await
-            }
-            "source.health" => {
-                source_handoff::record_source_health(
-                    store,
-                    bus,
-                    params,
-                    binding,
-                    source_credentials,
-                    request_deadline,
-                )
-                .await
-            }
-            "source.state" => {
-                if is_producer {
-                    match source_state_binding(&params, agent_id, generation) {
-                        Ok(source_name) => store
-                            .read(|s| s.read_source_state(agent_id, generation, &source_name))
-                            .map(|mut state| {
-                                crate::redaction::redact_value(&mut state, source_credentials);
-                                state
-                            })
-                            .map_err(|error| redact_native_error(error, source_credentials)),
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    native_children::read_child_state(
-                        store,
-                        &params,
-                        agent_id,
-                        generation,
-                        source_credentials,
-                    )
-                }
-            }
-            "child" => {
-                let wire = child_wire.unwrap_or(Value::Null);
-                drop(params);
-                native_children::register_child(
-                    store,
-                    bus,
-                    wire,
-                    agent_id,
-                    generation,
-                    source_credentials,
-                    request_deadline,
-                )
-                .await
-            }
-            "hook.event" => match serde_json::from_value::<HookEvent>(params) {
-                Err(_) => Err(Error::new(
-                    ErrorCode::Invalid,
-                    "hook.event params are malformed",
-                )),
-                Ok(event)
-                    if !matches!(
-                        event.hook.as_str(),
-                        "before_tool" | "after_tool" | "before_model"
-                    ) || event.turn_id.trim().is_empty()
-                        || event.consumer_id.trim().is_empty() =>
-                {
-                    Err(Error::new(
-                        ErrorCode::Invalid,
-                        "hook.event requires before_tool or before_model with an exact turn and consumer",
-                    ))
-                }
-                Ok(event) => match timeout_at(request_deadline, store.admission()).await {
-                    Ok(mut store) => match store.write(|s, now| {
-                        s.hook_context(
-                            agent_id,
-                            generation,
-                            &event.turn_id,
-                            &event.consumer_id,
-                            now,
-                        )
-                    }) {
-                        Ok(change) => {
-                            bus.publish(&change.events);
-                            serde_json::to_value(HookResponse {
-                                context: change.value,
-                            })
-                            .or_json_error(
-                                ErrorCode::Internal,
-                                "hook context response could not be encoded",
-                            )
-                        }
-                        Err(error) => Err(error),
-                    },
-                    Err(_) => Err(Error::new(ErrorCode::Busy, "hook input deadline elapsed")),
-                },
-            },
-            _ => Err(Error::new(
-                ErrorCode::Unsupported,
-                "plugin request method is not implemented",
-            )),
-        }
+    let params = authenticate_plugin_params(request.params, expected_credential)?;
+    let is_producer = params.get("agent_id").and_then(Value::as_str) == Some(agent_id)
+        && params.get("generation").and_then(Value::as_i64) == Some(generation);
+    let current = || {
+        state
+            .upgrade()
+            .is_some_and(|host| host.running.lock_recover().contains_key(key))
     };
-    let result = if let Some(RejectedBatchGap {
-        gap,
-        retained_frame,
-    }) = rejected_batch
-    {
-        let child_rejection =
-            gap.agent_id != binding.agent_id || gap.generation != binding.generation;
-        let gap_deadline = if child_rejection {
-            request_deadline
-        } else {
-            // The producer's rejected batch may need the full reply grace to
-            // record its gap before the connection is retired.
-            reply_deadline
-        };
-        if persist_rejected_batch_gap(store, bus, binding, gap, gap_deadline).await {
-            result
-        } else if child_rejection && retained_frame {
-            // The rejected child batch is still retained by the producer. A
-            // failed gap write cannot settle that frame, even when the batch
-            // itself got a definite no-write refusal such as SQLite Busy.
-            // Keep the parent connection available for exact-frame retry only
-            // when the Runtime proved ownership of that journal frame.
-            Err(Error::new(
-                ErrorCode::Unknown,
-                "native child batch gap outcome is unknown",
-            )
-            .with_where(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION))
-        } else {
-            Err(late_batch_error(
-                state,
+    match method.as_str() {
+        journal::CAPACITY_REPORT => {
+            report_journal_full(store, journal, &key.execution_scope(), request_deadline).await
+        }
+        "runtime.progress" => runtime_progress_turn(&params).map(|turn| {
+            monitoring.note_agent_turn_progress(agent_id, generation, turn);
+            Value::Bool(true)
+        }),
+        PUT_PREVIEW => match serde_json::from_value::<TurnPreviewChunk>(params) {
+            Ok(chunk)
+                if current()
+                    && chunk.agent_id == agent_id
+                    && chunk.generation == generation
+                    && chunk.valid() =>
+            {
+                monitoring.note_agent_turn_progress(agent_id, generation, &chunk.turn_id);
+                bus.previews().put(chunk, Arc::clone(source_credentials));
+                Ok(Value::Bool(true))
+            }
+            _ => Err(Error::new(
+                ErrorCode::Invalid,
+                "preview chunk or source binding is invalid",
+            )),
+        },
+        "process.put" | "usage.sample" if !is_producer || !current() => Err(Error::new(
+            ErrorCode::StaleGeneration,
+            format!("{method} does not match the current plugin generation"),
+        )),
+        "process.put" => match (
+            params
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 0),
+            params.get("role").and_then(Value::as_str),
+        ) {
+            (Some(pid), Some("harness")) => {
+                match timeout_at(
+                    request_deadline,
+                    monitoring.process_put(agent_id, generation, pid, "harness"),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(Error::new(
+                        ErrorCode::Unknown,
+                        "process.put acknowledgement deadline elapsed",
+                    )),
+                }
+            }
+            _ => Err(Error::new(
+                ErrorCode::Invalid,
+                "process.put requires a nonzero PID and the harness role",
+            )),
+        },
+        "usage.sample" => {
+            put_usage_sample(
+                store,
+                monitoring,
+                params,
                 agent_id,
                 generation,
-                "rejected_gap",
-            ))
+                source_credentials,
+                request_deadline,
+            )
+            .await
         }
-    } else {
-        result
-    };
-    drop(stream_guard);
-    let unsettled = matches!(
-        method.as_str(),
-        "events.put" | "source.gap" | "source.handoff" | "source.health"
-    ) && result.as_ref().is_err_and(|error| {
-        (error.code == ErrorCode::Unknown
-            && error.failure_where.as_deref()
-                != Some(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION))
-            || error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
-    });
-    (result, unsettled)
+        "events.put" => put_events(source, params, request_deadline, reply_deadline).await,
+        "source.gap" => {
+            record_source_gap(
+                store,
+                bus,
+                params,
+                binding,
+                source_credentials,
+                request_deadline,
+            )
+            .await
+        }
+        "source.handoff" => {
+            source_handoff::record_source_handoff(
+                store,
+                bus,
+                params,
+                binding,
+                source_credentials,
+                request_deadline,
+            )
+            .await
+        }
+        "source.health" => {
+            source_handoff::record_source_health(
+                store,
+                bus,
+                params,
+                binding,
+                source_credentials,
+                request_deadline,
+            )
+            .await
+        }
+        "source.state" => source_state(source, params),
+        "child" => {
+            native_children::register_child(
+                store,
+                bus,
+                params,
+                agent_id,
+                generation,
+                source_credentials,
+                request_deadline,
+            )
+            .await
+        }
+        "hook.event" => match serde_json::from_value::<HookEvent>(params) {
+            Err(_) => Err(Error::new(
+                ErrorCode::Invalid,
+                "hook.event params are malformed",
+            )),
+            Ok(event)
+                if !matches!(
+                    event.hook.as_str(),
+                    "before_tool" | "after_tool" | "before_model"
+                ) || event.turn_id.trim().is_empty()
+                    || event.consumer_id.trim().is_empty() =>
+            {
+                Err(Error::new(
+                    ErrorCode::Invalid,
+                    "hook.event requires before_tool or before_model with an exact turn and consumer",
+                ))
+            }
+            Ok(event) => match timeout_at(request_deadline, store.admission()).await {
+                Ok(mut store) => match store.write(|s, now| {
+                    s.hook_context(
+                        agent_id,
+                        generation,
+                        &event.turn_id,
+                        &event.consumer_id,
+                        now,
+                    )
+                }) {
+                    Ok(change) => {
+                        bus.publish(&change.events);
+                        serde_json::to_value(HookResponse {
+                            context: change.value,
+                        })
+                        .or_json_error(
+                            ErrorCode::Internal,
+                            "hook context response could not be encoded",
+                        )
+                    }
+                    Err(error) => Err(error),
+                },
+                Err(_) => Err(Error::new(ErrorCode::Busy, "hook input deadline elapsed")),
+            },
+        },
+        _ => Err(Error::new(
+            ErrorCode::Unsupported,
+            "plugin request method is not implemented",
+        )),
+    }
 }
 
 async fn report_journal_full(
@@ -657,13 +298,13 @@ async fn record_journal_full(
 
 fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Result<Value> {
     let mut params = params;
-    let credential = params
+    if params
         .as_object_mut()
         .and_then(|object| object.remove("credential"))
-        .and_then(|value| value.as_str().map(ToOwned::to_owned));
-    if credential
-        .as_deref()
-        .is_some_and(|credential| secure_eq(credential, expected_credential))
+        .is_some_and(|v| {
+            v.as_str()
+                .is_some_and(|s| secure_eq(s, expected_credential))
+        })
     {
         Ok(params)
     } else {
@@ -672,15 +313,6 @@ fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Resul
             "plugin credential is invalid",
         ))
     }
-}
-
-fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
-    let mut value = serde_json::to_value(ack).or_json_error(
-        ErrorCode::Internal,
-        "events.put acknowledgement could not be encoded",
-    )?;
-    value["batch_digest"] = json!(digest);
-    Ok(value)
 }
 
 async fn put_usage_sample(
@@ -694,13 +326,6 @@ async fn put_usage_sample(
 ) -> Result<Value> {
     let mut request: SessionUsageSampleRequest = serde_json::from_value(params)
         .map_err(|_| Error::new(ErrorCode::Invalid, "usage.sample params are malformed"))?;
-    request.validate()?;
-    if request.agent_id != bound_agent || request.generation != bound_generation {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "usage.sample binding does not match the current plugin generation",
-        ));
-    }
     let mut usage = serde_json::to_value(&request.usage).or_json_error(
         ErrorCode::Invalid,
         "usage.sample payload could not be encoded",
@@ -735,334 +360,209 @@ async fn put_usage_sample(
 }
 
 async fn put_events(
-    store: &StoreHandle,
-    bus: &Bus,
+    source: &EventSource,
     mut params: Value,
-    binding: source_handoff::SourceBinding<'_>,
-    intake: BatchIntake<'_>,
     until: Instant,
-    rejected: &mut Option<RejectedBatchGap>,
+    reply_deadline: Instant,
 ) -> Result<Value> {
-    let invalid_batch = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
-    let runtime_source_frame = params
+    let invalid = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
+    let key = &source.key;
+    let frame = params
         .as_object_mut()
-        .and_then(|params| params.remove("runtime_source_frame"))
-        .map(|value| {
-            value
-                .as_u64()
-                .filter(|frame| *frame > 0)
-                .ok_or_else(invalid_batch)
-        })
+        .and_then(|o| o.remove("runtime_source_frame"))
+        .map(|value| value.as_u64().filter(|n| *n > 0).ok_or_else(invalid))
         .transpose()?;
     let digest = journal::digest(&params)?;
-    let credentials = intake.credentials;
-    let monitoring = intake.monitoring;
-    let guard_policy = intake.policy;
-    let gap = batch_gap(&params).ok_or_else(invalid_batch)?;
-    let is_child = gap.agent_id != binding.agent_id || gap.generation != binding.generation;
-    if let Some(frame) = runtime_source_frame {
-        let proved = intake
+    let child = params["agent_id"] != key.id || params["generation"] != key.generation;
+    if let Some(frame) = frame {
+        let subject = eliot_core::ExecutionScope::AgentGeneration {
+            agent_id: params["agent_id"].as_str().ok_or_else(invalid)?.to_owned(),
+            generation: params["generation"].as_i64().ok_or_else(invalid)?,
+        };
+        if !source
             .journal
-            .proves_agent_source(
-                frame,
-                digest,
-                eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: binding.agent_id.to_owned(),
-                    generation: binding.generation,
-                },
-                eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: gap.agent_id.clone(),
-                    generation: gap.generation,
-                },
-            )
-            .await?;
-        if !proved {
+            .proves_agent_source(frame, digest, key.execution_scope(), subject)
+            .await?
+        {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Runtime source frame does not match its retained Agent event batch",
+                "events.put does not match its Runtime frame",
             ));
         }
     }
-    let retained_frame = runtime_source_frame.is_some();
-    // An exact retained child frame must retry the same secondary gap after
-    // an uncertain write. Its batch digest is fixed across reattachments.
-    let stable_child_gap_id = (is_child && retained_frame).then(|| {
-        let bytes = digest[..16].try_into().expect("fixed batch digest prefix");
-        Ulid::from_bytes(bytes).to_string()
-    });
-    let mut permission_refusal = None;
-    let batch = serde_json::from_value(params)
-        .map_err(|_| invalid_batch())
-        .and_then(|mut batch| {
-            permission_refusal = apply_command_guard(&mut batch, guard_policy, credentials)?;
-            PreparedSourceBatch::new(batch, credentials)
-        });
-    let batch = match batch {
-        Ok(batch) => batch,
-        Err(error) => {
-            *rejected = rejection_gap(
-                gap,
-                error.code.as_str(),
-                credentials,
-                stable_child_gap_id.as_deref(),
-            )
-            .map(|gap| RejectedBatchGap {
-                gap,
-                retained_frame,
-            });
-            return Err(error);
-        }
+    let retained = frame.is_some();
+    let result = commit_events(source, &params, digest, retained, child, until).await;
+    let error = match result {
+        Ok(ack) => return Ok(ack),
+        Err(error) => error,
     };
-    let ready = batch.as_batch();
-    permission_refusal = permission_refusal.filter(|refusal| {
-        ready.events.iter().any(|event| {
-            event.kind == "request.opened"
-                && event.data["request_id"] == refusal.request_id
-                && event.data["turn_id"] == refusal.turn_id
-        })
-    });
-    let batch_id = ready.batch_id.clone();
-    let event_kinds = ready
-        .events
-        .iter()
-        .take(4)
-        .map(|event| event.kind.chars().take(48).collect::<String>())
-        .collect::<Vec<_>>()
-        .join(",");
-    let contains_session_usage = ready
-        .events
-        .iter()
-        .any(|event| event.kind == "session.usage");
-    let native_events = ready.events.len() as u64;
-    let journaled = if runtime_source_frame.is_none() && !is_child {
-        let journal = intake.journal;
-        let (batch, refused) = batch.journal_source();
-        let frame = match journal
-            .source(journal::Batch::Agent { batch, refused }, digest)
-            .await
-        {
-            Err(error) if error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION) => {
-                let scope = eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: gap.agent_id.clone(),
-                    generation: gap.generation,
-                };
-                record_journal_full(store, &scope, until).await?;
-                return Err(error);
-            }
-            result => result?,
-        };
-        Some((journal, frame))
-    } else {
-        None
-    };
-    let ready_group = if !is_child
-        && ready.source == "stream"
-        && (1..=MAX_TOOL_EVENTS_PER_BATCH).contains(&ready.events.len())
-        && ready
-            .events
-            .iter()
-            .all(|event| matches!(event.kind.as_str(), "tool.started" | "tool.completed"))
-        && let Some(host) = intake.host.upgrade()
+    if error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING) && retained {
+        return Err(error.with_code(ErrorCode::Unavailable));
+    }
+    if error.code == ErrorCode::Unknown
+        || error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING)
     {
-        match ReadyToolBatch::new(batch) {
-            Ok(batch) => host.tool_batches.try_submit(store, bus, batch, until).await,
-            Err(error) => {
-                *rejected = rejection_gap(
-                    gap,
-                    error.code.as_str(),
-                    credentials,
-                    stable_child_gap_id.as_deref(),
-                )
-                .map(|gap| RejectedBatchGap {
-                    gap,
-                    retained_frame,
-                });
-                return Err(error);
-            }
-        }
-    } else {
-        ToolBatchOutcome::Direct(batch)
-    };
-    let result = match ready_group {
-        ToolBatchOutcome::Committed {
-            result,
-            wait,
-            write_timing,
-            batches,
-            group_bytes,
-        } => {
-            if crate::logging::is_debug()
-                && let Ok(commit) = &result
-            {
-                let mut fields = vec![
-                    ("lock_wait_us", wait.as_micros() as u64),
-                    ("events", commit.events.len() as u64),
-                    ("native_events", native_events),
-                    ("replayed", u64::from(commit.replayed)),
-                    ("commit_batches", batches as u64),
-                    ("commit_batch_bytes", group_bytes as u64),
-                ];
-                if let Some(timing) = write_timing {
-                    fields.extend([
-                        ("lock_hold_us", timing.held.as_micros() as u64),
-                        ("store_elapsed_us", timing.elapsed.as_micros() as u64),
-                    ]);
-                }
-                crate::logging::record_debug(
-                    &SecretPolicy::new(credentials),
-                    "store.source_batch",
-                    &[("agent", &gap.agent_id), ("source", &gap.source)],
-                    &fields,
-                );
-            }
-            result
-        }
-        ToolBatchOutcome::Unsettled(error) => Err(error),
-        ToolBatchOutcome::Direct(batch) => {
-            let queued = Instant::now();
-            match timeout_at(until, store.admission()).await {
-                Ok(mut store) => {
-                    let acquired = Instant::now();
-                    let now = now_ms();
-                    let started = Instant::now();
-                    let result = if is_child {
-                        store.write(|s, _| {
-                            s.put_native_child_batch(
-                                binding.agent_id,
-                                binding.generation,
-                                batch,
-                                now,
-                            )
+        return Err(late_batch_error(
+            &source.state,
+            &key.id,
+            key.generation,
+            "store_commit",
+        ));
+    }
+    if matches!(
+        error.code,
+        ErrorCode::StaleGeneration | ErrorCode::NotAllowed | ErrorCode::NotFound
+    ) || error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
+    {
+        return Err(error);
+    }
+    let cause = error.code.as_str();
+    crate::logging::record(
+        &SecretPolicy::new(&source.source_credentials[..]),
+        "events_put_rejected",
+        &[("agent", &key.id), ("cause", cause)],
+        None,
+    );
+    if !(child && error.failure_where.as_deref() == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION))
+        && let Some(mut gap) = batch_gap(&params)
+        && !matches!(
+            gap.source.as_str(),
+            "daemon" | "os" | "git" | "workspace_process"
+        )
+    {
+        gap.gap_id = Ulid::from_bytes(digest[..16].try_into().unwrap()).to_string();
+        gap.reason = format!("events.put rejected: {cause}");
+        if redact_source_gap(&mut gap, &source.source_credentials).is_ok() {
+            let deadline = if child { until } else { reply_deadline };
+            let result = timeout_at(deadline, source.store.admission())
+                .await
+                .ok()
+                .and_then(|mut store| {
+                    store
+                        .write(|s, now| {
+                            s.record_source_gap((&key.id, key.generation), gap, Some("stale"), now)
                         })
-                    } else {
-                        store.write(|s, _| s.put_batch(batch, now))
-                    };
-                    let store_elapsed = started.elapsed();
-                    if let Ok(commit) = &result {
-                        bus.publish(&commit.events);
-                    }
-                    let latest_usage = if result.is_ok() && contains_session_usage {
-                        store
-                            .read()
-                            .and_then(|s| s.get_session_usage(&gap.agent_id, gap.generation))
-                            .unwrap_or(None)
-                    } else {
-                        None
-                    };
-                    let held = acquired.elapsed();
-                    drop(store);
-                    if let Some(usage) = latest_usage {
-                        monitoring.record_session_usage(&gap.agent_id, gap.generation, usage);
-                    }
-                    if crate::logging::is_debug()
-                        && let Ok(commit) = &result
-                    {
-                        crate::logging::record_debug(
-                            &SecretPolicy::new(credentials),
-                            "store.source_batch",
-                            &[("agent", &gap.agent_id), ("source", &gap.source)],
-                            &[
-                                ("lock_wait_us", (acquired - queued).as_micros() as u64),
-                                ("lock_hold_us", held.as_micros() as u64),
-                                ("events", commit.events.len() as u64),
-                                ("native_events", native_events),
-                                ("replayed", u64::from(commit.replayed)),
-                                ("store_elapsed_us", store_elapsed.as_micros() as u64),
-                            ],
-                        );
-                    }
-                    result
+                        .ok()
+                });
+            match result {
+                Some(change) => source.bus.publish(&change.events),
+                None if child && retained => {
+                    return Err(
+                        Error::new(ErrorCode::Unknown, "native child gap outcome unknown")
+                            .with_where(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION),
+                    );
                 }
-                Err(_) => Err(Error::new(
-                    ErrorCode::Busy,
-                    "Store lock deadline elapsed for events.put",
-                )),
-            }
-        }
-    };
-    match result {
-        Ok(commit) => {
-            let mut ack = commit.ack;
-            ack.permission_refusal = permission_refusal;
-            if let Some((journal, frame)) = journaled {
-                journal
-                    .ack(frame, digest, &ack)
-                    .await
-                    .map_err(|error| error.with_code(ErrorCode::Unknown))?;
-            }
-            batch_ack(ack, digest)
-        }
-        Err(error) => {
-            if error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING) {
-                // The detached producer owns this exact journal frame and can
-                // retry it without recording a gap or retiring the peer.
-                let code = if runtime_source_frame.is_some() {
-                    ErrorCode::Unavailable
-                } else {
-                    ErrorCode::Unknown
-                };
-                return Err(error.with_code(code));
-            }
-            let cause = safe_cause_code(error.code.as_str());
-            record_store_batch_rejection(
-                credentials,
-                &AgentKey {
-                    id: gap.agent_id.clone(),
-                    generation: gap.generation,
-                },
-                &gap.source,
-                &batch_id,
-                &event_kinds,
-                &cause,
-                &error,
-            );
-            if let Some((journal, frame)) = journaled
-                && matches!(
-                    error.code,
-                    ErrorCode::Invalid
-                        | ErrorCode::StaleGeneration
-                        | ErrorCode::NotAllowed
-                        | ErrorCode::SourceIntegrity
-                        | ErrorCode::BadState
-                        | ErrorCode::NotFound
-                        | ErrorCode::FrameTooLarge
-                )
-            {
-                journal
-                    .reject(frame, digest)
-                    .await
-                    .map_err(|error| error.with_code(ErrorCode::Unknown))?;
-            }
-            if !matches!(
-                error.code.as_str(),
-                "not_allowed" | "stale_generation" | "not_found" | "unknown"
-            ) {
-                // A closed native-child source is already terminal. The
-                // producer's Runtime journal retains the exact rejected
-                // frame, while trying to persist a second gap against that
-                // closed child would turn a definite rejection into an
-                // unknown parent transport outcome.
-                let closed_child_source = is_child
-                    && error.failure_where.as_deref()
-                        == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION);
-                if !closed_child_source {
-                    *rejected =
-                        rejection_gap(gap, &cause, credentials, stable_child_gap_id.as_deref())
-                            .map(|gap| RejectedBatchGap {
-                                gap,
-                                retained_frame,
-                            });
+                None => {
+                    return Err(late_batch_error(
+                        &source.state,
+                        &key.id,
+                        key.generation,
+                        "rejected_gap",
+                    ));
                 }
-            }
-            match error.code.as_str() {
-                "unknown" | "busy" | "not_allowed" | "stale_generation" => Err(error),
-                _ => Err(Error::new(
-                    ErrorCode::Rejected,
-                    format!("events.put rejected: {cause}"),
-                )),
             }
         }
     }
+    match error.code {
+        ErrorCode::Busy | ErrorCode::Invalid | ErrorCode::SecretInPayload => Err(error),
+        _ => Err(Error::new(
+            ErrorCode::Rejected,
+            format!("events.put rejected: {cause}"),
+        )),
+    }
+}
+
+async fn commit_events(
+    source: &EventSource,
+    params: &Value,
+    digest: [u8; 32],
+    retained: bool,
+    child: bool,
+    until: Instant,
+) -> Result<Value> {
+    let EventSource {
+        store,
+        bus,
+        key,
+        journal,
+        source_credentials,
+        command_guard_policy,
+        ..
+    } = source;
+    let mut batch: SourceBatch = serde::Deserialize::deserialize(params)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "events.put params are malformed"))?;
+    let policy = SecretPolicy::new(source_credentials.iter());
+    let refused = if !retained || policy.contains_value(params) {
+        batch.sanitize(&policy)?
+    } else {
+        vec![]
+    };
+    let refusal = apply_command_guard(&mut batch, command_guard_policy, source_credentials)?;
+    let frame = if retained || child {
+        None
+    } else {
+        match journal
+            .source(
+                journal::Batch::Agent {
+                    batch: batch.clone(),
+                    refused: refused.clone(),
+                },
+                digest,
+            )
+            .await
+        {
+            Err(error) if error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION) => {
+                record_journal_full(store, &key.execution_scope(), until).await?;
+                return Err(error);
+            }
+            result => Some(result?),
+        }
+    };
+    let usage = batch
+        .events
+        .iter()
+        .any(|event| event.kind == "session.usage")
+        .then(|| (batch.agent_id.clone(), batch.generation));
+    let prepared = PreparedSourceBatch::new(batch, digest, refused, refusal);
+    let result = match timeout_at(until, store.admission()).await {
+        Ok(mut writer) => {
+            let result =
+                writer.write(|s, now| s.put_batch((&key.id, key.generation), prepared, now));
+            if let Ok(commit) = &result {
+                bus.publish(&commit.events);
+            }
+            result
+        }
+        Err(_) => Err(Error::new(
+            ErrorCode::Busy,
+            "Store lock deadline elapsed for events.put",
+        )),
+    };
+    if let Some(frame) = frame {
+        match &result {
+            Ok(commit) => journal.ack(frame, digest, &commit.value).await,
+            Err(error)
+                if error.code != ErrorCode::Unknown
+                    && error.failure_where.as_deref()
+                        != Some(eliot_core::STORE_WRITER_RECOVERING) =>
+            {
+                journal.reject(frame, digest).await
+            }
+            Err(_) => Ok(()),
+        }
+        .map_err(|error| error.with_code(ErrorCode::Unknown))?;
+    }
+    let commit = result?;
+    if let Some((id, generation)) = usage
+        && let Ok(Some(latest)) = store.read(|s| s.get_session_usage(&id, generation))
+    {
+        source
+            .monitoring
+            .record_session_usage(&id, generation, latest);
+    }
+    let mut ack = json!(commit.value);
+    ack["batch_digest"] = json!(digest);
+    Ok(ack)
 }
 
 pub(super) fn apply_command_guard(
@@ -1070,38 +570,23 @@ pub(super) fn apply_command_guard(
     policy: &CommandGuardPolicy,
     credentials: &[String],
 ) -> Result<Option<PermissionRefusal>> {
-    for event in &mut batch.events {
-        if event.kind == "request.opened"
-            && let Some(details) = event.data.get_mut("details").and_then(Value::as_object_mut)
-        {
-            details.remove("guard_refusal");
-        }
-    }
-    if !batch
-        .events
-        .iter()
-        .any(|event| event.data.get(REQUEST_FIELD).is_some())
-    {
-        return Ok(None);
-    }
-    if batch.source != "stream" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "command guard context is valid only on the live stream source",
-        ));
-    }
     let mut refusal = None;
     for event in &mut batch.events {
         let Some(data) = event.data.as_object_mut() else {
             continue;
         };
+        if event.kind == "request.opened"
+            && let Some(details) = data.get_mut("details").and_then(Value::as_object_mut)
+        {
+            details.remove("guard_refusal");
+        }
         let Some(raw_guard) = data.remove(REQUEST_FIELD) else {
             continue;
         };
         if policy.is_empty() {
             continue;
         }
-        if event.kind != "request.opened" {
+        if batch.source != "stream" || event.kind != "request.opened" {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "command guard context requires request.opened",
@@ -1124,32 +609,17 @@ pub(super) fn apply_command_guard(
                 "command guard command list is invalid",
             ));
         }
-        let Some(request_id) = data
-            .get("request_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "guarded request has no exact request id",
-            ));
+        let identity = |key: &str| {
+            data.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, format!("guarded request has no {key}"))
+                })
         };
-        let Some(turn_id) = data
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "guarded request has no exact turn id",
-            ));
-        };
-        if request_id.trim().is_empty() || turn_id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "guarded request identity is empty",
-            ));
-        }
+        let request_id = identity("request_id")?;
+        let turn_id = identity("turn_id")?;
         let Some(reason) = policy.refusal(&guard.commands) else {
             continue;
         };
@@ -1203,60 +673,4 @@ fn batch_gap(params: &Value) -> Option<SourceGap> {
         from: None,
         to: params["cursor"].as_str().map(str::to_owned),
     })
-}
-
-fn rejection_gap(
-    mut gap: SourceGap,
-    cause: &str,
-    credentials: &[String],
-    stable_child_id: Option<&str>,
-) -> Option<SourceGap> {
-    if matches!(
-        gap.source.as_str(),
-        "daemon" | "os" | "git" | "workspace_process"
-    ) {
-        return None;
-    }
-    let policy = SecretPolicy::new(credentials);
-    if gap
-        .to
-        .as_deref()
-        .is_some_and(|cursor| policy.contains_sensitive_output(cursor))
-    {
-        gap.to = None;
-    }
-    gap.gap_id = stable_child_id.map_or_else(|| Ulid::generate().to_string(), str::to_owned);
-    gap.reason = stable_child_id.map_or_else(
-        || format!("events.put rejected: {cause}"),
-        |_| "events.put retained child batch rejected".to_owned(),
-    );
-    redact_source_gap(&mut gap, credentials).ok()?;
-    Some(gap)
-}
-
-async fn persist_rejected_batch_gap(
-    store: &StoreHandle,
-    bus: &Bus,
-    binding: source_handoff::SourceBinding<'_>,
-    gap: SourceGap,
-    until: Instant,
-) -> bool {
-    // The gap is a host write. Retry it once after a proven no-write so
-    // contention that outlasts the batch and first gap attempt can still settle.
-    for attempt in 0..2 {
-        let Ok(mut store) = timeout_at(until, store.admission()).await else {
-            return false;
-        };
-        match store.write(|s, now| {
-            s.record_rejected_batch_gap(gap.clone(), (binding.agent_id, binding.generation), now)
-        }) {
-            Ok(change) => {
-                bus.publish(&change.events);
-                return true;
-            }
-            Err(error) if error.code == ErrorCode::Busy && attempt == 0 => {}
-            Err(_) => return false,
-        }
-    }
-    false
 }
