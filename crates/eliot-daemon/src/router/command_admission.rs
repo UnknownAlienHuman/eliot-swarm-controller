@@ -146,14 +146,6 @@ impl Router {
                 .await;
         }
         let remote = context.remote;
-        // The internal attention verb is admitted only through
-        // `submit_attention_event`; the public path never carries it.
-        if request.verb == "attention.emit" {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "attention.emit is reserved for the internal attention producer",
-            ));
-        }
 
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
@@ -812,57 +804,6 @@ impl Router {
         })?;
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
-    }
-
-    /// Submit one internal attention event command (verb `attention.emit`).
-    /// Only the attention producer calls this; the public `submit` path
-    /// rejects the verb so a public emit can never acquire the bound commit.
-    pub(crate) async fn submit_attention_event(&self, params: &Value) -> Result<Value> {
-        let mut request: CommandSubmitRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
-        if request.verb != "attention.emit" {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "attention submission requires the attention.emit verb",
-            ));
-        }
-        authorize_command(&Principal::Owner, &mut request)?;
-        self.authorize_submission_scope(&mut request, &Principal::Owner)
-            .await?;
-        let prepared = self
-            .prepare_submission_after_authorization(request, &Principal::Owner, false, true)
-            .await?;
-        let submitted = {
-            let mut store = self.inner.store.admission().await;
-            let submitted = self.admit_prepared_submission(
-                &mut store,
-                &principal_name(&Principal::Owner),
-                prepared,
-                SubmissionContext::default(),
-            );
-            match submitted {
-                Ok(admission) => {
-                    if !admission.events.is_empty() {
-                        self.publish_locked(&admission.events);
-                    }
-                    Ok(admission)
-                }
-                Err(error) => Err(error),
-            }
-        };
-        let admission = submitted?;
-        self.note_and_schedule_admission(&admission);
-        self.signal_progress();
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "command admission result could not be encoded",
-            )
-        })
     }
 
     pub(super) async fn prepare_submission(

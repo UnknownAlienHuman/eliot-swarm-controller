@@ -3,7 +3,6 @@ use super::*;
 
 mod progress;
 pub(super) use progress::agent_stall_subject;
-pub use progress::{NativeTurnProgress, TurnStallEvidence};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActiveTurnRecovery {

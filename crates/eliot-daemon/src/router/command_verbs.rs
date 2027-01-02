@@ -153,7 +153,6 @@ impl Router {
     pub(super) async fn execute_user_event_command(
         &self,
         id: &str,
-        verb: &str,
         settled: Option<Result<UserEventDispatch>>,
     ) {
         // A grouped dispatch threads its already-known outcome through;
@@ -183,11 +182,7 @@ impl Router {
         match committed {
             Ok(UserEventDispatch::Applied(_)) => {}
             Ok(UserEventDispatch::Rejected(error)) => {
-                let location = if verb == "attention.emit" {
-                    "router.dispatch.attention_gate"
-                } else {
-                    "router.dispatch.user_event_gate"
-                };
+                let location = "router.dispatch.user_event_gate";
                 let error = self.sanitized_failure(&error, location);
                 self.settle(
                     id,

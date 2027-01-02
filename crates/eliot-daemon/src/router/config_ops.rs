@@ -242,13 +242,14 @@ impl Router {
         encode(response, "accepted triggers")
     }
 
-    fn apply_saved_log_level(data_root: &std::path::Path) {
-        // Best effort: a read failure keeps the current level; the next
+    fn apply_saved_daemon_settings(&self) {
+        // Best effort: a read failure keeps the current settings; the next
         // save or restart repairs it. Never fails the save itself.
-        if let Ok(config) = crate::config::load_daemon_config(data_root)
-            && let Ok(level) = crate::logging::LogLevel::parse(&config.log_level)
-        {
-            crate::logging::set_log_level(level);
+        if let Ok(config) = crate::config::load_daemon_config(&self.inner.data_root) {
+            if let Ok(level) = crate::logging::LogLevel::parse(&config.log_level) {
+                crate::logging::set_log_level(level);
+            }
+            self.set_attention_config(config.attention);
         }
     }
 }
@@ -499,11 +500,11 @@ impl Router {
         } else {
             false
         };
-        // `[daemon] log_level` applies live: refresh it from the saved
-        // file so standard/debug switches without a restart. Other daemon
-        // keys still report through `restart_required`.
+        // The live daemon settings — log level and the attention detector —
+        // refresh from the saved file so switches work without a restart.
+        // Other daemon keys still report through `restart_required`.
         if reply.saved {
-            Self::apply_saved_log_level(&self.inner.data_root);
+            self.apply_saved_daemon_settings();
         }
         // Publication and application share the settings gate. A later
         // save cannot publish or apply a newer level before this one applies.

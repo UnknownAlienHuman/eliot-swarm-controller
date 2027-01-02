@@ -650,15 +650,6 @@ struct ObservedGitRefs {
     dependency: Option<core::GitBaseDependency>,
 }
 
-/// Code-progress snapshot read by automatic attention without launching Git.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodeProgressState {
-    pub available: bool,
-    pub last_code_progress_at: Option<i64>,
-    pub tool_calls: u64,
-    pub messages: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GitWorkStateRow {
     base_oid: Option<String>,
@@ -963,77 +954,6 @@ pub(super) fn project_work_summary(
         last_commit_at: row.last_commit_at,
         tool_calls: turn_counts.map(|(tools, _)| tools),
         messages: turn_counts.map(|(_, msgs)| msgs),
-    }
-}
-
-impl Store {
-    pub fn code_progress_state(
-        &self,
-        agent: &str,
-        generation: i64,
-        workspace: Option<&str>,
-        active_turn: Option<&str>,
-    ) -> Result<CodeProgressState> {
-        let agent_num = parse_agent_id(agent)?;
-        let (tool_calls, messages) =
-            turn_activity_counts(&self.connection, agent_num, generation, active_turn)?
-                .unwrap_or((0, 0));
-        let Some(workspace) = workspace else {
-            return Ok(CodeProgressState {
-                available: false,
-                last_code_progress_at: None,
-                tool_calls,
-                messages,
-            });
-        };
-        let source: Option<(String, String, Option<i64>)> = self
-            .connection
-            .query_row(
-                "SELECT state, health, last_store_seq FROM source_state
-                 WHERE agent = ?1 AND generation = ?2 AND source = 'git'",
-                params![agent_num, generation],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((state, health, last_store_seq)) = source else {
-            return Ok(CodeProgressState {
-                available: false,
-                last_code_progress_at: None,
-                tool_calls,
-                messages,
-            });
-        };
-        if state != "open" || !matches!(health.as_str(), "ok" | "slow") || last_store_seq.is_none()
-        {
-            return Ok(CodeProgressState {
-                available: false,
-                last_code_progress_at: None,
-                tool_calls,
-                messages,
-            });
-        }
-        let Some(row) = load_git_work_state(&self.connection, workspace)? else {
-            return Ok(CodeProgressState {
-                available: false,
-                last_code_progress_at: None,
-                tool_calls,
-                messages,
-            });
-        };
-        let available = row.work_available
-            || (row.work_error.as_deref() == Some("no_base_oid") && row.dirty_digest.is_some());
-        let last_code_progress_at = row
-            .last_write_at
-            .into_iter()
-            .chain(row.last_commit_at)
-            .max();
-        Ok(CodeProgressState {
-            available,
-            last_code_progress_at,
-            tool_calls,
-            messages,
-        })
     }
 }
 

@@ -17,35 +17,9 @@ use serde_json::{Value, json};
 
 /// Journal kind for one heavy child-process episode.
 pub const ACTIVITY_HEAVY_KIND: &str = "activity.heavy";
-pub const ATTENTION_STEP_KIND: &str = "x.user.agent.attention_step";
 /// Families transferred to the bound live rollout. Its session grant carries
 /// unclassified diagnostics only.
 pub const OBSERVED_ROLLOUT_FAMILIES: &[&str] = &["session", "turn", "message", "tool"];
-
-/// One recorded reaction and its binding to the original incident.
-#[derive(
-    schemars::JsonSchema, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-)]
-pub struct AttentionStep {
-    pub incident_id: String,
-    pub step: String,
-    pub outcome: String,
-    pub command_id: Option<String>,
-    pub turn_id: Option<String>,
-}
-
-impl AttentionStep {
-    pub fn is_bounded(&self) -> bool {
-        !self.incident_id.is_empty()
-            && self.incident_id.len() <= 128
-            && !self.step.is_empty()
-            && self.step.len() <= 64
-            && !self.outcome.is_empty()
-            && self.outcome.len() <= 128
-            && self.command_id.as_ref().is_none_or(|id| id.len() <= 256)
-            && self.turn_id.as_ref().is_none_or(|id| id.len() <= 256)
-    }
-}
 /// Detail level for the heavy-episode record.
 pub const OBSERVE_LEVEL_DEBUG: &str = "debug";
 // TODO(k70/k68): route these levels through `[daemon] log_level` when the

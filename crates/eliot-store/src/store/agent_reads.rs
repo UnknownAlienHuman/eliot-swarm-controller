@@ -91,8 +91,7 @@ impl Store {
         Ok((agents, truncated))
     }
 
-    /// Page routed attention candidates. Registration existence is an indexed
-    /// candidate check; child activity is inspected in separate bounded pages.
+    /// Page active turns and parents with native children.
     pub fn list_attention_agents(&self, after: Option<&str>, limit: usize) -> Result<Vec<Agent>> {
         validate_limit(limit)?;
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
@@ -141,8 +140,6 @@ impl Store {
     /// never permanently omitted; each step stays bounded. A `None` sequence
     /// means the exact `agent.lost` evidence was pruned or never retained:
     /// callers skip that row rather than synthesizing an event identity.
-    /// Callers deduplicate reported incidents through the existing
-    /// `AgentLost` handling per incident.
     pub fn startup_lost_agents(
         &self,
         limit: usize,
@@ -187,45 +184,9 @@ impl Store {
         Ok(losses)
     }
 
-    /// Latest retained `agent.lost` sequence for one Agent generation, for
-    /// attention checks that meet a lost Agent through a non-loss trigger
-    /// (a sweep must report the same deterministic loss identity as the
-    /// `agent.lost` event path). `None` when the exact evidence was pruned
-    /// or never retained: callers skip that row rather than synthesizing an
-    /// event identity.
     pub fn latest_lost_event_seq(&self, agent: &str, generation: i64) -> Result<Option<i64>> {
         let agent_num = parse_agent_id(agent)?;
         latest_lost_seq(&self.connection, agent_num, generation)
-    }
-
-    /// Timestamp of one retained event, for deterministic loss-report
-    /// identity. `None` when the evidence was pruned.
-    pub fn daemon_event_timestamp(&self, seq: i64) -> Result<Option<i64>> {
-        self.connection
-            .query_row(
-                "SELECT ts FROM events WHERE seq = ?1",
-                params![seq],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    /// Whether an attention incident event with this incident id is retained.
-    /// Startup reconciliation uses it to make a post-restart re-report of the
-    /// same loss evidence a no-op without a second incident ledger.
-    pub fn attention_incident_exists(&self, incident_id: &str) -> Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM events
-                     WHERE kind = 'x.user.agent.attention'
-                       AND json_extract(data, '$.data.incident_id') = ?1
-                 )",
-                params![incident_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
     }
 
     /// Whether Swarm already mailed this retained fact to the recipient.
@@ -237,37 +198,6 @@ impl Store {
                      SELECT 1 FROM messages WHERE thread = ?1 AND recipient = ?2 AND sender = 'swarm'
                  )",
                 params![thread, num],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
-    /// Match an attention mutation's committed delivery even if the Agent
-    /// now reports a different supervisor. The write ID by itself proves
-    /// neither the sender nor the incident.
-    pub fn swarm_mail_receipt_matches_thread(&self, id: &str, thread: &str) -> Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM messages WHERE delivery_id GLOB ?1||'/*' AND sender='swarm' AND thread=?2
-                )",
-                params![id, thread],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
-    /// Whether an owner notice naming this attention incident was committed.
-    /// The notice text names the incident id, which is unique per incident.
-    pub fn attention_owner_notice_exists(&self, incident_id: &str) -> Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM events
-                     WHERE kind = 'x.user.notify'
-                       AND json_extract(data, '$.message') LIKE '%' || ?1 || '%'
-                 )",
-                params![incident_id],
                 |row| row.get(0),
             )
             .map_err(sql_error!())
@@ -350,7 +280,6 @@ stored_row!(AgentRecord, agent_record_from_row, {
     policy_opt_out_reason: Option<String>,
     capacity_generation: Option<i64>,
     custody_namespace: Option<String>,
-    native_child_revision: i64,
     instruction_delivery: Option<String>,
     owner_rules_delivery: Option<String>,
     routing_account: Option<String>,

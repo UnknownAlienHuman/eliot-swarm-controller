@@ -57,7 +57,7 @@ pub(super) fn withdraw_swarm_notes_tx(
 }
 
 enum FactNote<'a> {
-    Text { text: &'a str, id: Option<&'a str> },
+    Text(&'a str),
     Edits(&'a [ContextEditPath]),
 }
 
@@ -191,10 +191,9 @@ impl Store {
         event: &Event,
         kind: &str,
         text: &str,
-        id: Option<&str>,
         now: i64,
     ) -> Result<Change<Option<String>>> {
-        self.queue_fact_note_inner(event, kind, FactNote::Text { text, id }, now)
+        self.queue_fact_note_inner(event, kind, FactNote::Text(text), now)
     }
     pub fn queue_worktree_edit_note(
         &mut self,
@@ -260,8 +259,8 @@ impl Store {
                     )?);
                 }
             }
-            let (text, id, paths) = match note {
-                FactNote::Text { text, id } => (text.to_owned(), id, Vec::new()),
+            let (text, paths) = match note {
+                FactNote::Text(text) => (text.to_owned(), Vec::new()),
                 FactNote::Edits(paths) => {
                     let Some(turn) = turn_id else {
                         return Ok(empty);
@@ -270,13 +269,11 @@ impl Store {
                     if paths.is_empty() {
                         return Ok(empty);
                     }
-                    (edit_note_text(&paths), None, paths)
+                    (edit_note_text(&paths), paths)
                 }
             };
             let duplicate: bool = if !paths.is_empty() {
                 false
-            } else if let Some(id) = id {
-                load_command_row(tx, id)?.is_some()
             } else {
                 tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM commands INDEXED BY commands_target
@@ -295,7 +292,7 @@ impl Store {
             if duplicate {
                 return Ok(empty);
             }
-            let id = id.map_or_else(|| ulid::Ulid::generate().to_string(), str::to_owned);
+            let id = ulid::Ulid::generate().to_string();
             let mut request = SubmitCommand::new(id, "inject");
             request.target = Some(target.to_owned());
             request.expected_generation = Some(generation);

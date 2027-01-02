@@ -70,42 +70,13 @@ pub enum Group {
     Stopped,
 }
 
-/// One open attention report: its incident and reason code.
+/// One open attention report: its reason code and plain message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incident {
-    pub incident_id: String,
     reported_at: i64,
     pub reason: String,
-    /// A `no_code_progress` report's basis: the later of the last write or
-    /// commit and the turn's start (ms since the epoch).
-    pub code_progress_at: Option<i64>,
+    pub message: String,
 }
-
-impl Incident {
-    /// The Agent works without writing code (`no_code_progress`).
-    pub fn no_code(&self) -> bool {
-        self.reason == NO_CODE_PROGRESS
-    }
-
-    /// What the report says, in words: "Working without writing code for
-    /// 14m" for `no_code_progress`, else the reason's words.
-    pub fn words(&self, now_ms: i64) -> String {
-        if !self.no_code() {
-            return attention_words(&self.reason);
-        }
-        match self.code_progress_at {
-            Some(at) => match crate::nav::short_age(now_ms, at).as_str() {
-                "now" => "Working without writing code".to_owned(),
-                age => format!("Working without writing code for {age}"),
-            },
-            None => "Working without writing code".to_owned(),
-        }
-    }
-}
-
-/// The attention reason of an Agent that works without writing code
-/// (`docs/spec/monitoring.md`, "Git-aware attention: no_code_progress").
-pub const NO_CODE_PROGRESS: &str = "no_code_progress";
 
 /// How long ago, as the sidebar says it: "just now", "3m ago", "2h ago".
 fn ago(now_ms: i64, at_ms: i64) -> String {
@@ -201,11 +172,6 @@ pub(crate) fn clock(at_ms: i64) -> String {
         "%b %-d, %H:%M"
     };
     at.strftime(format).to_string()
-}
-
-/// An attention reason code in words.
-pub fn attention_words(reason: &str) -> String {
-    eliot_core::reason_words(reason)
 }
 
 /// Observation summary of one row; unknown stays unknown.
@@ -954,18 +920,17 @@ impl CachedDetail {
     }
 }
 
-/// One attention report as read: its binding, phase and reason.
+/// One attention report as read: its binding, phase, reason and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttentionReport {
     pub reported_at: i64,
     pub agent: String,
     pub generation: i64,
-    pub incident_id: String,
     /// `incident` or `recovery`.
     pub phase: String,
     pub reason: String,
-    /// A `no_code_progress` report's basis ([`Incident::code_progress_at`]).
-    pub code_progress_at: Option<i64>,
+    /// Plain words for the person, including since when.
+    pub message: String,
 }
 
 impl AttentionReport {
@@ -977,6 +942,12 @@ impl AttentionReport {
         }
         let report = event.data.get("data")?;
         let text = |key: &str| report.get(key)?.as_str().map(str::to_owned);
+        let phase = text("phase")?;
+        let message = if phase == "incident" {
+            text("message")?
+        } else {
+            String::new()
+        };
         Some(Self {
             reported_at: event.ts,
             agent: text("agent_id").or_else(|| event.agent.clone())?,
@@ -984,12 +955,9 @@ impl AttentionReport {
                 .get("generation")
                 .and_then(serde_json::Value::as_i64)
                 .or(event.generation)?,
-            incident_id: text("incident_id")?,
-            phase: text("phase")?,
-            reason: text("reason").unwrap_or_default(),
-            code_progress_at: report
-                .get("code_progress_at")
-                .and_then(serde_json::Value::as_i64),
+            phase,
+            reason: text("reason")?,
+            message,
         })
     }
 }
@@ -1063,8 +1031,8 @@ impl MonitorSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct Monitor {
     pub series: HashMap<String, Series>,
-    /// Open attention reports by Agent and generation.
-    pub incidents: HashMap<(String, i64), Incident>,
+    /// Open attention reports by Agent and generation, one per reason.
+    pub incidents: HashMap<(String, i64), Vec<Incident>>,
     /// The attention read's cursor (`None` until the first read).
     pub attention_cursor: Option<i64>,
     attention_error: Option<String>,
@@ -1112,7 +1080,10 @@ impl Monitor {
     /// The open attention report of one Agent generation (the sidebar's
     /// rows read the Monitor's reports through this).
     pub fn incident_of(&self, agent: &str, generation: i64) -> Option<&Incident> {
-        self.incidents.get(&(agent.to_owned(), generation))
+        self.incidents
+            .get(&(agent.to_owned(), generation))?
+            .iter()
+            .max_by_key(|incident| incident.reported_at)
     }
 
     pub fn attention_failed(&mut self, error: &eliot_core::Error) {
@@ -1196,11 +1167,13 @@ impl Monitor {
                 self.incidents.remove(&(agent.to_owned(), generation));
             }
         }
-        self.incidents.retain(|(id, generation), report| {
+        self.incidents.retain(|(id, generation), reports| {
             let visible = known.get(id.as_str());
             visible.is_none_or(|latest| latest <= generation)
                 && (visible == Some(generation)
-                    || report.reported_at >= now.saturating_sub(ATTENTION_WINDOW_MS))
+                    || reports.iter().any(|report| {
+                        report.reported_at >= now.saturating_sub(ATTENTION_WINDOW_MS)
+                    }))
         });
     }
 
@@ -1221,23 +1194,31 @@ impl Monitor {
                     {
                         continue;
                     }
-                    self.incidents.insert(
-                        key,
-                        Incident {
-                            incident_id: report.incident_id,
-                            reported_at: report.reported_at,
-                            reason: report.reason,
-                            code_progress_at: report.code_progress_at,
-                        },
-                    );
+                    let open = Incident {
+                        reported_at: report.reported_at,
+                        reason: report.reason,
+                        message: report.message,
+                    };
+                    let reports = self.incidents.entry(key).or_default();
+                    match reports
+                        .iter()
+                        .position(|existing| existing.reason == open.reason)
+                    {
+                        Some(index) => reports[index] = open,
+                        None => reports.push(open),
+                    }
                 }
-                "recovery"
-                    if self
-                        .incidents
-                        .get(&key)
-                        .is_some_and(|open| open.incident_id == report.incident_id) =>
-                {
-                    self.incidents.remove(&key);
+                "recovery" => {
+                    let empty = match self.incidents.get_mut(&key) {
+                        Some(reports) => {
+                            reports.retain(|open| open.reason != report.reason);
+                            reports.is_empty()
+                        }
+                        None => false,
+                    };
+                    if empty {
+                        self.incidents.remove(&key);
+                    }
                 }
                 _ => {}
             }
@@ -1546,10 +1527,9 @@ mod monitor_detail_refresh_tests {
                 reported_at: 0,
                 agent: agent.to_owned(),
                 generation,
-                incident_id: format!("{agent}-{generation}"),
                 phase: phase.to_owned(),
                 reason: "fixture".to_owned(),
-                code_progress_at: None,
+                message: format!("{agent} is silent"),
             }
         }
 

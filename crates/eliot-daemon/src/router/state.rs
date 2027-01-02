@@ -41,8 +41,7 @@ pub(super) struct RouterInner {
     pub(super) publication_deadline: watch::Sender<Option<i64>>,
     pub(super) bus: Bus,
     pub(super) mail: crate::config::MailConfig,
-    pub(super) attention: crate::config::AttentionConfig,
-    pub(super) attention_threshold_cache: Mutex<attention::ThresholdCache>,
+    pub(super) attention: watch::Sender<crate::config::AttentionConfig>,
     pub(super) background_wake_max_wait_ms: i64,
     /// Ordinary live-loss handoff starts at this daemon's startup time.
     pub(super) started_at_ms: i64,
@@ -120,12 +119,7 @@ impl Router {
         let (operation_cancellation, _) = watch::channel(false);
         let (launch_wake, _) = watch::channel(0_u64);
         let projection_readers = Arc::clone(store.readers());
-        let monitoring = Monitoring::new(
-            Arc::clone(&store),
-            Arc::clone(&projection_readers),
-            bus.clone(),
-            Arc::clone(&secrets),
-        );
+        let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
         let acl_notices = Arc::new(crate::acl_notice::AclNotices::default());
         let workspaces = WorkspaceManager::new(
             data_root.clone(),
@@ -173,8 +167,7 @@ impl Router {
                 integration_cleaned: tokio::sync::Notify::new(),
                 bus,
                 mail,
-                attention: config.attention,
-                attention_threshold_cache: Mutex::default(),
+                attention: watch::channel(config.attention).0,
                 background_wake_max_wait_ms: config.background_wake_max_wait_secs * 1_000,
                 started_at_ms: now_ms(),
                 owner_token,
@@ -270,7 +263,18 @@ impl Router {
     }
 
     pub(crate) fn attention_config(&self) -> crate::config::AttentionConfig {
-        self.inner.attention
+        *self.inner.attention.borrow()
+    }
+
+    /// Wake a worker when the saved attention settings change.
+    pub(crate) fn attention_config_receiver(
+        &self,
+    ) -> watch::Receiver<crate::config::AttentionConfig> {
+        self.inner.attention.subscribe()
+    }
+
+    pub(crate) fn set_attention_config(&self, config: crate::config::AttentionConfig) {
+        self.inner.attention.send_replace(config);
     }
 
     pub(crate) fn monitoring(&self) -> Monitoring {

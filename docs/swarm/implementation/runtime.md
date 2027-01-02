@@ -138,9 +138,11 @@ A standalone Owner Agent Stop settles from committed process family exit and sou
 
 ## Progress and parking
 
-For an active local Agent or Task Attempt turn, Runtime reports `native_progress_stalled` without interrupting the turn after 30 minutes without a native event, a `git.changed` from the same Agent generation after turn start, or verified process-family CPU/IO growth.
+One Runtime detector watches open Agent and Task turns. No native activity (including streaming), running tool or worktree change for `daemon.attention.no_progress.threshold_secs` (default 1800) prompts one question where the harness accepts in-turn input. Another quiet interval opens `native_progress_stalled` in the window and sends one notice naming the Agent, Task and last activity time. Progress clears it. Waiting for approval or input is not silence.
 
-Windows reads cumulative Job CPU and I/O counters. Linux sums identity-verified members of the bounded owned process-group sweep, within existing process-group custody and escaped-descendant limits. The observation window starts fresh after daemon reattachment. A known pending approval or owner input is outside active execution and is not sampled. A stream gap or unverified custody clears the sampling interval. Tool output is native progress, and tool duration has no separate limit. Remote provider terminal states remain authoritative.
+The manager receives `x.user.agent.attention` with Agent, generation, `data.turn_id`, `data.data.reason=no_progress` and `phase=incident`. Only `no_progress.interrupt` can also interrupt a still silent turn. A normal Stop is not a loss: reporting a lost session requires `agent.lost`.
+
+All Attention switches and waits apply on save. The same detector can remind an active Agent about missing worktree edits (`no_code_progress`, off by default). It never interrupts for that. This reminder and `children_unattended` each default to a 900-second wait.
 
 After `daemon_lost` (initially 10 minutes), no new turns start and the Runtime follows the daemon-loss contract for current work. After reboot, verify custody, native session and journal before adoption; elapsed time alone does not indicate a stalled turn. Absolute external expiry remains UTC. If reliable time cannot be confirmed, remote Grant/JWT access is temporarily closed until time is reliable, while local owner commands remain available. General clock rules are in [operations.md](operations.md).
 

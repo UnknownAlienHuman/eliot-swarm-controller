@@ -313,7 +313,6 @@ impl Router {
             profile_native_child_usage,
             profile_native_child_usage_truncated,
             goal_check_deadlines: Vec::new(),
-            attention_thresholds: Some(self.attention_thresholds().await?),
             owner_rules_drift,
             owner_rules_check_unavailable,
             project_checks: Some(project_checks),

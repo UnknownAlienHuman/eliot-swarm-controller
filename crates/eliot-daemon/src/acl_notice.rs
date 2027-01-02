@@ -63,7 +63,7 @@ impl AclNotices {
             .collect();
         let mut store = store.admission().await;
         for notice in notices {
-            match store.write(|s, now| s.commit_acl_repair_notice(&notice, now)) {
+            match store.write(|s, now| s.commit_daemon_notice(&notice, now)) {
                 Ok(event) => bus.publish(&[event]),
                 Err(error) => {
                     drop(store);

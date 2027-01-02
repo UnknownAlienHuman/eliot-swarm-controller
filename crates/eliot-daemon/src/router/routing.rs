@@ -257,7 +257,7 @@ impl Router {
             .unwrap_or("default")
             .to_owned();
         crate::config::validate_routing_role(&role)?;
-        let provider_reactions = self.inner.attention.provider_refusal.enabled;
+        let provider_reactions = self.attention_config().provider_refusal.enabled;
         let parent = if matches!(principal, Principal::Agent { .. }) {
             let store = self.inner.store.readers().snapshot()?;
             let id = required_text(&request.args, "parent")?;
@@ -335,7 +335,7 @@ impl Router {
         kind: eliot_core::ProviderRestrictionKind,
         owner_automation: bool,
     ) -> Result<(AvailableRoute, RoutingDecision)> {
-        if !self.inner.attention.provider_refusal.enabled {
+        if !self.attention_config().provider_refusal.enabled {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "automatic provider reactions are disabled",
@@ -386,7 +386,7 @@ impl Router {
     fn handoff_candidates(&self, source: &Agent, route: &HandoffRoute) -> Result<Vec<String>> {
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
         let mut list = if route.reason == HandoffReason::ProviderResponseWithheld {
-            if !self.inner.attention.provider_refusal.enabled {
+            if !self.attention_config().provider_refusal.enabled {
                 return Err(Error::new(
                     ErrorCode::HandoffUnavailable,
                     "Automatic provider reactions are disabled",
@@ -535,7 +535,7 @@ impl Router {
     /// fallbacks, unless this Agent already is that hop.
     fn cyber_policy_handoff_candidates(&self, source: &Agent) -> Result<Vec<String>> {
         let unavailable = |message: String| Error::new(ErrorCode::HandoffUnavailable, message);
-        if !self.inner.attention.provider_refusal.enabled {
+        if !self.attention_config().provider_refusal.enabled {
             return Err(unavailable(
                 "Automatic provider reactions are disabled".to_owned(),
             ));

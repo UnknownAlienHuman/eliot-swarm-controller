@@ -1051,31 +1051,6 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             check.history_size,
         );
     }
-    if let Some(attention) = &response.attention_thresholds
-        && !attention.pairs.is_empty()
-    {
-        outln!("Attention thresholds");
-        for pair in &attention.pairs {
-            outln!("  {} / {}", pair.project, pair.profile);
-            for (kind, value) in [
-                ("no_progress", pair.no_progress),
-                ("no_code_progress", pair.no_code_progress),
-            ] {
-                let basis = match value.normal_p90_secs {
-                    Some(normal) => format!("p90 {normal} s"),
-                    None => "fallback".to_owned(),
-                };
-                outln!(
-                    "    {kind}  {} s ({basis}, {} successful turns)",
-                    value.threshold_secs,
-                    value.history_count,
-                );
-            }
-        }
-        if attention.truncated {
-            outln!("  Additional profile/project pairs omitted");
-        }
-    }
 }
 
 pub(crate) async fn run_heavy(
@@ -2272,15 +2247,6 @@ fn print_why_diagnosis(response: &DiagnoseResponse) {
     }
     if let Some(preceded_by) = response.preceded_by.as_deref() {
         outln!("  preceded by: {preceded_by}");
-    }
-    for entry in &response.attention_steps {
-        let reaction = &entry.reaction;
-        outln!(
-            "  [monitoring, generation {}] {} ({})",
-            entry.generation,
-            reaction.step.replace('_', " "),
-            reaction.outcome.replace('_', " "),
-        );
     }
     if let Some(crash) = response.previous_crash.as_ref() {
         outln!("  previous crash: {}", crash.summary());

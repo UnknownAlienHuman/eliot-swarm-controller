@@ -1,127 +1,179 @@
-//! Commits stall evidence against the exact Agent turn.
-
+//! Runtime facts for an open turn and transitions shown in the window.
 use super::*;
-use eliot_core::api::OwnerWait;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeTurnProgress {
-    pub turn_id: String,
-    pub native_seq: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TurnStallEvidence {
-    pub process: ProcessIdentity,
-    pub cpu_time_ns: u64,
-    pub read_bytes: u64,
-    pub written_bytes: u64,
-}
+use eliot_core::api::{ATTENTION_EVENT_KIND, OwnerWait};
 
 impl Store {
-    pub fn agent_turn_progress(
-        &self,
-        agent_id: &str,
-        generation: i64,
-    ) -> Result<Option<NativeTurnProgress>> {
-        let Some(agent) = self
-            .get_agent(agent_id)?
-            .filter(|agent| agent.generation == generation)
-        else {
+    pub fn turn_activity(&self, agent: &Agent, cutoff: i64) -> Result<Option<Event>> {
+        let Some(turn) = agent.active_turn.as_ref().filter(|_| {
+            agent.state == AgentState::Busy && agent.pending.is_empty() && !agent.observe_only
+        }) else {
             return Ok(None);
         };
-        agent_turn_progress_on(&self.connection, &agent)
+        let num = parse_agent_id(&agent.id)?;
+        let record = db!(self.connection.query_row(
+            "SELECT seq,ts,kind,agent,generation,source,native_id,data,subject,cause
+             FROM events WHERE ts<=?4 AND seq=(SELECT e.seq FROM turns t JOIN events e INDEXED BY events_agent
+               ON e.agent=t.agent AND e.generation=t.generation
+             WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3 AND t.state='running'
+               AND ((e.kind='git.changed' AND e.ts>=t.started_at)
+                    OR (e.native_id IS NOT NULL AND e.family IN ('turn','message','tool','request','session')
+                        AND json_extract(e.data,'$.turn_id')=?3))
+             ORDER BY e.seq DESC LIMIT 1)", params![num,agent.generation,turn,cutoff], event_record_from_row
+        ).optional());
+        record.map(event_from_record).transpose()
     }
 
-    pub fn record_agent_turn_stall(
-        &mut self,
-        agent_id: &str,
+    pub fn last_code_activity(&self, agent: &Agent) -> Result<Option<i64>> {
+        self.connection.query_row(
+            "SELECT max(t.started_at,coalesce(w.last_write_at,0),coalesce(w.last_commit_at,0))
+             FROM turns t JOIN git_work_state w ON w.workspace=?4
+             JOIN source_state s ON s.agent=t.agent AND s.generation=t.generation AND s.source='git'
+             WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3 AND t.state='running'
+               AND s.state='open' AND s.health IN ('ok','slow') AND s.last_store_seq IS NOT NULL
+               AND (w.work_available OR (w.work_error='no_base_oid' AND w.dirty_digest IS NOT NULL))",
+            params![parse_agent_id(&agent.id)?,agent.generation,agent.active_turn,agent.workspace],
+            |row| row.get(0)
+        ).optional().map_err(sql_error!())
+    }
+
+    pub fn active_tool(&self, agent: &Agent) -> Result<bool> {
+        let Some(turn) = &agent.active_turn else {
+            return Ok(false);
+        };
+        self.turn_has_running_tool(parse_agent_id(&agent.id)?, agent.generation, turn)
+    }
+
+    pub fn owner_input_since(&self, agent: &Agent, since: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND generation=?2
+             AND principal='owner' AND parent_command IS NULL AND verb IN ('send','steer')
+             AND created_at>=?3 AND state NOT IN ('rejected','cancelled')
+             AND coalesce(expected_turn_id,turn_id)=?4)",
+                params![
+                    parse_agent_id(&agent.id)?,
+                    agent.generation,
+                    since,
+                    agent.active_turn
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
+    pub(crate) fn turn_has_running_tool(
+        &self,
+        agent: i64,
         generation: i64,
-        turn: NativeTurnProgress,
-        evidence: TurnStallEvidence,
+        turn: &str,
+    ) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_tool_turn
+             WHERE agent=?1 AND generation=?2 AND (kind='tool.started' OR kind='tool.completed')
+               AND json_extract(data,'$.turn_id')=?3
+             GROUP BY json_extract(data,'$.item_id')
+             HAVING MAX(CASE WHEN kind='tool.started' THEN seq ELSE 0 END)
+                  > MAX(CASE WHEN kind='tool.completed' THEN seq ELSE 0 END))",
+                params![agent, generation, turn],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
+    pub fn attention_opened_at(&self, agent: &Agent, reason: &str) -> Result<Option<i64>> {
+        Ok(db!(self
+            .connection
+            .query_row(
+                "SELECT CASE WHEN json_extract(data,'$.data.phase')='incident' THEN ts END FROM events
+             WHERE agent=?1 AND generation=?2 AND kind='x.user.agent.attention'
+               AND json_extract(data,'$.data.reason')=?3 ORDER BY seq DESC LIMIT 1",
+                params![parse_agent_id(&agent.id)?, agent.generation, reason],
+                |row| row.get(0)
+            )
+            .optional())
+        .flatten())
+    }
+
+    /// A single transition feeds the manager rule, the window and (unless
+    /// routed to a parent) the local notification stream.
+    pub fn record_agent_attention(
+        &mut self,
+        agent: &Agent,
+        reason: &str,
+        message: Option<&str>,
+        notify: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
+        let num = parse_agent_id(&agent.id)?;
+        let generation = agent.generation;
         self.task_write(|tx| {
-            let num = parse_agent_id(agent_id)?;
-            let Some(agent) = load_agent_by_num(tx, num)? else {
-                return Ok(vec![]);
+            let task: Option<String> = db!(tx.query_row(
+                "SELECT task_id FROM agents WHERE id=?1",
+                [num],
+                |row| row.get(0)
+            ));
+            let name = agent.name.as_deref().unwrap_or(&agent.id);
+            let who = match task.as_ref().filter(|_| message.is_some()) {
+                Some(id) => {
+                    let (mut task, definition) = tasks::task_definition_on(tx, id)?;
+                    task.set_title(&definition.goal, &core::SecretPolicy::default());
+                    format!("{name} on Task “{}”", task.title.as_deref().unwrap_or(id))
+                }
+                None => name.to_owned(),
             };
-            if agent.generation != generation
-                || agent_turn_progress_on(tx, &agent)?.as_ref() != Some(&turn)
+            let message = message.map(|text| format!("{who} {text}"));
+            let phase = if message.is_some() {
+                "incident"
+            } else {
+                "recovery"
+            };
+            if matches!(reason, "no_progress" | "no_code_progress")
+                && let Some(turn) = &agent.active_turn
             {
-                return Ok(vec![]);
+                let wait = message.as_ref().map(|text| OwnerWait {
+                    reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.into(),
+                    next_step: text.clone(),
+                    next_at_ms: None,
+                    owner_action: None,
+                });
+                coordination::sync_owner_wait_tx(
+                    tx,
+                    &agent_stall_subject(num, generation, turn),
+                    wait.as_ref(),
+                    now,
+                )?;
             }
-            record_stall_wait(
+            let mut data = json!({"topic":"agent.attention","data":{
+                "agent_id":agent.id,"generation":generation,"reason":reason,"phase":phase,
+                "message":message,"task_id":task,"turn_id":agent.active_turn
+            }});
+            if let Some(turn) = &agent.active_turn {
+                data["turn_id"] = json!(turn);
+            }
+            let mut events = vec![insert_daemon_event(
                 tx,
-                &agent_stall_subject(num, generation, &turn.turn_id),
-                agent_id,
-                turn.native_seq,
-                &evidence,
                 now,
-            )?;
-            Ok(vec![])
+                ATTENTION_EVENT_KIND,
+                "user",
+                Some(num),
+                Some(generation),
+                data,
+            )?];
+            if notify && let Some(message) = message {
+                events.push(insert_daemon_event(
+                    tx,
+                    now,
+                    "x.user.notify",
+                    "daemon",
+                    None,
+                    None,
+                    json!({"title":"Agent attention","message":message}),
+                )?);
+            }
+            Ok(events)
         })
     }
-}
-
-pub(super) fn agent_turn_progress_on(
-    conn: &Connection,
-    agent: &Agent,
-) -> Result<Option<NativeTurnProgress>> {
-    let Some(turn_id) = agent
-        .active_turn
-        .as_ref()
-        .filter(|_| !agent.observe_only && agent.state == AgentState::Busy)
-    else {
-        return Ok(None);
-    };
-    let agent_num = parse_agent_id(&agent.id)?;
-    conn.query_row(
-        "SELECT activity.seq
-         FROM turns AS turn
-         JOIN source_owners AS owner ON owner.agent=turn.agent AND owner.generation=turn.generation
-             AND owner.family='turn'
-         JOIN source_state AS source ON source.agent=turn.agent AND source.generation=turn.generation
-             AND source.source=owner.source AND source.state='open' AND source.health='ok'
-         JOIN events AS activity ON activity.seq=(
-             SELECT e.seq FROM events e INDEXED BY events_agent
-             WHERE e.agent=?1 AND e.generation=?2 AND (
-                 (e.kind='git.changed' AND e.ts>turn.started_at)
-                 OR (e.native_id IS NOT NULL AND e.family IN ('turn','message','tool','request')
-                     AND json_extract(e.data,'$.turn_id')=?3))
-             ORDER BY e.seq DESC LIMIT 1
-         )
-         WHERE turn.agent=?1 AND turn.generation=?2 AND turn.turn_id=?3 AND turn.state='running'",
-        params![agent_num, agent.generation, turn_id],
-        |row| {
-            Ok(NativeTurnProgress {
-                turn_id: turn_id.clone(),
-                native_seq: row.get(0)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(sql_error!())
-}
-
-pub(super) fn record_stall_wait(
-    tx: &Transaction<'_>,
-    subject: &str,
-    execution: &str,
-    event_seq: i64,
-    evidence: &TurnStallEvidence,
-    now: i64,
-) -> Result<()> {
-    let wait = OwnerWait {
-        reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.into(),
-        // No running counter here: the same text is not written again at every sample.
-        next_step: format!(
-            "{execution} has no native events, worktree changes or CPU or I/O growth in the family rooted at PID {} (event {event_seq}). Swarm will accept a terminal for the same turn or reconcile its exit.",
-            evidence.process.pid,
-        ),
-        next_at_ms: None,
-        owner_action: None,
-    };
-    coordination::sync_owner_wait_tx(tx, subject, Some(&wait), now)
 }
 
 pub(crate) fn agent_stall_subject(agent: i64, generation: i64, turn_id: &str) -> String {

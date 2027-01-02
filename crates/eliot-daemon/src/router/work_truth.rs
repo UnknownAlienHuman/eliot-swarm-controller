@@ -117,10 +117,7 @@ impl Router {
                 "Git export paused for Task {} revision {}. {} The committed definition is still available from the Store. Restore the expected Task ref and restart the daemon to recheck it.",
                 notice.task_id, notice.rev, notice.reason,
             );
-            match self
-                .report_daemon_attention_with_id(&notice.id, message)
-                .await
-            {
+            match self.report_daemon_attention(message).await {
                 Ok(()) => self
                     .inner
                     .store
@@ -216,11 +213,11 @@ impl Router {
             )
         })?;
         sources.retain(|source| match source.reason {
-            HandoffReason::ProviderHold => self.inner.attention.provider_refusal.enabled,
+            HandoffReason::ProviderHold => self.attention_config().provider_refusal.enabled,
             // Check the route even when automation is disabled so the
             // Owner sees the outstanding provider decision.
             HandoffReason::ProviderResponseWithheld | HandoffReason::CyberPolicy => true,
-            _ => self.inner.attention.agent_lost.enabled,
+            _ => self.attention_config().agent_lost.enabled,
         });
         Ok(sources)
     }

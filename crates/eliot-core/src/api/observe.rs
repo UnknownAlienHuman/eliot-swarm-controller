@@ -1,7 +1,6 @@
 //! Heavy-work and harness-doctor readbacks. The daemon owns
 //! detection and commit; these DTOs only shape the fleet and per-Agent views.
 
-use super::native_profile::SandboxPermissions;
 use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -616,9 +615,6 @@ impl HarnessDoctorRequest {
                 "doctor check history is oversized",
             ));
         }
-        if let Some(attention) = &reply.attention_thresholds {
-            attention.validate()?;
-        }
         if let Some(checks) = &reply.project_checks {
             checks.validate()?;
         }
@@ -648,8 +644,6 @@ pub struct HarnessDoctorResponse {
     pub profile_native_child_usage_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_check_deadlines: Vec<super::goals::GoalCheckDeadlineStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attention_thresholds: Option<super::monitor_views::AttentionThresholdsResponse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_rules_drift: Vec<OwnerRulesGlobalFile>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -818,44 +812,4 @@ impl WorkSummaryView {
         }
         Ok(())
     }
-}
-
-/// Whether an Agent runs under a read-only or audit profile where no code
-/// writes are expected (suppresses `no_code_progress` attention).
-pub fn is_read_only_or_audit_profile<'a>(
-    agent: &crate::Agent,
-    read_only_markers: impl Iterator<Item = (&'a str, &'a str)> + Clone,
-) -> bool {
-    let snapshot_read_only = [&agent.profile_snapshot]
-        .into_iter()
-        .chain(agent.effective.as_ref())
-        .any(|obj| {
-            let text = |key: &str| obj.get(key).and_then(Value::as_str);
-            text("permissions") == Some(SandboxPermissions::ReadOnly.as_str())
-                || read_only_markers
-                    .clone()
-                    .any(|(field, value)| text(field) == Some(value))
-        });
-    if snapshot_read_only {
-        return true;
-    }
-    if agent
-        .profile_choice
-        .as_ref()
-        .is_some_and(|choice| choice.role.eq_ignore_ascii_case("audit"))
-    {
-        return true;
-    }
-    let tokens: Vec<String> = agent
-        .profile
-        .split(['-', '_', ' '])
-        .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    tokens
-        .iter()
-        .any(|token| token == "audit" || token == "readonly")
-        || tokens
-            .windows(2)
-            .any(|pair| pair[0] == "read" && pair[1] == "only")
 }

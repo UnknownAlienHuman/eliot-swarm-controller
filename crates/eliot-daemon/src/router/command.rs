@@ -990,8 +990,7 @@ impl Router {
         // dispatch commit; an idle writer keeps today's split flow below.
         // The skipped gates exclude user-event verbs, so bypassing them
         // changes nothing for these commands.
-        let user_event =
-            is_user_event_verb(command.verb.as_str()) || command.verb == "attention.emit";
+        let user_event = is_user_event_verb(command.verb.as_str());
         if user_event && !self.inner.store.user_event_dispatch_idle() {
             return self.queued_user_event_dispatch(id).await;
         }
@@ -1055,10 +1054,8 @@ impl Router {
                             "force shutdown prevents Git integration dispatch",
                         ))
                     }
-                    None if matches!(
-                        command.verb.as_str(),
-                        "notify" | "emit" | "attention.emit"
-                    ) && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
+                    None if matches!(command.verb.as_str(), "notify" | "emit")
+                        && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
                             ErrorCode::BadState,
@@ -1533,9 +1530,8 @@ impl Router {
                 .await;
             return;
         }
-        if is_user_event_verb(&dispatched.verb) || dispatched.verb == "attention.emit" {
-            self.execute_user_event_command(&id, &dispatched.verb, user_effect)
-                .await;
+        if is_user_event_verb(&dispatched.verb) {
+            self.execute_user_event_command(&id, user_effect).await;
             return;
         }
         if is_coordination_verb(&dispatched.verb) {

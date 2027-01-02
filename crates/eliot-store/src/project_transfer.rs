@@ -551,7 +551,7 @@ fn blockers(
     let mut commands = tx.prepare(
         "SELECT c.id, c.state FROM commands c LEFT JOIN agents a ON a.id=c.target
          WHERE c.state IN ('accepted','queued','dispatched') AND (
-            (c.target IN (?1,?2) AND c.verb NOT IN ('mail.send','attention.emit'))
+            (c.target IN (?1,?2) AND c.verb NOT IN ('mail.send'))
             OR (c.principal GLOB ?3 AND NOT (
                 c.state='dispatched' AND c.verb='send' AND a.root=?1 AND a.id<>?1
                 AND c.generation=a.generation AND c.turn_id IS NOT NULL AND c.turn_id=a.active_turn))

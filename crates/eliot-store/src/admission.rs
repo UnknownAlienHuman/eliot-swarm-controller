@@ -519,11 +519,7 @@ fn submit_head_tx(
             "omit profile_snapshot with native_store_binding; the daemon freezes it at launch dispatch (Agent child launches omit profile_snapshot and name a parent or child_profiles profile)",
         ));
     }
-    // The internal attention verb carries deterministic mutation ids derived
-    // from the retained loss evidence, so its age is
-    // the evidence's age, not a replay signal. Retained bindings still replay
-    // before this check; see `commit_attention_event_applied`.
-    if !reserved_launch && request.verb != "attention.emit" {
+    if !reserved_launch {
         validate_external_call_id(tx, &request.id, now)?;
     }
     Ok((payload_digest, None))
@@ -2137,13 +2133,12 @@ fn submit_tx_mode(
             now,
             &mut events,
         )?,
-        Notify | Emit | AttentionEmit => {
-            let binding_error = if request.verb == "attention.emit" {
-                "attention.emit is a targetless command without Agent bindings"
-            } else {
-                "notify/emit are targetless commands without Agent bindings"
-            };
-            require_no_agent_bindings(&request, &preparation, binding_error)?;
+        Notify | Emit => {
+            require_no_agent_bindings(
+                &request,
+                &preparation,
+                "notify/emit are targetless commands without Agent bindings",
+            )?;
             if let Some(event) = event {
                 event.validate_topic()?;
             } else {

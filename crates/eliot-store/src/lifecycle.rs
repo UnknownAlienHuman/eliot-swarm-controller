@@ -3,8 +3,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     FailureOrigin,
     api::{
-        ATTENTION_EVENT_KIND, AttentionEventBinding, MailDefinitionArgs, MailLimits,
-        UserEventCommand, VarDefinitionArgs,
+        ATTENTION_EVENT_KIND, MailDefinitionArgs, MailLimits, UserEventCommand, VarDefinitionArgs,
     },
     is_attachment_verb, is_start_verb,
 };
@@ -18,7 +17,6 @@ pub enum UserEventDispatch {
 pub(crate) struct ReadyUserEvent {
     kind: String,
     data: Value,
-    attention: bool,
 }
 
 /// Validation outcome for a user-event effect. Rejected and Failed settle
@@ -43,41 +41,25 @@ pub(crate) fn prepare_user_event_tx(
             "user-event command was not found",
         )));
     };
-    let (kind, data, attention) =
-        match UserEventCommand::decode(&record.command.verb, record.command.args.clone()).and_then(
-            |event| {
-                let (kind, data) = event.event()?;
-                Ok((
-                    kind,
-                    data,
-                    matches!(event, UserEventCommand::AttentionEmit(_)),
-                ))
-            },
-        ) {
+    let (kind, data) =
+        match UserEventCommand::decode(&record.command.verb, record.command.args.clone())
+            .and_then(|event| event.event())
+        {
             Ok(event) => event,
             Err(error) => return Ok(PreparedUserEvent::Rejected(error)),
         };
-    match (attention, kind.as_str()) {
-        // Retained public emits may predate the admission gate.
-        (false, ATTENTION_EVENT_KIND) => {
-            return Ok(PreparedUserEvent::Rejected(
-                Error::new(
-                    ErrorCode::Invalid,
-                    "the reserved attention topic is never bound through emit",
-                )
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "user event gate: reserved attention topic through emit",
-                ),
-            ));
-        }
-        (true, kind) if kind != ATTENTION_EVENT_KIND => {
-            return Ok(PreparedUserEvent::Failed(Error::new(
+    // Retained public emits may predate the admission gate.
+    if kind == ATTENTION_EVENT_KIND {
+        return Ok(PreparedUserEvent::Rejected(
+            Error::new(
                 ErrorCode::Invalid,
-                "not an attention user-event command",
-            )));
-        }
-        _ => {}
+                "the reserved attention topic is never bound through emit",
+            )
+            .with_origin(
+                FailureOrigin::Swarm,
+                "user event gate: reserved attention topic through emit",
+            ),
+        ));
     }
     if record.target.is_some() || record.command.generation.is_some() {
         return Ok(PreparedUserEvent::Failed(Error::new(
@@ -97,7 +79,6 @@ pub(crate) fn prepare_user_event_tx(
     Ok(PreparedUserEvent::Ready(Box::new(ReadyUserEvent {
         kind,
         data,
-        attention,
     })))
 }
 
@@ -110,22 +91,12 @@ pub(crate) fn apply_user_event_tx(
     redact: impl FnOnce(&mut Value),
     now: i64,
 ) -> Result<UserEventDispatch> {
-    let ReadyUserEvent {
-        kind,
-        mut data,
-        attention,
-    } = ready;
+    let ReadyUserEvent { kind, mut data } = ready;
     redact(&mut data);
-    let (agent, generation) = if attention {
-        let (agent, generation) = bind_attention_event_tx(tx, &mut data)?;
-        (Some(agent), Some(generation))
-    } else {
-        (None, None)
-    };
     let mut events = vec![insert_daemon_event_for_command(
         tx,
         command_id,
-        DaemonEventInput::new(now, &kind, "user", agent, generation, data),
+        DaemonEventInput::new(now, &kind, "user", None, None, data),
     )?];
     let outcome = json!({"kind": kind, "seq": events[0].seq});
     events.extend(
@@ -422,9 +393,7 @@ impl Store {
         })
     }
 
-    /// Commit a notice for an ACL repair already performed by the daemon.
-    /// The caller publishes the event while holding the writer guard.
-    pub fn commit_acl_repair_notice(
+    pub fn commit_daemon_notice(
         &mut self,
         notice: &core::api::NotifyDefinitionArgs,
         now: i64,
@@ -512,8 +481,7 @@ impl Store {
 
     /// Decode the dispatched local event from its durable command and commit
     /// the event and Applied settlement together. The redactor runs before
-    /// binding an attention report or persisting any payload.
-    /// Commit one user-event effect and its Applied settlement together.
+    /// persisting any payload.
     /// Single-shot path for uncontended dispatch; grouped dispatch shares
     /// the same prepare/apply steps.
     pub fn commit_user_event(
@@ -1992,47 +1960,6 @@ pub(super) fn stop_agent_tx(
         now,
         events,
     )
-}
-
-fn bind_attention_event_tx(tx: &Transaction<'_>, data: &mut Value) -> Result<(i64, i64)> {
-    let report = AttentionEventBinding::from_event_data(data).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "attention event data must carry its report",
-        )
-    })?;
-    let agent_id = report
-        .agent_id
-        .as_deref()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "attention report must carry its agent"))?;
-    let generation = report.generation.ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "attention report must carry its generation",
-        )
-    })?;
-    let agent_num = parse_agent_id(agent_id)?;
-    let current = load_agent_by_num(tx, agent_num)?;
-    let Some(current) = current else {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "attention subject Agent is no longer present",
-        ));
-    };
-    if current.generation != generation
-        || (current.state == AgentState::Lost
-            && report.reason.as_deref() == Some("source_unhealthy")
-            && report.phase.as_deref() == Some("incident"))
-    {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "attention evidence targets a stale generation",
-        ));
-    }
-    if let Some(turn_id) = report.turn_id.filter(|turn| !turn.trim().is_empty()) {
-        data["turn_id"] = Value::String(turn_id);
-    }
-    Ok((agent_num, generation))
 }
 
 /// An Applied user-event command replays only for the same kind: the caller

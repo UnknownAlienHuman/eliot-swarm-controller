@@ -512,7 +512,6 @@ struct DaemonRuntime {
     policy: Arc<SecretPolicy>,
     daemon_config: crate::config::DaemonConfig,
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
-    attention_config: crate::config::AttentionConfig,
     capacity: restart_recovery::Reconcile,
     first_pass: restart_recovery::Pass,
 }
@@ -725,7 +724,6 @@ async fn initialize_runtime(
     router.set_git_base_notice_config(automation_config.git_base_notices);
     let cloud_mcp_config =
         crate::config::load_cloud_mcp_config(data_dir.path()).map_err(startup_config_failure)?;
-    let attention_config = router.attention_config();
     router
         .monitoring()
         .set_heavy_thresholds(daemon_config.heavy_thresholds()?);
@@ -744,7 +742,6 @@ async fn initialize_runtime(
         first_pass,
         daemon_config,
         cloud_mcp_config,
-        attention_config,
     })
 }
 
@@ -764,7 +761,6 @@ async fn spawn_workers(
         first_pass,
         daemon_config,
         cloud_mcp_config,
-        attention_config,
     } = runtime;
     let bus = capacity.bus.clone();
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
@@ -859,7 +855,7 @@ async fn spawn_workers(
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
-        async move { crate::router::run_attention(router, attention_config, shutdown, reporter).await }
+        async move { crate::router::run_attention(router, shutdown, reporter).await }
     };
     workers.spawn(crate::daemon::workers::supervise(
         "attention",

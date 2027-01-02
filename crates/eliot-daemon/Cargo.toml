@@ -15,7 +15,7 @@ eliot-store.workspace = true
 eliot-plugin.workspace = true
 globset.workspace = true
 toml.workspace = true
-jiff = { workspace = true, features = ["tzdb-bundle-always", "tz-fat"] }
+jiff = { workspace = true, features = ["tzdb-bundle-always", "tz-fat", "tz-system"] }
 croner.workspace = true
 regex.workspace = true
 # The same MIT-licensed CommonMark pull parser used by swarm-desktop.

@@ -1,5 +1,4 @@
 use super::*;
-use eliot_core::AttentionStep;
 
 impl Router {
     /// Claim the Resume and any linked continuation together. A refused
@@ -9,9 +8,8 @@ impl Router {
         agent: &str,
         generation: i64,
         event_seq: i64,
-        incident_id: &str,
     ) -> Result<()> {
-        if !self.inner.attention.agent_lost.enabled
+        if !self.attention_config().agent_lost.enabled
             || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
             return Ok(());
@@ -36,23 +34,10 @@ impl Router {
             if preflight.is_some() {
                 return Ok(());
             }
-            let reaction = AttentionStep {
-                incident_id: incident_id.to_owned(),
-                step: "resume_after_process_loss".to_owned(),
-                outcome: "unknown".to_owned(),
-                command_id: Some(request.id.clone()),
-                turn_id: None,
-            };
-            let Some((admission, event)) = store.write(|s, now| {
-                s.submit_claimed_attention_command(
-                    "owner", request, workspace, agent, generation, &reaction, now,
-                )
-            })?
-            else {
-                return Ok(());
-            };
+            let admission = store.write(|s, now| {
+                s.submit_with_context("owner", request, workspace, Default::default(), now)
+            })?;
             self.publish_locked(&admission.events);
-            self.publish_locked(&[event]);
             admission
         };
         if admission.is_new && command_needs_worker(&admission.command) {

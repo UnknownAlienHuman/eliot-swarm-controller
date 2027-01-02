@@ -98,13 +98,14 @@ fn daemon_choice(
         .into()
 }
 
-/// One attention kind: its title and sentence, its `enabled` key, its wait
-/// key (when it takes one) and its one opt-in step (key, title, sentence).
+/// One attention kind: its title and sentence, its `enabled` key and default,
+/// its wait key and default when it takes one, and its one opt-in step.
 struct Kind {
     title: &'static str,
     sentence: &'static str,
     enabled: &'static str,
-    threshold: Option<&'static str>,
+    enabled_default: bool,
+    threshold: Option<(&'static str, i64)>,
     step: Option<(&'static str, &'static str, &'static str)>,
 }
 
@@ -112,33 +113,37 @@ struct Kind {
 const ATTENTION: [Kind; 6] = [
     Kind {
         title: "No progress",
-        sentence: "Ask a task that stops reporting progress what blocks it, and tell its manager.",
+        sentence: "Ask once after a quiet interval without events, running tools or worktree changes. Notify you after another.",
         enabled: "/attention/no_progress/enabled",
-        threshold: Some("/attention/no_progress/threshold_secs"),
+        enabled_default: true,
+        threshold: Some(("/attention/no_progress/threshold_secs", 1800)),
         step: Some((
             "/attention/no_progress/interrupt",
             "Interrupt it",
-            "Also stop the turn when it stays without progress.",
+            "After another quiet wait, stop the turn.",
         )),
     },
     Kind {
         title: "No code progress",
-        sentence: "Report a task that works without writing code.",
+        sentence: "Ask once if the agent works without changing files. Notify you if that continues.",
         enabled: "/attention/no_code_progress/enabled",
-        threshold: Some("/attention/no_code_progress/threshold_secs"),
+        enabled_default: false,
+        threshold: Some(("/attention/no_code_progress/threshold_secs", 900)),
         step: None,
     },
     Kind {
         title: "Workers unattended",
-        sentence: "Report a manager whose workers wait for it.",
+        sentence: "Tell the parent when a subagent goes silent or loses contact.",
         enabled: "/attention/children_unattended/enabled",
-        threshold: Some("/attention/children_unattended/threshold_secs"),
+        enabled_default: true,
+        threshold: Some(("/attention/children_unattended/threshold_secs", 900)),
         step: None,
     },
     Kind {
         title: "Agent lost",
         sentence: "Report an Agent whose process ended unexpectedly.",
         enabled: "/attention/agent_lost/enabled",
+        enabled_default: true,
         threshold: None,
         step: None,
     },
@@ -146,6 +151,7 @@ const ATTENTION: [Kind; 6] = [
         title: "Source unhealthy",
         sentence: "Report an agent app that stops answering Swarm.",
         enabled: "/attention/source_unhealthy/enabled",
+        enabled_default: true,
         threshold: None,
         step: None,
     },
@@ -153,6 +159,7 @@ const ATTENTION: [Kind; 6] = [
         title: "Provider refusal",
         sentence: "Report a provider that refuses a turn (limits, sign-in).",
         enabled: "/attention/provider_refusal/enabled",
+        enabled_default: true,
         threshold: None,
         step: None,
     },
@@ -190,15 +197,15 @@ fn daemon_fields() -> Vec<(&'static str, String, Unit, Effect)> {
         fields.push((
             kind.enabled,
             kind.title.to_owned(),
-            Unit::Switch(true),
-            Effect::NextStart,
+            Unit::Switch(kind.enabled_default),
+            Effect::AtOnce,
         ));
-        if let Some(threshold) = kind.threshold {
+        if let Some((threshold, _)) = kind.threshold {
             fields.push((
                 threshold,
                 format!("{}: wait", kind.title),
                 Unit::Seconds,
-                Effect::NextStart,
+                Effect::AtOnce,
             ));
         }
         if let Some((pointer, title, _)) = kind.step {
@@ -206,7 +213,7 @@ fn daemon_fields() -> Vec<(&'static str, String, Unit, Effect)> {
                 pointer,
                 title.to_owned(),
                 Unit::Switch(false),
-                Effect::NextStart,
+                Effect::AtOnce,
             ));
         }
     }
@@ -441,8 +448,8 @@ impl DesktopApp {
             .into()
     }
 
-    /// Attention: the daemon's reactions by kind, each on by default; the
-    /// wait before reporting and the opt-in steps.
+    /// Attention: the daemon's reactions by kind, each with its default; the
+    /// wait before asking and the opt-in steps.
     pub(super) fn attention_page(&self, context: &mut ViewContext<Self>) -> View {
         let daemon = &self.settings.daemon;
         let mut rows: Vec<KeyedView> = Vec::new();
@@ -452,20 +459,26 @@ impl DesktopApp {
                 controls::setting_row(
                     kind.title,
                     kind.sentence,
-                    daemon_switch(context, daemon, kind.enabled, true, kind.title),
+                    daemon_switch(
+                        context,
+                        daemon,
+                        kind.enabled,
+                        kind.enabled_default,
+                        kind.title,
+                    ),
                 ),
             ));
-            if let Some(threshold) = kind.threshold {
+            if let Some((threshold, default)) = kind.threshold {
                 rows.push(KeyedView::new(
                     threshold,
                     controls::setting_row(
                         &format!("{}: wait", kind.title),
-                        "Seconds without it before Swarm reacts; at least 900. Empty uses the default.",
+                        &format!("Wait in seconds. Leave empty to use {default}."),
                         daemon_number(
                             context,
                             daemon,
                             threshold,
-                            900.0,
+                            1.0,
                             &format!("{} wait in seconds", kind.title),
                         ),
                     ),

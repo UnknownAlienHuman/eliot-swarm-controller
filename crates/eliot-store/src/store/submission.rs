@@ -402,7 +402,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let mut admission = admission::submit_restart_resume_tx(
+        let admission = admission::submit_restart_resume_tx(
             &tx,
             request,
             continuation_brief,
@@ -410,29 +410,6 @@ impl Store {
             now,
             self.hierarchy_limits,
         )?;
-        if admission.is_new
-            && let (Some(agent), Some(generation)) = (
-                admission.command.target.as_deref(),
-                admission.command.generation,
-            )
-        {
-            let step = core::AttentionStep {
-                incident_id: format!("restart-{agent}-{generation}"),
-                step: "resume_after_restart".to_owned(),
-                outcome: "unknown".to_owned(),
-                command_id: Some(admission.command.id.clone()),
-                turn_id: None,
-            };
-            admission
-                .events
-                .push(attention_steps::insert_attention_step(
-                    &tx,
-                    parse_agent_id(agent)?,
-                    generation,
-                    &step,
-                    now,
-                )?);
-        }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(admission)
     }

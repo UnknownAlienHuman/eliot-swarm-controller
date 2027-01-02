@@ -154,7 +154,7 @@ Remote provider time, Grant/JWT expiry, cron and retention use UTC.
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец или менеджер проекта: task.resume | integrating, held |
-| `native_progress_stalled` | Runtime: [30 минут без прогресса](runtime.md#progress-and-parking) | running |
+| `native_progress_stalled` | Runtime: [тишина в открытом ходе](runtime.md#progress-and-parking) | running |
 | `no_progress` | детектор | running |
 | `gate_approved` | владелец или auto | held |
 | `gate_rejected` | владелец | held |

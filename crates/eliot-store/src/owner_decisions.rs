@@ -323,6 +323,7 @@ impl OwnerInboxItemSink for OwnerInboxCountSink<'_, '_> {
 
 pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckStates) -> bool {
     item.kind != OwnerInboxKind::Stuck
+        || item.reason == eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON
         || item.reason == super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
         // Capacity has already been checked by the journal that fenced the source.
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
@@ -565,6 +566,7 @@ impl Store {
                 .iter()
                 .filter(|item| {
                     item.kind == OwnerInboxKind::Stuck
+                        && item.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON
                         && item.reason != super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
                         && item.reason != super::coordination::RUNTIME_JOURNAL_WAIT_REASON
                 })

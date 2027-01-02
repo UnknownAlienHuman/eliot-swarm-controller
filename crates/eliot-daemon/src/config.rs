@@ -878,30 +878,10 @@ fn default_max_unread_messages_per_agent() -> i64 {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-pub(crate) struct TimedAttentionConfig {
-    #[serde(default = "default_attention_enabled")]
-    pub(crate) enabled: bool,
-    #[serde(default)]
-    pub(crate) threshold_secs: Option<i64>,
-}
-
-impl Default for TimedAttentionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            threshold_secs: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct NoProgressAttentionConfig {
-    #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
-    #[serde(default)]
-    pub(crate) threshold_secs: Option<i64>,
-    /// Automatic interruption after a no-progress notice is opt-in.
-    #[serde(default)]
+    pub(crate) threshold_secs: i64,
     pub(crate) interrupt: bool,
 }
 
@@ -909,15 +889,47 @@ impl Default for NoProgressAttentionConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_secs: None,
+            threshold_secs: core::api::default_attention_threshold_secs(),
             interrupt: false,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct NoCodeProgressAttentionConfig {
+    pub(crate) enabled: bool,
+    pub(crate) threshold_secs: i64,
+}
+
+impl Default for NoCodeProgressAttentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_secs: 15 * 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ChildAttentionConfig {
+    pub(crate) enabled: bool,
+    pub(crate) threshold_secs: i64,
+}
+
+impl Default for ChildAttentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_secs: 15 * 60,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct SwitchAttentionConfig {
-    #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
 }
 
@@ -927,42 +939,28 @@ impl Default for SwitchAttentionConfig {
     }
 }
 
-fn default_attention_enabled() -> bool {
-    true
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct AttentionConfig {
-    #[serde(default)]
     pub(crate) no_progress: NoProgressAttentionConfig,
-    #[serde(default)]
-    pub(crate) no_code_progress: TimedAttentionConfig,
-    #[serde(default)]
-    pub(crate) children_unattended: TimedAttentionConfig,
-    #[serde(default)]
+    pub(crate) no_code_progress: NoCodeProgressAttentionConfig,
+    pub(crate) children_unattended: ChildAttentionConfig,
     pub(crate) source_unhealthy: SwitchAttentionConfig,
-    #[serde(default)]
     pub(crate) agent_lost: SwitchAttentionConfig,
-    #[serde(default)]
     pub(crate) provider_refusal: SwitchAttentionConfig,
 }
 
 impl AttentionConfig {
-    fn validate_thresholds(mut self) -> core::Result<Self> {
-        for (name, config) in [
-            ("no_progress", &mut self.no_progress.threshold_secs),
-            (
-                "no_code_progress",
-                &mut self.no_code_progress.threshold_secs,
-            ),
+    fn validate_thresholds(self) -> core::Result<Self> {
+        for (name, threshold) in [
+            ("no_progress", self.no_progress.threshold_secs),
+            ("no_code_progress", self.no_code_progress.threshold_secs),
             (
                 "children_unattended",
-                &mut self.children_unattended.threshold_secs,
+                self.children_unattended.threshold_secs,
             ),
         ] {
-            if let Some(threshold) = *config
-                && (threshold <= 0 || threshold > i64::MAX / 1_000)
-            {
+            if threshold <= 0 || threshold > i64::MAX / 1_000 {
                 return Err(core::Error::new(
                     ErrorCode::ProfileError,
                     format!(

@@ -225,7 +225,10 @@ impl DesktopApp {
             // One cause, one item: a Task once, the same reason of a kind once.
             let cause = match (item_task(item), subject_agent(&item.subject)) {
                 (Some(task), _) => task,
-                (None, Some(agent)) if item.kind != Kind::Stuck => {
+                (None, Some(agent))
+                    if item.kind != Kind::Stuck
+                        || item.subject.starts_with("turn-stall:agent:") =>
+                {
                     format!("{}:{agent}", item.kind.as_str())
                 }
                 _ if matches!(item.kind, Kind::HarnessAuth | Kind::HarnessCheck) => item.cursor(),
@@ -268,6 +271,11 @@ impl DesktopApp {
         let action = main(&item);
         // Kinds that are solved where the work is shown.
         let place = match item.kind {
+            Kind::Stuck if item.subject.starts_with("turn-stall:agent:") => Some((
+                "Open agent",
+                item.wait.as_ref()?.next_step.as_str(),
+                open.clone(),
+            )),
             Kind::HarnessRequest => Some((
                 "Answer",
                 "The agent asks you something and waits for your answer.",
@@ -344,6 +352,9 @@ impl DesktopApp {
         }
         let title = match (&task, agent, item.kind) {
             (Some(task), ..) => self.task_title(task).unwrap_or("A task").to_owned(),
+            (None, _, Kind::Stuck) if item.subject.starts_with("turn-stall:agent:") => {
+                "Check progress".to_owned()
+            }
             (None, _, Kind::Stuck) => "Cleaning up".to_owned(),
             (None, _, Kind::CleanupWorktrees) => "Unsaved changes".to_owned(),
             (None, Some(agent), _) => {

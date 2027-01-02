@@ -8,8 +8,6 @@ use eliot_core::{ChildRegistration, ChildRegistrationAck, native_child_families_
 use eliot_core::{NativeChildActivity, NativeChildActivityState};
 use std::collections::BTreeMap;
 
-pub const NATIVE_CHILD_ATTENTION_PAGE_SIZE: usize = 32;
-
 pub(super) fn delete_agent_tree_registrations_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute("DELETE FROM native_child_registrations WHERE producer IN (SELECT id FROM deleted_agents) OR parent IN (SELECT id FROM deleted_agents) OR child IN (SELECT id FROM deleted_agents)",[])
 }
@@ -53,41 +51,6 @@ const NATIVE_PROGRESS_PAGE_SQL: &str = concat!(
 const TERMINAL_ACTIVITY_SQL: &str =
     "SELECT status FROM turns WHERE agent = ?1 AND generation = ?2 AND state = 'completed'
     ORDER BY COALESCE(completed_at, started_at, 0) DESC, rowid DESC LIMIT 1";
-const CHILDREN_ATTENTION_PAGE_SQL: &str = "SELECT r.child, c.generation, c.origin, c.observe_only,
-    c.state IN ('stopped', 'failed', 'lost')
-    FROM native_child_registrations r JOIN agents c ON c.id = r.child
-    WHERE r.producer = ?1 AND r.producer_generation = ?2 AND r.child > ?3 AND r.child <= ?4
-          AND r.parent = ?1 AND r.parent_generation = ?2 AND c.parent = r.parent
-    ORDER BY r.child LIMIT ?5";
-
-/// Complete direct-child counts and a bounded sample of stalled or lost children.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct NativeChildrenAttention {
-    pub unfinished: usize,
-    pub lost: usize,
-    pub stalled: usize,
-    pub children: Vec<(String, NativeChildActivity)>,
-    pub children_truncated: bool,
-}
-
-impl NativeChildrenAttention {
-    pub fn append(&mut self, page: Self) {
-        self.unfinished += page.unfinished;
-        self.lost += page.lost;
-        self.stalled += page.stalled;
-        let remaining = 16usize.saturating_sub(self.children.len());
-        self.children
-            .extend(page.children.into_iter().take(remaining));
-        self.children_truncated = self.lost + self.stalled > self.children.len();
-    }
-}
-
-pub struct NativeChildrenAttentionPage {
-    pub summary: NativeChildrenAttention,
-    /// Advances over all registered descendants, including finished/no-facts rows.
-    pub next: Option<String>,
-}
-
 pub(super) fn activity(
     connection: &Connection,
     child: i64,
@@ -281,100 +244,42 @@ impl Store {
         archive_blocker(&self.connection, agent)
     }
 
-    /// A constant-time stamp for all committed activity changes in this cohort.
-    pub fn native_children_revision(&self, manager: &str, generation: i64) -> Result<Option<i64>> {
-        Ok(
-            load_agent_record(&self.connection, parse_agent_id(manager)?)?
-                .filter(|record| record.generation == generation && !record.observe_only)
-                .map(|record| record.native_child_revision),
-        )
-    }
-
-    /// Freeze the finite registration range before a multi-page capture.
-    pub fn native_children_attention_end(
+    /// Read the parent's open native children in the same snapshot as its own turn.
+    pub fn unattended_children(
         &self,
-        manager: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        let end: Option<i64> = self.connection.query_row(
-            "SELECT MAX(child) FROM native_child_registrations
-             WHERE producer = ?1 AND producer_generation = ?2 AND parent = ?1 AND parent_generation = ?2",
-            params![parse_agent_id(manager)?, generation], |row| row.get(0),
-        ).map_err(sql_error!())?;
-        Ok(end.map(format_agent_id))
-    }
-
-    /// One bounded page of direct children of this controlled producer.
-    /// The caller releases Store and rechecks its binding between pages.
-    pub fn native_children_attention_page(
-        &self,
-        manager: &str,
-        generation: i64,
-        after: Option<&str>,
-        through: &str,
+        parent: &Agent,
         now: i64,
-        suspicion_ms: i64,
-    ) -> Result<NativeChildrenAttentionPage> {
-        let mut statement = self
-            .connection
-            .prepare(CHILDREN_ATTENTION_PAGE_SQL)
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![
-                    parse_agent_id(manager)?,
-                    generation,
-                    after.map(parse_agent_id).transpose()?.unwrap_or(0),
-                    parse_agent_id(through)?,
-                    NATIVE_CHILD_ATTENTION_PAGE_SIZE as i64
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, bool>(3)?,
-                        row.get::<_, bool>(4)?,
-                    ))
-                },
-            )
-            .map_err(sql_error!())?;
-        let mut summary = NativeChildrenAttention::default();
-        let mut count = 0;
-        let mut last = None;
-        for row in rows {
-            let (child, child_generation, origin, observe_only, ended) =
-                row.map_err(sql_error!())?;
-            count += 1;
-            last = Some(format_agent_id(child));
-            // A child that ended with its parent is finished work.
-            if origin != "native" || !observe_only || ended {
-                continue;
-            }
-            let activity = activity(&self.connection, child, child_generation, false)?;
-            // A no-facts Unknown child never opens a manager incident.
-            if !matches!(
-                activity.state,
-                NativeChildActivityState::Running | NativeChildActivityState::Lost
-            ) {
-                continue;
-            }
-            summary.unfinished += 1;
-            if !activity.needs_attention(now, suspicion_ms) {
-                continue;
-            }
-            summary.lost += usize::from(activity.state == NativeChildActivityState::Lost);
-            summary.stalled += usize::from(activity.state == NativeChildActivityState::Running);
-            if summary.children.len() < 16 {
-                summary.children.push((format_agent_id(child), activity));
-            } else {
-                summary.children_truncated = true;
+        window: i64,
+    ) -> Result<Vec<(String, NativeChildActivityState)>> {
+        let mut stmt = db!(self.connection.prepare(
+            "SELECT c.id,c.generation,t.turn_id FROM native_child_registrations r
+             JOIN agents c ON c.id=r.child AND c.parent=r.parent
+             JOIN turns t ON t.agent=c.id AND t.generation=c.generation AND t.state='running'
+             WHERE r.producer=?1 AND r.producer_generation=?2 AND r.parent=?1 AND r.parent_generation=?2
+               AND c.origin='native' AND c.observe_only=1 AND c.state NOT IN ('stopped','failed','lost')
+             ORDER BY c.id"
+        ));
+        let mut rows = db!(stmt.query(params![parse_agent_id(&parent.id)?, parent.generation]));
+        let mut children = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let child = db!(row.get(0));
+            let generation = db!(row.get(1));
+            let activity = activity(&self.connection, child, generation, false)?;
+            if activity.needs_attention(now, window)
+                && (activity.state == NativeChildActivityState::Lost
+                    || !self.turn_has_running_tool(
+                        child,
+                        generation,
+                        &db!(row.get::<_, String>(2)),
+                    )?)
+            {
+                children.push((format_agent_id(child), activity.state));
+                if children.len() == 16 {
+                    break;
+                }
             }
         }
-        let next = (count == NATIVE_CHILD_ATTENTION_PAGE_SIZE && last.as_deref() != Some(through))
-            .then_some(last)
-            .flatten();
-        Ok(NativeChildrenAttentionPage { summary, next })
+        Ok(children)
     }
 
     /// The host supplies the producer from its private connection, not the wire.

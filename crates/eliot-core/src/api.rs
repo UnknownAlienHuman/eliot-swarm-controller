@@ -81,23 +81,23 @@ pub use agent_views::{
     AgentConfigView, AgentControlFailure, AgentEditsResponse, AgentGetResponse, AgentGitResponse,
     AgentHandoffView, AgentListResponse, AgentListRow, AgentNativeNotice, AgentPatchDigestResponse,
     AgentProcessesResponse, AgentProviderHold, AgentResumeFailure, AgentStateTotal,
-    AgentStatsResponse, AgentSummary, AgentWorkTruthView, AttentionStepReadback,
-    AutomaticCleanupPolicy, AutomaticCleanupSweep, AutomaticCleanupView, ChildProcessCounts,
-    CleanupDiskUsage, CleanupHeldUsage, CloudMcpCustody, CloudMcpHealth, CloudMcpStatus,
+    AgentStatsResponse, AgentSummary, AgentWorkTruthView, AutomaticCleanupPolicy,
+    AutomaticCleanupSweep, AutomaticCleanupView, ChildProcessCounts, CleanupDiskUsage,
+    CleanupHeldUsage, CloudMcpCustody, CloudMcpHealth, CloudMcpStatus,
     CommandWithoutDispatcherStatus, CrashMarker, DaemonBuildIdentity, DaemonHealthSummary,
     DaemonSidebarResponse, DaemonStatusResponse, DiagnoseResponse, DiagnoseStep,
     DiskUsageDirectory, DiskUsageView, DrainReport, GitCheckpointState, GitCheckpointView,
-    GitCheckpointWithheld, MAX_DIAGNOSE_ATTENTION_STEPS, MAX_DIAGNOSE_MESSAGE_CHARS,
-    MAX_DIAGNOSE_STEPS, MAX_DIAGNOSE_SUMMARY_CHARS, MAX_PATCH_DIGEST_OUTSIDE_CLAIMS,
-    MAX_PATCH_DIGEST_PATH_BYTES, NativeNotice, NativeNoticeKind, OwnedProcessKind,
-    OwnedProcessSummary, OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus,
-    OwnerRulesDeliveryView, PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES,
-    PROJECT_POLICY_OPTOUTS_MAX, PatchDigestFile, ProcessPageCursor, ProjectCheckoutView,
-    ProjectDiscoverResponse, ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView,
-    ProjectPolicyOptOutView, ProjectPolicyUsageView, ProjectRegistrationView, RetentionView,
-    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, TaskPublicationMode,
-    UnsettledCommandSummary, WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView,
-    activity_state_name, agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
+    GitCheckpointWithheld, MAX_DIAGNOSE_MESSAGE_CHARS, MAX_DIAGNOSE_STEPS,
+    MAX_DIAGNOSE_SUMMARY_CHARS, MAX_PATCH_DIGEST_OUTSIDE_CLAIMS, MAX_PATCH_DIGEST_PATH_BYTES,
+    NativeNotice, NativeNoticeKind, OwnedProcessKind, OwnedProcessSummary,
+    OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
+    PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES, PROJECT_POLICY_OPTOUTS_MAX,
+    PatchDigestFile, ProcessPageCursor, ProjectCheckoutView, ProjectDiscoverResponse,
+    ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView, ProjectPolicyOptOutView,
+    ProjectPolicyUsageView, ProjectRegistrationView, RetentionView, RunningTurnSummary,
+    SourceOwner, SourceState, StatusBlocker, TaskPublicationMode, UnsettledCommandSummary,
+    WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView, activity_state_name,
+    agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
     repository_name_from_url, sanitize_project_policy_opt_out_reason, stats_coverage_name,
     valid_project_policy_opt_out_reason,
 };
@@ -109,7 +109,7 @@ pub use config_views::{
     RoutingPreviewResponse, SettingsClientSource, SettingsHistoryEntry, SettingsHistoryStatus,
     SettingsReadIssue, SettingsReadRequest, SettingsReadResponse, SettingsReadWarning,
     SettingsSaveRequest, SettingsSaveResponse, SettingsSection, config_error_at,
-    default_attention_suspicion_secs, desktop_window_in_bounds, normalize_project_command_argv,
+    default_attention_threshold_secs, desktop_window_in_bounds, normalize_project_command_argv,
     normalize_project_policy, section_name, section_source, section_value, source_location,
     stored_settings_section, validate_absolute_setting_path,
 };
@@ -185,11 +185,9 @@ pub use maintenance::{
     RetentionPreviewResponse, RetentionPreviewRow,
 };
 pub use monitor_views::{
-    AttentionThreshold, AttentionThresholdPair, AttentionThresholdsResponse,
     FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
-    LivenessBasis, LivenessView, MAX_ATTENTION_HISTORY, MAX_ATTENTION_THRESHOLD_PAIRS,
-    MIN_ATTENTION_HISTORY, MIN_ATTENTION_THRESHOLD_SECS, MonitoringSourceState, ObservationData,
-    ObservationView, ProcessStatsView, StatsCoverage, WorkspaceObservation, WorkspaceView,
+    LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,
+    ProcessStatsView, StatsCoverage, WorkspaceObservation, WorkspaceView,
 };
 pub use mutations::{
     CommandSubmitRequest, CommandSubmitResponse, DaemonShutdownRequest, DaemonShutdownResponse,
@@ -204,8 +202,8 @@ pub use native_requests::{
     AgentDiscoverRequest, AgentHistoryRequest, ExternalSessionAdoptionPreflight,
 };
 pub use notify::{
-    ATTENTION_EVENT_KIND, ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs,
-    NotifyDefinitionArgs, OwnerWait, UserEventCommand,
+    ATTENTION_EVENT_KIND, ATTENTION_TOPIC, EmitDefinitionArgs, NotifyDefinitionArgs, OwnerWait,
+    UserEventCommand,
 };
 pub use observe::{
     DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,
@@ -213,7 +211,7 @@ pub use observe::{
     HeavySummaryView, MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
     MAX_UNCONFIGURED_PROJECT_CHECKS, ObserveHeavyRequest, ObserveHeavyResponse,
     OwnerRulesGlobalFile, OwnerRulesGlobalFileStatus, ProfileCommandIssue,
-    ProjectCheckConfiguration, WorkSummaryView, is_read_only_or_audit_profile,
+    ProjectCheckConfiguration, WorkSummaryView,
 };
 pub use organization::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,

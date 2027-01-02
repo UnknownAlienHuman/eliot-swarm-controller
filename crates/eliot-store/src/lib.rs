@@ -7,7 +7,6 @@ mod store;
 pub use store::*;
 
 mod assignment;
-mod attention_steps;
 mod autonomy;
 mod canonical;
 mod capacity;
@@ -50,14 +49,13 @@ pub use context::{ContextDispatch, SendInput};
 pub use coordination::MailSendResult;
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
-pub use git::CodeProgressState;
 pub use handoff::{AGENT_HANDED_OFF, BriefFacts, HandoffAdmission};
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
 pub use retention::{
     CommandRetention, RetentionBatch, RetentionFamily, RetentionReport, RetentionSpaceStatus,
     StoreCompactionReport,
 };
-pub use turn_recovery::{ActiveTurnRecovery, NativeTurnProgress, RecoveredTurn, TurnStallEvidence};
+pub use turn_recovery::{ActiveTurnRecovery, RecoveredTurn};
 
 use eliot_core::api::{
     HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
@@ -89,7 +87,6 @@ use ulid::Ulid;
 use workspace::recover_workspaces;
 
 mod admission;
-mod attention_lookup;
 mod attribution;
 mod command_children;
 mod config_overlay;
@@ -109,19 +106,16 @@ mod hierarchy;
 mod lifecycle;
 pub use lifecycle::{PreparedRuleCoordination, RuleCoordinationDispatch, UserEventDispatch};
 
-mod native_children;
-pub mod overview;
-mod reparent;
-pub use native_children::{
-    NATIVE_CHILD_ATTENTION_PAGE_SIZE, NativeChildrenAttention, NativeChildrenAttentionPage,
-};
 mod agent_edits;
 mod agent_lifecycle;
 mod auth_login;
+mod native_children;
 mod native_events;
 mod observer;
+pub mod overview;
 mod owner_decisions;
 mod owner_inbox;
+mod reparent;
 pub use owner_decisions::{
     MissingWork, OwnerDecisionAdmission, OwnerInboxPage, OwnerProjection, StuckStates,
     WorkCommitProof, WorkCommitRequest,
@@ -270,7 +264,7 @@ mod store_regression_tests {
             .unwrap();
         let id = sent.value.deliveries[0].delivery_id.clone();
         store
-            .queue_fact_note(&sent.events[0], "task_card", "review this", None, 3)
+            .queue_fact_note(&sent.events[0], "task_card", "review this", 3)
             .unwrap();
         let mut take = || {
             let op = ulid::Ulid::generate();

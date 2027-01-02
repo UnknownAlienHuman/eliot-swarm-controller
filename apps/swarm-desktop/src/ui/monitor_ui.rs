@@ -282,7 +282,7 @@ impl DesktopApp {
         // The open attention report, why it ended, the status line, else
         // its state and how long it has been quiet.
         let (activity, attention) = if let Some(incident) = incident {
-            (incident.words(now), true)
+            (incident.message.clone(), true)
         } else if row.resumable() {
             (row.status_words().to_owned(), false)
         } else if let Some(status) = &row.status_line {
@@ -606,9 +606,8 @@ impl DesktopApp {
 
         // Work: the Git base and head, whether Swarm manages the worktree,
         // the commits ahead and the Git-aware work summary of this
-        // generation (an open `no_code_progress` report in the attention
-        // tone), then its claims (`claim.list`, read while the section is
-        // open). Hidden when none of it applies.
+        // generation, then its claims (`claim.list`, read while the
+        // section is open). Hidden when none of it applies.
         let row = data
             .row(&id)
             .filter(|row| generation.is_none_or(|generation| row.generation == generation));
@@ -616,10 +615,6 @@ impl DesktopApp {
             .and_then(|read| read.agent.work.as_ref())
             .or_else(|| row.and_then(|row| row.work.as_ref()))
             .or_else(|| self.find_agent(&id).and_then(|agent| agent.work.as_deref()));
-        let no_code = row
-            .filter(|row| row.state != eliot_core::AgentState::Stopped)
-            .and_then(|row| data.incident(row))
-            .filter(|incident| incident.no_code());
         let observed = read.and_then(|read| match &read.agent.observation {
             eliot_core::api::ObservationView::Data(data) => Some(data),
             eliot_core::api::ObservationView::Unavailable { .. } => None,
@@ -665,15 +660,6 @@ impl DesktopApp {
             work_rows.push(KeyedView::new(
                 "ahead",
                 page_ui::kv_text("Ahead", eliot_core::count_words(ahead, "commit", "commits")),
-            ));
-        }
-        if let Some(incident) = no_code {
-            work_rows.push(KeyedView::new(
-                "no-code",
-                controls::body(incident.words(now))
-                    .foreground(ThemeBrush::SystemCritical)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .is_text_selection_enabled(true),
             ));
         }
         if let Some(work) = work {

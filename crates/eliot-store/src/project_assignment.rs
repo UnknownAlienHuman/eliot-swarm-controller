@@ -876,7 +876,7 @@ pub(super) fn authorize(
     {
         return Ok(());
     }
-    if matches!(verb, "mail.send" | "attention.emit" | "attach" | "detach") {
+    if matches!(verb, "mail.send" | "attach" | "detach") {
         return Ok(());
     }
     let target = target

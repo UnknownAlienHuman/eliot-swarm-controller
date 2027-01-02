@@ -290,13 +290,7 @@ fn dispatch_resume_tx(
         ));
     }
     if capacity::owner_stop_fences_restart_resume_tx(tx, agent_num, old_generation)?
-        && (restart_resume
-            || super::attention_steps::process_loss_resume_intent_tx(
-                tx,
-                agent_num,
-                old_generation,
-                id,
-            )?)
+        && (restart_resume || agent.state == AgentState::Lost)
         || restart_resume && capacity::restart_ancestor_fences_resume_tx(tx, agent_num)?
     {
         return Err(Error::new(
@@ -1173,11 +1167,6 @@ fn dispatch_control_tx(
             "control command no longer targets the exact active turn",
         ));
     }
-    if command.command.verb == "interrupt"
-        && let Some(turn_id) = turn_id
-    {
-        attention_lookup::guard_attention_interrupt(tx, agent_num, agent.generation, turn_id, id)?;
-    }
     if is_request_reply_verb(command.command.verb.as_str()) {
         let request_id = command.command.request_id.as_deref().ok_or_else(|| {
             Error::new(
@@ -1722,10 +1711,7 @@ impl Store {
                 )?;
             }
             project_assignment::check_dispatch(tx, &record)?;
-            if !matches!(
-                record.command.verb.as_str(),
-                "notify" | "emit" | "attention.emit"
-            ) {
+            if !matches!(record.command.verb.as_str(), "notify" | "emit") {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "user-event dispatch folded a different verb",

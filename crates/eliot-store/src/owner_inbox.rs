@@ -82,6 +82,7 @@ pub(crate) fn project_item(
 ) -> eliot_core::Result<Option<OwnerInboxItem>> {
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
+            || subject.starts_with("turn-stall:agent:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")

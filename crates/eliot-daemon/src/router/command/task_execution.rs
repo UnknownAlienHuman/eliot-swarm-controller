@@ -141,7 +141,7 @@ impl Router {
                 }
             }
             Some(Action::Provider) => {
-                if self.inner.attention.provider_refusal.enabled
+                if self.attention_config().provider_refusal.enabled
                     && let Some(mut store) = self.task_claim_admission().await
                 {
                     bus.publish(&store.write(|s, now| s.continue_provider_task(task_id, now))?);
@@ -301,7 +301,7 @@ impl Router {
         let agent = store.read(|s| s.task_agent(&scope.attempt_id))?;
         if status == AttemptStatus::Running && agent.as_ref().is_some_and(|a| a.is_terminal()) {
             let events = store.admission().await.write(|s, now| {
-                s.task_agent_exited(scope, self.inner.attention.agent_lost.enabled, now)
+                s.task_agent_exited(scope, self.attention_config().agent_lost.enabled, now)
             })?;
             self.publish_locked(&events);
             return Ok(());

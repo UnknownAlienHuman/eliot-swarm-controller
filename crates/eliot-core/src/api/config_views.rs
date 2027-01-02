@@ -48,7 +48,11 @@ pub fn validate_absolute_setting_path(path: &str) -> std::result::Result<(), &'s
     Ok(())
 }
 
-pub fn default_attention_suspicion_secs() -> i64 {
+pub fn default_attention_threshold_secs() -> i64 {
+    30 * 60
+}
+
+fn default_attention_interval_secs() -> i64 {
     15 * 60
 }
 
@@ -339,13 +343,25 @@ fn add_attention_settings_defaults(value: &mut Value) {
         return;
     };
     attention.remove("session_growth");
-    for (name, timed) in [
-        ("no_progress", true),
-        ("no_code_progress", true),
-        ("children_unattended", true),
-        ("source_unhealthy", false),
-        ("agent_lost", false),
-        ("provider_refusal", false),
+    for (name, threshold_secs, enabled) in [
+        (
+            "no_progress",
+            Some(default_attention_threshold_secs()),
+            true,
+        ),
+        (
+            "no_code_progress",
+            Some(default_attention_interval_secs()),
+            false,
+        ),
+        (
+            "children_unattended",
+            Some(default_attention_interval_secs()),
+            true,
+        ),
+        ("source_unhealthy", None, true),
+        ("agent_lost", None, true),
+        ("provider_refusal", None, true),
     ] {
         let config = attention
             .entry(name)
@@ -353,11 +369,11 @@ fn add_attention_settings_defaults(value: &mut Value) {
         let Some(config) = config.as_object_mut() else {
             continue;
         };
-        config.entry("enabled").or_insert(Value::Bool(true));
-        if timed {
+        config.entry("enabled").or_insert(Value::Bool(enabled));
+        if let Some(threshold_secs) = threshold_secs {
             config
                 .entry("threshold_secs")
-                .or_insert(Value::from(default_attention_suspicion_secs()));
+                .or_insert(Value::from(threshold_secs));
         }
     }
     if let Some(no_progress) = attention

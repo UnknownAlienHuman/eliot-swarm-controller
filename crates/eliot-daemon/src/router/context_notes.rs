@@ -675,19 +675,10 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn queue_fact_note_with_id(
+    pub(super) fn publish_fact_note(
         &self,
-        event: &Event,
-        kind: &str,
-        text: &str,
-        id: Option<&str>,
+        change: Result<eliot_store::Change<Option<String>>>,
     ) -> Result<()> {
-        let mut store = self.inner.store.admission().await;
-        let text = self.secret_policy_snapshot().redact_text(text);
-        self.publish_fact_note(store.write(|s, now| s.queue_fact_note(event, kind, &text, id, now)))
-    }
-
-    fn publish_fact_note(&self, change: Result<eliot_store::Change<Option<String>>>) -> Result<()> {
         match change {
             Ok(change) => {
                 self.publish_locked(&change.events);
@@ -744,7 +735,7 @@ impl Router {
         };
         if let Some(text) = text {
             self.publish_fact_note(store.write(|s, now| {
-                s.queue_fact_note(event, "task_card", policy.payload_text(&text), None, now)
+                s.queue_fact_note(event, "task_card", policy.payload_text(&text), now)
             }))?;
         }
         Ok(())

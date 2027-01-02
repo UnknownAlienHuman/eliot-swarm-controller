@@ -22,11 +22,8 @@ use eliot_core::{
         WorkspaceView,
     },
 };
-use eliot_plugin::{
-    process_activity::{StallDetector, StallObservation},
-    sync::LockExt,
-};
-use eliot_store::{Store, TurnStallEvidence};
+use eliot_plugin::sync::LockExt;
+use eliot_store::Store;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -157,7 +154,6 @@ mod wakes;
 struct State {
     wakes: wakes::WakeHints,
     store: crate::store_lock::StoreHandle,
-    projection_readers: Arc<eliot_store::ProjectionReaders>,
     bus: Bus,
     secrets: SecretSet,
     targets: Mutex<HashMap<ProcessKey, Arc<Target>>>,
@@ -207,13 +203,8 @@ struct Target {
     workspace: Option<WorkspaceProcessContext>,
     observe: Mutex<ObserveTracker>,
     pinned_wake: Mutex<Option<(ProcessIdentity, crate::platform::PinnedProcess)>>,
-    // The epoch fences queued stall writes; only the detector measures silence.
-    turn_progress: Mutex<(u64, Option<TurnProgress>)>,
-}
-
-struct TurnProgress {
-    turn_id: String,
-    detector: StallDetector,
+    // Streaming text and runtime.progress may not have a durable event yet.
+    turn_progress: Mutex<Option<(String, i64)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,17 +352,11 @@ impl Monitoring {
         watch.watcher.as_ref()?.revision()
     }
 
-    pub(crate) fn new(
-        store: crate::store_lock::StoreHandle,
-        projection_readers: Arc<eliot_store::ProjectionReaders>,
-        bus: Bus,
-        secrets: SecretSet,
-    ) -> Self {
+    pub(crate) fn new(store: crate::store_lock::StoreHandle, bus: Bus, secrets: SecretSet) -> Self {
         Self {
             inner: Arc::new(State {
                 wakes: wakes::WakeHints::default(),
                 store,
-                projection_readers,
                 bus,
                 secrets,
                 targets: Mutex::new(HashMap::new()),
@@ -544,7 +529,7 @@ impl Monitoring {
 
     pub(crate) fn note_agent_turn_progress(&self, agent: &str, generation: i64, turn: &str) {
         if let Some(target) = self.target(agent, generation) {
-            target.note_progress(turn);
+            *target.turn_progress.lock_recover() = Some((turn.to_owned(), now_ms()));
         }
     }
 
@@ -2363,7 +2348,6 @@ impl Monitoring {
         let mut snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                target.turn_progress.lock_recover().1 = None;
                 target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
                 let _ = self.set_source_status(target, "error", false).await;
                 return Err(error);
@@ -2376,9 +2360,6 @@ impl Monitoring {
                     sample.record.role = context.role.to_owned();
                 }
             }
-        } else {
-            self.observe_turn_progress(target, &snapshot, sampled_at)
-                .await?;
         }
         let final_exit = snapshot.complete
             && snapshot
@@ -2455,91 +2436,11 @@ impl Monitoring {
         Ok(())
     }
 
-    async fn observe_turn_progress(
-        &self,
-        target: &Target,
-        snapshot: &ProcessSnapshot,
-        sampled_at: i64,
-    ) -> Result<()> {
-        use eliot_core::limits::NATIVE_PROGRESS_WINDOW;
-
-        let Some(root) = snapshot
-            .samples
-            .iter()
-            .find(|sample| sample.record.role == "plugin")
-        else {
-            target.turn_progress.lock_recover().1 = None;
-            return Ok(());
-        };
-        let activity = target.observer.activity_snapshot();
-        let key = target.key.clone();
-        let turn =
-            crate::common::read_snapshot(&self.inner.projection_readers, move |store| match key {
-                ProcessKey::Agent(agent, generation) => {
-                    store.agent_turn_progress(&agent, generation)
-                }
-                ProcessKey::Workspace(_) => Ok(None),
-            })
-            .await;
-        let turn = match turn {
-            Ok(Some(turn)) => turn,
-            outcome => {
-                target.turn_progress.lock_recover().1 = None;
-                return outcome.map(|_| ());
-            }
-        };
-        let pulse_at_sample = {
-            let mut sample = target.turn_progress.lock_recover();
-            let pulse_at_sample = sample.0;
-            if sample.1.as_ref().is_some_and(|p| p.turn_id != turn.turn_id) {
-                sample.1 = None;
-            }
-            let progress = sample.1.get_or_insert_with(|| TurnProgress {
-                turn_id: turn.turn_id.clone(),
-                detector: StallDetector::new(SAMPLE_INTERVAL * 3),
-            });
-            let native_seq = u64::try_from(turn.native_seq).unwrap_or_default();
-            let observed_at = std::time::Instant::now();
-            if progress
-                .detector
-                .observe(observed_at, native_seq, activity, NATIVE_PROGRESS_WINDOW)
-                != StallObservation::Stalled
-            {
-                return Ok(());
-            }
-            pulse_at_sample
-        };
-        let (Some(cpu_time_ns), Some(read_bytes), Some(written_bytes)) = (
-            activity.cpu_time_ns,
-            activity.read_bytes,
-            activity.written_bytes,
-        ) else {
-            return Ok(());
-        };
-        let evidence = TurnStallEvidence {
-            process: root.record.identity.clone(),
-            cpu_time_ns,
-            read_bytes,
-            written_bytes,
-        };
-        let ProcessKey::Agent(agent, generation) = &target.key else {
-            unreachable!("workspace observation has no native turn")
-        };
-        let events = self.inner.store.write(|s, _| {
-            // A pulse can arrive while queued. Never wait for the observer under the writer.
-            use std::sync::TryLockError;
-            let pulse = match target.turn_progress.try_lock() {
-                Ok(pulse) => pulse,
-                Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            };
-            if pulse.0 != pulse_at_sample {
-                return Ok(Vec::new());
-            }
-            s.record_agent_turn_stall(agent, *generation, turn, evidence, sampled_at)
-        })?;
-        self.inner.bus.publish(&events);
-        Ok(())
+    pub(crate) fn last_turn_pulse(&self, agent: &Agent) -> Option<i64> {
+        let target = self.target(&agent.id, agent.generation)?;
+        let pulse = target.turn_progress.lock_recover();
+        let (turn, at) = pulse.as_ref()?;
+        (agent.active_turn.as_ref() == Some(turn)).then_some(*at)
     }
 
     /// Close heavy child-process episodes for the sampled Agent.
@@ -2721,16 +2622,6 @@ impl Monitoring {
         };
         self.inner.bus.publish(&events);
         Ok(())
-    }
-}
-
-impl Target {
-    fn note_progress(&self, turn: &str) {
-        let mut sample = self.turn_progress.lock_recover();
-        if sample.1.as_ref().is_some_and(|p| p.turn_id == turn) {
-            sample.0 = sample.0.wrapping_add(1);
-            sample.1 = None;
-        }
     }
 }
 
