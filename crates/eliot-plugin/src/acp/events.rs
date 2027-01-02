@@ -666,15 +666,16 @@ impl State {
         }
     }
 
-    /// Register correlation before the native write. The turn id stays local.
+    /// Register correlation before the native write.
     pub fn prepare(
         &mut self,
         command: String,
         turn: String,
         manual_compaction_requested: bool,
         wait_for_compaction: bool,
+        reply: Option<oneshot::Sender<Result<Value>>>,
         opened_at: u64,
-    ) -> Result<oneshot::Receiver<Result<Value>>> {
+    ) -> Result<()> {
         let refusal = if self.source_unknown || self.failure.is_some() {
             Some("stream is unresolved")
         } else if self.stopping || self.stopped {
@@ -691,7 +692,6 @@ impl State {
             )
             .with_where(super::vendor::site("send.prepare")));
         }
-        let (reply, result) = oneshot::channel();
         self.output_gap_reported = false;
         self.pending = Some(Pending {
             command: Some(command),
@@ -699,10 +699,10 @@ impl State {
             opened_at,
             compaction: manual_compaction_requested.then_some(ManualCompaction::Requested),
             wait_for_compaction,
-            reply: Some(reply),
+            reply,
             ..Default::default()
         });
-        Ok(result)
+        Ok(())
     }
 
     pub fn withdraw_unwritten(&mut self, command: &str) -> Result<()> {
@@ -775,17 +775,11 @@ impl State {
         if let Some(pending) = self.pending.as_mut() {
             pending.associated = result.is_ok();
             if let Some(reply) = pending.reply.take() {
-                let response = result
-                    .clone()
-                    .map(|()| json!({"state": "applied", "turn_id": pending.turn}));
-                // Wait for Store on the SEND reply, not on the native reader.
-                let barrier = self.sink.publication_barrier();
-                tokio::spawn(async move {
-                    let _ = reply.send(match response {
-                        Ok(value) => barrier.await.map(|()| value),
-                        Err(error) => Err(error),
-                    });
-                });
+                let _ = reply.send(
+                    result
+                        .clone()
+                        .map(|()| json!({"state": "applied", "turn_id": pending.turn})),
+                );
             }
         }
         result

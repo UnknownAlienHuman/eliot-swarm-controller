@@ -614,7 +614,11 @@ impl Session {
                 "Task input contains a Runtime credential",
             ));
         }
-        self.send_text(op_id, text, &[]).await
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        let (reply, association) = oneshot::channel();
+        self.dispatch_text(op_id, text, &[], false, Some(reply), deadline)
+            .await?;
+        wait_for_association(association, deadline).await
     }
 
     pub(crate) async fn task_read_turn(&self, op_id: &str) -> Option<String> {
@@ -666,12 +670,14 @@ impl Session {
                     .compact_command
                     .as_deref()
                     .ok_or_else(|| Error::new(ErrorCode::Unsupported, "No ACP compact command"))?;
-                let (turn_id, receiver) = self
+                let (reply, receiver) = oneshot::channel();
+                let turn_id = self
                     .dispatch_text(
                         &params.command_id,
                         command,
                         &[],
                         true,
+                        Some(reply),
                         Instant::now() + SEND_TIMEOUT,
                     )
                     .await?;
@@ -967,21 +973,19 @@ impl Session {
         let text = params
             .input_text()
             .ok_or_else(|| fail(ErrorCode::Invalid, "send requires args.text"))?;
-        self.send_text(&params.command_id, text, &params.context)
-            .await
-    }
-
-    async fn send_text(
-        &mut self,
-        op_id: &str,
-        text: &str,
-        context: &[eliot_core::ContextItem],
-    ) -> Result<Value> {
-        let deadline = Instant::now() + SEND_TIMEOUT;
-        let (_, association) = self
-            .dispatch_text(op_id, text, context, false, deadline)
+        let turn = self
+            .dispatch_text(
+                &params.command_id,
+                text,
+                &params.context,
+                false,
+                None,
+                Instant::now() + SEND_TIMEOUT,
+            )
             .await?;
-        wait_for_association(association, deadline).await
+        // ACP v1 may be silent until the terminal response. Only turn.started
+        // applies the SEND in Store, not the write or the first-token deadline.
+        Ok(json!({"state": "queued", "turn_id": turn}))
     }
 
     async fn dispatch_text(
@@ -990,8 +994,9 @@ impl Session {
         text: &str,
         context: &[eliot_core::ContextItem],
         wait_for_compaction: bool,
+        reply: Option<oneshot::Sender<Result<Value>>>,
         deadline: Instant,
-    ) -> Result<(String, oneshot::Receiver<Result<Value>>)> {
+    ) -> Result<String> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(fail(
                 ErrorCode::FrameTooLarge,
@@ -1036,7 +1041,7 @@ impl Session {
             )
             .map_err(send_preparation_error)?;
         let (write, registration) = prepared;
-        let association = {
+        {
             let mut state = timeout_at(deadline, self.state.lock()).await.map_err(|_| {
                 fail(
                     ErrorCode::NativeNotDispatched,
@@ -1053,23 +1058,23 @@ impl Session {
                 .await
                 .map_err(send_preparation_error)?;
             }
-            let association = state.prepare(
+            state.prepare(
                 op_id.to_owned(),
                 turn.clone(),
                 manual_compaction_requested,
                 wait_for_compaction,
+                reply,
                 opened_at,
             )?;
             state.arm_fenced(registration, &turn);
-            association
-        };
+        }
         let unknown = Err(fail(
             ErrorCode::Unknown,
             "input may have applied and will not be resent",
         ));
         let dispatched = self.client.dispatch_fenced_write(write, deadline).await;
         match dispatched {
-            Ok(_) => Ok((turn, association)),
+            Ok(()) => Ok(turn),
             Err(error) if native_no_write(error.code.as_str()) => {
                 match timeout_at(deadline, self.state.lock()).await {
                     Ok(mut state) => match state.withdraw_unwritten(op_id) {
