@@ -137,8 +137,17 @@ fn asks_words(action: &OwnerAction) -> Option<String> {
         .map(|(key, _)| key.clone())
 }
 
+fn snooze() -> OwnerAction {
+    OwnerAction {
+        choice: "snooze".to_owned(),
+        method: String::new(),
+        args: serde_json::Value::Null,
+        confirmation: None,
+    }
+}
+
 /// One thing the owner can do: what happened in a sentence and the button
-/// that solves it. An item without such a button is not shown.
+/// that solves it or leads to it.
 pub(super) struct Need {
     pub(super) key: String,
     pub(super) task: Option<String>,
@@ -225,10 +234,7 @@ impl DesktopApp {
             // One cause, one item: a Task once, the same reason of a kind once.
             let cause = match (item_task(item), subject_agent(&item.subject)) {
                 (Some(task), _) => task,
-                (None, Some(agent))
-                    if item.kind != Kind::Stuck
-                        || item.subject.starts_with("turn-stall:agent:") =>
-                {
+                (None, Some(agent)) if item.kind != Kind::Stuck => {
                     format!("{}:{agent}", item.kind.as_str())
                 }
                 _ if matches!(item.kind, Kind::HarnessAuth | Kind::HarnessCheck) => item.cursor(),
@@ -271,11 +277,6 @@ impl DesktopApp {
         let action = main(&item);
         // Kinds that are solved where the work is shown.
         let place = match item.kind {
-            Kind::Stuck if item.subject.starts_with("turn-stall:agent:") => Some((
-                "Open agent",
-                item.wait.as_ref()?.next_step.as_str(),
-                open.clone(),
-            )),
             Kind::HarnessRequest => Some((
                 "Answer",
                 "The agent asks you something and waits for your answer.",
@@ -308,7 +309,22 @@ impl DesktopApp {
                 sentence(item, &action.choice),
                 InboxMsg::Choose(same.clone(), action.clone()).into(),
             ),
-            (None, None) => return None,
+            // Only the owner can repair it, outside of Swarm.
+            (None, None) => {
+                let wait = item.owner_wait();
+                let words = wait
+                    .map(|wait| wait.owner_action.as_ref().unwrap_or(&wait.next_step))
+                    .or(item.detail.as_ref())?;
+                let (button, message) = match (&task, agent) {
+                    (Some(_), _) => ("Open the task".to_owned(), open.clone()),
+                    (None, Some(_)) => ("Open the chat".to_owned(), open.clone()),
+                    (None, None) => (
+                        choice_words("snooze"),
+                        InboxMsg::Choose(same.clone(), snooze()).into(),
+                    ),
+                };
+                (button, words.as_str(), message)
+            }
         };
         let mut menu: Vec<(String, Message)> = Vec::new();
         if task.is_some() || agent.is_some() {
@@ -317,7 +333,9 @@ impl DesktopApp {
             } else {
                 "Open the chat"
             };
-            menu.push((words.to_owned(), open.clone()));
+            if words != button {
+                menu.push((words.to_owned(), open.clone()));
+            }
         }
         if item.kind != Kind::HarnessRequest {
             for other in &item.choices {
@@ -338,24 +356,23 @@ impl DesktopApp {
                 }
             }
         }
-        if !item.outcome_unknown {
-            let snooze = OwnerAction {
-                choice: "snooze".to_owned(),
-                method: String::new(),
-                args: serde_json::Value::Null,
-                confirmation: None,
-            };
+        if !item.outcome_unknown && button != choice_words("snooze") {
             menu.push((
                 choice_words("snooze"),
-                InboxMsg::Choose(same.clone(), snooze).into(),
+                InboxMsg::Choose(same.clone(), snooze()).into(),
             ));
         }
         let title = match (&task, agent, item.kind) {
             (Some(task), ..) => self.task_title(task).unwrap_or("A task").to_owned(),
-            (None, _, Kind::Stuck) if item.subject.starts_with("turn-stall:agent:") => {
-                "Check progress".to_owned()
+            (None, _, Kind::Stuck) if item.subject.starts_with("worktree-removal:") => {
+                "Cleaning up".to_owned()
             }
-            (None, _, Kind::Stuck) => "Cleaning up".to_owned(),
+            (None, None, Kind::Stuck) if item.subject.starts_with("disk-reserve:") => {
+                "Low disk space".to_owned()
+            }
+            (None, None, Kind::Stuck) if item.subject.starts_with("store-writer:") => {
+                "Swarm could not save its data".to_owned()
+            }
             (None, _, Kind::CleanupWorktrees) => "Unsaved changes".to_owned(),
             (None, Some(agent), _) => {
                 let title = self.agent_title(agent);
@@ -377,7 +394,6 @@ impl DesktopApp {
                     .to_owned()
             }
             (None, None, Kind::TriggerWait) => "Automation".to_owned(),
-            (None, None, Kind::LaunchQueue) => "A new chat".to_owned(),
             _ => "Swarm".to_owned(),
         };
         Some(Need {
