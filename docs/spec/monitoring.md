@@ -1,1534 +1,204 @@
 # Monitoring
 
-Monitoring reports bounded facts and freshness. A failed source never invents completion
-or blocks an unrelated source/router path.
-
-The design follows Waku and Paseo:
-
-- one exact-session live stream for immediate facts;
-- one authoritative source owner per lifecycle family;
-- reconnect means readback/reconciliation, not process/session death;
-- a replaying source needs an opaque cursor; otherwise the uncovered interval is a gap.
+Check the Agent generation and the age and coverage of each observation.
+Silence does not mean a turn finished. Missing counters are not zero.
 
 ## Source ownership and health
 
-The current `(agent,generation,family) -> source` map lives in
-[`source_owners`](core.md#events-and-authoritative-sources). Typical assignment:
-
-| Family | Controlled Agent | Observe-only live source |
-| --- | --- | --- |
-| session/turn/message/tool/request/child/goal/usage | native stream | transcript after explicit handoff for granted live families; native paged history stays private |
-| synchronous hook decision | hook only | hook only |
-| process | OS monitor | OS monitor |
-| Git/filesystem | Git/fs monitor | Git/fs monitor |
-
-A hook may own a fact absent from the primary stream; it does not mirror lifecycle the
-stream already owns. Codex native history pages are private queries, not source owners.
-The observe-only rollout reader is separate: after settled exact-subject readiness it
-captures the live edge and commits an explicit `observe` to `transcript` handoff with
-mechanism `rollout_tail` and a gap before publishing normalized live records.
-
-Initial ownership is committed before native I/O. Dynamic handoff uses the plugin
-protocol's single compare-and-swap request: verify predecessor, record final cursor or
-`source.gap`, install successor. The successor publishes only after commit. There are no
-source epochs or independent lifecycle projections.
-
-Health states are `ok|slow|stale|error`. Event-stream silence is not stale by itself; a
-lost transport is stale until reconnect. Stale authoritative lifecycle means current
-turn progress is unknown, never idle/done.
-
-`observer_ready` is a private attach/fence proof, independent of source-open and health:
-it requires the current generation, exact native scope/ref, an applied attach, an
-unknown observe-only Agent, an open observe source and no detach fence. Source health
-updates do not grant readiness. A changed health value updates only health and its
-timestamp; unchanged health emits no event. Health cannot clear a gap, move a cursor,
-transfer ownership or reopen a closed source. Return to `ok` only after verified
-live-edge recovery, retaining the historical gap.
-
-Source lifecycle (`open|closed`), health and the latest committed gap boundary are
-independent fields in the same `source_state` row. Recording a gap does not close the
-source or transfer family ownership. After exact readback and live-edge recovery, health
-may return to `ok` while the historical gap remains visible.
+For each Agent generation, one source owns each event family. Native session
+health comes from the current owners of native events, not from OS or Git
+samples. A healthy stream is open and `ok`. A source can recover while a gap
+in its history remains. See [source ownership](core.md#events-and-authoritative-sources).
 
 ## Process identity and custody
 
-Windows process identity is `(pid,start_time)` using the exact creation FILETIME from
-`GetProcessTimes`. Linux uses `(host_boot_id,pid,start_time)` with `/proc/<pid>/stat` start ticks.
-
-Custody owners are simple strings:
-
-```text
-agent:<agent>#<generation>
-service:<name>
-action:<command-id>
-workspace:<agent>#<target-generation>
-```
-
-A process has one owner. Shared service PIDs belong to `service:<name>`, not every Agent
-using that service.
+An Owner interrupt waits for native confirmation or the end of the turn
+(default deadline: 10 seconds). If neither arrives, the daemon can fall back
+to stopping that generation. An explicit refusal is reported as such.
 
 ### Windows exact
 
-- create suspended, assign per-Agent/action Job without breakaway, then resume;
-- daemon-owned stdio Jobs use kill-on-close;
-- an Agent generation's Job has a name derived from its recorded custody namespace
-  ([data-directory binding](core.md#process-custody-identity)), so a
-  replacement daemon can prove it closed ([restart recovery](configuration.md#accounts-and-configured-capacity));
-- services that must survive daemon restart use separate service custody;
-- force-stop requires the generation's recorded namespace to equal the Store's current
-  namespace. A mismatch returns `process_custody_foreign`, leaves the Job untouched and
-  settles unknown without replay. Restart probing of the recorded name remains read-only.
-  With that binding verified, force-stop directly terminates the generation's named Job,
-  without waiting for the plugin's cooperative stop, recovery or command queue. Startup and this
-  termination are serialized, including when no live runtime entry remains.
-  It waits for the Job to become empty, verifies recorded process identities and
-  drains the native source before settling applied and releasing custody. Missing
-  Job names alone do not prove reader drain or process exit; unconfirmed closure
-  stays unknown. A repeated force after verified closure is an applied no-op.
-  Loss suppression belongs to the force attempt through successful Store stop
-  settlement. Failure or cancellation clears it; if actor teardown already
-  deferred control loss, record the loss and interrupt any open turn.
-- only processes created inside the Job are contained: the Store records PIDs
-  verified inside Agent custody, and a process spawned outside the Job by a
-  broker or service (or attributed to the wrong owner) is invisible to the
-  Store and cannot be terminated safely by PID alone.
-
-Failed-generation exit resolution fences Swarm startup from the initial generation
-snapshot through settlement. Platform liveness checks run outside the Store lock.
-The write transaction compares the observed custody identities with the current
-generation and closed native sources. An Owner assertion retries the observation once
-if those identities changed. Windows checks named Job membership when a Job is
-recorded, along with exact PID and creation time. After the identity comparison,
-the transaction rechecks the Job's active process count with one fixed-size
-query. Exact PID and creation-time checks stay outside the transaction. Linux checks recorded processes
-and the distinct process groups of exited plugins on this boot. Group witnesses
-are read separately from the limit on process identities with unconfirmed exit.
-
-An applied stop requires process exit and reader drain. A running turn ends as interrupted.
-
-Owner interrupt has one 10-second deadline for plugin delivery and confirmation
-that the captured turn ended. A source gap alone is not confirmation.
-A definite refusal settles immediately. If plugin enqueue finds no owned
-runtime, Swarm attempts linked stop custody immediately. Otherwise it
-escalates on expiry only for the same controlled generation and captured
-turn. The missing-runtime path also preserves an empty binding and requires
-no pending input before clearing that generation's custody.
-A proven fallback records the stop on the original interrupt result using the
-custody and drain proof above. Stop interrupts any turn still running.
+Swarm identifies a process by PID and creation time. Force-stop targets the
+generation's Job, not a list of PIDs. A process started outside that Job is
+not covered.
 
 ### Unix degraded
 
-For Linux containers, we recommend a reaping init such as Docker --init.
-
-A process group contains ordinary descendants but a same-user child can `setsid`, and
-the group does not automatically die with the daemon. Until a qualified cgroup/equivalent
-is implemented, capability is `degraded`:
-
-- graceful stop and best-effort kill of known group members;
-- no claim that every descendant died;
-- `stop --force` reports possible orphans rather than clean exact success;
-- degraded custody capability and the `orphan_possible` flag are typed surfaces of
-  `daemon.status` (`workspace_custody`) and the `capacity.released` event.
-
-The stop process proof on Unix covers the recorded process group and known
-members. It retains the degraded custody label and does not assert that a child
-which escaped with `setsid` is gone.
-
-### Adopted/shared services
-
-An owner-run service discovered from its registration is read-only/adopted and is never
-signalled or repaired by Eliot. Managed service custody is separate and stopped only by
-its service lifecycle. Stopping one Agent never signals the shared/adopted server.
-
-`stop` may request an isolated native operation for that Agent's session, and
-never signals an adopted/shared service. The stop is applied only after the
-Agent's own process custody exits and its native source drains. If no terminal
-session result arrives, the outcome keeps that fact unknown while reporting
-`native_session_end_observed=false`. `detach` remains the separate operation
-that releases Eliot control while leaving the session alive. Observe-only
-attachment cannot issue either native stop or other control operations.
+Linux uses the boot ID, PID and process start time. A child can leave its
+process group, so an empty group does not rule out surviving descendants.
+See [Runtime](../swarm/implementation/runtime.md) for process ownership and recovery.
 
 ### Background-process wake candidates
 
-The [automatic background-process wake](automation.md#automatic-background-process-wake)
-uses a fresh, complete custody snapshot. A candidate is a running `child` of the
-Agent generation whose live process tree contains a launch from a native tool call
-of the completing turn. The launch's OS start time (Unix ms) must fall inside the
-call's window. Swarm compares the recorded tool command with the process's argv or
-the full command text of its shell wrapper. Each parent edge to that launch must
-connect live identities in the same custody. This includes ancestors such as Cargo
-or npm and descendants started after the tool call returned.
-
-Codex and Claude report their own tool start and end times (`native_at_ms`). When
-both edges are native, a helper they start after the call ended is outside the
-window under any daemon load, and the lower bound allows only for process start
-rounding: 16 ms on Windows, one second on Linux (whole-second `btime`). Every other
-call uses commit times: OpenCode, Muse and Antigravity, or a frame without a native
-time. Its lower bound is one second further below the `tool.started` commit. Commit
-lag has no fixed bound, so under heavy Store load a job spawned earlier than that
-margin is missed, and the window can include starts between tool exit and
-`tool.completed` commit. Those starts still need launch evidence. The wake
-row records the `tool_time_basis` (`native` or `commit`). A call with no recorded end covers one
-second after its start, because a harness starts its own helpers at turn end.
-
-A `tool.started` fact with `native_background` declares a harness-owned background
-task. A start with `native_auto_background` declares the same when the call has
-no `tool.completed` in its originating turn. An open native background task blocks
-arming when its window contains the candidate's start, even if another window supplies
-launch evidence. For `native_background`
-tasks, `tool.background_ended` closes the task window and allows another check for
-attached survivors. An auto-backgrounded call with `native_wake_scope: "process_tree"`
-also covers descendants of processes bound exclusively to that call. The harness's
-wake still covers that tree after the task ends (#916).
-
-On Windows the Agent's Job can retain processes after their parents exit. The
-live chain stops at a missing, exited or reused parent. An explicitly started
-survivor can still match the recorded invocation, including a command inside an
-exited shell wrapper. A detached helper with no matching launch in its live chain
-cannot arm from Job membership alone. On Linux custody is a process group, so the
-chain (at most 16 links) must also reach the live `harness`. Neither chain may pass
-through the `plugin`. A candidate must
-also not be harness-owned: console hosts, harness runtimes, language
-servers, or Swarm or configured MCP servers. A configured MCP server matches by its
-program and arguments, never by a generic launcher name such as `npx` or `node`.
-When a candidate's ancestor also qualifies, the ancestor wins. On Windows Swarm opens a query handle to the armed
-identity and keeps it only once the wake commits, so the exact exit code survives the harness closing
-its own handle. A refused or failed arm and every retirement close
-it. Without a handle (after a restart or a failed open), each check probes the
-exact PID and creation FILETIME directly and reopens the handle while the process
-runs, so exit detection does not depend on the monitor target. An exit observed
-without a handle has an unknown code unless custody recorded one; on Unix the
-exit code is always unknown.
-
-Known limits:
-
-- Missing or truncated command facts, shell expansions and commands hidden in scripts
-  may leave a survivor unattributed.
-- The substring server exclusions in `is_harness_owned_process` can exclude a
-  wrapped command such as `cargo test -p eliot-mcp`.
-- A survivor whose Claude background task ends during a later turn is not woken,
-  because the newer turn makes the earlier one ineligible to arm.
+After a successful or failed turn, Swarm can arm one wake. A complete
+process sample must link a surviving tree to a tool invocation from that
+turn by command and start time. Membership in the process family alone
+is not enough. Swarm prefers a qualifying ancestor over its descendants.
+When a harness background task ends, Swarm can check again for survivors
+outside the harness's own wake scope.
+See [background wakes](automation.md#automatic-background-process-wake).
 
 ## Process observation and terminal ordering
 
-The OS monitor is authoritative for process start/exit/stats. A plugin may register a
-PID only if host verification places it inside that Agent custody. Enumeration and
-plugin registration upsert one identity. Plugin, harness and workspace-runner rows also
-append one `process.started` event and, on departure, one `process.exited` or
-`process.unknown` event. An enumerated descendant (`child`) is a registry row only:
-`processes AGENT` and stats show it, and a heavy one surfaces as `activity.heavy`. A
-child promoted to harness gets its start event at promotion. Process pages also
-report the cumulative number observed and exited as children for that Agent
-generation and scope. These counts survive child-row retention. An upgraded
-Store seeds them from the child rows it still holds.
+`swarm processes AGENT` lists process records. `swarm stats AGENT --json` reports
+sampled CPU time in nanoseconds and RSS in bytes. Samples expire after four
+seconds. Partial samples can show individual processes but not totals.
+A missing process in a partial scan does not establish exit.
 
-The plugin host removes an empty instance directory on exit. Old Runtime
-temporary directories are removed only when the runtime no longer uses them.
-
-Process exit does **not** immediately imply session/turn loss. It races buffered stdout
-and final native events:
-
-1. mark the process exited and stop accepting new native work for that generation;
-2. drain the authoritative source to EOF or one bounded terminal deadline;
-3. commit any terminal native fact first;
-4. if EOF/deadline provides no terminal fact, commit `source.gap` for the uncovered
-   tail;
-5. only then emit `agent.lost` when exact/shared readback proves control is gone.
-
-The loss records its cause: `root_exited` for a spontaneous plugin root
-exit (the observed process exit with its numeric code and redacted stderr
-tail), `owner_marked_lost` only for an explicit Owner assertion of loss, and
-otherwise the settlement path's own cause: `stream_eof_without_session_terminal`
-when the reader reached EOF with no terminal fact and no observed exit,
-`stream_task_failed` when the reader task itself failed,
-`plugin_owner_closed_without_session_terminal` when the Owner channel closed, including a reader timeout after the channel closed,
-`daemon_force_exit_without_session_terminal` for a daemon force-stop,
-`plugin_startup_exit` for a failed start, or the stop's own exit
-(`stop_exit_without_session_terminal`,
-`force_stop_exit_without_session_terminal`) when the bounded process/source
-proof did not complete and the generation is settled as lost. When both stop
-proof facts commit, the Agent is stopped and the stop is applied even if no
-native session terminal arrived.
-The drain detail (which gap the reader hit, including
-`root_exit_source_failed`, `root_exit_drain_timeout`,
-`owned_exit_source_failed` and `owned_exit_drain_timeout`) stays on
-`source.gap`. For a Swarm setup failure before the plugin handshake,
-`plugin_startup_setup_failed` is reserved for source-gap diagnostics. The start
-command carries `origin: swarm` and the failing `swarm.start.*` location.
-
-For a controlled start/resume, a plugin may report a positively observed native endpoint
-exit after its reader has closed and finished. The daemon preserves the command outcome
-as `unknown`, drains the plugin source, and marks the Agent `lost` only after the owned
-plugin process tree is confirmed cleaned up. An unconfirmed endpoint or cleanup leaves
-the generation starting/unknown.
-
-Closing or losing the Codex observer's held rollout reader is not native thread-terminal
-evidence and does not emit `session.ended` or `agent.lost`. Controlled owned-process
-loss still drains its captured generation and finalizes it through the controlled path;
-observer attachment or reader health cannot suppress or manufacture that lifecycle.
-
-A timer such as “three seconds without `session.ended`” is never terminal evidence by
-itself. On degraded Unix, lost session control may coexist with `orphan_possible`.
-
-Process stats are ephemeral and do not count as model progress. Unknown exit code stays
-unknown, never zero.
-
-The process view is available through `processes AGENT`, `stats AGENT` and
-`show AGENT.observation`. CPU counters are nanoseconds; RSS is bytes. Samples carry
-their timestamp, completeness and a four-second freshness window. Missing or stale
-values remain null. Liveness reports committed native facts separately from OS samples;
-waiting for an approval/question is not a stall caused by missing model output.
-
-Managed preparation uses the same process registry with owner
-`workspace:<agent>#<target_generation>` and source/family `workspace_process`.
-`show` and `top` include it under `observation.workspace`; `processes --scope workspace`
-pages the exact owner, including target generation 1 while the Agent remains 0.
-Each Git/setup runner supplies initial and final OS samples from its captured custody.
-An empty or complete snapshot for one runner never proves an absent historical process
-exited. Persist only supplied verified records; restart retains unresolved rows as
-unknown. The workspace source remains open across steps and later removal. Exact
-removed/retired lifetime closes it only when no running/unknown rows remain; otherwise
-the retained source is stale. Neither PID discovery nor preparation grants native control.
-
-Windows keeps `host_boot_id` in process records and the database key for compatibility.
-Readers match PID and creation FILETIME and reuse the stored key when updating legacy
-rows. New Windows identities carry the placeholder `windows`. Verified Job membership
-still binds owned processes. Observer query handles cannot extend owned execution.
-
-```sql
-CREATE TABLE processes (
-  host_boot_id TEXT NOT NULL,
-  pid INTEGER NOT NULL,
-  start_time INTEGER NOT NULL,
-  owner TEXT NOT NULL,
-  role TEXT NOT NULL,
-  state TEXT NOT NULL,
-  exit_code INTEGER,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(host_boot_id,pid,start_time)
-);
-CREATE INDEX processes_owner ON processes(owner,state);
-```
-
-### Sampling work
-
-On Linux, each monitoring sweep shares one bounded host-process enumeration
-across its current targets; elsewhere each target still samples independently.
-Capture the target set first;
-validate each captured group leader before and after enumeration, and defer new targets
-to the next sweep. Retain full process identities, known-identity refresh and per-generation
-publication. Apply the scan cap once and member caps per owner, retaining known identities
-first. A scan failure remains unavailable; truncated/stat-error coverage is incomplete,
-and an omitted process is not proof of exit. Keep timestamps truthful and release the
-sweep snapshot after use. This does not strengthen Unix containment or replace Windows
-Job observation.
-
-Unchanged process observations still validate generation, source, ownership and
-the full process identity, but do not rewrite process or source rows. Their durable
-`updated_at` records the last changed process fact; exited child rows older than the
-event retention window are pruned ([core](core.md#retention)); the monitor retains each
-accepted sample and its freshness in memory. Process read views overlay the cached
-sample timestamp only when identity, owner, role, state and exit code still match
-the durable record, never advancing it past an actual accepted sample. Restart
-has no cache and exposes the retained timestamps. State/role/exit-code changes
-still commit before publication, and workspace-source closure is checked even
-when the sampled records are unchanged.
-
-## Starting processes
-
-These rules apply to plugins, services, hooks, scripts, checks, Git and workspace setup:
-
-- resolve executable to a full path; pass argv/cwd/env separately; never add an implicit
-  shell;
-- containment is installed before execution;
-- only intended child handles are inheritable;
-- long input uses stdin/private files, never argv;
-- Eliot text is UTF-8 without BOM and LF;
-- Git has prompts/editor disabled;
-- environment follows the minimal/inherit policy and Windows keys merge
-  case-insensitively;
-- running script/hook/plugin paths are never overwritten;
-- cleanup/fingerprint/setup resolves paths under an allowed root and rejects `..`,
-  symlink/reparse-point escape, alternate streams and devices;
-- Windows file/SQLite handles are closed before replace/delete in tests and cleanup.
+Process exit and the end of a turn are separate facts. The daemon drains
+the native stream before reporting a lost session: a final event can still
+be in flight. An unknown exit code is not success.
 
 ## Workspace preparation
 
-`launch [--worktree [BRANCH]] [--base REF]` is pre-start work over one
-durable row. A requested `BRANCH` always wins; a bare `--worktree` generates
-the standard branch below. A top-level Owner launch in a registered project
-whose `workspace` setting is `worktree` (the default) gets its own prepared
-worktree without any flag. Workers share their parent's worktree by default
-and can explicitly request a [managed child worktree](coordination.md#claims-and-hierarchy).
-
-```sql
-CREATE TABLE workspaces (
-                 id TEXT PRIMARY KEY NOT NULL,
-                 agent INTEGER UNIQUE REFERENCES agents(id),
-                 target_generation INTEGER NOT NULL CHECK(target_generation >= 0),
-                 start_command_id TEXT REFERENCES commands(id),
-                 project TEXT NOT NULL, repo_path TEXT NOT NULL, repo_common_dir TEXT NOT NULL,
-                 requested_branch TEXT NOT NULL, base_ref TEXT, base_oid TEXT NOT NULL,
-                 worktree_path TEXT NOT NULL, frozen_setup TEXT NOT NULL,
-                 phase TEXT NOT NULL CHECK(phase IN ('creating','setup_ready','setup_running','ready','unknown','failed','removing','removed')),
-                 setup_index INTEGER NOT NULL DEFAULT 0 CHECK(setup_index >= 0),
-                 outcome TEXT, updated_at INTEGER NOT NULL, original_preparation TEXT,
-                 branch_reservation INTEGER NOT NULL DEFAULT 1 CHECK(branch_reservation IN (0,1)),
-                 process_json TEXT CHECK(process_json IS NULL OR json_valid(process_json)),
-                 archive_oid TEXT,
-                 CHECK ((agent IS NOT NULL AND target_generation>0 AND start_command_id IS NOT NULL)
-                     OR (agent IS NULL AND start_command_id IS NULL AND id LIKE 'task:%'
-                         AND phase IN ('creating','ready','unknown','removed')))
-             );
-CREATE INDEX workspaces_git_repo ON workspaces(repo_common_dir);
-CREATE INDEX workspaces_start_command ON workspaces(start_command_id);
-CREATE UNIQUE INDEX workspaces_agent_path ON workspaces(worktree_path) WHERE agent IS NOT NULL;
-CREATE UNIQUE INDEX workspaces_live_path ON workspaces(worktree_path) WHERE phase<>'removed';
-CREATE UNIQUE INDEX workspaces_live_branch_reservation
-                 ON workspaces(repo_common_dir, requested_branch)
-                 WHERE phase <> 'removed' AND branch_reservation = 1;
-```
-
-The row belongs to the generation that the pending launch/resume will dispatch, while
-the Agent itself may still be generation 0 or the previous terminal generation.
-Admission resolves `REF^{commit}` locally, without fetch, and freezes the resulting OID.
-It also freezes each note/setup file as bounded bytes or canonical allowed
-`path+size+digest`; dispatch verifies the digest before executing.
-The current opt-in creates a new branch; an existing branch is rejected rather than
-reset or renamed, as is a branch that collides with the branch namespace (an
-existing `atlas/a1` blocks `atlas/a1/work`, and vice versa). Managed worktrees also
-reserve each `<project>/<agent>` ref parent to one worktree, so an explicit sibling
-branch under that parent is refused. An explicit `--base`
-wins; an omitted `--base` means local `HEAD`. Repository common-directory
-identity is frozen alongside the source checkout.
-
-One naming standard, implemented once in the shared core and finalized in the
-Store with the admitted Agent ID:
-
-- `project`: the project's logical name as a slug (the owner's `[desktop]
-  display_names` entry, else the repository name of its `origin` remote,
-  else the folder of the repository's main checkout); registration IDs name
-  nothing a person reads and are never used;
-- `branch`: `<project>/<agent>/work`; the project and Agent ID are slugs, and
-  the Agent ID is unique;
-- `worktree path`: `<data_dir>/worktrees/<project>/<agent>-<task-slug>`.
-  The task slug remains an ASCII, bounded slug of the launch prompt's first line
-  (`task` when empty), and is used only for the worktree path. Explicit branch
-  names continue to win without renaming.
-
-A requested branch name still wins, but even an explicit branch lands in the
-standard directory. Generated names are readable, unique per
-Agent, and never derived from caller command-id syntax: uniqueness comes from
-the admitted Agent ID, which no caller supplies. Windows device names
-(`aux`, `con`, `nul`, `com1` and the like) are escaped, and the complete
-destination path stays inside the Windows length limit, so generated names
-are always launchable. The daemon freezes a unique
-readable placeholder under the same parent; the Store finalizes the exact
-branch and leaf with the admitted Agent ID before the row is inserted, so
-same-ID retries read back the retained preparation instead of preparing a
-second worktree. `swarm show` carries the standard branch and worktree through
-the Agent's retained `branch` and `workspace` fields.
-
-Flow:
-
-1. create/retain the Agent projection and workspace row for `target_generation` with
-   phase `creating`;
-2. run `git worktree add` against the frozen OID with sparse checkout disabled;
-3. verify the exact path, branch, frozen HEAD and empty porcelain status
-   including untracked and ignored paths. Set `phase=setup_ready`, `setup_index=0`;
-4. before setup entry `i` starts, commit `phase=setup_running`, `setup_index=i` and its
-   frozen argv/file identity; only then spawn it in
-   `workspace:<agent>#<target_generation>` custody;
-5. exact success commits `setup_ready,i+1`; after the last entry, commit `ready`;
-6. only a `ready` row whose target generation matches the start command permits that
-   generation's native dispatch.
-
-A fresh launch with no setup may reuse its final Git identity readback when
-the same preparation operation just committed the exact `ready` row. The
-daemon still checks that row and generation at dispatch. An external checkout
-or HEAD move after that readback and before dispatch can escape detection in
-this interval. A recovered `ready` row, a Resume, and a launch that ran setup
-get a fresh Git identity readback before dispatch.
-
-A preparation error with an exact creation marker proving no Git write or setup
-dispatch settles the command and workspace with the original error code and message.
-A refused Resume restores its exact prior `ready` marker. Later Resume attempts
-verify Git and worktree identity again before native dispatch.
-A terminal Agent may resume its retained managed worktree after a local branch switch
-only when the exact registered path still belongs to that workspace, the repository
-and reciprocal Git registration still match, and the registry branch agrees with
-symbolic `HEAD`. A changed branch requires attribution to the preceding
-generation and a clean tracked state. Git-ignored `target/` can remain during
-this readback. Untracked and other ignored files still block it.
-With Git 2.54 or newer, the managed Agent's process environment registers a
-reference-transaction hook. The same Rust handler on Unix and Windows captures
-the committed HEAD target and matching reflog entry in the exact worktree's
-Git metadata. It receives Git's phase and stdin; input beyond 64 KiB or
-invalid UTF-8 is not checkout evidence. The hook is advisory. It invokes the
-bound executable directly when Git permits it; on Unix Git can invoke a
-quoted UTF-8 executable path without an embedded Swarm shell program.
-Windows still requires direct execution. When Resume prepares the checkout
-after custody closes, the Store binds the observed branch to the applied
-start of that generation and retains it in the workspace outcome.
-The Store also accepts retained structured `git switch` facts from Codex and can
-read a literal Git command from a retained Codex shell receipt with an absolute
-working directory and a zero exit code. On Windows this includes a top-level
-switch in PowerShell after a literal `git fetch` and its exit-code guard. For a
-Claude or OpenCode shell result, both events must identify a shell tool and the adapter must
-report a successful completion. Claude Bash uses its false `is_error` verdict,
-including the native default when omitted. The Store recognizes one
-direct `git switch` or `git checkout` with a literal branch operand, including
-branch creation with a literal start point, or `git branch -m` for the current
-branch. It resolves an optional leading
-`cd <directory> &&` and a Git-global `-C <directory>` against the shell's native
-working directory before comparing the checkout path. Claude records the
-completion-time shell session directory, corroborated by its start hook.
-The literal directory operands above establish a command-specific override.
-OpenCode uses the native shell working directory and a verified local zero exit.
-Paths requiring shell expansion, alias resolution, or parent traversal fall
-outside this attribution grammar.
-The bounded HEAD reflog must contain a continuous sequence of switches or current-branch
-renames from the saved branch to the observed branch. Each transition requires
-its own matched Git receipt or native tool receipt. Native receipts are matched
-in order within the tool's start-to-completion window, allowing one second for
-reflog timestamp precision. The indexed lookup scopes
-the preceding generation's starts from its retained start to the observed checkout
-window. Only matched candidates count toward the evidence limit. The prior branch is the branch in
-the preceding generation's durable ready outcome; the requested branch remains the
-frozen cleanup identity. Resume starts on the observed branch. Native receipts
-require recognized shell syntax and foreground execution. A matching different Agent bound to the same
-worktree is named with its generation;
-OS Git changes without a matching native principal remain explicitly external or
-unattributed. A dirty checkout, detached or inconsistent HEAD, duplicate or incomplete
-registration, or changed owner or path remains refused, with both branch names in the
-reason when both were observed.
-Recovery of a pending Resume reuses the same checkout and attribution checks
-as dispatch. If the drift was already recorded, the branch and HEAD must still
-match that receipt. For accepted drift, `workspace.ready` carries `data.outcome.result.branch` as the
-observed branch and `data.outcome.result.branch_drift.original_branch` plus
-`data.outcome.result.branch_drift.observed_branch`; the persisted workspace outcome
-retains the same fields. Existing command-authority checks continue to govern who may
-resume the Agent.
-A Ready Resume whose retained marker cannot prove a no-write refusal settles
-unknown on a preparation error, retaining the error and fencing native dispatch.
-
-A lost Git response is settled by exact worktree/path/branch/OID readback. A failed
-checkout can leave its new Git branch after Git has removed the worktree. Cleanup
-requires the creation command's branch reflog marker, the frozen tip and no other
-registration. Rollback checks a newly created worktree with porcelain status and
-removes it with ordinary Git removal before compare-deleting the exact ref.
-With quiescent custody, a rollback refusal or failed readback settles the launch
-as failed. The launch diagnostic retains the verification failure and any
-separate rollback failure. Unremoved artifacts remain available for cleanup.
-A definite native start refusal uses the same guarded rollback once the owned
-generation has exited and drained. A native refusal can also arrive on the
-launch's linked first input. OpenCode's
-native model-unavailable terminal schedules a generation-bound stop when the
-linked turn did no work, the newly managed checkout ran no setup, and no other
-command or turn used the generation. The daemon logs the native refusal reason.
-After proved process exit and source drain, it removes the clean checkout at
-the original branch tip. The branch remains available for guarded branch
-cleanup. Concurrent use, changed files or refs, and uncertain custody leave the
-checkout available for inspection.
-A failed checkout reports its exit code once readback proves that the checkout and
-branch are absent. A setup entry
-has no generic readback: after restart or lost process result, `setup_running` becomes
-`unknown` unless exact platform evidence proves the process never started. It is never
-rerun. The worktree and its preparation error remain available for inspection.
-
-Cancellation stops the current custody. Native start never begins from a non-ready or
-wrong-target-generation workspace. Removal requires terminal Agents and a clean
-checkout apart from allowed relative scratch paths. Worktree removal preserves
-the local branch name and exact tip, including for an unmerged branch.
-Cancellation is committed before signalling custody and serializes with process spawn.
-Force shutdown records a diagnostic if a direct cancellation cannot be settled.
-After restart, an exact start/stop cancellation binding on an unknown creation
-settles when the durable `native_git_write_dispatched=false` marker rules out a Git
-write and the creation stage rules out setup dispatch for that attempt. Recovery
-retains uncertainty and the original bindings when Git or setup effects may have
-occurred. It never repeats either effect.
-An invalid cancellation candidate remains unresolved and records
-`workspace.cancel_recovery_skipped`. Recovery continues with the remaining rows.
-On Windows, step completion waits for the owned Job to empty. On supported Linux,
-successful leader completion and an empty observed process group permit degraded
-completion; escaped descendants remain possible. A signal-zero group query is
-observation only and never grants permission to signal a stale numeric PGID.
-`daemon.status.workspace_custody` describes the current host's capability, not a
-retrospective assertion about historical commands. Unknown prior Unix custody after
-daemon replacement cannot be promoted to an exact stopped result.
-
-Runtime operation slots retain current preparation/cancellation/removal evidence and
-unconfirmed process quiescence. Obsolete or settled slots retire only after all
-operation, cancellation and run references release them, under the same lookup and
-startup/cleanup serialization used for registration. Durable removed rows remain;
-they do not require an idle runtime slot. Recovery and FORCE cleanup consume bounded
-pages of pending preparations, selecting actionable phases before allocating slots.
-
-`worktree.remove` uses normal command admission. Cleanup planning and apply use
-the same eligibility checks as direct removal. The Store checks the terminal owner,
-overlapping borrowers, current assignment binding and settled preparation in the
-transaction that sets `removing`. Admission to the checkout or its descendants
-stops at that phase until settlement. Removal requires at least 60 seconds since
-the last owner or borrower ended. Git must confirm the exact managed repository,
-worktree and branch identity, plus a clean index and worktree apart from regular
-untracked or ignored files in frozen scratch paths. A refused removal carries
-its stable code, the originating bounded and sanitized message, and the failure
-location in `where`.
-The cached path inventory includes Git links. Cleanup accepts empty or absent
-submodule directories and retains populated submodule checkouts.
-Cleanup checks tracked state and separately streams the untracked and ignored
-path inventories under the Git listing limits. When scratch is present, it
-rechecks the inventories and worktree identity before authorizing deletion.
-
-Removal rechecks Git, deletes approved scratch files and runs ordinary
-non-force `git worktree remove` with its final clean check. No exclusive
-filesystem write guard is established and no directory permissions are
-changed or restored: custody and the Git checks above are the whole gate,
-and when they fail — a dirty tree or a live writer holding the checkout —
-removal is refused and the checkout is kept.
-Exact path and registration absence plus the retained branch settle `removed`.
-Before dispatching Git removal, Swarm records the branch tip and requires the
-same tip in the final readback, including after restart.
-For an already missing checkout, Swarm requires two absence observations at
-least 15 seconds apart from the same readable parent before removing the
-stale Git registration or settling the row. For a matching unlocked, prunable
-registration, the bounded runner invokes non-force `git worktree remove` for
-the exact missing path, then re-reads the registration and branch. An unavailable
-parent keeps the row unsettled. When the registration and branch are already
-absent, verified absence settles `removed` without dispatching Git writes. The outcome records
-`directory_absent_before_remove`, `branch_absent_before_remove` and
-`branch_retained: false`. A confirmed disappearance also includes the last
-available retained Git observation, which can show that the checkout had
-changes before it vanished. The daemon's missing-worktree reconciliation
-admits one removal at a time and advances after the command settles.
-If the frozen source checkout is also absent, removal may read the Git registry
-through a surviving checkout only after the source path is confirmed absent from
-the same readable, pinned parent and that checkout resolves to the frozen
-repository common directory. The source path is rechecked after Git readback.
-Unverifiable source or target absence, or a changed common-directory identity,
-keeps removal unsettled. An already absent target registration settles without
-a Git write. Both the removal probe and its final readback compare Git paths
-using the platform's workspace identity rules. Branch readback still follows
-the retained-tip or prior-absence rules above.
-An old failed or interrupted removal whose folder is gone settles at daemon
-start when the folder, its Git registration and the branch are all absent, or
-when the source repository is absent at its recorded paths; the outcome records
-the reason and the Inbox entry leaves. A present or unreadable folder stays
-visible. A recorded tip that the project's present checkout still has and no
-ref holds is pinned under `refs/eliot/archive/` first.
-A `worktree.remove` that a previous daemon left `queued` behind the
-repository write lane is re-admitted by restart recovery, so it is
-dispatched in order and never strands later launches in the same
-repository.
-
-Keep the row so a later resume cannot treat the deleted checkout as an
-ordinary shared workspace. A deadline or failure after
-possible mutation is `unknown` until exact readback proves removal. No effect is
-replayed.
-Before filesystem changes, wait for the checkout's terminal Git sources to drain and
-close, including subdirectory borrowers. This orders final hint attribution before
-removal cleanup and prevents a stale observation from recreating removed provenance.
-
-A workspace identifies the concrete checkout, branch and frozen base OID, using
-the existing preparation receipt when Swarm creates it. The receipt preserves the
-creating Agent and generation. The current workspace binding to a manager
-assignment is independent of that receipt. Workers share the manager's prepared
-worktree through the parent link. Cleanup planning, cleanup apply and worktree
-removal respect the current binding and nonterminal borrowers. Releasing the
-assignment preserves the preparation receipt and any existing borrowers.
+`swarm launch --worktree [BRANCH] [--base REF]` requests a new branch.
+With a bare `--worktree`, put `--` before the prompt. The Owner can use
+`workspace.list` to find the Agent, branch, path and preparation state.
+`swarm processes AGENT --scope workspace` shows preparation processes,
+even before the Agent starts. See [Workspace](../swarm/implementation/workspace.md)
+for creation, resume and cleanup.
 
 ## Git and filesystem monitor
 
-The current increment shares one Git monitor per admitted live worktree, which must
-be the exact Git worktree root. Monitoring commands use a hermetic read-only Git invocation:
+`swarm git-status AGENT` (`agent.git`) reads the current generation's cached
+worktree observation. Filesystem notifications prompt a Git read; they do
+not identify an edit. Check these fields separately:
 
-```text
-git -c core.fsmonitor=false --no-optional-locks <command> ...
-```
+- `available`: the sample is usable. Its `ttl_ms` is 306,000 under a quiet,
+  healthy watch and 4,000 otherwise. A failed read or clock regression can
+  make cached data unavailable before it expires.
+- `complete`: dirty-path coverage. An empty partial list does not mean clean.
+- `base_complete`: coverage of committed paths relative to the workspace base.
+- `history_complete` and `history_gap`: commit coverage since the previous
+  baseline. Missing or rewritten history can leave a gap.
 
-Current local monitoring invocations use dedicated leaf custody. Windows installs a private Job's
-`ActiveProcessLimit=1` before resuming the suspended Git process. The runner resolves the
-actual installed executable, such as `mingw64/bin/git.exe`, rather than a launcher that
-needs a child process. Linux requires equal real/effective/saved nonroot UIDs, no
-capabilities, `PR_SET_NO_NEW_PRIVS` and irreversible `RLIMIT_NPROC=0`. Root/privileged
-Linux and other Unix contexts return explicit unavailable; there is no unfenced retry
-or fallback. These restrictions apply to Git reads, not normal harness/plugin custody.
-
-Workspace identity, branch and worktree registry reads use a fixed allowlist
-of Git built-ins that cannot invoke filters, executable aliases or merge
-drivers. They use the same leaf custody, deadline and output bounds without
-starting a separate executable-configuration probe. Reads of worktree content
-and commands that can invoke configured drivers retain that probe.
-
-That skip is intentional: an unreadable configuration, an ambiguous
-`filter.unset`/`filter.unspecified` name, or executable configuration beyond
-the observation bound no longer refuses these metadata reads. The allowlisted
-built-ins never consult filter, alias or merge-driver commands, so the probe
-would only add spawns without removing any execution path. An unreadable
-configuration still fails the read itself through Git's own exit status,
-which callers report as a read failure rather than a successful observation.
-
-Diff/log commands additionally pass `--no-ext-diff --no-textconv`. Monitor-built Git
-commands also set `core.safecrlf=false`, so a CRLF conversion warning for a dirty file
-under `core.autocrlf` is not read as a failure by the leaf fence; none of them checks
-files into the index, where that setting applies. The daemon sets
-`GIT_TERMINAL_PROMPT=0`, disables editors and aliases, and never invokes repository
-hooks, fsmonitor helpers, external diff drivers or textconv filters. It never permits an
-unapproved/custom remote-helper scheme: any optional network read uses an
-owner-configured remote whose complete effective URL set passed the validation in
-[automation](automation.md#actions-are-commands). Approved built-in Git transports may
-use Git's normal transport helper internally; “disabled remote helpers” never means
-silently disabling the configured HTTPS/SSH transport itself.
-
-- refresh on debounced filesystem invalidation or new native file hints, at most
-  once per 2 s;
-- `status --porcelain=v2 --branch -z` for current state;
-- index entries are parsed as a NUL-delimited stream under record-count,
-  record-size, memory and time bounds. Listing-limit errors report the observed
-  record and byte counts and the applicable limit. The daemon logs the first
-  observation of a listing-limit error for an active worktree. Filter attributes
-  are checked in bounded path batches and a second index digest fences the sample;
-- bounded `log --no-ext-diff --no-textconv` on HEAD movement from the last stored HEAD,
-  so commits made while daemon was down are recovered; no prior baseline yields an
-  explicit gap;
-- committed-but-unmerged paths are computed with
-  `diff --no-ext-diff --no-textconv` against frozen `base_oid` when available;
-- remote refs change only after explicit safe fetch or optional validated read-only
-  `ls-remote` poll;
-- for controlled root managers on a topic branch, the sampler also reads the
-  locally recorded `origin/HEAD` and its tip through the pinned Git directory.
-  It uses bounded loose or packed refs and starts no additional Git process
-  for sampling. A changed tip or observed deletion of a verified recorded
-  base branch emits `git.upstream_moved` for branch dependence checks. First
-  observation establishes a baseline. A missing observation during an
-  opt-out, final flush or read failure preserves the last verified refs.
-  The first sample of a new generation can reuse retained refs for the same
-  Agent and checkout.
-- slow status backs off and reports source health;
-- monitor never writes index, refs or objects.
-- an unchanged probe writes no Store rows: with no relevant native hints, Git events or
-  attribution changes, the source cursor stays put (global event high-water is not
-  persisted), and the workspace HEAD baseline changes only on a HEAD transition.
-  Hint pages select that Agent generation's exact completed native file changes before
-  applying their row and byte bounds; unrelated journal traffic cannot starve later hints.
-  A process-local watermark rejects samples older than the last accepted observation,
-  including no-op observations. After restart, retained Git views and HEAD transitions
-  provide the durable lower bounds; an unchanged observation needs no durable heartbeat.
-
-Git hint normalization rejects symlinks and reparse points in every path component,
-including junctions to directories inside the worktree. On Windows, existing ordinary
-relative hints can be opened without reparsing from the root pinned for that probe.
-The final path must have the canonical worktree root as a case-sensitive component
-prefix. A missing name or path uses ordinary normalization. Other hint-open errors,
-including transient errors such as sharing violations, make the Git probe unavailable.
-
-The monitor skips periodic Git reads for an idle checkout with a complete sample
-under a healthy filesystem watch. The next reconciliation becomes due after
-300 seconds even if notifications are silently lost or a change is outside the
-watch, including external Git configuration and ignore files. A
-new binding, a native file hint or filesystem invalidation schedules a new
-read. Active bindings, incomplete samples, and unavailable or degraded watches
-keep periodic reads at least 2 s apart without submodule recursion. Slow/error
-probes back off up to 30 s. A binding's final read (its generation is
-terminal and its native stream closed) bypasses that backoff but keeps the 2 s minimum,
-and the stream's committed `source.closed` wakes the poller, so a stopped Agent's Git
-source closes within one probe interval even when its workspace is not a Git
-repository. Restart recovery also closes a retained Git source for an ended
-generation when owned exit and reader drain or exact restart custody prove its
-process family is gone. When restart has made the ended generation's final read
-unrecoverable, recovery appends one explicit unavailable Git/file interval for
-any unread native file-change hints, from the committed cursor through the last
-retained hint. It preserves the prior gap metadata and events, the cursor, and
-all existing observations. It closes with stale health and records no readback
-or edit attribution for that interval. Without exact custody or valid Git source
-binding, the source stays open and blocks
-[Agent deletion](api.md#agent-and-daemon-read-views).
-CLI reads return the cache without forcing a scan.
-The target requirements above remain binding. `git-status AGENT` / `agent.git` returns
-the current generation's cached view; `edits AGENT` / `agent.edits` pages retained
-attribution, including historical generations for an authorized owner.
-
-Native filesystem invalidation watches the admitted root on Windows/Linux. A
-linked managed checkout also watches its verified Git admin directory and the
-shared refs and metadata. Linux registration disables symlink following.
-Notifications coalesce into read hints. Access-only activity is ignored. Backend
-errors, rescan notices, and changes to watched bindings mark the watcher degraded
-and restore polling while registration is retried. Git readback remains
-authoritative for facts and containment. Notifications never count as model progress.
-Windows zero-byte overflow completions and `ERROR_NOTIFY_ENUM_DIR` both
-arrive as rescan notices. Linux inotify queue overflow also requests a rescan.
-
-The Git view exposes `filesystem_invalidation.state`: `healthy` means an active watcher
-without reported degradation; `degraded` means an active watcher reported an error/rescan;
-`unavailable` means an active watch slot has no watcher; `inactive` means the
-watch slot is inactive or absent. Nested `retry_after_ms` reports the remaining watcher
-retry delay for degraded/unavailable states and is null or absent otherwise. This is
-independent of the top-level Git probe retry delay and cache `available`/coverage fields;
-watcher degradation alone does not invalidate a usable Git sample.
-
-Freshness and coverage are independent. The view exposes `observed_at`, `age_ms`,
-`ttl_ms`, `available`, `clock_regressed`, `retry_after_ms`, `error` and `source`.
-The TTL is 306,000 ms for a sample taken under a healthy watch with no pending
-invalidation, and 4,000 ms otherwise. The observation timestamp is the actual
-Git read time.
-No sample, a probe/monitor error, clock regression or an expired sample makes the view
-unavailable; cached values may remain visible as diagnostics. An available sample can
-still have `complete=false`. The persisted `git.changed` representation is budgeted to the
-single-event bound: when the accepted snapshot cannot fit, the Store persists the
-deterministically sorted dirty prefix (then committed paths) with `complete=false`, forcing
-`base_complete=false` when committed paths were cut, so a large legitimate tree still
-commits instead of failing every poll. The persisted view also carries `view_digest`, the
-digest of the full canonical view, so a change outside the retained prefix still commits a
-new view. Commit delivery uses a durable OID ledger scoped to one Agent generation,
-independent of retained `git.committed` events and dirty coverage. Migration seeds it from
-retained events for open Git sources on current Agent generations. The ledger and each
-new commit event are written in the same Store transaction; event pruning does not permit
-redelivery. An OID delivered before a rewind remains suppressed if it reappears later in
-that generation. Source closure or a generation replacement clears its entries.
-A partial persisted view neither replays nor gates a commit. A repeat poll compares equal
-and writes nothing.
-
-The cached `agent.git` view includes `line_counts` only when the workspace work probe
-has complete status and a usable base. It reports files changed, insertions and deletions
-against that workspace base; a missing or partial work probe leaves the field null.
-These are workspace measurements, not per-Agent authorship facts when more than one
-non-terminal Agent admits the checkout.
-When Git confirms HEAD equals the frozen base, committed paths are empty. A complete,
-clean status in that case also provides zero work counts and the empty diff digest
-directly. The probe still rechecks index and status before publishing the view.
-
-Executable Git filters are disabled, and applicable filter
-attributes make raw status partial; bounded attribution-path coverage can also make a
-snapshot partial. An empty partial dirty set does not prove the workspace clean.
-
-The in-memory Git cache has no inactive diagnostic allowance: a workspace entry retires
-after its last current or settling binding releases it. Final hint attribution and
-source closure precede binding retirement. Registration and eviction share a registry
-gate; watcher/backend disposal happens outside map and Store locks. A retired cache
-reads as unavailable with inactive filesystem invalidation; its durable baseline and
-edit attribution remain available from Store.
-
-`history_complete` / `history_gap` describe commit coverage separately. Recovery uses
-the persisted workspace HEAD baseline, with at most 64 commits per probe and bounded
-time/output. A partial fast-forward keeps that baseline. Later probes continue the same
-range only after its page has committed for every observed generation. Restart or a new
-HEAD retries from the durable baseline, and exact commit receipts deduplicate the replay.
-No baseline or non-ancestor history records a gap; bounded/truncated history must not
-be presented as complete. Current Git sets rebuild in memory after restart.
-Per-Agent edit attribution is durable because Git cannot reconstruct authorship in a
-shared checkout:
-
-```sql
-CREATE TABLE agent_edits (
-  agent INTEGER NOT NULL,
-  generation INTEGER NOT NULL,
-  workspace TEXT NOT NULL,
-  path TEXT NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(agent,generation,path)
-);
-```
-
-Only an authoritative, generation-matched native completed `fileChange` tool event can
-supply edit hints. Codex retains bounded path metadata, not patch contents; the daemon
-validates each hint against the admitted workspace's filesystem containment. Store
-verifies the exact native cause before publishing `file.changed` and upserting attribution.
-A current dirty-path intersection is not required: native writes reverted before polling
-are still consumed, then explicit clean proofs can remove their provenance. Dirty sets,
-commits or shell activity alone never establish authorship. Truncated/redacted/unusable
-hint metadata records a coverage gap.
-
-Rows, including terminal/older generations, are removed only by explicit clean-path
-proofs from a complete scan; ignored, skip-worktree or otherwise unproven paths do not
-authorize cleanup. Git polling and `git.changed` / `git.committed` alone do not advance
-OS samples or model progress. Validated `file.changed` retains its native cause's timestamp.
-Exact managed-worktree removal also clears attribution for that absent path, in the
-same transaction as the `removed` result. Failed or uncertain removal clears nothing.
-
-On 2026-10-27, bounded Windows checks with Git 2.55.0.Windows.5 observed partial trap
-status without authorship or trap execution; SHA-256 inventories of `.git/index`, `HEAD`,
-refs and objects were unchanged. Removing the fixture traps produced complete dirty
-status, still without attribution. Restart recovered the commit made while the daemon
-was down. A native `note.txt` edit retained its original cause timestamp; generation-1
-attribution survived immediate stop/resume to generation 2 with no additional turn.
-It remained queryable after terminal settlement, then a native adapter's complete clean scan
-removed it after explicit restoration. All exercise Agents stopped and owned daemons
-exited. The Windows leaf-process regression passed 1/1: the fenced parent ran, while an
-existing absolute child executable ran in the ordinary-custody control and was blocked
-by the leaf Job. This evidence covers those paths on Windows, not full L7 qualification
-or Unix.
-
-### Read-only progress fingerprint
-
-The [Task turn fingerprint](../../crates/eliot-daemon/src/git_monitor.rs)
-uses the HEAD tree and the digest of dirty and untracked content. Capture
-checks that the tree and digest remain stable. An unavailable or incomplete
-capture cannot establish a lack of progress. Ordinary chat turns do not
-trigger project checks.
-
-## Work recorded in Git
-
-The daemon's work-truth worker follows committed events through its durable
-cursor. Task work history is read from `task.get` with `section=detail`.
-The bounded response identifies each retained Attempt and its exact native
-scope, source receipt, Task revision, Runtime, operation, turn and Event
-sequence. Truncation is explicit. A missing receipt remains unknown.
-
-Stop-time WIP evidence is retained on the original Task Attempt. Its receipt
-binds the full stop command scope, custody proof, parent and commit OIDs, and
-secret-scan identity. The `task.get` detail readback shows that evidence
-without applying file contents or resetting a worktree. Registered refs needed
-to read retained Task history remain available until their readback evidence
-is no longer required.
-
-**Agent work records.** `binding.list` and `binding.get` read the authorized
-generation's retained SENDs and results from [Store](../../crates/eliot-store/src/work_truth/task_records.rs).
-Migration 242 archives the legacy checkpoint and task references on each Agent.
-Older Git snapshots, including their saved sources, remain readable by the same commands. New messages follow ordinary command retention. Page a section with
-its returned revision, content digest and next UTF-8 offset.
-
-**Signals.** The Task detail read shows retained turn receipts and stop-time
-WIP commit evidence. WIP commits are recorded by the confirmed stop path; a
-turn ending alone does not produce a commit or change the worktree.
-
-For a missing worktree, the Owner can supply a retained branch ref and a
-commit reachable from it. Swarm can settle the item when the
-exact removal-bound observation retains the complete path list and dirty-content
-digest, and the commit reproduces that digest from regular file bytes and
-recorded deletions. To prove a recorded deletion, the candidate commit must be a
-strict descendant of the observed HEAD and the deleted path must be absent from
-its tree. Observations with staged changes, renames or missing content
-evidence remain Owner decisions. Commit ancestry alone cannot settle dirty work.
-
-## Provider holds
-
-`provider.holds` lists active route restrictions. A provider reset or exponential
-backoff determines `retry_at`; the next real turn can run after that time.
-Success clears the restriction. Signed-out harnesses offer Sign in once.
-The Owner can also use `swarm provider clear-hold SCOPE`.
-
-`agent.list` and `agent.get` report the reason, deadline, update time and
-whether the active turn is waiting. See [routing](../swarm/implementation/routing.md).
-
-## Liveness
-
-Only generation-matched model facts update `last_progress_at`: turns, messages, tools,
-plans, file edits and exact request/answer transitions.
-
-| Observation | Conclusion |
-| --- | --- |
-| no progress while busy and authoritative source healthy | stalled flag only |
-| waiting on a pending approval/question | waiting; not stalled solely because no model output |
-| stream disconnected, process/service alive | source stale; state unchanged |
-| process exited, source not drained | terminal pending; no loss inference yet |
-| source drained/gapped + exact Agent custody empty or shared session absent | session lost for that generation |
-| parent idle, child busy | parent idle; tree incomplete |
-| bare provider HTTP 429 | no restriction inferred without a typed native variant |
-| old generation fact | historical diagnostic only |
-
-## Automatic attention
-
-The daemon emits a typed `x.user.agent.attention` report when an authoritative
-native lifecycle source becomes unhealthy or a validated `agent.lost` event is
-committed.
-Those triggers do not wait for the no-progress window. A busy Agent with a
-healthy authoritative source becomes a no-progress suspicion after
-the effective `no_progress` window. This starts the reaction ladder for the
-affected turn.
-
-The `no_progress` and `no_code_progress` windows use the 90th percentile
-of the longest quiet gap per turn across the latest twenty successful turns
-of the same profile and project. Turns with an attention incident or
-an intervention are excluded. Each kind needs at least three samples with
-retained source coverage. Its window is at least 900 seconds and at least the
-configured threshold, which together determine the fallback. Reports include
-the observed gap and history basis when available. `swarm doctor` shows the
-windows and the number of successful turns that contributed to each one.
-The sweep shares a bounded threshold cache across concurrent observations.
-Independent misses read their snapshots concurrently and publish only while
-their Store version still matches. Any committed Store write invalidates the
-cache. This can reduce hits during active writes. Pair-specific invalidation
-would need to track turn and command history, source coverage, project bindings
-and pruning, so the cache uses SQLite's committed data version.
-History reads use each Agent's indexed newest successful turn to stop once
-remaining Agents cannot contribute to the selected twenty.
-Stopped Agents do not open source-unhealthy incidents; existing ones retire
-without a recovery claim, while no-progress may still recover on explicit stop.
-
-Native child activity also feeds a manager-health incident (`children_unattended`).
-The cohort contains direct native children registered to the manager's current
-generation. A child needs attention when its observation is lost while a turn
-is open, or when its last progress exceeds the suspicion window. Healthy
-progressing children and children that ended with their producer generation
-(`ended_with_parent`, [core](core.md)) open no child incident.
-An open turn with a lost/gapped source remains unfinished; silence is never completion.
-
-These reports capture complete unfinished/lost/stalled counts and at most sixteen
-lost or stalled child activity samples, with explicit truncation. Each report is committed as a
-typed `x.user.agent.attention` event whose top-level Agent/generation binding and
-event-time subject snapshot are captured from the current generation in the same
-Store transaction as its Applied settlement; stale evidence (unknown Agent or
-generation drift) is rejected and never mailed. The wire shape stays compatible:
-kind `x.user.agent.attention` with the report at `event.data.data` and its exact
-active turn at `event.data.turn_id` when available. A valid
-explicit `on.event` rule can target the incident through that binding without
-weakening stale-generation checks. Child-cohort reports go to the live manager
-responsible for that cohort. Other reports go to the subject's live manager.
-The Owner receives the notice when no such manager can act. Before admitting
-child mail, the daemon rechecks the current generation, direct registration,
-and stalled or lost activity under the Store guard. A notice names the
-remaining children and includes the `swarm result` command. If the recheck
-finds no actionable child, it retires the undelivered incident so a later
-stall on the same turn can open a new incident. The implementation uses
-[native registrations](../../crates/eliot-store/src/native_children.rs), the
-[read authorizer](../../crates/eliot-daemon/src/router/hierarchy.rs), and the
-[notice delivery path](../../crates/eliot-daemon/src/router/attention/delivery.rs).
-A no-code-progress notice uses
-the elapsed time since the recorded code progress basis.
-At most one incident and one
-recovery notice are ever sent per incident, so an unchanged unread set cannot
-generate further wakes. An advisory attention event does not reoffer mail
-or start work.
-Sweeps include idle managers with current native registrations. A registration
-alone no longer schedules a stopped or failed producer: [its children end with
-that generation](core.md). The candidate lookup does not traverse child turns.
-Pending incident delivery and recovery remain independent of this selection.
-Child capture visits at most `NATIVE_CHILD_ATTENTION_PAGE_SIZE` registrations
-per Store lock, including finished/no-facts rows; the registration cursor advances
-over every visited row. Store is released between pages and the manager generation
-and parent turn are rechecked after each page and before publishing. Each capture
-freezes its last registration ID so concurrent child creation cannot extend the pass
-indefinitely. Open-turn reads stop at the first indexed match; latest terminal and
-native-progress reads likewise use indexed limit queries, never per-child counts.
-A transactional `agents.native_child_revision` stamp tracks relevant child
-registration, turn/progress and native source changes, including pruned child
-progress facts. Capture validates that same stamp across every page and final
-readback. A mutation discards the capture for the next sweep. The stamp is checked
-again under Store before freezing an incident or retiring its finished cohort, so
-an omitted new child or a changing existing child cannot falsely clear/rearm it.
-Unrelated mail, CPU and Git events do not invalidate this child-cohort stamp.
-
-One frozen report covers an unfinished child cohort per manager generation. Parent
-turn changes, mail wakes, manager progress and child fanout do not rearm it. It retires
-only after no observed child turn remains open, without recovery mail that would wake
-the manager again. Unknown source health alone never clears open work. The manager's
-generation owns the incident and retries delivery with the same IDs. The daemon
-keeps one report for the cohort regardless of how many children it contains.
-
-Before reporting, capture the Agent generation, active turn, pending requests,
-source owners/health, and model-progress time from Store. Child-cohort reports
-recheck the generation, turn and child summary before freezing. Controlled-Agent
-source/no-progress reports release Store before the exact-generation
-`agent.snapshot` readback, then recheck the generation and turn before publishing.
-Readback is read-only and preemptible by a subsequent
-host control. The daemon copies observation basis and freshness only when the
-plugin explicitly supplies them and the exact generation/turn binding matches;
-otherwise it reports `plugin_snapshot` and `freshness_unspecified` without
-inferring semantics from the adapter name. A validated `process_exited` fact is
-retained only from that exact snapshot binding.
-
-Reports also reuse the existing current-generation monitor view for bounded OS
-process records, sample age, completeness, coverage, and truncation. These are
-cached process observations; CPU activity is not model-progress evidence.
-Failed, preempted, stale, or binding-mismatched native readback remains unknown
-and never changes Agent state.
-
-Pending approvals/questions remain `waiting`; waiting for a user response alone
-is not a no-progress suspicion. A known active tool is reported as
-`active_tool` with progress `unknown`. It does not suppress suspicion
-indefinitely: if that observation remains unchanged through the configured
-window, report `active_tool` with progress `unknown`. Tool coverage that is missing,
-gapped, or truncated remains unknown.
-Only one report is emitted per active incident. Recovery requires positive
-progress or state evidence; loss of observability or an unhealthy/unknown source
-alone does not produce recovery. Superseded-generation incident state retires
-without asserting recovery; any obsolete delivery that cannot be confirmed
-remains explicitly unconfirmed. Each Agent generation keeps its active
-incidents in memory. Each incident/phase freezes its report
-and mutation IDs until event and notice delivery settle, so retries reuse
-the same facts and command bindings. Inbox/owner notices carry a short bounded
-diagnosis and link to the structured report. A public `emit` naming the reserved
-`agent.attention` topic is rejected; only the internal attention producer may
-use the bound commit.
-At startup attention drains retained loss evidence (currently-`lost` Agents
-with their latest `agent.lost` sequence, most recent first) in bounded,
-resumable pages through the existing `AgentLost` handling. Rows whose exact
-`agent.lost` evidence was pruned carry no sequence and are skipped, never
-synthesized. Loss-evidence reports derive their incident id deterministically
-from the loss event sequence and Agent/generation, and their mutation ids
-deterministically from that incident id, phase and the loss event timestamp,
-so a post-restart re-report of the same loss reuses the same ids and the
-existing command/delivery idempotency makes it a no-op without a second
-incident ledger. This covers losses published before attention subscribed as
-well as a crash between the recovery commit and consumer startup.
-Attention checks run concurrently across Agent generations. Ordinary sweeps
-share four slots for Store capture and threshold history reads, released before
-native probes or delivery. Events bypass the limit and wake a waiting read for
-the same generation. The daemon
-coalesces triggers arriving during a check into one pending check for that
-generation. The latest exact loss sequence takes precedence over a source
-event or sweep. A lagged event bus prompts a full scan and a fresh read of
-retained losses. A sweep that finds a lost Agent uses the same loss pipeline
-and skips pruned evidence. Delivery ends the loss incident without a recovery
-phase. When a generic source-unhealthy incident is still open for a
-generation that is then reported lost, any pending delivery settles first
-and the entry is superseded by the deterministic loss report, so the loss
-identity is persisted before any restart and a re-report stays a no-op.
-The deterministic supervisor-mail receipt and exact incident thread prove
-delivery even after the Agent is reparented. Reconciliation keeps the
-original delivery and does not send it to the new supervisor.
-Each attention escalation thread wakes its recipient only once per thread
-(recorded durably when the notice is claimed); an unchanged unread incident
-set cannot generate further wakes until new evidence arrives on a new thread.
-Retained pre-fix subject copies (bare attention threads with no bound
-incident event) never wake.
-
-### Automatic reactions
-
-The daemon uses the ordinary command router for each of these reactions. Settings
-are per kind under [daemon attention](configuration.md#automatic-attention-settings).
-
-| Incident | Reaction |
-| --- | --- |
-| `no_progress` | Read native status, queue one short question for the bound turn, and route one attention notice. With `interrupt = true`, wait another full quiet window before interrupting and routing the notice. A newer Owner send or steer bound to that turn vetoes the automatic interrupt. |
-| `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
-| Process loss | After exact custody exit and reader drain, reopen the retained session once, after delivering its loss notice. For an active turn, read the exact native history and keep the turn unknown when no terminal is proven. A proven-undispatched direct SEND waits for Resume to reopen its exact native session and keeps its original command ID. The same loss path handles retained active-turn losses at startup and honors `on_restart = "hold"`. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Other unresolved work stays fenced. |
-| Provider refusal | Wait for the route deadline or use the configured fallback. |
-
-| Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |
-| `children_unattended` | Queue one report for the manager. |
-
-Reactions bind the incident's Agent generation and, where applicable, its exact
-turn. On a hook-based adapter, the question waits for the next native safe point.
-Ending the turn cancels a question that is still queued. Each step uses a retained
-claim or command identity. Later timed stall episodes in the same turn share one
-question and one routed notice. An uncertain effect stays unknown. `swarm why` shows
-recent steps with command outcomes when retained.
-Its JSON `attention_steps` includes the incident id, generation, turn, step, and
-available command id.
+`swarm edits AGENT` (`agent.edits`) reads retained attribution by generation.
+Swarm records a path in `agent_edits` from a validated native `fileChange`
+completion, not from a dirty path, a shell command or a commit. A complete
+scan can clear attribution for paths it verifies as clean.
 
 ### Git-aware work summary
 
-The Git monitor computes a bounded per-Agent work summary exposed as `WorkSummaryView` ([observe.rs](../../crates/eliot-core/src/api/observe.rs)) on `agent get`, `agent stats` and the `swarm ls` WORK column.
+The work summary in `agent.get` and `agent.stats` measures commits ahead,
+changed files, insertions and deletions against the workspace base. In a
+shared checkout these are workspace totals, not individual contributions.
+When Git counts are unavailable, turn message and tool counts can still be present.
 
-WorkSummaryView carries, for one Agent generation versus its frozen base_oid:
-- commits_ahead: commits ahead of base_oid;
-- files_changed, insertions, deletions: git diff --numstat base_oid..HEAD across committed plus dirty work, plus bounded dirty/untracked path coverage;
-- last_write_at: time of the last worktree write (from validated file.changed attribution or a dirty/digest change);
-- last_commit_at: time of the last commit (from git.committed events or HEAD movement);
-- tool_calls, messages: counts in the current turn.
+## Work recorded in Git
 
-When Git or a cap prevents observation, `available` is false with a reason and every Git counter is null, never a fake zero; only `tool_calls` and `messages` may still be present.
+Use `task.get` with `section=detail` to inspect turns and stop-time WIP
+commits by Attempt. Check for truncation. For an Agent generation,
+`binding.list` and `binding.get` read retained task bindings and their sources.
 
-The work probe runs inside the ordinary Git probe: only after the workspace watcher reports a change, at most once per 2 s per workspace, under the probe's read deadline. It adds `merge-base --is-ancestor`, `rev-list --count` and one `diff --numstat` against `base_oid`, and hashes dirty files with bounded untracked coverage (512 KiB per file, 4 MiB in total). Past a cap the summary is `unavailable`, not partial.
+If a worktree disappeared with uncommitted changes, inspect the
+`work_not_in_git` item in the Owner inbox. When it offers `verify_commit`,
+supply a full branch ref and a reachable commit ID. Swarm compares the
+commit with the recorded changes; ancestry alone is insufficient.
 
-### Git-aware attention: no_code_progress
+## Provider holds
 
-A busy Agent whose tool and message activity continues but whose worktree
-has had no write and no commit for the effective `no_code_progress` window
-gets a distinct diagnostic. The window counts from the later of the last
-write or commit and the active turn's start. Complete model inactivity uses
-the `no_progress` window.
-- suppressed for read-only and audit profiles (is_read_only_or_audit_profile) and for Agents without a worktree;
-- requires a current Git observation: while the work probe is unavailable (for example a capped digest), the retained last write or commit time stays history only and no no_code_progress is raised from it;
-- retires as soon as a write or commit lands (last_code_progress_at advances);
-- reuses the existing attention machinery: a bounded incident per Agent/generation, no new timer service.
+`swarm provider holds` (`provider.holds`) lists route restrictions.
+For temporary holds, `retry_at` comes from the provider or exponential
+backoff. Authentication holds have no retry deadline. A successful turn
+without a restriction clears the route. The Owner can also use
+`swarm provider clear-hold SCOPE`. See [routing](../swarm/implementation/routing.md).
 
-The report carries `code_progress_at` (that window's start) and the turn's `tool_calls` and `messages`, so an agent actively using tools but not writing code is clearly distinguished from an idle one. The desktop shows the open report on the Agent's row on the Agents page, its sidebar row and in Details ("Working without writing code for 14m") until the daemon retires it. One bounded incremental read on the app's sidebar cadence serves the Agents page, sidebar and Details, regardless of the current pane. Opening or explicitly refreshing Agents also wakes that same reader. It keeps a fleet-wide cursor separate from the selected Agent's chat feed. Daemon reconnect rejects an older in-flight reply; switching data directories also resets the attention cache and cursor.
+## Liveness
+
+`swarm status` distinguishes work with a next step (Moving), an Owner
+decision (Asked), work without a way forward (Stuck) and unusually long
+waits (Long). The daemon checks every three minutes and confirms a new
+Stuck item after two matching observations.
+
+Stuck commands count in `swarm status`, not in the Owner inbox.
+The issuing Agent gets a note with the reason and the command to
+inspect it: `swarm cmd show ID`.
+
+The Agent's last model progress time includes native turn, message, tool
+and request events and attributed `file.changed` events for that generation.
+CPU usage alone does not advance it.
+
+## Automatic attention
+
+The daemon checks busy, controlled Agents with healthy native sources.
+A pending request or a running tool suppresses a silence warning.
+The quiet interval uses turn activity, including native progress pulses
+and `git.changed`, not just the displayed last model progress time.
+
+The optional `no_code_progress` reminder needs a usable Git observation.
+It counts from the latest of turn start, worktree write and commit.
+`no_progress` takes precedence. See [attention settings](configuration.md#automatic-attention-settings)
+and [Runtime progress](../swarm/implementation/runtime.md#progress-and-parking).
+
+### Automatic reactions
+
+- After one quiet interval, Swarm asks about progress if the harness accepts
+  a note. After another unchanged interval it notifies the Owner. Only
+  `no_progress` can trigger an automatic interrupt, and only if enabled.
+  An Owner send or steer for that turn since the question can prevent it.
+- `source_unhealthy` reports lost contact. `agent_lost` requires a recorded
+  `agent.lost` event and can trigger resume. These notices go to the active
+  parent or otherwise to the Owner.
+- `children_unattended` tells a manager about unfinished native children
+  that have gone quiet or lost contact.
+- `provider_refusal` allows automatic continuation on another eligible
+  route after a [provider hold](#provider-holds).
+
+For automation, read `x.user.agent.attention` on the affected generation.
+`data.data.reason` identifies the condition, `data.data.phase` distinguishes
+`incident` from `recovery`, and `data.turn_id` identifies the turn when known.
 
 ## Restart reconciliation
 
-Callbacks and timers only enqueue stable keys. Deduplicated reconciliation reads Store
-and native current state, one key at a time:
-
-- `agent:<id>`: custody, attach/snapshot, open commands/input/turn/request, source owners;
-- `workspace:<id>`: target generation, phase/readback without repeating unknown setup;
-- `service:<name>`: adopted/managed service state;
-- `provider:<scope>`: route deadline and reason;
-- `git:<worktree>`: rebuild current facts;
-- rule, timer and mail keys: their owning projections.
-
-Restart replays native events and checks session history before delivering any missing SEND.
-
-Startup records an idle controlled generation as `stopped` when its native session
-identity is retained, its generation has no open request, running turn, or
-unsettled command, and prior owned-process exit and reader drain are durably proven.
-Stop settlement and restart resume use the same generation proof. It requires
-recorded exited processes, a closed OS source and closed native sources, backed
-by the Host's owned-exit record or exact restart reconciliation. Recovery records
-`agent.stopped` with reason `owned_exit_before_restart` and preserves the turn and
-command history as recorded. A process still recorded as running at restart becomes
-unknown. A generation-0 `Created` Agent still has its accepted initial launch;
-dispatch atomically advances it to `Starting` and marks that launch
-dispatched, so startup recovers the pre-effect accepted launch through ordinary
-command recovery. A dispatched launch is indeterminate and is never repeated.
-Before the first turn, if the generation is `Starting` or newly `idle` and its
-exact linked initial SEND `<launch-id>/send` is still accepted or queued,
-`agent.lost` records that command ID as
-`undelivered_send_id` before the SEND is cancelled. The event also sets
-`undelivered_input`. An applied launch with no recorded turns and proven
-custody exit starts a fresh native session on the same Agent in the new
-generation. Restart Resume carries the exact retained text as one linked SEND
-after that fresh session is ready. Store admission
-rechecks the event's exact command ID, parent link, cancelled state and text in
-the same transaction; the original `<launch-id>/send` stays cancelled. A linked
-SEND already dispatched follows [session recovery](core.md). The
-restart event also captures accepted or queued direct sends and unread
-wake-enabled mail awaiting delivery. Under the
-[restart policy](configuration.md#agent-restart-policy),
-automatic continuation requires either interrupted work or that captured input;
-truly idle sessions remain stopped/lost until a direct send. Archived Agents and
-Agents fenced by an Owner Stop are never admitted. Recovery checks the retained
-custody proof again at admission. An interrupted generation opens with a framed
-Swarm note naming the turn, while old prompt and uncertain effects are never
-replayed. Missing custody proof and unresolved effects leave the old generation
-fenced.
-
-### Retained transcript generations
-
-Committed `Turn` rows remain scoped to their exact Agent generation when the Agent
-projection advances. The default `agent.result` read pages retained turns across those
-generations in descending generation and immutable turn insertion order.
-It reads Store history without reopening a native session or querying private
-native history. [API contract](api.md#command-turn-and-result-reads)
-
-Generation origin is committed with the transition. A daemon restart records
-`restart_resume` and an Owner resume records `owner_resume`. Switch starts a
-successor Agent with its own identity and records `switch`. A handoff to a prepared
-generation with no retained turns can replace a launch or unknown origin with
-`handoff`. Each transcript read stays within the requested Agent ID. Missing
-historical origin is reported as `unknown`.
-
-The desktop consumes the default cross-generation result and joins each turn to its
-retained events using the exact generation and turn ID. The API supplies the markers
-for the desktop renderer. It draws one quiet line, also its UIA name, where a
-generation that did not start with the launch begins, for example "Continued after a
-daemon restart" or "Resumed by you". A generation whose start lies in an unloaded
-page shows no line.
+`daemon.on_restart` controls automatic continuation of eligible sessions.
+See the [restart policy](configuration.md#agent-restart-policy).
+For the Owner, `agent.result` pages retained turns newest first across
+generations of one Agent. Specify a generation to limit the read.
 
 ## Views
 
-The daemon supervises the Task controller, Task publication, retention,
-process monitoring, Git, attention and mail reoffer workers.
-Each worker restarts independently after an unexpected failure. Retry delays
-increase from 250 ms to at most 30 s. `swarm status` exposes worker health,
-the last redacted failure cause and the number of scheduled restart attempts.
-A run of at least one minute clears the consecutive-failure count. The fifth
-failure in a row raises one Owner attention notice through the daemon's
-notification path. Retries continue, and the log records any notice delivery
-failure. Failure records identify the authenticated principal, an
-unauthenticated caller, or the system producer, and name the RPC method or
-internal operation/command. Each carries a bounded, redacted cause and available
-typed failure diagnostics. Logs omit request payloads, credentials, and
-unrecognized method text. Shutdown cancels pending retries. A worker restart
-reconciles retained state and keeps the normal Store and router gates on effects.
-An event batch refused by a faulted Store writer logs the fixed writer-fence
-diagnostic. Batch contents and raw persistence messages remain outside the log.
+`swarm status` (`daemon.status`) shows worker health, crash information,
+retention and shutdown blockers. Supervised workers restart independently.
+The fifth consecutive failure raises an Owner notice without stopping
+retries. Use `swarm inbox` (`owner.inbox`) for individual decisions.
 
-`watch`, `top`, `show`, `daemon.status` query projections/events. They expose generation,
-active turn/input/transition gate, source owner/cursor/gap, custody
-capability/orphans, provider hold, workspace phase, requested/effective route and
-Git/edit facts. A stale or unknown value is shown explicitly, never hidden or converted
-to zero.
+Disk totals cover a scan interval, not a single instant. While the next
+scan runs, status can show the previous snapshot.
 
-An Agent diagnosis can include a historical Goal's last status, pause or block
-reason, generation binding and bounded check observation. If a legacy round
-has no proven outcome, history reports it as unknown. No check is scheduled.
-
-`daemon.status.health` counts distinct Tasks with visible native-turn or
-CheckRun stall evidence. Ordinary held Tasks do not count. The JSON key
-`goals_without_progress` is retained for older status decoders.
-`active_repeat_windows` stays on the wire for older clients and is always
-zero: repeat windows and the repeated-failure inbox items they fed no
-longer exist.
-
-Fleet usage cells (`agent.list`, `swarm ls`, `swarm top`, the desktop's Agents page)
-sum uncached input, cached input and output on the [shared usage basis](core.md).
-They prefer the newest terminal turn (`usage_scope: "turn"`) and fall back
-to the latest cumulative snapshot (`usage_scope: "session"`) when that turn
-has no usage. A subtotal missing any component is marked partial. Agent
-usage summaries include usage from observed native descendants of the
-requested generations within the caller's read scope. Child rows retain
-their own usage and the project and tree summaries count each turn once.
-Usage marks retained parent turns with a bound native-child registration.
-When older or unbound registrations prevent per-turn attribution, the marker
-is unknown. Doctor compares completed parent turns by current profile and
-shows observed child incidence and the median of reported parent-turn tokens
-for each group. The sample size and missing attribution remain visible.
-
-The authenticated Swarm MCP tool boundary records semantic tool.started and
-tool.completed events with the exact RPC method, call ID, origin, and exact
-active Agent turn. The event data contains no RPC parameters, result text, or
-error detail. A completed event uses status "refused" when the daemon RPC
-returns an error; calls count from their start event. Only these daemon-origin
-Swarm MCP events feed per-turn usage, so generic native harness MCP tool events
-are never guessed or counted again. This covers Agent-authenticated stdio calls
-across the harness adapters. Remote StreamableHTTP calls carry authenticated
-remote Owner context but no local Agent generation or turn; their events remain
-unbound and are excluded from per-turn usage.
-
-The private crash directory holds up to 64 marker files of each kind.
-Daemon startup consumes the previous `daemon.panicked` files and exposes the latest
-as `previous_crash`. `daemon.status` consumes validated `plugin.panicked` files by
-deleting them and keeps the latest eight consumed plugin markers for the current
-daemon run. `swarm status` shows a summary for each. Readers discard malformed
-published markers and log the discard. A concurrent daemon panic can wait
-briefly for the marker writer before attempting its own distinct file.
-
-`daemon.status` also exposes retention and drain information. Its blockers
-and drain report share one read of the nonterminal Agent page, unsettled
-commands and process custody. Shutdown decisions
-read fresh blockers, including current readers and workers. `agent.get`,
-`agent.result`, `agent.list` and history-derived attention thresholds use SQLite
-read snapshots outside the Store writer lock. Fleet observation batches run
-concurrently and emit rows in page order up to the response byte limit.
-Debug logs include attention sweep duration and Store timing for retention
-and native event batches. In `store.source_batch`, `events` counts newly
-committed Store rows, `native_events` counts submitted native records and
-`replayed` marks a retained batch receipt. Count committed rows from `events`.
-`store_elapsed_us` covers the Store call, including its transaction, separate
-from lock wait and hold. When several batches share a transaction, the daemon
-records write and lock hold time once in `store.source_batch_group`.
-When maintenance receives checkpoint statistics, the `daemon.wal_checkpoint`
-debug record gives frame and backfill counts, busy state, and execution and
-elapsed times. A failed call produces `daemon.retention_checkpoint_failed`.
-The retention view reports the `eliot.db` main and WAL sizes, the configured
-windows and `pruned_through`, along with the SQLite auto-vacuum mode,
-total pages and reusable pages. The disk usage view reports logical bytes under
-`artifacts/`, `worktrees/` and `plugins/` and skips link and reparse targets.
-Status calls share one asynchronous scan. The walk resumes after each step of
-at most 25,000 entries or 100 ms of cooperative work. Steps in a bucket pause
-for at least 200 ms or 16 times the preceding step's elapsed time, whichever
-is greater. The iterator advances across steps until the bucket is complete.
-A bucket with an unreadable path, a replaced active directory or more than
-128 active directory levels reports an error without a byte total. The total
-estimates logical bytes observed over the scan window and includes unregistered
-directories. Windows retains the checked directory and its ancestors while
-opening the iterator by path. Linux opens iterators relative to directory
-handles. Other platforms report existing buckets as unavailable because
-they lack a supported handle-relative enumerator.
-
-After completion, a status call can start the next refresh once the greater
-of five minutes and 64 times the previous scan's active time has passed.
-Pending refreshes serve the previous snapshot. Before the first snapshot,
-status waits up to 500 ms and can report `busy`. A scan panic publishes an
-unavailable snapshot and clears the refresh flag. CLI status uses
-`disk_usage_freshness: true` to show the scan start age. Desktop Storage requests
-`disk_usage_scan_window: true` and shows both endpoint ages
-(`snapshot_age_ms` and `snapshot_end_age_ms`) for the published scan window.
-The desktop's ten-second sidebar poll uses
-`daemon.sidebar` for Owner inbox counts and profile command issues. Sidebar and
-full `daemon.status` fold the same reportable, unsnoozed projection in one read
-snapshot without retaining the complete Owner inbox item vector. Full status
-also streams liveness, health and age summaries from that projection.
-`owner.inbox` computes those same summaries while retaining at most `limit + 1`
-matching items for its existing kind/subject ordering and exclusive cursor
-semantics; `--aged` applies its age filter before that bounded page buffer.
-Before #729,
-Swarm's managed launch assigned each worktree a flat `worktrees/<ULID>/` path.
-Those paths share the same size accounting as project-named worktrees. A flat
-path qualifies for age cleanup through its retained Agent and Git registration.
-An unbound directory contributes to the byte total. The Owner-decision worktree
-count comes from the latest complete cleanup sweep. Failed measurements and
-sweeps report their error codes.
+For fleet usage, check `usage_scope` on `agent.list`. Swarm prefers the
+latest finished turn (`turn`) and falls back to cumulative session usage
+(`session`) when that turn has no reported total.
 
 ## Local RPC latency
 
-Owner and fleet reads can reuse up to four idle SQLite readers per daemon.
-Each read starts a fresh read-only transaction and releases its snapshot
-before returning the connection. The pool retains page and statement caches,
-while the projections are recomputed from committed rows. A reader targets
-an 8 MiB SQLite page cache and keeps up to 128 prepared statements.
-
-The daemon keeps a process-local rolling sample of authenticated local RPCs
-with successfully written replies. A sample measures transport acceptance
-through reply encoding and write. It also records the sum of waits for the
-shared Store mutex in the request task, including cancelled acquisitions.
-Store execution, independent read-only SQLite connections and background
-workers do not contribute to Store mutex wait.
-
-`swarm status --json` requests the report, and `swarm doctor` includes it.
-Each registered method retains up to its latest 128 samples from the last
-five minutes. Per-method counts describe the retained samples. Durations
-are integer microseconds, and p50 and p95 use nearest rank. The ten slowest
-retained calls contain method and duration only. Sampling adds no per-call
-log lines and resets on daemon restart.
-
-Intentional waits stay outside both the method windows and the slowest-call
-list. This includes `swarm.wait`, `events.subscribe`, `inject.wait`, and
-`mail.inbox` with a positive wait. Ordinary `events.read`
-and `events.bounds` remain measured.
+`swarm status --json` and `swarm doctor` report local RPC latency and Store
+lock wait separately, in microseconds. Each method keeps up to 128 samples
+from the last five minutes. Only authenticated calls with a written reply
+count. Long polls are excluded. Restarting the daemon clears the samples.
 
 ## Swarm autonomy
 
-[`autonomy.get`](api.md#agent-and-daemon-read-views) reports the Store evidence for
-issue #883. Each row gives its source, counts and coverage (`complete`, `partial`
-with a reason, or `unavailable` with a reason and no counts). Counts with partial
-coverage describe observed evidence. List truncation is explicit. The report
-contains no command text, message bodies, or thresholds for judging performance.
+`swarm autonomy` (`autonomy.get`) reports retained activity in an inclusive
+time window. Each row names its source. Partial counts describe only what
+Swarm observed; unavailable rows have no counts.
 
-For rollout, `swarm doctor` reports how many registered projects have a
-configured check and lists up to 32 projects missing one. It uses the same
-policy parser as launch admission, including legacy check settings. An unreadable
-or invalid configuration reports coverage as unavailable. The diagnostic
-reads settings without running a project check.
-
-The window includes both endpoints. The Owner backlog is measured as of the
-report end, using an age strictly greater than 24 hours regardless of the start
-of the activity window. The daemon runs one report at a time on a separate
-read-only SQLite snapshot. Indexed, capped source reads run outside the Store
-writer lock. A source that exceeds its work cap reports partial coverage.
-`swarm inbox` counts decisions waiting more than 24 hours as of its own read
-snapshot, including snoozed revisions and decisions outside the current page.
-It uses the same age threshold and reportability rules as the autonomy report.
-Separate reads can have different end times and current subjects.
-`swarm inbox --aged` lists visible decisions over that threshold and retains
-the ordinary revision-bound actions and cursor.
-
-| Row | Evidence |
-| --- | --- |
-| Project policy | Retained Swarm Agent creation, project policy applied flag and explicit opt-out reason from admission (#868). |
-| Steers | Retained steer commands classified by caller and automation cause. |
-| Checks | Captured shell invocations and retained historical check events. For managed verification, read the Task’s CheckRun records. |
-| Waits | Captured shell invocations matching wait commands. `waits.counts.idle_queue` counts interactive launch intents enqueued in the window, with total wait milliseconds from enqueue to admission, or to the window end for intents still queued. This measures time waiting for an Agent to be admitted. Timer waits and rejected intents lack a retained wait interval and are excluded. Receipt and command retention can leave gaps. |
-| Swarm fact notes | Deliveries, moves and cancellations of retained fact notes, with counts and confirmed corrections by kind. |
-| Owner backlog | All current decision subjects, including snoozed revisions, with per-kind counts and ages from each source row's recorded transition time. |
-| Usage | `observed_tokens` sums reported input, cache reads and output for completed managed turns. The desktop uses local midnight for today's count. Missing reports are unknown. |
-| Work in Git | Retained stop-time WIP commit evidence and applied `handoff.settled` facts, with automatic handoffs counted. |
-| Accepted-change cost | `work_in_git.counts.accepted_change_cost` reports observed normalized input, cached input and output tokens on completed managed turns, divided by the number of applied `git.integrate` commands that changed their pinned fast-forward target in the same window. This is fleet-level token usage per observed acceptance. It has no per-change attribution, billing amounts or evidence for changes accepted outside Swarm. With no observed tokens, no acceptance, or a capped acceptance scan, the ratio is unavailable. |
-| Executors calling Swarm | Retained turn starts and authenticated Swarm MCP starts attributed to executor activity, grouped by profile. |
-
-The attention worker samples liveness on startup and every three minutes (#871).
-An unchanged Stuck candidate becomes reportable after two consecutive sweeps.
-Swarm logs `daemon.liveness_stuck` once per episode and exposes the current
-subject in the Owner inbox. Each command has at most one current command item.
-The `swarm status` liveness summary includes the number of confirmed commands
-without a dispatcher and the oldest command's ID and age, including snoozed
-items (#929, #883).
-
-For a command issued by an Agent, Swarm rechecks the stuck reason before
-queuing a `#888` framed Swarm note to that issuer through addressed service
-mail. The note identifies the command and reason and points to command
-inspection and the Owner inbox. A retained delivery suppresses another note
-for that command and reason. Existing mail presentation and wake rules apply.
-
-`daemon.status` and `owner.inbox` project current Store facts on read. A
-pending Owner request remains Asked ahead of execution-state evidence. Parked
-Task Attempts remain distinct from Agent liveness classifications; idle,
-waiting, stale and expired Agent observations retain their existing
-Moving/Long/Stuck classification.
-
-Stuck inbox rows keep `recommended` absent when Store facts do not prove a safe
-correction; available inspection choices remain executable. A stuck managed
-launch offers Stop when the exact generation is still Created and its workspace
-is Creating with explicit proof that Git creation has yet to dispatch. Stop
-uses the normal workspace-cancellation path and exact generation fence. The
-same item offers command inspection. A Stuck undispatched `send` from
-`swarm.handoff` offers an explicit `command.cancel` choice. The ordinary
-cancel mutation rechecks its dispatch state and handoff binding.
-
-For a Stuck busy or waiting Agent, the Owner-only `stop` recommendation is
-present only when its current generation has no active-turn pointer, pending request, running or
-running turn, or unsettled command, and Store has both an open native source and
-a running owned plugin. The action carries that exact generation, and normal
-command admission rechecks the inbox subject revision before admitting Stop;
-Stop uses the existing native and process-custody path. Other direct Agent
-Stuck cases offer `agent.get` only.
-
-Other Stuck kinds expose only their existing readback choice when no safe
-corrective action is available. The selected action is bound into the item's revision;
-`owner.decide` reprojects that exact subject and revision before admitting it.
-Snooze hides the current inbox revision until its subject changes. The sweep
-prunes snoozes for subjects that no longer project.
-
-Release qualification must include launching a real Agent in a newly managed
-worktree and observing its first native turn. This checks the repository write
-lane and dispatch path after the release starts (#929).
-
-Shell matching counts one check per matching command segment and at most one wait
-per captured shell-tool start. It uses the executable basename, ignoring case and
-an optional `.exe` suffix. Assignments and leading `do`, `then`, `(`, or `{` are
-skipped. Check patterns cover `cargo fmt`, `cargo build`, `cargo check`,
-`cargo clippy`, and `cargo test` after Cargo global flags and an optional
-`+toolchain`. The frozen project check matches the executable and its configured
-argument prefix. Wait patterns cover `sleep`, `Start-Sleep`, and `timeout /t`.
-The matcher splits at unquoted and unescaped line breaks, `;`, `&`, and `|`.
-It unwraps command strings passed via `bash -lc`, `sh -c`, `powershell -Command`,
-and `pwsh -c`. Counts are based on the captured invocation text. Conditional
-segments can be counted even when the shell skips them.
-
-Swarm checks count Task check outcomes with a proven direct exit. Swarm context
-injections use the timestamp of `command.applied`. Service mail
-counts once per durable delivery. Normalized input sums uncached input and cache
-reads. Average context uses one measured first-call input sample per retained
-completed turn when available. Later calls lack a comparable retained sample.
-An Agent is a manager for a turn if a retained child under its current parent
-links was created at or before the turn's completion. The executor row counts
-distinct Swarm-created Agents with qualifying turn starts or authenticated Swarm
-MCP starts in the window. It uses the completion timestamp for a bound turn
-and the start event timestamp for unfinished turns or unbound calls. A profile
-can have zero calls. The Store keeps current parent links and profiles, so this
-read cannot reconstruct historical reparenting.
-If a current waiting item's transition event is gone, its last update provides
-a lower bound on elapsed waiting time and the backlog row reports partial coverage.
-
-Periodic retention can prune terminal commands. This can remove steers, frozen
-launch checks, or principal attribution for applied injects. Those rows reflect
-the retention risk because the Store has no command-prune timestamp watermark.
-Periodic
-retention does not delete Agent or turn rows. Explicit Agent deletion removes
-the Agent and its dependent history, so the policy, usage, and executor rows
-describe the retained fleet. Event-dependent rows also report known event gaps.
+- Shell checks and waits count matches in captured commands, not successful
+  exits. Queue wait measures time before admission.
+- Work in Git counts retained turn checkpoints and applied handoffs. For
+  Task WIP commits, use the Attempt history instead.
+- The Owner backlog counts decisions over 24 hours old at the end of the
+  window, including snoozed decisions.
+- Accepted-change cost divides observed tokens by applied `git.integrate`
+  commands that advanced their target in the window. It is a fleet average,
+  not a bill or the cost of an individual change.
 
 ## Heavy work and harness checks
 
-Process episodes and harness checks have separate readbacks.
+`swarm heavy` (`observe.heavy`) summarizes `activity.heavy` episodes.
+A child process tree qualifies by elapsed time, CPU time or peak RSS.
+See [observation thresholds](configuration.md#observation-thresholds).
 
-- `activity.heavy`: one event per command whose wall time, CPU or peak RSS
-  crossed a `daemon.heavy_*` threshold. Attribution walks the observed tree to
-  the process that consumed the resources: console hosts (`conhost`) and the
-  harness shell wrapper (`powershell -NoProfile -Command ...`) never categorize,
-  and the compiler/linker under its driver reads as the driver (`cargo build`,
-  never `rustc` alone). Overlapping episodes from one command merge into one,
-  and a closing tail waits while the same category still runs. The commitment
-  keeps the program
-  basename plus one safe subcommand token (for example `cargo build`), never full
-  argv, paths or environment. The episode payload carries the `debug` level.
-- `harness_checks`: one durable fact per harness, not an event: the installed
-   version and when that version last passed Swarm's own scenario
-   (`crates/eliot-store/src/harness_checks.rs`, #932). A new installed version
-   is always accepted and marked "not checked"; it is never refused. Versions
-   compare normalized per harness (product prefix stripped, build metadata
-   kept), so `codex-cli 0.167.1` meets `0.167.1` while `1.4.20` differs from
-   `1.4.0-R4161.1`. No version gate pins the executable selected for a launch.
-   When Swarm sees a changed installed version, the daemon runs one short
-   scenario for that harness and version on a daemon-owned isolated Agent
-   (launch, a turn with a tool call, steer, stop, resume) on the cheapest
-   configured model, inside a hard time limit. Each harness version has at
-   most two runs, separated by a cooldown when the first is inconclusive.
-   Provider, transport, timeout and Swarm failures stay "not checked".
-   A quota refusal also waits for the provider hold to clear. Only a repeated,
-   attributable refusal for the same step and frozen profile blocks automatic
-   routing and creates an Owner inbox item with the vendor's error. A later
-   pass clears the item and restores routing. Explicit
-   Owner launches still work. A newly installed version starts unblocked and
-   is blocked again only by its own repeated failure. Swarm restores the recorded
-   outcome and routing eligibility when a previously checked version returns.
-   A daemon interruption releases the claim for a fresh check after cleanup.
-   Boot recovery leaves the interrupted check session closed. Cleanup requires
-   committed process exit and source drain for any uncertain steps.
-   Maintenance retries and logs incomplete cleanup before admitting new checks.
-   Installation inventory runs at daemon start and at most hourly. It compares
-   resolved executable paths, sizes and modification times before probing.
-   Muse version discovery reads installation metadata, and its scenario is
-   deferred pending #949. A harness without a configured free or known cheap
-   model reports "not checked (no cheap profile)" and spends no inference.
-   Checks appear in `swarm doctor` and `swarm status`. Task lists omit the
-   check Agents, which remain readable by id while retained.
-
-Readbacks: `observe.heavy` (windowed rollup, also `swarm heavy`), `harness.doctor`
-(per-harness installed version plus its self-check record, also `swarm doctor`),
-`heavy` on `agent.stats`, the `OBS` column of `swarm top`, and
-the Heavy work section of the desktop Details panel (shown when an episode
-was recorded).
-Readbacks degrade to `None`/quiet text rather than failing the view.
+`swarm doctor` (`harness.doctor`) shows installed harness versions and check
+results. A new version starts unchecked. The isolated check exercises launch,
+a tool call, steer, stop and resume. A confirmed failure blocks automatic
+selection, not an explicit Owner launch. A passing check restores eligibility.

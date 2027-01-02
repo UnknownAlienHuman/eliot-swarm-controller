@@ -214,10 +214,8 @@ cursor and increments `rate_limited_firings`. `rule show` exposes the counter.
 `rule show` reports the latest settled action outcome and the latest refusal in the
 selected namespace within retained history. A script outcome includes the observed exit
 code and the first bounded lines of redacted stderr when present. A refusal includes
-its triggering event sequence, time, code and message. The repeat counter groups failures
-by rule namespace, rule, code and message after normalizing whitespace, IDs and numbers.
-Three matching failures in one minute produce one `repeated` entry. Owner notices and
-capacity overflow follow the [shared repeat-failure lifecycle](monitoring.md#views).
+its triggering event sequence, time, code and message. For daemon health and
+Owner decisions, see [monitoring views](monitoring.md#views).
 
 Referenced script changes are semantic edits. Frozen content/path validation catches
 missed watcher notifications. Already admitted commands retain their original inputs.

@@ -925,45 +925,26 @@ does not run compaction in the live request path.
 
 ### Automatic attention settings
 
-Automatic attention uses per-kind settings. Each listed attention kind is
-enabled by default. Set its `enabled` value to `false` to disable it.
-The daemon loads these settings at startup. No-progress attention queues a
-question and notifies the live manager, or the Owner when no manager can act.
-Automatic interruption is opt-in.
+Defaults for [automatic attention](monitoring.md#automatic-attention):
 
 ```toml
 [daemon.attention.no_progress]
 enabled = true
-threshold_secs = 900
+threshold_secs = 1800
 interrupt = false
 
 [daemon.attention.no_code_progress]
-enabled = true
+enabled = false
 threshold_secs = 900
 
 [daemon.attention.children_unattended]
 enabled = true
 threshold_secs = 900
-
 ```
 
-`no_progress.interrupt` defaults to `false`. Set it to `true` to opt in.
-Reading settings emits these defaults while retaining any configured per-kind
-threshold; an omitted per-kind threshold behaves as 900 seconds.
-
 Time windows must be positive integers whose millisecond value fits in `i64`.
-An older `daemon.attention_suspicion_secs` key is no longer read; an unknown
-configuration key is reported once and ignored. The configured `no_progress`
-and `no_code_progress`
-windows, with a 900-second minimum, provide the fallback for a profile and
-project with too few successful turns. See [automatic attention](monitoring.md#automatic-attention)
-for when Swarm derives a larger window from the Store. Source-health failures
-are observed promptly. The configured `no_progress` window also bounds
-recovery for an unhealthy source ([plugin protocol](plugin-protocol.md)).
-
 `agent_lost`, `source_unhealthy`, and `provider_refusal` each have an
-`enabled` setting under `[daemon.attention.<kind>]`. Repeated-command
-detection uses three matching failures in one turn. Provider eligibility and
+`enabled` setting under `[daemon.attention.<kind>]` (default `true`). Provider eligibility and
 budgets still follow [routing](#routing) and provider holds. `on_restart`
 governs daemon restart continuation independently of the `agent_lost`
 attention setting.

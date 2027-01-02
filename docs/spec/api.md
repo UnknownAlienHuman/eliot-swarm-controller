@@ -693,8 +693,8 @@ The count still includes snoozed revisions. Each item carries a
 snake_case kind, subject, subject revision,
 age in milliseconds, one-line reason, optional recommended action and offered
 choices. An action names the existing method and JSON arguments that implement
-the choice. The projection includes harness requests, owner-required holds, launch items waiting for the owner, stuck
-objects, handoffs after a turn with
+the choice. The projection includes harness requests, sign-in prompts,
+Task waits requiring Owner action, handoffs after a turn with
 uncertain effects (`handoff`) and [work not recorded in Git](monitoring.md#work-recorded-in-git)
 (`work_not_in_git`). Recommendations
 are derived from retained facts. Send `owner.decide` with the item kind,
@@ -753,9 +753,7 @@ not authorize a new Git effect. Recovery retains the original intent and
 registered refs until the writer's recorded custody is settled under that
 Workspace fence.
 
-Each stuck command has its own `command:<id>` subject, revision, snooze and
-decision receipt. It offers `command.get` (`inspect`). The available corrections
-are described in the [monitoring spec](monitoring.md#liveness).
+For stuck commands, see [liveness](monitoring.md#liveness).
 
 `owner.decide.bulk` applies each item's own recommended action for an explicit
 ordered set of 1–100 `OwnerInboxItemRef`s, with at most 16 KiB of encoded refs.
@@ -796,13 +794,11 @@ The view calls use the Core view DTOs linked above. `daemon.status` is owner-onl
 and accepts an empty object. Its bounded blocker/command lists retain truncation flags;
 Agent list observations appear only when requested.
 `owner_inbox` counts visible items by kind. `liveness` counts the current
-Moving, Asked, Parked, Stuck, and Long classifications and groups Parked,
-Stuck, and Long objects by reason. See the [monitoring spec](monitoring.md#liveness)
+Moving, Asked, Stuck, and Long classifications and groups Stuck and Long
+objects by reason. See the [monitoring spec](monitoring.md#liveness)
 for the evidence used to classify a wait. `command_without_dispatcher` reports
-the count and oldest command ID/age from the same current Store projection,
-using the inbox's reportability confirmation and counting before snooze filtering.
-Human `swarm status` renders that count and oldest command. The field is absent
-when talking to a daemon version that predates this projection.
+the count of confirmed commands without a dispatcher and the oldest one's
+ID and age. `swarm status` shows both.
 Absent source cursors and sequence/acknowledgement values remain null.
 When a previous daemon panic marker was consumed once at startup or plugin panic markers exist, `daemon.status` exposes `previous_crash` and `plugin_crashes`, and human `swarm status` renders one summary line for each.
 For a missing pinned executable, `harness.doctor` returns `profile_command_issues`
