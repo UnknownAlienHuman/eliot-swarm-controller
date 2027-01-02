@@ -229,7 +229,7 @@ impl Store {
     ) -> Result<Vec<(Option<String>, i64)>> {
         self.ensure_committed_reads()?;
         // Use equality (rather than an optional OR) so SQLite seeks the Task
-        // before joining its latest receipt and expanding the blocker array.
+        // before its receipt; the check-wait arm's CROSS JOINs are load-bearing.
         let claim_filter = if task.is_some() { "AND t.id=?3" } else { "" };
         let key_filter = if task.is_some() {
             "WHERE task_id=?3"
@@ -265,8 +265,7 @@ impl Store {
                        AND t.id NOT IN (SELECT key FROM json_each(?2))
                        AND (t.id,json_extract(e.data,'$.scope.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
                     UNION ALL SELECT t.id,json_extract(w.value,'$.value.next_at_ms')
-                      FROM tasks t JOIN json_each(t.counters,'$.waits') w
-                      JOIN check_runs c ON c.id=substr(w.key,length('task-check:')+1) AND c.task_id=t.id
+                      FROM tasks t CROSS JOIN json_each(t.counters,'$.waits') w CROSS JOIN check_runs c ON c.id=substr(w.key,length('task-check:')+1) AND c.task_id=t.id
                       WHERE w.key GLOB 'task-check:*' {claim_filter}
                         AND json_extract(w.value,'$.value.next_at_ms') IS NOT NULL
                         AND ((t.status='checking' AND c.rev=t.rev AND c.gen=t.gen
