@@ -4,6 +4,12 @@ use eliot_core::api::{
     discovery::{ProjectGetRequest, ProjectListViewRequest},
 };
 
+#[derive(Default)]
+pub(super) struct ProjectConfiguration {
+    revision: Option<Option<String>>,
+    last_error: Option<String>,
+}
+
 impl Router {
     /// Route a committed refusal for native requests whose reply cannot carry
     /// text. The synchronous request intake already holds the tool and blocks
@@ -233,17 +239,59 @@ impl Router {
         RpcReply::encode_internal(response, "project discovery could not be encoded")
     }
 
-    pub(crate) async fn reconcile_configured_projects(
+    // The periodic refresh and the next routing decision take the same edit.
+    pub(crate) async fn refresh_project_configuration(&self) {
+        let mut accepted = self.inner.project_config.lock().await;
+        if let Err(error) = self.reconcile_configured_projects(&mut accepted).await {
+            let message = error.message.to_string();
+            if accepted.last_error.as_ref() != Some(&message) {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.project_registration_reconciliation_failed",
+                    &[("path", "config.toml")],
+                    Some(&error),
+                );
+                accepted.last_error = Some(message);
+            }
+        } else {
+            accepted.last_error = None;
+        }
+    }
+
+    async fn reconcile_configured_projects(
         &self,
-        mut inputs: Vec<ProjectRegistrationInput>,
-        unavailable: &[crate::config::ProjectRegistrationConfig],
-        expected_revision: Option<&str>,
+        accepted: &mut ProjectConfiguration,
     ) -> Result<()> {
+        let root = &self.inner.data_root;
+        let source = crate::config::read_config_source(root)?;
+        let revision = source
+            .as_deref()
+            .map(crate::config::profiles_edit::revision_of);
+        if accepted.revision.as_ref() == Some(&revision) {
+            return Ok(());
+        }
+        let configured = source
+            .as_deref()
+            .map(crate::config::settings::project_configs)
+            .transpose()?
+            .unwrap_or_default();
+        let policy = self.secret_policy_snapshot();
+        let mut unavailable = Vec::new();
+        let mut inputs =
+            crate::project_registration::resolve_registrations(configured, |project, error| {
+                crate::logging::record(
+                    &policy,
+                    "daemon.project_registration_reconciliation_failed",
+                    &[("project", &project.id)],
+                    Some(&error),
+                );
+                unavailable.push(project);
+                Ok(())
+            })
+            .await?;
         let rearmed = {
             let _publication = self.inner.store.settings.write().await;
-            if crate::config::settings::current_revision(&self.inner.data_root)?.as_deref()
-                != expected_revision
-            {
+            if crate::config::settings::current_revision(root)? != revision {
                 return Err(Error::new(
                     ErrorCode::Conflict,
                     "project settings changed during reconciliation",
@@ -254,14 +302,27 @@ impl Router {
                     crate::project_registration::retain_unavailable(
                         reader,
                         &mut inputs,
-                        unavailable,
+                        &unavailable,
                     )
                 })?;
+            }
+            if let Some(source) = source.as_deref()
+                && let Some(update) = crate::config::plan_loaded_profile_routes(
+                    source,
+                    self.inner.store.read(|store| store.routes_definition())?,
+                )?
+            {
+                crate::config::require_definition_safe(&update.definition, &policy)?;
+                self.inner.store.write(|store, _| {
+                    store.bootstrap_definitions(None, Some(update), false, None)
+                })?;
+                self.signal_task_policy();
             }
             self.inner
                 .store
                 .write(|s, now| s.reconcile_project_registrations("owner", &inputs, now))?
         };
+        accepted.revision = Some(revision);
         // Registration revisions commit without a Task event.
         self.inner.checkpoint_configuration_changed.notify_one();
         self.inner.publication_wake.notify_one();

@@ -1748,7 +1748,12 @@ impl Router {
                 },
                 decision,
             ) = self
-                .route_launch_profile(principal, request, routing)
+                .route_launch_profile(
+                    principal,
+                    request,
+                    routing,
+                    &crate::config::load_routing_config(&self.inner.data_root)?,
+                )
                 .await?;
             request.args["profile_choice"] = json!(decision);
             request.args["profile"] = Value::String(name.clone());

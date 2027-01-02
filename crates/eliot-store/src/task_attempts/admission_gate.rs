@@ -278,7 +278,7 @@ impl Store {
             return Ok(None);
         };
         let mut matching = routes.route.into_iter().filter(|route| {
-            eligible_executor_route(route, &project.profiles)
+            project.allows_task_route(route)
                 && harness.is_none_or(|value| route.harness == value)
                 && model.is_none_or(|value| route.model == value)
                 && profile
@@ -541,7 +541,7 @@ fn provider_fallback_routes_on(
         };
         for route in source.fallback_routes(&routes.route) {
             if route.id == source.id
-                || !eligible_executor_route(route, &project.profiles)
+                || !project.allows_task_route(route)
                 || task_route_on_hold(conn, route)?
                 || fallback.iter().any(|(_, current)| current.id == route.id)
             {
@@ -551,14 +551,6 @@ fn provider_fallback_routes_on(
         }
     }
     Ok(fallback)
-}
-
-pub(super) fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
-    route.has_task_model()
-        && (profiles.is_empty()
-            || profiles
-                .iter()
-                .any(|profile| profile == route.process_profile_id()))
 }
 
 /// Resolve the same current role list for scheduling, claim, Gate and Start.
@@ -582,7 +574,7 @@ fn project_task_routes_on(conn: &Connection, project: &str) -> Result<(i64, Vec<
         .definition
         .into_iter()
         .flat_map(|routes| routes.route)
-        .filter(|route| eligible_executor_route(route, &project.profiles))
+        .filter(|route| project.allows_task_route(route))
         .collect();
     Ok((accepted.routes_rev, routes))
 }
@@ -720,7 +712,7 @@ pub(super) fn project_route_on(
         routes
             .route
             .into_iter()
-            .find(|route| route.id == id && eligible_executor_route(route, &project.profiles))
+            .find(|route| route.id == id && project.allows_task_route(route))
     });
     Ok(route.map(|route| (accepted.routes_rev, route)))
 }

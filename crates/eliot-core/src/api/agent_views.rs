@@ -1843,6 +1843,14 @@ pub struct ProjectDiscoverResponse {
 }
 
 impl ProjectRegistrationView {
+    pub fn allows_task_route(&self, route: &super::RouteDefinition) -> bool {
+        route.has_task_model() && self.allows_profile(route.process_profile_id())
+    }
+
+    pub fn allows_profile(&self, profile: &str) -> bool {
+        self.profiles.is_empty() || self.profiles.iter().any(|allowed| allowed == profile)
+    }
+
     /// Publication authority comes from the accepted registration, not the observed Git remote.
     pub fn approved_publication_origin(&self) -> Option<&String> {
         self.git

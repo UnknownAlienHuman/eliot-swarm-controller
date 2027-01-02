@@ -12,7 +12,7 @@ use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ConfigEditRequest, ConfigExtensionRequest, ConfigExtensionResponse, ConfigGetRequest,
-    ConfigGetResponse, SettingsSection,
+    ConfigGetResponse, SettingsReadWarning, SettingsSection,
 };
 use eliot_core::{
     Error, Result,
@@ -282,6 +282,58 @@ impl Router {
         encode(reply, "profile list")
     }
 
+    // Settings is global. Stop at each project's first usable Task route.
+    pub(super) fn task_route_warning(
+        &self,
+        routing: &crate::config::RoutingConfig,
+    ) -> Result<Option<SettingsReadWarning>> {
+        let store = self.inner.store.readers().snapshot()?;
+        let projects = store.list_project_registrations("owner", None, super::PAGE_MAX)?;
+        let routes = store.routes_definition()?.definition.unwrap_or_default();
+        let mut notices = Vec::new();
+        for role in ["default", "simple", "heavy", "manager", "review"] {
+            let Some(names) = routing.candidates(role) else {
+                continue;
+            };
+            let mut remaining: Vec<_> = projects.iter().collect();
+            for name in names {
+                let has_route = routes
+                    .route
+                    .iter()
+                    .any(|route| route.process_profile_id() == name && route.has_task_model());
+                if has_route {
+                    remaining.retain(|project| !project.allows_profile(name));
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+                let reason = if has_route {
+                    "the project does not allow it"
+                } else {
+                    "it has no route with a concrete model"
+                };
+                let scope = if remaining.len() == projects.len() {
+                    String::new()
+                } else {
+                    let names = remaining
+                        .iter()
+                        .map(|p| p.name.as_deref().unwrap_or(&p.id))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" in {names}")
+                };
+                notices.push(format!("Tasks ({role}){scope}: Skipped {name}: {reason}"));
+            }
+        }
+        Ok((!notices.is_empty()).then(|| SettingsReadWarning {
+            section: SettingsSection::Routing,
+            code: "route_skipped".into(),
+            message: self
+                .secret_policy_snapshot()
+                .redact_bounded(&notices.join(". "), 4096),
+        }))
+    }
+
     pub(super) async fn settings_read(
         &self,
         params: RpcParams<'_, eliot_core::api::SettingsReadRequest>,
@@ -309,6 +361,15 @@ impl Router {
             .inner
             .store
             .read(|reader| snapshot.into_response(reader))?;
+        if let Some(section) = reply.sections.get(&SettingsSection::Routing)
+            && let Ok(routing) =
+                serde_json::from_value::<crate::config::RoutingConfig>(section.clone())
+        {
+            self.refresh_project_configuration().await;
+            if let Some(warning) = self.task_route_warning(&routing)? {
+                reply.warnings.push(warning);
+            }
+        }
         if agent.is_some() {
             reply.issues.retain(|issue| issue.section.is_some());
             reply.history.retain_mut(|entry| {

@@ -213,17 +213,27 @@ impl Router {
         require_owner(principal)?;
         let request: eliot_core::api::RoutingPreviewRequest = params.decode()?;
         request.validate()?;
+        self.refresh_project_configuration().await;
         let mut probe = SubmitCommand::new(String::new(), "launch");
         if let Some(role) = &request.role {
             probe.args = json!({ "role": role });
         }
-        let decision = match self
-            .route_launch_profile(principal, &probe, LaunchRouting::default())
+        let routing = crate::config::load_routing_config(&self.inner.data_root)?;
+        let mut decision = match self
+            .route_launch_profile(principal, &probe, LaunchRouting::default(), &routing)
             .await
         {
             Ok((_, decision)) => decision,
             Err(mut error) => *error.routing.take().ok_or(error)?,
         };
+        // The desktop shows this line, not settings.read warnings. Task
+        // eligibility never changes the Auto pick or its skipped candidates.
+        if decision.profile.is_some()
+            && let Some(warning) = self.task_route_warning(&routing)?
+        {
+            decision.reason.push_str(". ");
+            decision.reason.push_str(&warning.message);
+        }
         let reply = eliot_core::api::RoutingPreviewResponse { decision };
         request.validate_response(&reply)?;
         RpcReply::encode_internal(reply, "routing preview could not be encoded")
@@ -234,6 +244,7 @@ impl Router {
         principal: &Principal,
         request: &SubmitCommand,
         mode: LaunchRouting<'_>,
+        routing: &crate::config::RoutingConfig,
     ) -> Result<(AvailableRoute, RoutingDecision)> {
         let role = request
             .args
@@ -246,7 +257,6 @@ impl Router {
             .unwrap_or("default")
             .to_owned();
         crate::config::validate_routing_role(&role)?;
-        let routing = crate::config::load_routing_config(&self.inner.data_root)?;
         let provider_reactions = self.inner.attention.provider_refusal.enabled;
         let parent = if matches!(principal, Principal::Agent { .. }) {
             let store = self.inner.store.readers().snapshot()?;

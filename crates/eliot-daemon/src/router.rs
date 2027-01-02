@@ -136,9 +136,7 @@ use eliot_core::{
     is_attachment_verb, is_start_verb, is_user_event_verb,
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
-use eliot_store::{
-    Admission, CommandSubmission, OwnerProcess, ProjectRegistrationInput, SubmissionContext,
-};
+use eliot_store::{Admission, CommandSubmission, OwnerProcess, SubmissionContext};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

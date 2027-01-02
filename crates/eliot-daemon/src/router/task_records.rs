@@ -132,6 +132,7 @@ impl Router {
 
     // Finish file I/O before entering either admission lane.
     pub(super) async fn prepare_task_routing(&self) -> Result<()> {
+        self.refresh_project_configuration().await;
         let readers = self.inner.projection_readers.clone();
         tokio::task::spawn_blocking(move || readers.refresh_task_routing())
             .await

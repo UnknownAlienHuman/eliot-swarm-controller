@@ -1,6 +1,4 @@
-use crate::{
-    bus::Bus, common::now_ms, logging, project_registration::resolve_registrations, router::Router,
-};
+use crate::{bus::Bus, common::now_ms, logging, router::Router};
 use eliot_core::api::AutomaticCleanupPolicy;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
@@ -35,16 +33,7 @@ pub(super) async fn run_project_operations(
     runtime_turn.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut config_error = None;
     let mut cleanup_config = load_cleanup_config(&data_root, &policy, &mut config_error);
-    let mut accepted_project_revision = None;
-    let mut project_config_error = None;
-    reconcile_project_configuration(
-        &router,
-        &data_root,
-        &policy,
-        &mut accepted_project_revision,
-        &mut project_config_error,
-    )
-    .await;
+    router.refresh_project_configuration().await;
     let mut cleanup_requested = cleanup_config.is_some();
     router.note_worker_task_running("project_operations");
 
@@ -60,13 +49,7 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                reconcile_project_configuration(
-                    &router,
-                    &data_root,
-                    &policy,
-                    &mut accepted_project_revision,
-                    &mut project_config_error,
-                ).await;
+                router.refresh_project_configuration().await;
                 let refreshed = load_cleanup_config(&data_root, &policy, &mut config_error);
                 if cleanup_config != refreshed {
                     cleanup_requested = refreshed.is_some();
@@ -202,76 +185,6 @@ fn changes_cleanup_eligibility(router: &Router, event: &eliot_core::Event) -> bo
         | "task.cancelled"
         | "task.integration_cancel_applied" => true,
         _ => false,
-    }
-}
-
-async fn reconcile_project_configuration(
-    router: &Router,
-    data_root: &Path,
-    policy: &SecretPolicy,
-    accepted_revision: &mut Option<Option<String>>,
-    last_error: &mut Option<String>,
-) {
-    let (revision, configured) = match crate::config::settings::project_configs_snapshot(data_root)
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            report_project_configuration_error(policy, last_error, error);
-            return;
-        }
-    };
-    if accepted_revision
-        .as_ref()
-        .is_some_and(|accepted| accepted == &revision)
-    {
-        *last_error = None;
-        return;
-    }
-    let mut unavailable = Vec::new();
-    let inputs = match resolve_registrations(configured, |project, error| {
-        logging::record(
-            policy,
-            "daemon.project_registration_reconciliation_failed",
-            &[("project", &project.id)],
-            Some(&error),
-        );
-        unavailable.push(project);
-        Ok(())
-    })
-    .await
-    {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            report_project_configuration_error(policy, last_error, error);
-            return;
-        }
-    };
-    match router
-        .reconcile_configured_projects(inputs, &unavailable, revision.as_deref())
-        .await
-    {
-        Ok(_) => {
-            *accepted_revision = Some(revision);
-            *last_error = None;
-        }
-        Err(error) => report_project_configuration_error(policy, last_error, error),
-    }
-}
-
-fn report_project_configuration_error(
-    policy: &SecretPolicy,
-    last_error: &mut Option<String>,
-    error: Error,
-) {
-    let message = error.message.to_string();
-    if last_error.as_ref() != Some(&message) {
-        logging::record(
-            policy,
-            "daemon.project_registration_reconciliation_failed",
-            &[("path", "config.toml")],
-            Some(&error),
-        );
-        *last_error = Some(message);
     }
 }
 

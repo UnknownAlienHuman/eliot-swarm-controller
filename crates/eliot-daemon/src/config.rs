@@ -2170,7 +2170,7 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
 }
 
 /// Raw `config.toml` text within the size bound; `None` when absent.
-fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
+pub(crate) fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
     read_definition_source(data_root, "config.toml")
 }
 
@@ -2247,11 +2247,7 @@ pub(crate) fn bootstrap_definitions(
         )
     } else if let Some(accepted) = accepted {
         (
-            boot_definition(
-                plan_loaded_profile_routes(data_root, store, accepted),
-                policy,
-            )?
-            .flatten(),
+            boot_definition(startup_profile_routes(data_root, store, accepted), policy)?.flatten(),
             false,
         )
     } else {
@@ -2352,35 +2348,42 @@ fn protected_extension_env_name(name: &str, credential_names: &[String]) -> bool
         .any(|suffix| uppercase.ends_with(suffix))
 }
 
-fn plan_loaded_profile_routes(
+fn startup_profile_routes(
     data_root: &Path,
     store: &mut eliot_store::Store,
     accepted: core::api::RoutesGetResponse,
 ) -> core::Result<Option<eliot_store::SettingsRouteUpdate>> {
-    let Some((config, source)) = read_config(data_root)? else {
+    let Some(source) = read_config_source(data_root)? else {
         return Ok(None);
     };
-    let plan = |accepted: core::api::RoutesGetResponse| {
-        let mut definition = accepted.definition?;
-        let before = definition.route.len();
-        seed_configured_profiles(&mut definition, &config);
-        (definition.route.len() > before).then_some(eliot_store::SettingsRouteUpdate {
-            expected_rev: accepted.routes_rev,
-            definition,
-        })
-    };
-    let Some(update) = plan(accepted) else {
+    let Some(update) = plan_loaded_profile_routes(&source, accepted)? else {
         return Ok(None);
     };
     // A crash-left settings save may be waiting to publish against this head.
-    // Settle it against the file we loaded before accepting a new revision.
     store.reconcile_settings_history(Some(&profiles_edit::revision_of(&source)))?;
     let current = store.routes_definition()?;
-    Ok(if current.routes_rev == update.expected_rev {
-        Some(update)
+    if current.routes_rev == update.expected_rev {
+        Ok(Some(update))
     } else {
-        plan(current)
-    })
+        plan_loaded_profile_routes(&source, current)
+    }
+}
+
+pub(crate) fn plan_loaded_profile_routes(
+    source: &str,
+    accepted: core::api::RoutesGetResponse,
+) -> core::Result<Option<eliot_store::SettingsRouteUpdate>> {
+    let Some(mut definition) = accepted.definition else {
+        return Ok(None);
+    };
+    let before = definition.route.len();
+    seed_configured_profiles(&mut definition, &parse_config(source)?);
+    Ok(
+        (definition.route.len() > before).then_some(eliot_store::SettingsRouteUpdate {
+            expected_rev: accepted.routes_rev,
+            definition,
+        }),
+    )
 }
 
 fn seed_configured_profiles(routes: &mut core::api::RoutesDefinition, config: &FileConfig) {
