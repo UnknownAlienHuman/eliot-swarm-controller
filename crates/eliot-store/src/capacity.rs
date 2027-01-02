@@ -6,9 +6,10 @@ use eliot_core::api::AccountDefinition;
 
 /// Loss labels of one physical event: the plugin process family exited
 /// without a native session terminal. The actor records whichever of root
-/// exit, reader EOF or its closed routing channel it observes first.
-const PROCESS_LOSS_REASONS: [&str; 3] = [
+/// exit, reader failure, EOF or its closed routing channel it observes first.
+const PROCESS_LOSS_REASONS: [&str; 4] = [
     core::PLUGIN_ROOT_EXITED_REASON,
+    "stream_task_failed",
     "stream_eof_without_session_terminal",
     "plugin_owner_closed_without_session_terminal",
 ];
@@ -205,21 +206,16 @@ pub(super) fn owner_stop_fences_resume_tx(
 
 const PARENT_WAIT: &str = "Waiting for a parent Agent to resume";
 
-// A child cannot overtake a lost parent, including a Resume which was
-// already accepted when the previous daemon died.
+// Boot tries parents first. Only an outstanding Resume can still finish.
 pub(super) fn restart_ancestor_fences_resume_tx(db: &Connection, agent: i64) -> Result<bool> {
-    let sql = format!(
-        "WITH RECURSIVE parents(id) AS (
+    let sql = "WITH RECURSIVE parents(id) AS (
             SELECT parent FROM agents WHERE id=?1
             UNION ALL SELECT a.parent FROM parents p JOIN agents a ON a.id=p.id)
-         SELECT EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id {LOSS}
-             WHERE a.archived=0 AND a.state IN ('lost','stopped'))
-           OR EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id
+         SELECT EXISTS(SELECT 1 FROM parents p JOIN agents a ON a.id=p.id
              JOIN commands c ON c.target=a.id AND c.generation=a.generation
              JOIN restart_resume_intents i ON i.command_id=c.id
-             WHERE a.archived=0 AND c.state IN ('accepted','queued','dispatched','interrupted','failed','rejected'))"
-    );
-    db!(db.prepare_cached(&sql))
+             WHERE a.archived=0 AND c.state IN ('accepted','queued','dispatched'))";
+    db!(db.prepare_cached(sql))
         .query_row([agent], |r| r.get(0))
         .map_err(sql_error!())
 }
@@ -233,7 +229,7 @@ pub(super) fn restart_initial_launch_input(
     db.query_row(
         "SELECT json_extract(s.args,'$.text') FROM commands s JOIN commands l ON l.id=s.parent_command
          WHERE s.target=?1 AND s.generation=?2 AND s.id=l.id||'/send' AND s.verb='send'
-           AND l.target=?1 AND l.generation=?2 AND l.verb='launch' AND l.state='applied'
+           AND l.target=?1 AND l.generation=?2 AND l.verb='launch'
            AND s.state='cancelled' AND json_extract(s.outcome,'$.reason')='generation_lost'
            AND NOT EXISTS(SELECT 1 FROM turns WHERE agent=?1)",
         params![agent,generation], |r|r.get(0)

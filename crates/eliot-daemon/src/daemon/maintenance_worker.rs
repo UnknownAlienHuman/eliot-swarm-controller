@@ -156,6 +156,7 @@ async fn run_provider_maintenance(
                 }
                 if recovered {
                     logging::record(&policy, "store.writer_recovered", &[], None);
+                    router.custody_wake().notify_one();
                     router.signal_launch_wake();
                     router.signal_task_policy();
                 }
