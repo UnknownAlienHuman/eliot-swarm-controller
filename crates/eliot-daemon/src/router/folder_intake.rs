@@ -2,7 +2,7 @@
 
 use super::{Principal, Router, RpcParams, RpcReply, require_owner};
 pub(super) mod assignment;
-use crate::common::now_ms;
+
 use eliot_core::api::{
     ProjectRegistrationView, TaskDefinition, TaskMutationResponse, TriggerAction,
     TriggerFolderIntakeRequest, TriggerFolderSource,
@@ -49,7 +49,7 @@ impl Router {
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }
-        let change = store.admit_folder_trigger(trigger, input, &policy, now_ms())?;
+        let change = store.write(|s, now| s.admit_folder_trigger(trigger, input, &policy, now))?;
         self.publish_locked(&change.events);
         Ok(!change.events.is_empty())
     }
@@ -129,7 +129,7 @@ impl Router {
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }
-        let change = store.admit_folder_intake(&request, input, &secrets, now_ms())?;
+        let change = store.write(|s, now| s.admit_folder_intake(&request, input, &secrets, now))?;
         self.publish_locked(&change.events);
         request.validate_response(&change.value)?;
         RpcReply::encode(change.value).map_err(|_| {

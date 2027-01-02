@@ -48,7 +48,7 @@ impl Router {
         };
         let mut store = self.inner.store.admission().await;
         let (tracked, turn_id, events) = store
-            .record_swarm_mcp_tool_started(agent, call_id, method, crate::common::now_ms())
+            .write(|s, now| s.record_swarm_mcp_tool_started(agent, call_id, method, now))
             .ok()?;
         if !tracked || (agent.is_some() && turn_id.is_none()) {
             return None;
@@ -72,15 +72,17 @@ impl Router {
             SwarmMcpToolStatus::Completed
         };
         let mut store = self.inner.store.admission().await;
-        if let Ok(events) = store.record_swarm_mcp_tool_completed(
-            trace
-                .agent
-                .as_ref()
-                .map(|(id, generation)| (id.as_str(), *generation)),
-            &trace.call_id,
-            status,
-            crate::common::now_ms(),
-        ) {
+        if let Ok(events) = store.write(|s, now| {
+            s.record_swarm_mcp_tool_completed(
+                trace
+                    .agent
+                    .as_ref()
+                    .map(|(id, generation)| (id.as_str(), *generation)),
+                &trace.call_id,
+                status,
+                now,
+            )
+        }) {
             self.publish_locked(&events);
         }
         drop(store);

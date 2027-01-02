@@ -168,7 +168,7 @@ async fn workspace_identity(workspace: &Path) -> Result<Option<(String, String, 
 
 async fn register_project(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     checkout: &str,
     common_dir: &str,
     policy: &SecretPolicy,
@@ -237,7 +237,7 @@ async fn register_project(
 }
 
 async fn upsert_discovered_project(
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     definition: crate::config::ProjectRegistrationConfig,
     checkout: &str,
     common_dir: &str,
@@ -248,7 +248,6 @@ async fn upsert_discovered_project(
         common_dir.to_owned(),
     );
     store
-        .upsert_project_registration("owner", &input)
-        .await
+        .write(|s, now| s.upsert_project_registration("owner", &input, now))
         .map(|change| change.value)
 }

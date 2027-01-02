@@ -1,6 +1,5 @@
 use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
@@ -184,10 +183,12 @@ impl Router {
         self.prepare_task_routing().await?;
         let change = {
             let mut store = self.inner.store.control_admission().await;
-            super::check_binding(&store)?;
-            require_local_manager_task_on(&store, principal, &request.task_id)?;
+            super::check_binding(store.read()?)?;
+            require_local_manager_task_on(store.read()?, principal, &request.task_id)?;
             crate::rpc_latency::measure_admission(|| {
-                store.decide_task_gate(&caller, &request, &policy, now_ms())
+                store.authorized(&caller, |s, name| {
+                    s.decide_task_gate(name, &request, &policy, now_ms())
+                })
             })?
         };
         self.publish_locked(&change.events);
@@ -238,27 +239,31 @@ impl Router {
                 self.inner.store.control_admission().await
             };
             let scope_admission =
-                Self::bind_task_scope(&store, &request.definition, scope_admission);
+                Self::bind_task_scope(store.read()?, &request.definition, scope_admission);
             // The Store reads the workflow head inside the Task commit, so an
             // unrelated write between admission and commit cannot invalidate it.
             crate::rpc_latency::measure_admission(|| {
                 if let Some(goal) = launch {
-                    if let Some(receipt) = store.launch_task_receipt(goal.command)? {
+                    if let Some(receipt) = store.read()?.launch_task_receipt(goal.command)? {
                         return Ok(eliot_store::Change::without_events(receipt));
                     }
                     self.check_command_admission_mode("launch")?;
                     scope_admission?;
-                    store.create_task_from_launch(
-                        goal.command,
-                        request.definition,
-                        goal.revisions,
-                        goal.binding,
-                        goal.check_binding,
-                        &policy,
-                        now_ms(),
-                    )
+                    store.write(|s, now| {
+                        s.create_task_from_launch(
+                            goal.command,
+                            request.definition,
+                            goal.revisions,
+                            goal.binding,
+                            goal.check_binding,
+                            &policy,
+                            now,
+                        )
+                    })
                 } else {
-                    store.create_task(&caller, &request, scope_admission, &policy, now_ms())
+                    store.authorized(&caller, |s, name| {
+                        s.create_task(name, &request, scope_admission, &policy, now_ms())
+                    })
                 }
             })?
         };
@@ -277,11 +282,12 @@ impl Router {
         request.validate()?;
         let principal = principal_name(principal);
         let policy = self.secret_policy_snapshot();
-        let receipt = {
-            let store = self.inner.store.control_admission().await;
-            store.task_adoption_receipt(&principal, &request, &policy, now_ms())?
+        let receipt = || {
+            self.inner
+                .store
+                .read(|s| s.task_adoption_receipt(&principal, &request, &policy, now_ms()))
         };
-        if let Some(receipt) = receipt {
+        if let Some(receipt) = receipt()? {
             return task_reply(receipt);
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -294,10 +300,7 @@ impl Router {
         let (project, input) = match self.prepare_external_task_adoption(&request).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                let store = self.inner.store.control_admission().await;
-                let receipt =
-                    store.task_adoption_receipt(&principal, &request, &policy, now_ms())?;
-                return match receipt {
+                return match receipt()? {
                     Some(receipt) => task_reply(receipt),
                     None => Err(error),
                 };
@@ -313,16 +316,18 @@ impl Router {
                 ));
             }
             let scope_admission =
-                Self::bind_task_scope(&store, &request.definition, scope_admission);
-            store.adopt_external_task(
-                &principal,
-                &request,
-                &input,
-                &project,
-                scope_admission,
-                &policy,
-                now_ms(),
-            )?
+                Self::bind_task_scope(store.read()?, &request.definition, scope_admission);
+            store.write(|s, now| {
+                s.adopt_external_task(
+                    &principal,
+                    &request,
+                    &input,
+                    &project,
+                    scope_admission,
+                    &policy,
+                    now,
+                )
+            })?
         };
         self.publish_locked(&change.events);
         self.signal_launch_wake();
@@ -352,11 +357,13 @@ impl Router {
         self.prepare_task_routing().await?;
         let change = {
             let mut store = self.inner.store.control_admission().await;
-            super::check_binding(&store)?;
+            super::check_binding(store.read()?)?;
             let scope_admission =
-                Self::bind_task_scope(&store, &request.definition, scope_admission);
+                Self::bind_task_scope(store.read()?, &request.definition, scope_admission);
             crate::rpc_latency::measure_admission(|| {
-                store.edit_task(&caller, &request, scope_admission, &policy, now_ms())
+                store.authorized(&caller, |s, name| {
+                    s.edit_task(name, &request, scope_admission, &policy, now_ms())
+                })
             })?
         };
         self.publish_locked(&change.events);
@@ -384,11 +391,11 @@ impl Router {
             .ok_or_else(|| Error::invalid_field("goal", "Task goal text"))?;
         let mut definition = {
             let store = self.inner.store.control_admission().await;
-            if let Some(receipt) = store.owner_task_action_receipt(id, action)? {
+            if let Some(receipt) = store.read()?.owner_task_action_receipt(id, action)? {
                 return Ok(receipt);
             }
-            super::check_binding(&store)?;
-            let (task, definition) = store.task_definition(task_id)?;
+            super::check_binding(store.read()?)?;
+            let (task, definition) = store.read()?.task_definition(task_id)?;
             if task.rev != expected_rev {
                 return Err(Error::new(
                     ErrorCode::StaleRevision,
@@ -724,7 +731,7 @@ impl Router {
     /// The path inspection precedes admission. Carry its registration fence
     /// into the fresh-write check, never ahead of an existing receipt.
     pub(super) fn bind_task_scope(
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         definition: &eliot_core::api::TaskDefinition,
         checked: Result<i64>,
     ) -> Result<()> {
@@ -802,7 +809,9 @@ impl Router {
         let change = {
             let mut store = self.inner.store.control_admission().await;
             crate::rpc_latency::measure_admission(|| {
-                store.cancel_task(&caller, &request, &policy, params.audit)
+                store.authorized(&caller, |s, name| {
+                    s.cancel_task(name, &request, &policy, params.audit, now_ms())
+                })
             })?
         };
         if change.events.is_empty() {
@@ -826,7 +835,9 @@ impl Router {
         let change = {
             let mut store = self.inner.store.control_admission().await;
             crate::rpc_latency::measure_admission(|| {
-                store.stop_task(&caller, &request, &policy, params.audit)
+                store.authorized(&caller, |s, name| {
+                    s.stop_task(name, &request, &policy, params.audit, now_ms())
+                })
             })?
         };
         // A closed writer can still return a retained receipt. Keep the
@@ -850,7 +861,9 @@ impl Router {
         let change = {
             let mut store = self.inner.store.control_admission().await;
             crate::rpc_latency::measure_admission(|| {
-                store.resume_task(&caller, &request, &policy, now_ms())
+                store.authorized(&caller, |s, name| {
+                    s.resume_task(name, &request, &policy, now_ms())
+                })
             })?
         };
         self.publish_locked(&change.events);
@@ -868,7 +881,9 @@ impl Router {
         let change = {
             let mut store = self.inner.store.control_admission().await;
             crate::rpc_latency::measure_admission(|| {
-                store.move_task(&caller, &request, &policy, now_ms())
+                store.authorized(&caller, |s, name| {
+                    s.move_task(name, &request, &policy, now_ms())
+                })
             })?
         };
         self.publish_locked(&change.events);
@@ -923,12 +938,12 @@ impl Router {
             }
             Ok(())
         })?;
-        let admitted =
-            self.inner
-                .store
-                .admission()
-                .await
-                .control_task_agent(&scope, text, now_ms())?;
+        let admitted = self
+            .inner
+            .store
+            .admission()
+            .await
+            .write(|s, now| s.control_task_agent(&scope, text, now))?;
         if admitted.is_new {
             self.publish_locked(&admitted.events);
             self.schedule_admission(&admitted);
@@ -972,7 +987,9 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let change = {
             let mut store = self.inner.store.control_admission().await;
-            store.mark_task_infra_fixed(&principal_name(principal), &request, &policy, now_ms())?
+            store.write(|s, now| {
+                s.mark_task_infra_fixed(&principal_name(principal), &request, &policy, now)
+            })?
         };
         self.publish_locked(&change.events);
         task_reply(change.value)
@@ -1002,7 +1019,7 @@ impl Router {
         let change = {
             let mut store = self.inner.store.control_admission().await;
             crate::rpc_latency::measure_admission(|| {
-                store.submit_task_verdict(scope, credential_digest, &request, now_ms())
+                store.write(|s, now| s.submit_task_verdict(scope, credential_digest, &request, now))
             })?
         };
         self.publish_locked(&change.events);
@@ -1192,8 +1209,7 @@ impl Router {
         let change = self
             .inner
             .store
-            .submit_task_plan(scope, credential_digest, &request, &policy)
-            .await?;
+            .write(|s, now| s.submit_task_plan(scope, credential_digest, &request, &policy, now))?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -1206,11 +1222,11 @@ impl Router {
     ) -> Result<bool> {
         let (superseded, submission, work) = {
             let mut store = self.inner.store.admission().await;
-            store.supersede_stale_task_checks(task_id, now_ms())?;
+            store.write(|s, now| s.supersede_stale_task_checks(task_id, now))?;
             (
-                store.superseded_check_writer(task_id)?,
-                store.next_task_done_submission(task_id, now_ms())?,
-                store.task_check_work(task_id)?,
+                store.read()?.superseded_check_writer(task_id)?,
+                store.read()?.next_task_done_submission(task_id, now_ms())?,
+                store.read()?.task_check_work(task_id)?,
             )
         };
         if let Some(run) = superseded {
@@ -1232,8 +1248,7 @@ impl Router {
             let events = self
                 .inner
                 .store
-                .record_task_done_observation(&submission, observation)
-                .await?;
+                .write(|s, now| s.record_task_done_observation(&submission, observation, now))?;
             self.publish_locked(&events);
         } else if let Some(work) = work {
             self.drive_task_check(task_id, work, shutdown).await?;
@@ -1248,7 +1263,9 @@ impl Router {
         error: &Error,
     ) -> Result<()> {
         let detail = format!("{}: {}", error.code, self.safe_task_check_error(error));
-        self.inner.store.defer_task_done(task, seq, &detail).await
+        self.inner
+            .store
+            .write(|s, now| s.defer_task_done(task, seq, &detail, now))
     }
 
     async fn observe_task_done(
@@ -1405,8 +1422,7 @@ impl Router {
         let events = self
             .inner
             .store
-            .settle_task_check(task_id, completed)
-            .await?;
+            .write(|s, now| s.settle_task_check(task_id, completed, now))?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -1562,7 +1578,7 @@ fn has_report_content(text: &str) -> bool {
 }
 
 fn require_local_manager_task_on(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     principal: &Principal,
     task: &str,
 ) -> Result<()> {

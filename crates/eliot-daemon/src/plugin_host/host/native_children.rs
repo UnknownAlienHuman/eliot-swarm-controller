@@ -4,8 +4,7 @@
 //! receives no credential and no control verbs.
 
 use super::{Bus, StoreHandle};
-use crate::common::{OrJsonError, now_ms};
-use crate::rpc_latency::StoreChecks as _;
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, Error, Result, SecretPolicy, SourceGap};
 use eliot_plugin::protocol::ChildParams;
@@ -28,7 +27,8 @@ pub(super) async fn register_child(
     let mut store = timeout_at(until, store.admission())
         .await
         .map_err(|_| Error::new(ErrorCode::Busy, "Store lock deadline elapsed for child"))?;
-    let result = store.register_native_child(producer, producer_generation, registration, now_ms());
+    let result = store
+        .write(|s, now| s.register_native_child(producer, producer_generation, registration, now));
     let faulted = store.is_write_faulted();
     match result {
         Ok(change) => {
@@ -66,7 +66,8 @@ pub(super) async fn record_child_gap(
             "Store lock deadline elapsed for source.gap",
         )
     })?;
-    let result = store.record_native_child_source_gap(producer, producer_generation, gap, now_ms());
+    let result = store
+        .write(|s, now| s.record_native_child_source_gap(producer, producer_generation, gap, now));
     let faulted = store.is_write_faulted();
     match result {
         Ok(change) => {
@@ -116,28 +117,23 @@ pub(super) fn child_state_binding(params: &Value) -> Result<(String, i64, String
     Ok((agent.to_owned(), generation, source))
 }
 
-pub(super) async fn read_child_state(
+pub(super) fn read_child_state(
     store: &StoreHandle,
     params: &Value,
     producer: &str,
     producer_generation: i64,
     secrets: &[String],
-    until: Instant,
 ) -> Result<Value> {
     let (child, child_generation, source) = child_state_binding(params)?;
-    let store = timeout_at(until, store.admission()).await.map_err(|_| {
-        Error::new(
-            ErrorCode::Busy,
-            "Store lock deadline elapsed for source.state",
+    match store.read(|s| {
+        s.read_native_child_source_state(
+            producer,
+            producer_generation,
+            &child,
+            child_generation,
+            &source,
         )
-    })?;
-    match store.read_native_child_source_state(
-        producer,
-        producer_generation,
-        &child,
-        child_generation,
-        &source,
-    ) {
+    }) {
         Ok(mut state) => {
             crate::redaction::redact_value(&mut state, secrets);
             Ok(state)
@@ -146,12 +142,9 @@ pub(super) async fn read_child_state(
     }
 }
 
-pub(super) async fn has_native_child_grant(store: &StoreHandle, producer: &str) -> Result<bool> {
-    let store = timeout_at(super::deadline(), store.admission())
-        .await
-        .map_err(|_| Error::new(ErrorCode::Unknown, "native child producer read timed out"))?;
+pub(super) fn has_native_child_grant(store: &StoreHandle, producer: &str) -> Result<bool> {
     let agent = store
-        .get_agent(producer)?
+        .read(|s| s.get_agent(producer))?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "native child producer was not found"))?;
     Ok(eliot_core::native_child_families_for_harness(&agent.harness).is_some())
 }
@@ -172,13 +165,15 @@ pub(super) async fn mark_children_unavailable(
                 "native child availability persistence timed out",
             )
         })?;
-    let events = store.mark_native_children_unavailable(
-        producer,
-        producer_generation,
-        reason,
-        reader_closed,
-        now_ms(),
-    )?;
+    let events = store.write(|s, now| {
+        s.mark_native_children_unavailable(
+            producer,
+            producer_generation,
+            reason,
+            reader_closed,
+            now,
+        )
+    })?;
     bus.publish(&events);
     Ok(())
 }

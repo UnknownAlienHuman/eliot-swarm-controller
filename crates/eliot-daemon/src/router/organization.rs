@@ -42,12 +42,12 @@ impl Router {
         let name = principal_name(principal);
         let change = {
             let mut store = self.inner.store.admission().await;
-            let change = match request {
-                Mutation::Attach(request) => store.attach_chats(&name, request, now_ms()),
-                Mutation::Detach(request) => store.detach_chats(&name, request, now_ms()),
-                Mutation::Tag(request) => store.tag_agents(&name, request, now_ms()),
-                Mutation::Group(request) => store.group_by_content(&name, request, now_ms()),
-            }?;
+            let change = store.write(|s, now| match request {
+                Mutation::Attach(request) => s.attach_chats(&name, request, now),
+                Mutation::Detach(request) => s.detach_chats(&name, request, now),
+                Mutation::Tag(request) => s.tag_agents(&name, request, now),
+                Mutation::Group(request) => s.group_by_content(&name, request, now),
+            })?;
             self.publish_locked(&change.events);
             change
         };

@@ -276,11 +276,9 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
 
-        let change = self
-            .inner
-            .store
-            .archive_agent_tree(&request.id, &request.agent, request.archived)
-            .await?;
+        let change = self.inner.store.write(|s, now| {
+            s.archive_agent_tree(&request.id, &request.agent, request.archived, now)
+        })?;
         self.publish_locked(&change.events);
         RpcReply::encode_internal(change.value, "Agent tree result encoding failed")
     }
@@ -403,7 +401,7 @@ impl Router {
         {
             let identity = call.identity.clone();
             let root = self.inner.data_root.clone();
-            crate::rpc_latency::REMOTE_GRANT
+            crate::store_lock::REMOTE_GRANT
                 .scope(
                     Box::new(move || {
                         let grant = crate::config::active_cloud_access_grant(&root, &identity)?;
@@ -465,7 +463,7 @@ impl Router {
         } else {
             self.inner.store.admission().await
         };
-        match store.record_owner_submission(method, mutation_id, process, now_ms()) {
+        match store.write(|s, now| s.record_owner_submission(method, mutation_id, process, now)) {
             Ok(event) => self.publish_locked(&[event]),
             Err(error) => {
                 let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();

@@ -1,7 +1,6 @@
 //! Managed Task export worker and brief Git facts for Agent transitions.
 use super::routing::HandoffRoute;
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use crate::work_truth;
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
@@ -52,10 +51,8 @@ impl Router {
             {
                 break;
             }
-            let Some(pending) = store
-                .admission()
-                .await
-                .next_task_export(&after, retry_blocked)?
+            let Some(pending) =
+                store.checked_read(|s| s.next_task_export(&after, retry_blocked))?
             else {
                 break;
             };
@@ -83,15 +80,13 @@ impl Router {
                 Ok(work_truth::TaskExportOutcome::Published(oid)) => {
                     self.inner
                         .store
-                        .record_task_export(&pending.task_id, pending.rev, &oid)
-                        .await?;
+                        .write(|s, _| s.record_task_export(&pending.task_id, pending.rev, &oid))?;
                 }
                 Ok(work_truth::TaskExportOutcome::Conflict(reason)) => {
                     let id = ulid::Ulid::generate().to_string();
-                    self.inner
-                        .store
-                        .block_task_export(&pending.task_id, pending.rev, reason, &id)
-                        .await?;
+                    self.inner.store.write(|s, _| {
+                        s.block_task_export(&pending.task_id, pending.rev, reason, &id)
+                    })?;
                 }
                 Err(error) => {
                     crate::logging::record(
@@ -126,12 +121,10 @@ impl Router {
                 .report_daemon_attention_with_id(&notice.id, message)
                 .await
             {
-                Ok(()) => {
-                    self.inner
-                        .store
-                        .acknowledge_task_export_notice(&notice)
-                        .await?
-                }
+                Ok(()) => self
+                    .inner
+                    .store
+                    .write(|s, _| s.acknowledge_task_export_notice(&notice))?,
                 Err(error) => crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "daemon.task_export_notice_failed",
@@ -272,16 +265,15 @@ impl Router {
                     return Err(error);
                 };
 
-                let events = self
-                    .inner
-                    .store
-                    .record_handoff_waiting(
+                let events = self.inner.store.write(|s, now| {
+                    s.record_handoff_waiting(
                         candidate,
                         &message,
                         blocked,
                         super::routing::handoff_fallback_empty(&error),
+                        now,
                     )
-                    .await?;
+                })?;
                 self.publish_locked(&events);
                 return Ok(());
             }
@@ -291,8 +283,9 @@ impl Router {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(());
             }
-            let change =
-                store.queue_automatic_handoff(candidate, route.withheld_fresh_session, now_ms())?;
+            let change = store.write(|s, now| {
+                s.queue_automatic_handoff(candidate, route.withheld_fresh_session, now)
+            })?;
             self.publish_locked(&change.events);
             if let Some(value) = &change.value {
                 self.schedule_command(value.id.clone(), None);

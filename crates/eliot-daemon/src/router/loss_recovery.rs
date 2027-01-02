@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::AttentionStep;
 
 impl Router {
@@ -26,11 +25,14 @@ impl Router {
         } = self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
             let mut store = self.inner.store.admission().await;
-            if !store.process_loss_resume_evidence(agent, generation, event_seq)? {
+            if !store
+                .read()?
+                .process_loss_resume_evidence(agent, generation, event_seq)?
+            {
                 return Ok(());
             }
             let preflight = self.preflight_command_submission(
-                &store,
+                store.read()?,
                 "owner",
                 &request,
                 SubmissionContext::default(),
@@ -45,16 +47,18 @@ impl Router {
                 command_id: Some(request.id.clone()),
                 turn_id: None,
             };
-            let Some((admission, event)) = store.submit_claimed_attention_command(
-                "owner",
-                request,
-                workspace,
-                preflight.restart_send.as_deref(),
-                agent,
-                generation,
-                &reaction,
-                now_ms(),
-            )?
+            let Some((admission, event)) = store.write(|s, now| {
+                s.submit_claimed_attention_command(
+                    "owner",
+                    request,
+                    workspace,
+                    preflight.restart_send.as_deref(),
+                    agent,
+                    generation,
+                    &reaction,
+                    now,
+                )
+            })?
             else {
                 return Ok(());
             };

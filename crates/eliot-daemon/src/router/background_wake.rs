@@ -2,7 +2,6 @@
 
 use super::{Principal, Router};
 use crate::common::now_ms;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::{Command, CommandState, Event, ProcessState, Result, SecretPolicy};
 use eliot_store::{BackgroundWakeArmInput, BackgroundWakeRecord};
 use serde_json::json;
@@ -96,10 +95,8 @@ impl Router {
         let now = now_ms();
         let expires_at = now.saturating_add(self.inner.background_wake_max_wait_ms);
         let identity = candidate.identity.clone();
-        let armed = self
-            .inner
-            .store
-            .background_wake_arm(
+        let armed = self.inner.store.write(|s, _| {
+            s.background_wake_arm(
                 &BackgroundWakeArmInput {
                     agent: agent.id.clone(),
                     generation: agent.generation,
@@ -114,7 +111,7 @@ impl Router {
                 },
                 now,
             )
-            .await?;
+        })?;
         if let Some(armed) = armed {
             if let Some(pinned) = pinned {
                 self.inner.monitoring.install_background_wake_pin(
@@ -151,8 +148,7 @@ impl Router {
     pub(super) async fn prune_background_wakes(&self, now: i64) -> Result<()> {
         self.inner
             .store
-            .background_wake_prune(now, BACKGROUND_WAKE_PRUNE_LIMIT)
-            .await?;
+            .write(|s, _| s.background_wake_prune(now, BACKGROUND_WAKE_PRUNE_LIMIT))?;
         Ok(())
     }
 
@@ -161,8 +157,10 @@ impl Router {
         if wake.state == "waiting" {
             let agent = {
                 let mut store = self.inner.store.admission().await;
-                let agent = store.get_agent(&wake.agent)?;
-                let has_stop = store.agent_has_active_stop(&wake.agent, wake.generation)?;
+                let agent = store.read()?.get_agent(&wake.agent)?;
+                let has_stop = store
+                    .read()?
+                    .agent_has_active_stop(&wake.agent, wake.generation)?;
                 match agent {
                     Some(agent)
                         if agent.generation == wake.generation
@@ -198,10 +196,8 @@ impl Router {
                         tail.as_deref(),
                         max_wait_secs,
                     );
-                    let transitioned = self
-                        .inner
-                        .store
-                        .background_wake_begin_delivery(
+                    let transitioned = self.inner.store.write(|s, _| {
+                        s.background_wake_begin_delivery(
                             &wake.id,
                             wake.generation,
                             "exited",
@@ -209,7 +205,7 @@ impl Router {
                             tail.as_deref(),
                             &body,
                         )
-                        .await?;
+                    })?;
                     self.signal_progress();
                     if transitioned {
                         let mut delivering = wake.clone();
@@ -243,10 +239,8 @@ impl Router {
                         None,
                         max_wait_secs,
                     );
-                    let transitioned = self
-                        .inner
-                        .store
-                        .background_wake_begin_delivery(
+                    let transitioned = self.inner.store.write(|s, _| {
+                        s.background_wake_begin_delivery(
                             &wake.id,
                             wake.generation,
                             "expired",
@@ -254,7 +248,7 @@ impl Router {
                             None,
                             &body,
                         )
-                        .await?;
+                    })?;
                     self.signal_progress();
                     if transitioned {
                         let mut delivering = wake.clone();
@@ -304,8 +298,10 @@ impl Router {
 
         let active_turn = {
             let mut store = self.inner.store.admission().await;
-            let agent = store.get_agent(&wake.agent)?;
-            let has_stop = store.agent_has_active_stop(&wake.agent, wake.generation)?;
+            let agent = store.read()?.get_agent(&wake.agent)?;
+            let has_stop = store
+                .read()?
+                .agent_has_active_stop(&wake.agent, wake.generation)?;
             match agent {
                 Some(agent)
                     if agent.generation == wake.generation && !agent.is_terminal() && !has_stop =>
@@ -336,8 +332,7 @@ impl Router {
                 let result = self
                     .inner
                     .store
-                    .background_wake_admit_inject(wake, &turn_id, note_body, now)
-                    .await;
+                    .write(|s, _| s.background_wake_admit_inject(wake, &turn_id, note_body, now));
                 if let Ok(change) = &result {
                     self.publish_locked(&change.events);
                 }
@@ -362,15 +357,13 @@ impl Router {
                             .record_background_wake_delivery_state(wake, &command, now)
                             .await;
                     }
-                    let _ = self
-                        .inner
-                        .store
-                        .background_wake_delivery_pre_admission_failure(
+                    let _ = self.inner.store.write(|s, _| {
+                        s.background_wake_delivery_pre_admission_failure(
                             &wake.id,
                             wake.generation,
                             now,
                         )
-                        .await?;
+                    })?;
                     self.signal_progress();
                     return Ok(());
                 }
@@ -405,11 +398,9 @@ impl Router {
             self.settle_wake(wake, Some(command_id), "unknown", now)
                 .await?;
         } else {
-            let _ = self
-                .inner
-                .store
-                .background_wake_delivery_pre_admission_failure(&wake.id, wake.generation, now)
-                .await?;
+            let _ = self.inner.store.write(|s, _| {
+                s.background_wake_delivery_pre_admission_failure(&wake.id, wake.generation, now)
+            })?;
         }
         self.signal_progress();
         Ok(())
@@ -435,12 +426,14 @@ impl Router {
                 if wake.state == "delivery_pending" {
                     return Ok(());
                 }
-                let _ = store.background_wake_mark_delivery_pending(
-                    &wake.id,
-                    wake.generation,
-                    &command.id,
-                    &command.verb,
-                )?;
+                let _ = store.write(|s, _| {
+                    s.background_wake_mark_delivery_pending(
+                        &wake.id,
+                        wake.generation,
+                        &command.id,
+                        &command.verb,
+                    )
+                })?;
             }
             CommandState::Interrupted => {
                 self.settle_held_wake(&mut store, wake, Some(&command.id), "unknown", now)?;
@@ -460,7 +453,7 @@ impl Router {
     /// the Store guard. The caller signals progress after settlement.
     fn settle_held_wake(
         &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
+        store: &mut crate::store_lock::StoreAdmission<'_>,
         wake: &BackgroundWakeRecord,
         command_id: Option<&str>,
         outcome: &str,
@@ -469,8 +462,9 @@ impl Router {
         self.inner
             .monitoring
             .release_background_wake_pin(&wake.agent, wake.generation);
-        let _ =
-            store.background_wake_finish(&wake.id, wake.generation, command_id, outcome, now)?;
+        let _ = store.write(|s, _| {
+            s.background_wake_finish(&wake.id, wake.generation, command_id, outcome, now)
+        })?;
         Ok(())
     }
 
@@ -486,11 +480,9 @@ impl Router {
         self.inner
             .monitoring
             .release_background_wake_pin(&wake.agent, wake.generation);
-        let _ = self
-            .inner
-            .store
-            .background_wake_finish(&wake.id, wake.generation, command_id, outcome, now)
-            .await?;
+        let _ = self.inner.store.write(|s, _| {
+            s.background_wake_finish(&wake.id, wake.generation, command_id, outcome, now)
+        })?;
         Ok(())
     }
 }

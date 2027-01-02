@@ -94,7 +94,7 @@ impl Router {
             return Ok(None);
         }
         Ok(store
-            .plan_task_checkpoint(&input, &transport, &tip, now_ms())?
+            .write(|s, now| s.plan_task_checkpoint(&input, &transport, &tip, now))?
             .then_some(id))
     }
 

@@ -14,7 +14,7 @@ use crate::platform::data_dir::DaemonLock;
 use crate::project_registration::{
     missing_checkout, project_registration_inputs, retain_unavailable,
 };
-use crate::rpc_latency::StoreLock;
+use crate::store_lock::StoreLock;
 use eliot_core::api::discovery::ProjectMoveRequest;
 use eliot_core::workspace_path_key;
 

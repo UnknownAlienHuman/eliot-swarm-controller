@@ -14,8 +14,7 @@ use crate::platform::unix::wait_restart_exit;
 #[cfg(windows)]
 use crate::platform::windows::wait_restart_exit;
 use crate::{
-    bus::Bus, config::OnRestart, logging, restart_capacity, router::Router,
-    rpc_latency::StoreHandle,
+    bus::Bus, config::OnRestart, logging, restart_capacity, router::Router, store_lock::StoreHandle,
 };
 use eliot_core::{Error, Result, SecretPolicy};
 use eliot_store::RetainedGeneration;

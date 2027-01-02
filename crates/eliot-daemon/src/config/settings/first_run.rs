@@ -17,7 +17,7 @@ use std::{collections::BTreeMap, path::Path};
 /// launch workspace, or the desktop's workspace checkout.
 pub(crate) async fn ensure_hot_start(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     policy: &SecretPolicy,
 ) -> Result<()> {
     use crate::config::settings;
@@ -56,7 +56,7 @@ fn bootstrap_needed(read: eliot_core::api::SettingsReadResponse) -> bool {
 
 async fn ensure_bootstrap_settings(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     policy: &SecretPolicy,
     profiles: serde_json::Map<String, Value>,
     snapshot: crate::config::settings::SettingsSnapshot,

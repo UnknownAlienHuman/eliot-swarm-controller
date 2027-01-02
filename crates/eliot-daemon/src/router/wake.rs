@@ -56,7 +56,10 @@ pub(crate) async fn run_background_wakes(
     // Subscribe before the initial recovery read. Progress covers arming
     // and settlement without Events; the bus also carries monitor process exits.
     let mut progress = router.progress_receiver();
-    router.inner.store.ensure_background_wake_indexes().await?;
+    router
+        .inner
+        .store
+        .write(|s, _| s.ensure_background_wake_indexes())?;
     let mut tasks = JoinSet::new();
     let mut busy = HashMap::<String, AbortHandle>::new();
     let mut cursor = None;

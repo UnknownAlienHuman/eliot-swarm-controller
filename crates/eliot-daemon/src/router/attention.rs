@@ -621,8 +621,8 @@ async fn inspect_agent(
         // The adapter's terminal write may have reached the host while the
         // readback was in flight. Let that write settle the original turn.
         if !runtime.terminal_write_in_flight(&captured.agent, &binding.turn_id) {
-            let events =
-                store.settle_recovered_turn(&captured.agent, &binding, outcome, now_ms())?;
+            let events = store
+                .write(|s, now| s.settle_recovered_turn(&captured.agent, &binding, outcome, now))?;
             if !events.is_empty() {
                 router.publish_locked(&events);
                 router.signal_progress();
@@ -723,13 +723,11 @@ async fn inspect_agent(
         },
     );
     {
-        let child_guard = if key.kind == IncidentKind::ChildrenUnattended {
-            Some(router.inner.store.admission().await)
-        } else {
-            None
-        };
-        if let Some(store) = child_guard.as_ref()
-            && !child_capture_is_current(store, &after_probe)?
+        if key.kind == IncidentKind::ChildrenUnattended
+            && !router
+                .inner
+                .store
+                .read(|s| child_capture_is_current(s, &after_probe))?
         {
             return Ok(());
         }

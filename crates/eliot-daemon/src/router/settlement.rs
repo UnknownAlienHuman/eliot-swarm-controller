@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 pub(crate) enum SettlementPayload {
     Native(Option<Value>),
@@ -44,7 +43,13 @@ impl Router {
         }
         let result = {
             let mut store = self.inner.store.admission().await;
-            let result = store.settle_pending(id, state, outcome);
+            let result = store.write(|s, now| match s.get_command(id)? {
+                Some(command) if command.state.is_terminal() => Ok(eliot_store::Change {
+                    value: command,
+                    events: Vec::new(),
+                }),
+                _ => s.settle(id, state, outcome, now),
+            });
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
@@ -65,7 +70,7 @@ impl Router {
         crate::redaction::bound_outcome_diagnostics(&mut outcome, outcome_budget);
         let result = {
             let mut store = self.inner.store.admission().await;
-            let result = store.settle_stop_after_proven_exit(id, outcome, now_ms());
+            let result = store.write(|s, now| s.settle_stop_after_proven_exit(id, outcome, now));
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
@@ -85,7 +90,7 @@ impl Router {
                     && let (Some(agent), Some(generation)) =
                         (change.value.target.as_deref(), change.value.generation)
                 {
-                    self.forget_token_if_revoked(agent, generation).await;
+                    self.forget_token_if_revoked(agent, generation);
                 }
                 let command = change.value;
                 self.signal_progress();
@@ -99,11 +104,11 @@ impl Router {
         }
     }
 
-    async fn forget_token_if_revoked(&self, agent: &str, generation: i64) {
-        let token = {
-            let store = self.inner.store.admission().await;
-            store.get_agent_token(agent, generation)
-        };
+    fn forget_token_if_revoked(&self, agent: &str, generation: i64) {
+        let token = self
+            .inner
+            .store
+            .read(|s| s.get_agent_token(agent, generation));
         if matches!(token, Ok(None)) {
             plugin_host::forget_revoked_agent_token(
                 &self.inner.agent_credentials,

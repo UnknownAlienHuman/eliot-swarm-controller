@@ -1,6 +1,5 @@
 use super::{Bus, StoreHandle};
 use crate::common::OrJsonError;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
@@ -53,7 +52,7 @@ pub(super) async fn record_source_handoff(
                 "Store lock deadline elapsed for source.handoff",
             )
         })?;
-        let result = store.record_source_handoff(handoff, super::now_ms());
+        let result = store.write(|s, now| s.record_source_handoff(handoff, now));
         (result, store.is_write_faulted())
     };
 
@@ -106,7 +105,7 @@ pub(super) async fn record_source_health(
                 "Store lock deadline elapsed for source.health",
             )
         })?;
-        let result = store.set_source_health(update, super::now_ms());
+        let result = store.write(|s, now| s.set_source_health(update, now));
         (result, store.is_write_faulted())
     };
     match result {

@@ -154,7 +154,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::rpc_latency::{
+use crate::store_lock::{
     StoreHandle,
     command_submissions::{
         CommandBatchContext, CommandSubmissionPreflight, CommandSubmissionQueue, MODE_DRAIN,

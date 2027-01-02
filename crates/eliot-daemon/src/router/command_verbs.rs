@@ -5,14 +5,13 @@ use super::{
     command::{classify_start_result, coordination_commit_error_state},
     plugin_host::{PendingCommand, owner_interrupt_timeout},
 };
-use crate::common::now_ms;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, Event, FailureOrigin, Result, TurnOutcome, TurnState,
     api::ProjectRegistrationView,
 };
 use eliot_plugin::session::native_no_write;
+use eliot_plugin::sync::LockExt;
 use eliot_store::{PreparedRuleCoordination, UserEventDispatch};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -172,7 +171,16 @@ impl Router {
             Some(outcome) => outcome,
             None => {
                 let mut store = self.inner.store.admission().await;
-                let result = store.commit_user_event(id, &self.inner.secrets, now_ms());
+                let secrets = self
+                    .inner
+                    .secrets
+                    .lock_recover()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let result = store.write(|s, now| {
+                    s.commit_user_event(id, |v| crate::redaction::redact_outcome(v, &secrets), now)
+                });
                 if let Ok(UserEventDispatch::Applied(events)) = &result
                     && !events.is_empty()
                 {
@@ -227,11 +235,9 @@ impl Router {
             }
         };
         let committed = {
-            let result = self
-                .inner
-                .store
-                .commit_rule_coordination(prepared, self.inner.mail.limits())
-                .await;
+            let result = self.inner.store.write(|s, now| {
+                s.commit_rule_coordination(prepared, self.inner.mail.limits(), now)
+            });
             if let Ok(change) = &result
                 && !change.events.is_empty()
             {
@@ -478,13 +484,15 @@ impl Router {
                         let recorded = {
                             self.inner
                                 .store
-                                .acknowledge_interrupt(
-                                    id,
-                                    value["command_id"].as_str(),
-                                    value["turn_id"].as_str(),
-                                    still_queued,
-                                )
-                                .await
+                                .write(|s, now| {
+                                    s.acknowledge_interrupt(
+                                        id,
+                                        value["command_id"].as_str(),
+                                        value["turn_id"].as_str(),
+                                        still_queued,
+                                        now,
+                                    )
+                                })
                                 .map(|events| self.publish_locked(&events))
                         };
                         if let Err(error) = recorded {
@@ -655,8 +663,7 @@ impl Router {
         let dispatched_stop = {
             self.inner
                 .store
-                .dispatch_interrupt_stop(&command.id, runtime_unavailable)
-                .await
+                .write(|s, now| s.dispatch_interrupt_stop(&command.id, runtime_unavailable, now))
                 .map(|change| {
                     change.map(|change| {
                         self.publish_locked(&change.events);
@@ -730,7 +737,6 @@ impl Router {
             return Ok(None);
         };
         let store = self.inner.store.readers().snapshot()?;
-        store.ensure_committed_reads()?;
         Ok(store
             .get_turn(agent, generation, turn_id)?
             .filter(|turn| turn.state == TurnState::Completed)
@@ -739,7 +745,11 @@ impl Router {
 
     /// Apply a per-turn configuration overlay without native I/O.
     pub(super) async fn execute_configure_command(&self, id: &str, agent: &Agent) {
-        let outcome = { self.inner.store.apply_agent_config(id).await };
+        let outcome = {
+            self.inner
+                .store
+                .write(|s, now| s.apply_agent_config(id, now))
+        };
         match outcome {
             Ok(config) => {
                 let outcome = json!({
@@ -868,8 +878,7 @@ impl Router {
         let outcome = {
             self.inner
                 .store
-                .apply_agent_config_native(id, native_model, native_effort)
-                .await
+                .write(|s, now| s.apply_agent_config_native(id, now, native_model, native_effort))
         };
         match outcome {
             Ok(config) => {
@@ -972,7 +981,6 @@ impl Router {
         if agent.state == eliot_core::AgentState::Failed
             && self
                 .terminal_stop_noop_summary(id, agent, &dispatched)
-                .await
                 .is_none()
         {
             let _ = self
@@ -981,10 +989,7 @@ impl Router {
                 .prove_failed_generation_exit(agent)
                 .await;
         }
-        if let Some(summary) = self
-            .terminal_stop_noop_summary(id, agent, &dispatched)
-            .await
-        {
+        if let Some(summary) = self.terminal_stop_noop_summary(id, agent, &dispatched) {
             if self
                 .settle_stop_with_proof(id, summary)
                 .await
@@ -1074,7 +1079,7 @@ impl Router {
             }
             // A missing prelude (including a turn that ended after capture)
             // leaves the dispatched stop responsible for session closure.
-            let Ok(change) = store.dispatch_stop_interrupt(stop_id, now_ms()) else {
+            let Ok(change) = store.write(|s, now| s.dispatch_stop_interrupt(stop_id, now)) else {
                 return;
             };
             self.publish_locked(&change.events);
@@ -1130,7 +1135,6 @@ impl Router {
             loop {
                 {
                     let store = self.inner.store.readers().snapshot()?;
-                    store.ensure_committed_reads()?;
                     if store.get_agent(&agent.id)?.is_none_or(|current| {
                         current.generation != agent.generation || current.is_terminal()
                     }) || store
@@ -1171,7 +1175,7 @@ impl Router {
     /// Applied summary for a generation with no owned runtime and committed
     /// process/source exit proof. This also closes the race where the plugin
     /// disappears after the initial check but before Stop reaches its actor.
-    async fn terminal_stop_noop_summary(
+    fn terminal_stop_noop_summary(
         &self,
         id: &str,
         agent: &Agent,
@@ -1193,9 +1197,8 @@ impl Router {
         {
             return None;
         }
-        let store = timeout(Duration::from_secs(2), self.inner.store.admission())
-            .await
-            .ok()?;
+        let store = self.inner.store.readers().snapshot().ok()?;
+
         let current = match store.get_agent(&agent.id) {
             Ok(Some(current)) => current,
             _ => return None,

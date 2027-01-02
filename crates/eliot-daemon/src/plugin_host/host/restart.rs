@@ -111,21 +111,25 @@ impl PluginHost {
             return Ok(());
         }
         let mut store = self.state.store.admission().await;
-        let events = store.mark_lost_with_exit(
-            &key.id,
-            key.generation,
-            now_ms(),
-            "daemon_force_exit_without_session_terminal",
-            &AgentLossEvidence::default(),
-        )?;
+        let events = store.write(|s, now| {
+            s.mark_lost_with_exit(
+                &key.id,
+                key.generation,
+                now,
+                "daemon_force_exit_without_session_terminal",
+                &AgentLossEvidence::default(),
+            )
+        })?;
         self.state.bus.publish(&events);
-        let events = store.release_restart_closed_generation(
-            &key.id,
-            key.generation,
-            "windows_job_closed",
-            false,
-            now_ms(),
-        )?;
+        let events = store.write(|s, now| {
+            s.release_restart_closed_generation(
+                &key.id,
+                key.generation,
+                "windows_job_closed",
+                false,
+                now,
+            )
+        })?;
         self.state.bus.publish(&events);
         Ok(())
     }

@@ -51,7 +51,7 @@ impl PluginHost {
                     .store
                     .read(|snapshot| snapshot.custody_namespace())?;
                 let mut store = self.state.store.admission().await;
-                if !store.fence_refused_runtime(id, generation, &local)? {
+                if !store.write(|s, _| s.fence_refused_runtime(id, generation, &local))? {
                     return Ok(false);
                 }
                 local

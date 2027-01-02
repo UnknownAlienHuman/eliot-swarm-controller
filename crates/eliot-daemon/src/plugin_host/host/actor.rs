@@ -14,7 +14,6 @@ use super::{
 use crate::common::OrJsonError;
 use crate::platform::OwnedChild;
 #[cfg(windows)]
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{AgentStartParams, AgentState, CommandState, Error, FailureOrigin, Result};
 use eliot_plugin::StderrCapture;
@@ -51,7 +50,7 @@ async fn wait_for_late_family_exit(
     loop {
         {
             let host = state.upgrade()?;
-            let store = host.store.admission().await;
+            let store = host.store.readers().snapshot().ok()?;
             if !matches!(store.get_agent(&key.id), Ok(Some(agent))
                 if agent.generation == key.generation && !agent.is_terminal())
             {

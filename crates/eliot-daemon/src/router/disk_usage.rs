@@ -40,7 +40,7 @@ pub(super) struct ReserveSample {
     location: &'static str,
 }
 
-fn accepted_disk_reserve(store: &impl crate::rpc_latency::StoreChecks) -> EliotResult<u64> {
+fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
     Ok(store
         .workflow_definition()?
         .definition
@@ -247,7 +247,7 @@ impl Router {
             }
         };
         let mut store = self.inner.store.admission().await;
-        let reserve = accepted_disk_reserve(&store)?;
+        let reserve = accepted_disk_reserve(store.read()?)?;
         let mut blocker = None;
         for sample in &samples {
             warn_low_disk_space(&policy, sample);
@@ -268,11 +268,13 @@ impl Router {
                     format!("{} used by the {}.", wait.reason, sample.location)
                 });
             }
-            if let Err(error) = store.set_supervisor_wait(
-                &format!("disk-reserve:{}", sample.volume),
-                wait.as_ref(),
-                now_ms(),
-            ) {
+            if let Err(error) = store.write(|s, now| {
+                s.set_supervisor_wait(
+                    &format!("disk-reserve:{}", sample.volume),
+                    wait.as_ref(),
+                    now,
+                )
+            }) {
                 crate::logging::record(
                     &policy,
                     "daemon.disk_reserve_wait_failed",

@@ -59,14 +59,16 @@ impl Router {
         };
         let mut store = self.inner.store.admission().await;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.submit_task_fact(
-                scope,
-                credential_digest,
-                kind,
-                &request,
-                committed_diff,
-                now_ms(),
-            )
+            store.write(|s, now| {
+                s.submit_task_fact(
+                    scope,
+                    credential_digest,
+                    kind,
+                    &request,
+                    committed_diff,
+                    now,
+                )
+            })
         })?;
         self.publish_locked(&change.events);
         drop(store);
@@ -168,23 +170,25 @@ impl Router {
         if request.deadline_ms <= now_ms() {
             return encode(Reply::Continue);
         }
-        let change = store.submit_task_fact(
-            scope,
-            credential,
-            eliot_core::TaskFactKind::Stop {
-                session: &request.session_id,
-                turn: &request.turn_id,
-                deadline_ms: request.deadline_ms,
-            },
-            &eliot_core::TaskFactRequest {
-                id: request.id,
-                rev: Some(scope.rev),
-                text: None,
-                no_change: false,
-            },
-            Ok(()),
-            now_ms(),
-        );
+        let change = store.write(|s, now| {
+            s.submit_task_fact(
+                scope,
+                credential,
+                eliot_core::TaskFactKind::Stop {
+                    session: &request.session_id,
+                    turn: &request.turn_id,
+                    deadline_ms: request.deadline_ms,
+                },
+                &eliot_core::TaskFactRequest {
+                    id: request.id,
+                    rev: Some(scope.rev),
+                    text: None,
+                    no_change: false,
+                },
+                Ok(()),
+                now,
+            )
+        });
         let change = match change {
             Err(e)
                 if matches!(

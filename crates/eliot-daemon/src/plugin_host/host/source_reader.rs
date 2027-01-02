@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 /// Settle a reader whose owning actor task ended without settling it. A live
 /// actor owns the drain even after it fences routing, so a missing route is
@@ -233,8 +232,8 @@ pub(super) async fn settle_drained_source_exit(
                     })?;
                 // The reader fact can arrive before the OS observer proves custody
                 // exit. Store releases capacity only once both are committed.
-                let events =
-                    store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
+                let events = store
+                    .write(|s, now| s.record_owned_reader_drained(&key.id, key.generation, now))?;
                 // A transferred reservation has no capacity.released event.
                 if events.is_empty() {
                     let _ = host
@@ -246,7 +245,7 @@ pub(super) async fn settle_drained_source_exit(
             }
             host.source_readers.lock_recover().remove(key);
             let children = async {
-                if native_children::has_native_child_grant(&host.store, &key.id).await? {
+                if native_children::has_native_child_grant(&host.store, &key.id)? {
                     native_children::mark_children_unavailable(
                         &host.store,
                         &host.bus,
@@ -284,16 +283,18 @@ pub(super) async fn settle_drained_source_exit(
                         "native reader availability persistence timed out",
                     )
                 })?;
-            store.record_native_reader_unavailable(
-                &key.id,
-                key.generation,
-                reason,
-                reader_closed,
-                now_ms(),
-            )?
+            store.write(|s, now| {
+                s.record_native_reader_unavailable(
+                    &key.id,
+                    key.generation,
+                    reason,
+                    reader_closed,
+                    now,
+                )
+            })?
         };
         state.bus.publish(&events);
-        if native_children::has_native_child_grant(&state.store, &key.id).await? {
+        if native_children::has_native_child_grant(&state.store, &key.id)? {
             native_children::mark_children_unavailable(
                 &state.store,
                 &state.bus,
@@ -358,6 +359,7 @@ async fn record_root_exit_gap(
             )
         })?;
     let agent = store
+        .read()?
         .get_agent(&key.id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
     if agent.generation < key.generation {
@@ -377,18 +379,14 @@ async fn record_root_exit_gap(
                     | "stream_eof_without_session_terminal"
                     | "plugin_owner_closed_without_session_terminal"
             );
-        let events = store.record_native_exit_gaps(
-            &key.id,
-            key.generation,
-            reason,
-            preserve_pending,
-            now,
-        )?;
+        let events = store.write(|s, _| {
+            s.record_native_exit_gaps(&key.id, key.generation, reason, preserve_pending, now)
+        })?;
         state.bus.publish(&events);
     }
     // A zero-family predecessor still has a transport lifetime to close. A
     // committed native terminal fact suppresses gaps, never this source cleanup.
-    let events = store.close_native_sources(&key.id, key.generation, now)?;
+    let events = store.write(|s, _| s.close_native_sources(&key.id, key.generation, now))?;
     state.bus.publish(&events);
     Ok(())
 }

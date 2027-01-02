@@ -20,20 +20,13 @@ impl Router {
                 "broadcast contains a known credential",
             ));
         }
-        let change = {
-            let change = self
-                .inner
-                .store
-                .project_broadcast(
-                    &principal_name(principal),
-                    &request,
-                    owner_process,
-                    self.check_command_admission_mode("inject"),
-                )
-                .await?;
-            self.publish_locked(&change.events);
-            change
-        };
+        let admission = self.check_command_admission_mode("inject");
+        let name = principal_name(principal);
+        let change = self
+            .inner
+            .store
+            .write(|s, now| s.project_broadcast(&name, &request, owner_process, admission, now))?;
+        self.publish_locked(&change.events);
         if !change.events.is_empty() {
             for recipient in &change.value.recipients {
                 self.schedule_command(recipient.command_id.clone(), None);

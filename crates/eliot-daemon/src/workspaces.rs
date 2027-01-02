@@ -1,7 +1,6 @@
 //! Managed-worktree orchestration. Store owns intent; setup owns verification;
 //! workspace_git owns Git identity/readback. Only this module runs their mutators.
 
-use crate::rpc_latency::StoreChecks as _;
 use crate::{
     bus::Bus,
     common::now_ms,
@@ -54,7 +53,7 @@ const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);
 const PAGE_SIZE: usize = 100;
 
-use crate::rpc_latency::StoreHandle;
+use crate::store_lock::StoreHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -442,11 +441,14 @@ impl WorkspaceManager {
                         return Err(error);
                     }
 
-                    let change = self
-                        .inner
-                        .store
-                        .settle_workspace_creation(command_id, current.target_generation, outcome)
-                        .await?;
+                    let change = self.inner.store.write(|s, now| {
+                        s.settle_workspace_creation(
+                            command_id,
+                            current.target_generation,
+                            outcome,
+                            now,
+                        )
+                    })?;
                     self.publish(&change.events);
                     if let Some(error) = failure {
                         return Err(error);
@@ -484,15 +486,14 @@ impl WorkspaceManager {
                             )
                         })?;
                     {
-                        let change = self
-                            .inner
-                            .store
-                            .begin_workspace_setup(
+                        let change = self.inner.store.write(|s, now| {
+                            s.begin_workspace_setup(
                                 command_id,
                                 current.target_generation,
                                 current.setup_index,
+                                now,
                             )
-                            .await?;
+                        })?;
                         self.publish(&change.events);
                         if change.value.phase != WorkspacePhase::SetupRunning {
                             return Err(problem(
@@ -525,10 +526,8 @@ impl WorkspaceManager {
                     let command = match verified {
                         Ok(command) => command,
                         Err(_) => {
-                            let change = self
-                                .inner
-                                .store
-                                .settle_workspace_setup(
+                            let change = self.inner.store.write(|s, now| {
+                                s.settle_workspace_setup(
                                     command_id,
                                     current.target_generation,
                                     current.setup_index,
@@ -537,8 +536,9 @@ impl WorkspaceManager {
                                         message: "frozen setup verification failed before spawn"
                                             .to_owned(),
                                     },
+                                    now,
                                 )
-                                .await?;
+                            })?;
                             self.publish(&change.events);
                             return Err(problem(
                                 ErrorCode::Failed,
@@ -583,16 +583,15 @@ impl WorkspaceManager {
                         },
                     };
 
-                    let change = self
-                        .inner
-                        .store
-                        .settle_workspace_setup(
+                    let change = self.inner.store.write(|s, now| {
+                        s.settle_workspace_setup(
                             command_id,
                             current.target_generation,
                             current.setup_index,
                             outcome,
+                            now,
                         )
-                        .await?;
+                    })?;
                     self.publish(&change.events);
                     if matches!(
                         change.value.phase,
@@ -673,8 +672,7 @@ impl WorkspaceManager {
             let (_, identity) = verified_checkout(&outcome)?;
             self.inner
                 .store
-                .confirm_task_workspace(scope, identity)
-                .await?;
+                .write(|s, now| s.confirm_task_workspace(scope, identity, now))?;
         }
         Ok(Some((outcome, created)))
     }
@@ -695,8 +693,7 @@ impl WorkspaceManager {
                     if let Some(identity) = prior {
                         self.inner
                             .store
-                            .clear_task_workspace_process(scope, identity)
-                            .await?;
+                            .write(|s, now| s.clear_task_workspace_process(scope, identity, now))?;
                     }
                 }
                 outcome => return Ok(Some((outcome, false))),
@@ -736,8 +733,7 @@ impl WorkspaceManager {
                 let reservation = self
                     .inner
                     .store
-                    .begin_workspace_git_effect(command_id, current, None)
-                    .await?;
+                    .write(|s, now| s.begin_workspace_git_effect(command_id, current, None, now))?;
                 match reservation {
                     WorkspaceGitReservation::Reserved => {
                         let result = self
@@ -1007,14 +1003,12 @@ impl WorkspaceManager {
         // it reaches the retained command, events or Owner inbox.
         let outcome = self.redact_removal(outcome);
         let mut store = self.inner.store.admission().await;
-        let change = store.settle_workspace_removal(
-            &command.id,
-            preparation.target_generation,
-            outcome,
-            now_ms(),
-        )?;
+        let change = store.write(|s, now| {
+            s.settle_workspace_removal(&command.id, preparation.target_generation, outcome, now)
+        })?;
         self.publish(&change.events);
         let command = store
+            .read()?
             .get_command(&command.id)?
             .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
         Ok(json!({"command_id": command.id, "state": command.state, "outcome": command.outcome}))
@@ -1392,19 +1386,21 @@ impl WorkspaceManager {
         #[cfg(target_os = "linux")]
         exits.sort_unstable_by_key(|sample| sample.record.role != "child");
         let mut store = self.inner.store.admission().await;
-        if store.get_workspace(agent)?.as_ref() != Some(preparation) {
+        if store.read()?.get_workspace(agent)?.as_ref() != Some(preparation) {
             return Ok(false);
         }
         for samples in exits.chunks(PAGE_SIZE) {
-            self.publish(&store.observe_workspace_processes(
-                agent,
-                generation,
-                &ProcessSnapshot {
-                    samples: samples.to_vec(),
-                    complete: false,
-                },
-                now_ms(),
-            )?);
+            self.publish(&store.write(|s, now| {
+                s.observe_workspace_processes(
+                    agent,
+                    generation,
+                    &ProcessSnapshot {
+                        samples: samples.to_vec(),
+                        complete: false,
+                    },
+                    now,
+                )
+            })?);
         }
         *slot.last.lock_recover() = Some(RunResult {
             state: RunState::Interrupted,
@@ -1597,16 +1593,14 @@ impl WorkspaceManager {
                     if !matches!(outcome, WorkspaceCreationOutcome::Unknown { .. }) {
                         let _gate = slot.gate.clone().lock_owned().await;
 
-                        match self
-                            .inner
-                            .store
-                            .settle_workspace_creation(
+                        match self.inner.store.write(|s, now| {
+                            s.settle_workspace_creation(
                                 &preparation.start_command_id,
                                 preparation.target_generation,
                                 outcome,
+                                now,
                             )
-                            .await
-                        {
+                        }) {
                             Ok(change) => self.publish(&change.events),
                             Err(error) if error.code == ErrorCode::StaleAssignment => {
                                 return Ok(None);
@@ -1631,10 +1625,8 @@ impl WorkspaceManager {
                     }
                     if marker.native_git_write_dispatched == Some(false) {
                         let _gate = slot.gate.clone().lock_owned().await;
-                        let change = self
-                            .inner
-                            .store
-                            .settle_workspace_removal(
+                        let change = self.inner.store.write(|s, now| {
+                            s.settle_workspace_removal(
                                 id,
                                 preparation.target_generation,
                                 removal_refused(
@@ -1642,8 +1634,9 @@ impl WorkspaceManager {
                                     "Git worktree removal was never dispatched.",
                                     "restart_readback",
                                 ),
+                                now,
                             )
-                            .await?;
+                        })?;
                         self.publish(&change.events);
                         return Ok(None);
                     }
@@ -1655,11 +1648,14 @@ impl WorkspaceManager {
                     {
                         let _gate = slot.gate.clone().lock_owned().await;
 
-                        let change = self
-                            .inner
-                            .store
-                            .settle_workspace_removal(id, preparation.target_generation, outcome)
-                            .await?;
+                        let change = self.inner.store.write(|s, now| {
+                            s.settle_workspace_removal(
+                                id,
+                                preparation.target_generation,
+                                outcome,
+                                now,
+                            )
+                        })?;
                         self.publish(&change.events);
                     }
                 }
@@ -1723,7 +1719,10 @@ impl WorkspaceManager {
                         continue;
                     };
                     let mut store = self.inner.store.admission().await;
-                    let Ok(Some(current)) = store.get_workspace(&preparation.agent) else {
+                    let Ok(Some(current)) = store
+                        .read()
+                        .and_then(|s| s.get_workspace(&preparation.agent))
+                    else {
                         continue;
                     };
                     // A worker may have settled while the preparation snapshot was
@@ -1731,18 +1730,20 @@ impl WorkspaceManager {
                     if current.phase != WorkspacePhase::Removing {
                         continue;
                     }
-                    let Ok(change) = store.settle_workspace_removal(
-                        id,
-                        preparation.target_generation,
-                        slot.refuse_removal(
+                    let Ok(change) = store.write(|s, now| {
+                        s.settle_workspace_removal(
                             id,
-                            &current,
-                            "daemon_stopping",
-                            "daemon shutdown interrupted worktree removal before effects",
-                            "shutdown",
-                        ),
-                        now_ms(),
-                    ) else {
+                            preparation.target_generation,
+                            slot.refuse_removal(
+                                id,
+                                &current,
+                                "daemon_stopping",
+                                "daemon shutdown interrupted worktree removal before effects",
+                                "shutdown",
+                            ),
+                            now,
+                        )
+                    }) else {
                         continue;
                     };
                     self.publish(&change.events);
@@ -1756,13 +1757,18 @@ impl WorkspaceManager {
                     id.to_owned()
                 } else {
                     let mut store = self.inner.store.admission().await;
-                    let Ok(Some(start)) = store.get_command(&preparation.start_command_id) else {
+                    let Ok(Some(start)) = store
+                        .read()
+                        .and_then(|s| s.get_command(&preparation.start_command_id))
+                    else {
                         continue;
                     };
                     if !matches!(start.state, CommandState::Accepted | CommandState::Queued) {
                         continue;
                     }
-                    let Ok(Some(agent)) = store.get_agent(&preparation.agent) else {
+                    let Ok(Some(agent)) =
+                        store.read().and_then(|s| s.get_agent(&preparation.agent))
+                    else {
                         continue;
                     };
                     let id = Ulid::generate().to_string();
@@ -1777,7 +1783,8 @@ impl WorkspaceManager {
                         request_id: None,
                         trusted_review_labels: None,
                     };
-                    let Ok(admission) = store.submit("owner", request, now_ms()) else {
+                    let Ok(admission) = store.write(|s, now| s.submit("owner", request, now))
+                    else {
                         continue;
                     };
                     self.publish(&admission.events);
@@ -1962,7 +1969,9 @@ impl WorkspaceManager {
     // Keep Store through map removal so the retained identity cannot change
     // between the durable decision and retirement. All slot lookups use this map.
     async fn retire_slots_locked(&self, agent: &str) {
-        let store = self.inner.store.admission().await;
+        let Ok(store) = self.inner.store.readers().snapshot() else {
+            return;
+        };
         let current = match store.get_workspace(agent) {
             Ok(current) => current,
             Err(_) => return,
@@ -2081,6 +2090,7 @@ impl WorkspaceManager {
         let current = {
             let mut store = self.inner.store.admission().await;
             let mut current = store
+                .read()?
                 .get_workspace(&preparation.agent)?
                 .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
             require_same(preparation, &current)?;
@@ -2093,12 +2103,14 @@ impl WorkspaceManager {
                     ));
                 }
             } else {
-                let change = store.request_workspace_cancel(
-                    stop_command_id,
-                    &current.start_command_id,
-                    current.target_generation,
-                    now_ms(),
-                )?;
+                let change = store.write(|s, now| {
+                    s.request_workspace_cancel(
+                        stop_command_id,
+                        &current.start_command_id,
+                        current.target_generation,
+                        now,
+                    )
+                })?;
                 self.publish(&change.events);
                 current = change.value;
             }
@@ -2166,13 +2178,15 @@ impl WorkspaceManager {
                 message: "workspace process quiescence is not confirmed".to_owned(),
             }
         };
-        let change = store.settle_workspace_cancel(
-            stop_command_id,
-            &preparation.start_command_id,
-            preparation.target_generation,
-            outcome,
-            now_ms(),
-        )?;
+        let change = store.write(|s, now| {
+            s.settle_workspace_cancel(
+                stop_command_id,
+                &preparation.start_command_id,
+                preparation.target_generation,
+                outcome,
+                now,
+            )
+        })?;
         self.publish(&change.events);
         Ok(true)
     }
@@ -2240,12 +2254,14 @@ impl WorkspaceManager {
                         "workspace_remove_creation_identity_unconfirmed"
                     })
                 } else {
-                    match store.begin_workspace_git_effect(
-                        &context.command_id,
-                        preparation,
-                        Some(launch_tip),
-                        now_ms(),
-                    ) {
+                    match store.write(|s, now| {
+                        s.begin_workspace_git_effect(
+                            &context.command_id,
+                            preparation,
+                            Some(launch_tip),
+                            now,
+                        )
+                    }) {
                         Ok(WorkspaceGitReservation::Reserved) => None,
                         Ok(WorkspaceGitReservation::Deferred) => {
                             Some("workspace_remove_repository_busy")

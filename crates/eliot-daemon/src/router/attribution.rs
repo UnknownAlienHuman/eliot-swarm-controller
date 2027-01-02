@@ -75,7 +75,10 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let change = self.inner.store.claim_set(&name, &request).await?;
+            let change = self
+                .inner
+                .store
+                .write(|s, now| s.claim_set(&name, &request, now))?;
             self.publish_locked(&change.events);
             change
         };
@@ -131,7 +134,10 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let change = self.inner.store.claim_release(&name, &request).await?;
+            let change = self
+                .inner
+                .store
+                .write(|s, now| s.claim_release(&name, &request, now))?;
             self.publish_locked(&change.events);
             change
         };

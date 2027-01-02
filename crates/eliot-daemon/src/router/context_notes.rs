@@ -1,7 +1,6 @@
 use super::{MODE_OPEN, Principal, Router};
 use super::{RpcParams, RpcReply};
 use crate::common::{OrJsonError, now_ms};
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
@@ -55,7 +54,7 @@ fn git_notice_probe_failed(_: Error) -> Error {
 }
 
 fn matches_git_notice_binding(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     agent: &str,
     generation: i64,
     moved: &GitUpstreamMoved,
@@ -215,7 +214,7 @@ pub(crate) async fn run_context_notes(
             }
             // Retention can advance while the page is being decoded. Retry
             // a stale page before recording any skip or advancing the cursor.
-            if store.event_bounds()?.pruned_through != bounds.pruned_through {
+            if store.read()?.event_bounds()?.pruned_through != bounds.pruned_through {
                 continue;
             }
             if saved < cursor
@@ -223,12 +222,13 @@ pub(crate) async fn run_context_notes(
                     || cursor - saved >= PAGE as i64
                     || page.first().is_some_and(git_notice_event))
             {
-                store.advance_context_notes_cursor(cursor)?;
+                store.write(|s, _| s.advance_context_notes_cursor(cursor))?;
                 saved = cursor;
             }
             if let Some(reason) = gap {
-                let skipped =
-                    store.skip_context_notes(cursor, bounds.pruned_through, &reason, now_ms())?;
+                let skipped = store.write(|s, now| {
+                    s.skip_context_notes(cursor, bounds.pruned_through, &reason, now)
+                })?;
                 router.publish_locked(&[skipped]);
                 router.signal_progress();
                 cursor = bounds.pruned_through;
@@ -280,16 +280,18 @@ pub(crate) async fn run_context_notes(
                     return Ok(());
                 }
                 if router.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
-                    || (git_notice_event(&event) && store.event_bounds()?.pruned_through > cursor)
+                    || (git_notice_event(&event)
+                        && store.read()?.event_bounds()?.pruned_through > cursor)
                 {
                     continue 'consume;
                 }
                 if let Some(reason) = failed {
-                    let skipped = store.skip_context_notes(cursor, seq, &reason, now_ms())?;
+                    let skipped =
+                        store.write(|s, now| s.skip_context_notes(cursor, seq, &reason, now))?;
                     router.publish_locked(&[skipped]);
                     router.signal_progress();
                 } else {
-                    store.advance_context_notes_cursor(seq)?;
+                    store.write(|s, _| s.advance_context_notes_cursor(seq))?;
                 }
                 cursor = seq;
                 saved = seq;
@@ -324,7 +326,10 @@ impl Router {
             return Ok(());
         }
         // A concurrent claim can win before admission; expiry rechecks under the writer.
-        let events = self.inner.store.expire_next_input_contexts().await?;
+        let events = self
+            .inner
+            .store
+            .write(|s, now| s.expire_next_input_contexts(now))?;
         if !events.is_empty() {
             self.publish_locked(&events);
             self.signal_progress();
@@ -369,8 +374,7 @@ impl Router {
                 let change = self
                     .inner
                     .store
-                    .queue_worktree_edit_note(event, &paths)
-                    .await;
+                    .write(|s, now| s.queue_worktree_edit_note(event, &paths, now));
                 self.publish_fact_note(change)?;
             }
         }
@@ -615,9 +619,11 @@ impl Router {
             }
             let config = self.inner.monitoring.git_base_notice_config();
             if !config.enabled
-                || !matches_git_notice_binding(&store, agent, generation, &moved)?
-                || store.git_base_notice_admitted(cursor, event.seq, id, agent, generation)?
-                || store.git_base_notice_sent(&thread)?
+                || !matches_git_notice_binding(store.read()?, agent, generation, &moved)?
+                || store
+                    .read()?
+                    .git_base_notice_admitted(cursor, event.seq, id, agent, generation)?
+                || store.read()?.git_base_notice_sent(&thread)?
             {
                 return Ok(());
             }
@@ -649,7 +655,7 @@ impl Router {
                 mode: MailMode::Queue,
                 wake: config.wake
                     && (!conflicts.is_empty()
-                        || store.git_base_has_queued_input(
+                        || store.read()?.git_base_has_queued_input(
                             agent,
                             generation,
                             &moved.workspace,
@@ -679,7 +685,7 @@ impl Router {
     ) -> Result<()> {
         let mut store = self.inner.store.admission().await;
         let text = self.secret_policy_snapshot().redact_text(text);
-        self.publish_fact_note(store.queue_fact_note(event, kind, &text, id, now_ms()))
+        self.publish_fact_note(store.write(|s, now| s.queue_fact_note(event, kind, &text, id, now)))
     }
 
     fn publish_fact_note(&self, change: Result<eliot_store::Change<Option<String>>>) -> Result<()> {
@@ -708,7 +714,7 @@ impl Router {
 
     fn queue_task_card_locked(
         &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
+        store: &mut crate::store_lock::StoreAdmission<'_>,
         event: &Event,
     ) -> Result<()> {
         let policy = self.secret_policy_snapshot();
@@ -720,28 +726,27 @@ impl Router {
             .store
             .read(|s| s.agent_task_scope(eliot_core::parse_agent_id(agent)?))?;
         let text = if let Some(scope) = scope {
-            let (task, definition) = store.task_definition(&scope.task)?;
+            let (task, definition) = store.read()?.task_definition(&scope.task)?;
             if task.rev != scope.rev {
                 return Ok(());
             }
             Some(crate::work_truth::render_task_input_context(
                 &scope,
                 &definition,
-                store.task_request_history(&scope.task, scope.rev)?.as_ref(),
-                store.task_result(&scope.task)?.as_ref(),
+                store
+                    .read()?
+                    .task_request_history(&scope.task, scope.rev)?
+                    .as_ref(),
+                store.read()?.task_result(&scope.task)?.as_ref(),
                 &policy,
             )?)
         } else {
-            super::task_card::read_task_card(store, agent, generation, &policy)?
+            super::task_card::read_task_card(store.read()?, agent, generation, &policy)?
         };
         if let Some(text) = text {
-            self.publish_fact_note(store.queue_fact_note(
-                event,
-                "task_card",
-                policy.payload_text(&text),
-                None,
-                now_ms(),
-            ))?;
+            self.publish_fact_note(store.write(|s, now| {
+                s.queue_fact_note(event, "task_card", policy.payload_text(&text), None, now)
+            }))?;
         }
         Ok(())
     }
@@ -749,7 +754,8 @@ impl Router {
     pub(super) async fn queue_resume_task_card(&self, agent: &str, generation: i64) {
         let mut store = self.inner.store.admission().await;
         let result = store
-            .session_ready_event(agent, generation)
+            .read()
+            .and_then(|s| s.session_ready_event(agent, generation))
             .and_then(|ready| {
                 ready.map_or(Ok(()), |event| {
                     self.queue_task_card_locked(&mut store, &event)

@@ -7,8 +7,7 @@
 //! outside the Store lock exactly as before.
 use super::{MODE_FORCE, Router, validate_retained_resume_agent};
 use crate::router::plugin_host::PendingCommand;
-use crate::rpc_latency::StoreChecks as _;
-use crate::{common::now_ms, rpc_latency::UserEventDispatchContext};
+use crate::store_lock::UserEventDispatchContext;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
@@ -546,17 +545,15 @@ impl Router {
         }
 
         let result = match super::instructions::validate_inventory(&capture.facts) {
-            Ok(()) => {
-                self.inner
-                    .store
-                    .record_launch_instruction_delivery(
-                        id,
-                        &capture.facts,
-                        expected_text.as_deref(),
-                        delivered_text.as_deref(),
-                    )
-                    .await
-            }
+            Ok(()) => self.inner.store.write(|s, now| {
+                s.record_launch_instruction_delivery(
+                    id,
+                    &capture.facts,
+                    expected_text.as_deref(),
+                    delivered_text.as_deref(),
+                    now,
+                )
+            }),
             Err(error) => Err(error),
         };
         match result {
@@ -652,17 +649,17 @@ impl Router {
         let result = {
             let mut store = self.inner.store.admission().await;
             (|| {
-                if store.record_launch_owner_rules_delivery(id, &view)? {
+                if store.write(|s, _| s.record_launch_owner_rules_delivery(id, &view))? {
                     return Ok(true);
                 }
-                if let Some(retained) = store.get_agent_owner_rules_delivery(&agent.id)? {
+                if let Some(retained) = store.read()?.get_agent_owner_rules_delivery(&agent.id)? {
                     return Ok(
                         retained.status != eliot_core::api::OwnerRulesDeliveryStatus::NotDelivered
                     );
                 }
                 let mut refused = view;
                 refused.status = eliot_core::api::OwnerRulesDeliveryStatus::NotDelivered;
-                store.record_launch_owner_rules_delivery(id, &refused)?;
+                store.write(|s, _| s.record_launch_owner_rules_delivery(id, &refused))?;
                 Ok::<_, Error>(false)
             })()
         };
@@ -747,7 +744,7 @@ impl Router {
     fn prepare_send_rules<'a>(
         &self,
         command: &'a Command,
-    ) -> Result<Option<crate::rpc_latency::PreparedInput<'a>>> {
+    ) -> Result<Option<(eliot_store::OwnerRulesSnapshot, &'a str, String)>> {
         use eliot_core::api::{OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus};
         let Some(id) = command.target.as_deref() else {
             return Ok(None);
@@ -774,11 +771,7 @@ impl Router {
         let text = self.resolve_first_input_owner_rules(&view.digest, rules.first_input())?;
         let rendered =
             super::instructions::append_owner_rules(original, &view.revision, &view.digest, &text)?;
-        Ok(Some(crate::rpc_latency::PreparedInput {
-            rules,
-            original,
-            rendered,
-        }))
+        Ok(Some((rules, original, rendered)))
     }
 
     /// Capture launch and resume start inputs: the admitted launch Agent,
@@ -1026,7 +1019,7 @@ impl Router {
                     .then(|| crate::config::load_remote_manager_grants(&self.inner.data_root));
                 let mut store = self.inner.store.admission_with_managers(managers).await;
                 if command.verb == "send" {
-                    match store.process_loss_send_held(id) {
+                    match store.read().and_then(|s| s.process_loss_send_held(id)) {
                         Ok(true) => return None, // Applied Resume schedules the retained SEND.
                         Ok(false) => {}
                         Err(error) => {
@@ -1035,7 +1028,7 @@ impl Router {
                     }
                 }
                 if command.verb == "send" && self.lossless_quiescing() {
-                    match store.restart_send_parked(id) {
+                    match store.read().and_then(|s| s.restart_send_parked(id)) {
                         Ok(true) => {
                             break 'dispatch Err(self.inner.progress.subscribe());
                         }
@@ -1047,7 +1040,9 @@ impl Router {
                 }
                 let dispatched = match start_binding {
                     Some((expected_agent, binding)) => store
-                        .dispatch_with_native_store_binding(id, now_ms(), expected_agent, binding)
+                        .write(|s, now| {
+                            s.dispatch_with_native_store_binding(id, now, expected_agent, binding)
+                        })
                         .map(|change| {
                             (
                                 change.value,
@@ -1090,7 +1085,19 @@ impl Router {
                         ))
                     }
                     None if command.verb == "resume" => store
-                        .dispatch_resume(id, now_ms(), resume.expect("resume inputs"))
+                        .write(|s, now| {
+                            let prepared = resume.expect("resume inputs");
+                            s.dispatch_resume(id, now, |harness| {
+                                let (expected, rules) = prepared.as_ref().map_err(Clone::clone)?;
+                                if harness != expected {
+                                    return Err(Error::new(
+                                        ErrorCode::StaleGeneration,
+                                        "Resume harness changed before dispatch",
+                                    ));
+                                }
+                                Ok(rules.clone())
+                            })
+                        })
                         .map(|change| {
                             (
                                 change.value,
@@ -1099,9 +1106,30 @@ impl Router {
                             )
                         }),
                     None if command.verb == "send" => store
-                        .dispatch_with_context(id, now_ms(), send.expect("send inputs"))
+                        .write(|s, now| {
+                            let prepared = send.expect("send inputs");
+                            s.dispatch_with_context(id, now, |view, frozen, input| {
+                                prepared
+                                    .as_ref()
+                                    .map_err(Clone::clone)?
+                                    .as_ref()
+                                    .filter(|(rules, original, _)| {
+                                        rules.view().revision == view.revision
+                                            && rules.view().digest == view.digest
+                                            && rules.first_input() == frozen
+                                            && *original == input
+                                    })
+                                    .map(|(_, _, rendered)| rendered.clone())
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorCode::OwnerRulesUnavailable,
+                                            "Owner rules or input changed before dispatch",
+                                        )
+                                    })
+                            })
+                        })
                         .map(|change| (change.value.command, change.value.input, change.events)),
-                    None => store.dispatch(id, now_ms()).map(|change| {
+                    None => store.write(|s, now| s.dispatch(id, now)).map(|change| {
                         (
                             change.value,
                             eliot_store::SendInput::default(),
@@ -1117,7 +1145,7 @@ impl Router {
                             && capture_dispatch_seq(&command, &events).is_some();
                         self.publish_locked(&events);
                         let plugin = if fresh {
-                            self.enqueue_plugin_command(&store, &command, input)
+                            self.enqueue_plugin_command(&command, input)
                         } else {
                             None
                         };
@@ -1318,7 +1346,6 @@ impl Router {
 
     fn enqueue_plugin_command(
         &self,
-        store: &impl crate::rpc_latency::StoreChecks,
         command: &Command,
         input: eliot_store::SendInput,
     ) -> Option<Result<(Agent, PendingCommand)>> {
@@ -1326,18 +1353,21 @@ impl Router {
         if !verb.is_native_control() {
             return None;
         }
-        let agent = match command
+        let unavailable = || {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "the command's Agent was unavailable for plugin handoff",
+            )
+        };
+        let Ok(store) = self.inner.store.readers().snapshot() else {
+            return Some(Err(unavailable()));
+        };
+        let Some(agent) = command
             .target
             .as_deref()
-            .map(|target| store.get_agent(target))
-        {
-            Some(Ok(Some(agent))) => agent,
-            _ => {
-                return Some(Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "the command's Agent was unavailable for plugin handoff",
-                )));
-            }
+            .and_then(|target| store.get_agent(target).ok().flatten())
+        else {
+            return Some(Err(unavailable()));
         };
         if verb == eliot_core::CommandVerb::Configure
             && !configure_uses_native_session(&agent.harness, &command.args)
@@ -1768,7 +1798,7 @@ impl Router {
         let outcome = self.command_error_outcome(&error, "reason");
         let result = {
             let mut store = self.inner.store.admission().await;
-            let result = match store.get_command(id) {
+            let result = match store.read().and_then(|s| s.get_command(id)) {
                 Ok(Some(command))
                     if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
                 {
@@ -1779,24 +1809,27 @@ impl Router {
                                 .generation
                                 .and_then(|generation| generation.checked_add(1)),
                         ) {
-                            (Some(target), Some(next_generation)) => {
-                                store.get_workspace(target).map(|workspace| {
+                            (Some(target), Some(next_generation)) => store
+                                .read()
+                                .and_then(|s| s.get_workspace(target))
+                                .map(|workspace| {
                                     workspace.is_some_and(|workspace| {
                                         workspace.start_command_id == id
                                             && workspace.target_generation == next_generation
                                     })
-                                })
-                            }
+                                }),
                             _ => Ok(false),
                         }
                     } else {
                         Ok(false)
                     };
                     match workspace_resume {
-                        Ok(true) => store.reject_workspace_resume(id, &outcome, now_ms()),
-                        Ok(false) => {
-                            store.settle(id, CommandState::Rejected, Some(outcome), now_ms())
+                        Ok(true) => {
+                            store.write(|s, now| s.reject_workspace_resume(id, &outcome, now))
                         }
+                        Ok(false) => store.write(|s, now| {
+                            s.settle(id, CommandState::Rejected, Some(outcome), now)
+                        }),
                         Err(error) => Err(error),
                     }
                 }
@@ -1818,7 +1851,7 @@ impl Router {
 
     pub(super) async fn settle_observer_detach(&self, id: &str, outcome: Value) {
         let mut store = self.inner.store.admission().await;
-        match store.settle_observe_detach(id, outcome, now_ms()) {
+        match store.write(|s, now| s.settle_observe_detach(id, outcome, now)) {
             Ok(change) => self.publish_locked(&change.events),
             Err(error) => self.log_command_error(id, None, &error),
         }
@@ -1832,7 +1865,7 @@ impl Router {
         outcome["unspawned_start"] = Value::Bool(true);
         let result = {
             let mut store = self.inner.store.admission().await;
-            let result = store.settle_unspawned_start(id, outcome, now_ms());
+            let result = store.write(|s, now| s.settle_unspawned_start(id, outcome, now));
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
@@ -1853,10 +1886,7 @@ impl Router {
     }
 
     pub(super) async fn settle_plugin_error(&self, id: &str, error: &Error) {
-        let current = {
-            let store = self.inner.store.admission().await;
-            store.get_command(id).ok().flatten()
-        };
+        let current = self.inner.store.read(|s| s.get_command(id)).ok().flatten();
         let error = self.sanitized_failure(error, "plugin.command");
         self.log_command_error(id, current.as_ref(), &error);
         if current.is_some_and(|command| command.state.is_terminal()) {
@@ -1898,9 +1928,9 @@ impl Router {
     async fn settle_workspace_prepare_error(&self, start: &Command, error: &Error) {
         let id = start.id.as_str();
         let workspace = if let Some(target) = start.target.as_deref() {
-            let store = self.inner.store.admission().await;
-            store
-                .get_workspace(target)
+            self.inner
+                .store
+                .read(|s| s.get_workspace(target))
                 .ok()
                 .flatten()
                 .filter(|workspace| {
@@ -1940,7 +1970,7 @@ impl Router {
         let error = self.sanitized_failure(error, "store.dispatch.workspace_gate");
         let command = {
             let mut store = self.inner.store.admission().await;
-            let command = store.get_command(id).ok().flatten();
+            let command = store.read().and_then(|s| s.get_command(id)).ok().flatten();
             // Older Ready rows can carry reuse evidence without the write
             // marker. Preserve the failure and fence that exact pending resume.
             if (ready_resume || error.code == ErrorCode::Unknown)
@@ -1950,8 +1980,8 @@ impl Router {
                 && let Some(target_generation) = command
                     .generation
                     .and_then(|generation| generation.checked_add(1))
-                && let Ok(change) = store.settle_workspace_creation(
-                    id,
+                && let Ok(change) = store.write(|s, now| {
+                    s.settle_workspace_creation(id,
                     target_generation,
                     eliot_core::WorkspaceCreationOutcome::Unknown {
                         code: if ready_resume {
@@ -1971,8 +2001,8 @@ impl Router {
                                 .to_owned(),
                         ),
                     },
-                    now_ms(),
-                )
+                    now)
+                })
             {
                 self.publish_locked(&change.events);
             }

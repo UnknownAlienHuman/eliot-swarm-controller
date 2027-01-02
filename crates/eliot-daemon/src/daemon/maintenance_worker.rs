@@ -1,6 +1,5 @@
 //! Supervised periodic maintenance workers and their shutdown loops.
 
-use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::now_ms,
     config, logging,
@@ -21,7 +20,7 @@ const POWER_HOLD_INTERVAL: Duration = Duration::from_secs(5);
 const WORK_TRUTH_GC_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(super) async fn run(
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     data_root: PathBuf,
     policy: Arc<SecretPolicy>,
     initial: config::DaemonConfig,
@@ -156,7 +155,7 @@ async fn run_harness_check_maintenance(
 /// releases it once the Store reads idle. Other platforms have no daemon
 /// power request.
 async fn run_power_hold(
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -170,7 +169,7 @@ async fn run_power_hold(
             tokio::select! {
                 _ = ticker.tick() => {
                     let seen = turn_power_asserts();
-                    let active = store.admission().await.has_active_work();
+                    let active = store.read(|s| s.has_active_work());
                     match active.and_then(|active| refresh_turn_power(active, seen)) {
                         Ok(()) => failing = false,
                         Err(error) if !failing => {
@@ -197,7 +196,7 @@ async fn run_power_hold(
 }
 
 async fn run_provider_maintenance(
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     data_root: PathBuf,
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
@@ -239,7 +238,7 @@ async fn run_provider_maintenance(
                 // release. A fault racing this check is picked up next tick.
                 let (recovered, writer_faulted) = if store.last_write_faulted() {
                     let mut store = store.admission().await;
-                    let recovered = matches!(store.recover_writer(now_ms()), Ok(true));
+                    let recovered = matches!(store.write(|s, now| s.recover_writer(now)), Ok(true));
                     (recovered, store.is_write_faulted())
                 } else {
                     (false, false)
@@ -252,7 +251,7 @@ async fn run_provider_maintenance(
                 if data_root.join(super::WRITER_STALL).exists() {
                     let mut admission = store.admission().await;
                     if let Err(error) = super::import_writer_stall(&data_root, &policy, |id, wait, at| {
-                        admission.set_supervisor_wait(&format!("daemon-restart:{id}"),Some(wait),at)
+                        admission.write(|s, _| s.set_supervisor_wait(&format!("daemon-restart:{id}"),Some(wait),at))
                     }) {
                         logging::record(&policy, "daemon.writer_stall_evidence_pending", &[], Some(&error));
                     }
@@ -299,7 +298,7 @@ fn record_maintenance_result(
 }
 
 async fn run_retention(
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     router: crate::router::Router,
     data_root: PathBuf,
     policy: Arc<SecretPolicy>,

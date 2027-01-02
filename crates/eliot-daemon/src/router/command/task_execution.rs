@@ -1,6 +1,5 @@
 //! Task admission, assignment to an Agent, review and publication.
 use crate::router::{Principal, Router, patch_digest::task_review_input};
-use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
@@ -101,7 +100,7 @@ impl TaskDispatch {
 impl Router {
     // Selection precedes routing. Keep the existing
     // mode fence through the actual claim, never through preparation.
-    async fn task_claim_admission(&self) -> Option<crate::rpc_latency::StoreAdmission<'_>> {
+    async fn task_claim_admission(&self) -> Option<crate::store_lock::StoreAdmission<'_>> {
         let admission = self.inner.store.admission().await;
         self.task_admission_open().then_some(admission)
     }
@@ -128,24 +127,24 @@ impl Router {
         match action {
             Some(action @ (Action::Plan | Action::Replan | Action::Infra)) => {
                 let mut store = self.inner.store.admission().await;
-                let events = match action {
-                    Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
-                    Action::Replan => store.replan_after_child_change(task_id, now_ms())?,
-                    Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
+                let events = store.write(|s, now| match action {
+                    Action::Plan => s.apply_drained_task_plan(task_id, now),
+                    Action::Replan => s.replan_after_child_change(task_id, now),
+                    Action::Infra => s.advance_task_infra_retry(task_id, now),
                     _ => unreachable!(),
-                };
+                })?;
                 bus.publish(&events);
             }
             Some(Action::FailedTurn) => {
                 if let Some(mut store) = self.task_claim_admission().await {
-                    bus.publish(&store.recover_failed_task_turn(task_id, now_ms())?);
+                    bus.publish(&store.write(|s, now| s.recover_failed_task_turn(task_id, now))?);
                 }
             }
             Some(Action::Provider) => {
                 if self.inner.attention.provider_refusal.enabled
                     && let Some(mut store) = self.task_claim_admission().await
                 {
-                    bus.publish(&store.continue_provider_task(task_id, now_ms())?);
+                    bus.publish(&store.write(|s, now| s.continue_provider_task(task_id, now))?);
                 }
             }
             Some(Action::Retained(intent)) => self.reconcile_retained_route(&intent).await?,
@@ -184,13 +183,15 @@ impl Router {
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let events = store.admit_task_aggregate_reviewer(
-            &candidate,
-            &choices,
-            &operation_id(),
-            &operation_id(),
-            now_ms(),
-        )?;
+        let events = store.write(|s, now| {
+            s.admit_task_aggregate_reviewer(
+                &candidate,
+                &choices,
+                &operation_id(),
+                &operation_id(),
+                now,
+            )
+        })?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -219,13 +220,15 @@ impl Router {
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let change = store.admit_task_analyst(
-            &admission.route.subject,
-            &choices,
-            &operation_id(),
-            &operation_id(),
-            now_ms(),
-        )?;
+        let change = store.write(|s, now| {
+            s.admit_task_analyst(
+                &admission.route.subject,
+                &choices,
+                &operation_id(),
+                &operation_id(),
+                now,
+            )
+        })?;
         self.publish_locked(&change.events);
         Ok(())
     }
@@ -259,23 +262,21 @@ impl Router {
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let events = store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms())?;
+        let events = store
+            .write(|s, now| s.admit_task_reviewer(&scope, &admission.subject, &choices, now))?;
         self.publish_locked(&events);
         Ok(())
     }
 
-    async fn defer_task_reconcile(
+    fn defer_task_reconcile(
         &self,
         task_id: &str,
         error: &Error,
         deferred: &mut HashSet<String>,
     ) -> Result<()> {
-        let store = self.inner.store.admission().await;
-        if store.is_write_faulted() {
+        if self.inner.store.last_write_faulted() {
             return Err(error.clone());
         }
-        store.ensure_committed_reads()?;
-        drop(store);
         // A failed read cannot provide an exact operation to defer durably.
         // Leave its deadline in Store and skip it until the next rebuild.
         deferred.insert(task_id.to_owned());
@@ -299,11 +300,9 @@ impl Router {
         let store = &self.inner.store;
         let agent = store.read(|s| s.task_agent(&scope.attempt_id))?;
         if status == AttemptStatus::Running && agent.as_ref().is_some_and(|a| a.is_terminal()) {
-            let events = store.admission().await.task_agent_exited(
-                scope,
-                self.inner.attention.agent_lost.enabled,
-                now_ms(),
-            )?;
+            let events = store.admission().await.write(|s, now| {
+                s.task_agent_exited(scope, self.inner.attention.agent_lost.enabled, now)
+            })?;
             self.publish_locked(&events);
             return Ok(());
         }
@@ -313,7 +312,10 @@ impl Router {
                 .workspaces
                 .capture_stopped_task(scope, shutdown)
                 .await?;
-            let events = store.admission().await.finish_task_agent(scope, now_ms())?;
+            let events = store
+                .admission()
+                .await
+                .write(|s, now| s.finish_task_agent(scope, now))?;
             self.publish_locked(&events);
             return Ok(());
         }
@@ -471,7 +473,7 @@ impl Router {
         let admission = store
             .admission()
             .await
-            .submit_task_agent(scope, request, now_ms())?;
+            .write(|s, now| s.submit_task_agent(scope, request, now))?;
         self.publish_locked(&admission.events);
         self.schedule_admission(&admission);
         Ok(())
@@ -552,7 +554,7 @@ impl Router {
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let change = store.claim_task(input, now_ms())?;
+        let change = store.write(|s, now| s.claim_task(&input, now))?;
         self.publish_locked(&change.events);
         if change
             .events
@@ -563,7 +565,7 @@ impl Router {
                 .store
                 .read(|s| s.task_aggregate_parent_for_child(&task.task_id))?
         {
-            self.publish_locked(&store.replan_after_child_change(&parent, now_ms())?);
+            self.publish_locked(&store.write(|s, now| s.replan_after_child_change(&parent, now))?);
         }
         Ok(())
     }
@@ -645,7 +647,7 @@ impl Router {
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        self.publish_locked(&store.continue_task_retained_route(scope, now_ms())?);
+        self.publish_locked(&store.write(|s, now| s.continue_task_retained_route(scope, now))?);
         Ok(())
     }
 
@@ -662,7 +664,7 @@ impl Router {
             let Some(mut store) = self.task_claim_admission().await else {
                 return Ok(());
             };
-            let events = store.reconcile_task_replacement(&input, now_ms())?;
+            let events = store.write(|s, now| s.reconcile_task_replacement(&input, now))?;
             (input, events)
         };
         self.publish_locked(&events);
@@ -731,12 +733,19 @@ impl Router {
         request.validate()?;
         let caller = principal.admission_caller();
         let (task, needs_owner) = {
-            use crate::rpc_latency::ManagerStart;
             let mut store = self.inner.store.admission().await;
-            match store.manager_start(&caller, request)? {
-                ManagerStart::Ready(ready) => ready,
-                ManagerStart::Replay(receipt) => return Ok(*receipt),
+            let mut replay = None;
+            let ready = store.authorized(&caller, |s, name| {
+                replay = s.task_manager_start_receipt(name, request)?;
+                if replay.is_some() {
+                    return Ok(None);
+                }
+                s.ready_task_manager(&request.task_id, Some(name))
+            })?;
+            if let Some(receipt) = replay {
+                return Ok(receipt);
             }
+            ready
         }
         .ok_or_else(|| {
             Error::new(
@@ -769,7 +778,12 @@ impl Router {
             .task_claim_admission()
             .await
             .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Daemon is shutting down"))?;
-        let change = store.admit_task_manager(caller.as_ref(), request, &input, now_ms())?;
+        let change = match caller {
+            Some(caller) => store.authorized(&caller, |s, name| {
+                s.admit_task_manager(Some(name), request, &input, now_ms())
+            }),
+            None => store.write(|s, now| s.admit_task_manager(None, request, &input, now)),
+        }?;
         self.publish_locked(&change.events);
         Ok(change.value)
     }
@@ -818,7 +832,8 @@ impl Router {
         match routes {
             Ok(routes) if routes.is_empty() => {
                 let mut store = self.inner.store.admission().await;
-                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                let events =
+                    store.write(|s, now| s.activate_task_provider_wait(&task.task_id, now))?;
                 self.publish_locked(&events);
                 input.external_blockers.push(ClaimBlocker {
                         reason: ClaimBlockerReason::Definition,
@@ -860,7 +875,8 @@ impl Router {
                 }
                 input.external_blockers = route_errors;
                 let mut store = self.inner.store.admission().await;
-                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                let events =
+                    store.write(|s, now| s.activate_task_provider_wait(&task.task_id, now))?;
                 self.publish_locked(&events);
             }
             Err(error) => input

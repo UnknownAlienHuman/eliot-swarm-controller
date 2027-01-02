@@ -111,16 +111,14 @@ impl Monitoring {
                 updated_at: now_ms(),
             };
             {
-                let events = self
-                    .inner
-                    .store
-                    .observe_processes(
+                let events = self.inner.store.write(|s, _| {
+                    s.observe_processes(
                         &agent.id,
                         agent.generation,
                         std::slice::from_ref(&record),
                         record.updated_at,
                     )
-                    .await?;
+                })?;
                 self.inner.bus.publish(&events);
             }
             if let Some(target) = target {

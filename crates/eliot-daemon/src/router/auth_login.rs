@@ -2,7 +2,6 @@ use super::{MODE_OPEN, Principal, Router, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use crate::platform::custody::LocalPeer;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result,
@@ -159,7 +158,7 @@ impl Router {
                 })?
             };
             let mut store = self.inner.store.admission().await;
-            let events = store.recover_harness_logins(now, &gone)?;
+            let events = store.write(|s, _| s.recover_harness_logins(now, &gone))?;
             self.publish_locked(&events);
         }
         Ok(())
@@ -231,7 +230,7 @@ impl Router {
             return Ok(());
         };
         let mut store = self.inner.store.admission().await;
-        let Some(agent) = store.get_agent(agent)?.filter(|agent| {
+        let Some(agent) = store.read()?.get_agent(agent)?.filter(|agent| {
             agent.generation == generation
                 && !agent.observe_only
                 && self.harness_auth_applies(&agent.harness, &agent.profile_snapshot)
@@ -240,6 +239,7 @@ impl Router {
         };
         let scope = scope.to_owned();
         if store
+            .read()?
             .provider_holds_for_scopes(std::slice::from_ref(&scope))?
             .get(&scope)
             .is_none_or(|hold| {
@@ -250,7 +250,8 @@ impl Router {
             return Ok(());
         }
         let supported = supports_login(&agent.harness);
-        store.request_harness_login(&agent.harness, None, false, supported, now_ms())?;
+        store
+            .write(|s, now| s.request_harness_login(&agent.harness, None, false, supported, now))?;
         self.signal_progress();
         Ok(())
     }
@@ -297,15 +298,17 @@ impl Router {
             }
             let now = now_ms();
             if inbox_decision {
-                super::check_binding(&store)?;
+                super::check_binding(store.read()?)?;
             }
-            store.request_harness_login(
-                &request.harness,
-                request.revision.as_deref(),
-                true,
-                true,
-                now,
-            )?
+            store.write(|s, _| {
+                s.request_harness_login(
+                    &request.harness,
+                    request.revision.as_deref(),
+                    true,
+                    true,
+                    now,
+                )
+            })?
         };
         self.signal_progress();
         Ok(AuthLoginResponse { status })
@@ -321,8 +324,7 @@ impl Router {
         let result = self
             .inner
             .store
-            .request_harness_login(harness, None, false, true)
-            .await;
+            .write(|s, now| s.request_harness_login(harness, None, false, true, now));
         match result {
             Ok(_) => self.signal_progress(),
             Err(error) => crate::logging::record(
@@ -366,7 +368,9 @@ impl Router {
             self.recover_auth_attempts().await?;
             let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN {
-                store.claim_harness_login(&request.harness, &request.revision, now_ms())?
+                store.write(|s, now| {
+                    s.claim_harness_login(&request.harness, &request.revision, now)
+                })?
             } else {
                 AuthDesktopClaimResponse {
                     attempt: None,
@@ -415,7 +419,10 @@ impl Router {
         &self,
         request: &AuthDesktopReportRequest,
     ) -> Result<AuthDesktopReportResponse> {
-        let (response, resolved, events) = self.inner.store.report_harness_login(request).await?;
+        let (response, resolved, events) = self
+            .inner
+            .store
+            .write(|s, now| s.report_harness_login(request, now))?;
         self.publish_locked(&events);
         self.signal_progress();
         if resolved {

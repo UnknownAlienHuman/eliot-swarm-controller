@@ -13,7 +13,7 @@ use crate::{
     common::OrJsonError,
     git_monitor::{GitProbe, PatchRead},
     monitor::Monitoring,
-    rpc_latency::StoreHandle,
+    store_lock::StoreHandle,
 };
 use eliot_core::{
     CommandScope, Error, Result, SecretPolicy,

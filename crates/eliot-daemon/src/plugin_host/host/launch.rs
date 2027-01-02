@@ -203,12 +203,12 @@ impl PluginHost {
             ),
             _ => ("custody could not be confirmed", None),
         };
-        self.state.store.sync_runtime_custody_wait(scope, Some(&eliot_core::api::OwnerWait {
+        self.state.store.write(|s, now| s.sync_runtime_custody_wait(scope, Some(&eliot_core::api::OwnerWait {
                 reason: format!("{owner}: {cause} for Runtime PID {} (birth {}).", identity.pid, identity.start_time),
                 next_step: "Swarm rechecks on process exit or a custody change and blocks replacement until it confirms family exit and drains the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: owner_action.map(str::to_owned),
-            })).await
+            }), now))
     }
 
     #[cfg(any(windows, target_os = "linux"))]

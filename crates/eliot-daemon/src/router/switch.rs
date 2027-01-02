@@ -112,12 +112,9 @@ impl Router {
         }
         let mut store = self.inner.store.admission().await;
         self.check_command_admission_mode("launch")?;
-        let change = store.queue_switch(
-            &principal_name(principal),
-            &request,
-            owner_process,
-            now_ms(),
-        )?;
+        let change = store.write(|s, now| {
+            s.queue_switch(&principal_name(principal), &request, owner_process, now)
+        })?;
         self.publish_locked(&change.events);
         if !change.events.is_empty() {
             self.schedule_command(request.id, None);
@@ -126,7 +123,12 @@ impl Router {
     }
 
     pub(super) async fn process_switch(&self, id: &str) {
-        let dispatch = self.inner.store.admission().await.dispatch(id, now_ms());
+        let dispatch = self
+            .inner
+            .store
+            .admission()
+            .await
+            .write(|s, now| s.dispatch(id, now));
         let command = match dispatch {
             Ok(change) => {
                 self.publish_locked(&change.events);
@@ -142,7 +144,7 @@ impl Router {
         if let Err(error) = self.run_switch(&command).await {
             let policy = self.secret_policy_snapshot();
             let mut store = self.inner.store.admission().await;
-            match store.fail_switch(id, &error, &policy, now_ms()) {
+            match store.write(|s, now| s.fail_switch(id, &error, &policy, now)) {
                 Ok(change) => self.publish_locked(&change.events),
                 Err(err) => {
                     crate::logging::record(&policy, "switch.failed", &[("command", id)], Some(&err))
@@ -355,7 +357,7 @@ impl Router {
             .store
             .admission()
             .await
-            .submit("owner", stop, now_ms())?;
+            .write(|s, now| s.submit("owner", stop, now))?;
         self.publish_locked(&admission.events);
         self.run_switch_command(admission.command.id).await?;
         let facts = self.prepare_handoff_facts(source).await?;
@@ -373,12 +375,12 @@ impl Router {
         self.publish_locked(&launch.events);
         self.run_switch_command(launch.command.id).await?;
         let policy = self.secret_policy_snapshot();
-        let change =
-            self.inner
-                .store
-                .admission()
-                .await
-                .finish_switch(&work, &facts, &policy, now_ms())?;
+        let change = self
+            .inner
+            .store
+            .admission()
+            .await
+            .write(|s, now| s.finish_switch(&work, &facts, &policy, now))?;
         self.publish_locked(&change.events);
         if let Some(handoff) = change.value.handoff {
             for child in handoff.children {

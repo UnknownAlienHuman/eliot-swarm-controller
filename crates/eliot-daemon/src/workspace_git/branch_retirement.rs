@@ -328,7 +328,7 @@ impl CheckpointPin {
 /// ambiguous acknowledgement retains the ref for exact recovery, not release.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn run_task_checkpoint_ref(
-    store: &crate::rpc_latency::StoreHandle,
+    store: &crate::store_lock::StoreHandle,
     step: &eliot_store::TaskCheckpointStep,
     action: CheckpointPinAction,
     boot: &str,
@@ -429,9 +429,7 @@ pub(crate) async fn run_task_checkpoint_ref(
     .await?;
     if matches!(action, CheckpointPinAction::Release) {
         return if observed.is_none()
-            && store
-                .settle_task_checkpoint_release(id, boot, &sender)
-                .await?
+            && store.write(|s, now| s.settle_task_checkpoint_release(id, boot, &sender, now))?
         {
             Ok(())
         } else {
@@ -439,7 +437,7 @@ pub(crate) async fn run_task_checkpoint_ref(
         };
     }
     if observed.is_none() {
-        if !store.refuse_checkpoint_pin(id, boot, Some(&sender)).await? {
+        if !store.write(|s, now| s.refuse_checkpoint_pin(id, boot, Some(&sender), now))? {
             return Err(unsettled());
         }
         return Err(captured.result.err().unwrap_or_else(|| {
@@ -451,9 +449,7 @@ pub(crate) async fn run_task_checkpoint_ref(
     }
     if !matches!(captured.result, Ok((status, true, _)) if status.success())
         || observed.as_deref() != Some(step.tip.as_str())
-        || !store
-            .settle_checkpoint_pin(id, boot, &sender, &step.tip)
-            .await?
+        || !store.write(|s, now| s.settle_checkpoint_pin(id, boot, &sender, &step.tip, now))?
     {
         return Err(unsettled());
     }

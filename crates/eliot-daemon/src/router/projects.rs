@@ -260,8 +260,7 @@ impl Router {
             }
             self.inner
                 .store
-                .reconcile_project_registrations("owner", &inputs)
-                .await?
+                .write(|s, now| s.reconcile_project_registrations("owner", &inputs, now))?
         };
         // Registration revisions commit without a Task event.
         self.inner.checkpoint_configuration_changed.notify_one();

@@ -39,8 +39,8 @@ impl Router {
         request.validate()?;
         let change = {
             let mut store = self.inner.store.admission().await;
-            check_binding(&store)?;
-            let change = store.clear_provider_hold("owner", &request, now_ms())?;
+            check_binding(store.read()?)?;
+            let change = store.write(|s, now| s.clear_provider_hold("owner", &request, now))?;
             self.publish_locked(&change.events);
             change
         };

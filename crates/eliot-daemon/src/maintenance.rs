@@ -129,7 +129,7 @@ pub(crate) fn store_file_sizes(data_root: &Path) -> (u64, u64) {
 /// Run one bounded epoch using the freshly loaded retention settings for
 /// `maintenance.run`. A larger backlog continues on the configured tick.
 pub(crate) async fn run_now(
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     readers: &Arc<ProjectionReaders>,
     data_root: &Path,
     retention: &RetentionConfig,
@@ -159,7 +159,7 @@ pub(crate) async fn run_now(
     reason = "The explicit maintenance bound and shutdown have different semantics."
 )]
 pub(crate) async fn run_sweep(
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     readers: &Arc<ProjectionReaders>,
     data_root: &Path,
     retention: &RetentionConfig,
@@ -184,7 +184,7 @@ pub(crate) async fn run_sweep(
         let mut history_limit = 16;
         let mut writes = RetentionDrain::new(RetentionFamily::Writes);
         let mut cursor = match retention.commands_days {
-            Some(days) => Some(store.begin_command_retention(days, now).await?),
+            Some(days) => Some(store.write(|s, _| s.begin_command_retention(days, now))?),
             None => None,
         };
         let mut first_visit = true;
@@ -237,8 +237,7 @@ pub(crate) async fn run_sweep(
         // No rows went away, so no new freelist pages exist: skip the
         // bounded vacuum (and its WAL frames) until a pass deletes again.
         if total.rows_deleted() > 0 {
-            let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
-            let space = space?;
+            let space = store.write(|s, _| RetentionBatch::reclaim_space().apply(s))?;
             total.pages_reclaimed = space.pages_reclaimed;
             total.freelist_pages = space.freelist_pages;
             total.auto_vacuum_mode = space.auto_vacuum_mode;
@@ -360,7 +359,7 @@ impl RetentionDrain {
 
     async fn step(
         &mut self,
-        store: &crate::rpc_latency::StoreLock,
+        store: &crate::store_lock::StoreLock,
         readers: &Arc<ProjectionReaders>,
         policy: &SecretPolicy,
         now: i64,
@@ -389,14 +388,18 @@ impl RetentionDrain {
 
 #[track_caller]
 fn apply_retention_batch<'a>(
-    store: &'a crate::rpc_latency::StoreLock,
+    store: &'a crate::store_lock::StoreLock,
     policy: &'a SecretPolicy,
     batch: RetentionBatch<'a>,
     limit: &'a mut i64,
 ) -> impl Future<Output = Result<RetentionReport>> + 'a {
-    let result = store.apply_timed(batch);
+    let queued = std::time::Instant::now();
+    let result = store.write(move |s, _| {
+        let acquired = std::time::Instant::now();
+        Ok((batch.apply(s), acquired - queued, acquired.elapsed()))
+    });
     async move {
-        let (report, wait, hold) = result.await;
+        let (report, wait, hold) = result?;
         logging::record_debug(
             policy,
             "store.retention_pass",
@@ -417,7 +420,7 @@ fn apply_retention_batch<'a>(
 }
 
 async fn run_history_pass(
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     readers: &Arc<ProjectionReaders>,
     retention: &RetentionConfig,
     cursor: &mut Option<eliot_store::CommandRetention>,
@@ -493,7 +496,7 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
             )
             .unwrap();
     }
-    let store = crate::rpc_latency::StoreLock::new(writer, ProjectionReaders::new(path));
+    let store = crate::store_lock::StoreLock::new(writer, ProjectionReaders::new(path));
     let policy = Arc::new(SecretPolicy::default());
     let retention = RetentionConfig {
         events_seconds: Some(1),

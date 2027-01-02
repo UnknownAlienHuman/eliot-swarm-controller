@@ -3,7 +3,6 @@
 use super::super::Principal;
 use super::{AttentionReport, FrozenReport, ReportPhase, Router};
 use crate::common::OrJsonError;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs, MailMode, MailSendRequest,
@@ -322,12 +321,16 @@ async fn send_child_notice(
     let delivery = 'admission: {
         let mut store = router.inner.store.admission().await;
         let thread = attention_thread(&report.incident_id);
-        if store.swarm_mail_receipt_matches_thread(mail_id, &thread)?
-            || store.attention_owner_notice_exists(&report.incident_id)?
+        if store
+            .read()?
+            .swarm_mail_receipt_matches_thread(mail_id, &thread)?
+            || store
+                .read()?
+                .attention_owner_notice_exists(&report.incident_id)?
         {
             return Ok(NoticeDelivery::Settled);
         }
-        let Some(parent) = store.get_agent(&report.agent_id)? else {
+        let Some(parent) = store.read()?.get_agent(&report.agent_id)? else {
             return Ok(NoticeDelivery::Skipped);
         };
         if parent.generation != report.generation {
@@ -337,11 +340,13 @@ async fn send_child_notice(
         let mut checks = Vec::new();
         for (id, _) in &report.children.children {
             let Some(generation) =
-                store.native_child_generation(&parent.id, parent.generation, id)?
+                store
+                    .read()?
+                    .native_child_generation(&parent.id, parent.generation, id)?
             else {
                 continue;
             };
-            let Some(child) = store.get_agent(id)? else {
+            let Some(child) = store.read()?.get_agent(id)? else {
                 continue;
             };
             if let Some(activity) = child.activity

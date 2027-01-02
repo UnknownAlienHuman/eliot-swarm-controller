@@ -274,7 +274,7 @@ enum IntegrationOwner {
 
 #[derive(Clone)]
 pub(crate) struct IntegrationLease {
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     command_id: String,
     owner: IntegrationOwner,
     #[cfg(windows)]
@@ -283,7 +283,7 @@ pub(crate) struct IntegrationLease {
 
 impl IntegrationLease {
     pub(crate) fn for_record(
-        store: &crate::rpc_latency::StoreHandle,
+        store: &crate::store_lock::StoreHandle,
         record: &IntegrationCustody,
     ) -> Self {
         Self {
@@ -295,7 +295,7 @@ impl IntegrationLease {
         }
     }
 
-    pub(crate) fn for_task_step(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
+    pub(crate) fn for_task_step(store: &crate::store_lock::StoreHandle, id: &str) -> Self {
         Self {
             store: Arc::clone(store),
             command_id: id.to_owned(),
@@ -306,7 +306,7 @@ impl IntegrationLease {
     }
 
     pub(crate) fn for_checkpoint_send(
-        store: &crate::rpc_latency::StoreHandle,
+        store: &crate::store_lock::StoreHandle,
         id: &str,
         boot: String,
     ) -> Self {
@@ -316,7 +316,7 @@ impl IntegrationLease {
         }
     }
 
-    pub(crate) fn for_resource(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
+    pub(crate) fn for_resource(store: &crate::store_lock::StoreHandle, id: &str) -> Self {
         Self {
             owner: IntegrationOwner::Resource,
             ..Self::for_task_step(store, id)
@@ -332,29 +332,18 @@ impl IntegrationLease {
         command: tokio::process::Command,
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         // An existing arm marker may describe an earlier, unproven spawn.
-        let armed = match &self.owner {
-            IntegrationOwner::Task => {
-                self.store
-                    .arm_task_integration_sender(&self.command_id)
-                    .await
-            }
-            IntegrationOwner::Command => self.store.arm_integration_process(&self.command_id).await,
-            IntegrationOwner::CheckpointSend { boot } => self
-                .store
-                .arm_task_checkpoint_send(&self.command_id, boot)
-                .await
-                .and_then(|armed| {
-                    armed.then_some(()).ok_or_else(|| {
-                        Error::new(ErrorCode::StaleSubject, "Checkpoint send lease changed")
-                    })
+        let id = &self.command_id;
+        let armed = self.store.write(|s, now| match &self.owner {
+            IntegrationOwner::Task => s.arm_task_integration_sender(id),
+            IntegrationOwner::Command => s.arm_integration_process(id),
+            IntegrationOwner::CheckpointSend { boot } => s
+                .arm_task_checkpoint_send(id, boot, now)?
+                .then_some(())
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::StaleSubject, "Checkpoint send lease changed")
                 }),
-
-            IntegrationOwner::Resource => {
-                self.store
-                    .bind_git_sender(&self.command_id, true, None)
-                    .await
-            }
-        };
+            IntegrationOwner::Resource => s.bind_git_sender(id, true, None),
+        });
         armed.map_err(AgentSpawnError::Uncertain)?;
         #[cfg(windows)]
         let spawn = OwnedChild::spawn_integration(command, &self.scratch_id, async |identity| {
@@ -371,8 +360,7 @@ impl IntegrationLease {
         {
             let reset = self
                 .store
-                .reset_unspawned_task_checkpoint_send(&self.command_id, boot)
-                .await
+                .write(|s, now| s.reset_unspawned_task_checkpoint_send(&self.command_id, boot, now))
                 .map_err(AgentSpawnError::Uncertain)?;
             if !reset {
                 return Err(AgentSpawnError::Uncertain(Error::new(
@@ -389,16 +377,11 @@ impl IntegrationLease {
         &self,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        match &self.owner {
-            IntegrationOwner::Task => {
-                self.store
-                    .record_task_integration_sender(&self.command_id, process)
-                    .await
-            }
-            IntegrationOwner::CheckpointSend { boot, .. } => self
-                .store
-                .record_task_checkpoint_send_process(&self.command_id, boot, process)
-                .await?
+        let id = &self.command_id;
+        self.store.write(|s, now| match &self.owner {
+            IntegrationOwner::Task => s.record_task_integration_sender(id, process),
+            IntegrationOwner::CheckpointSend { boot } => s
+                .record_task_checkpoint_send_process(id, boot, process, now)?
                 .then_some(())
                 .ok_or_else(|| {
                     Error::new(
@@ -406,37 +389,20 @@ impl IntegrationLease {
                         "Checkpoint process receipt changed",
                     )
                 }),
-            IntegrationOwner::Command => {
-                self.store
-                    .record_integration_process(&self.command_id, process)
-                    .await
-            }
-            IntegrationOwner::Resource => {
-                self.store
-                    .bind_git_sender(&self.command_id, true, Some(process))
-                    .await
-            }
-        }
+            IntegrationOwner::Command => s.record_integration_process(id, process),
+            IntegrationOwner::Resource => s.bind_git_sender(id, true, Some(process)),
+        })
     }
 
     pub(crate) async fn process_closed(&self) -> eliot_core::Result<()> {
-        match &self.owner {
-            IntegrationOwner::Task => {
-                self.store
-                    .close_task_integration_sender(&self.command_id)
-                    .await
-            }
+        let id = &self.command_id;
+        self.store.write(|s, _| match &self.owner {
+            IntegrationOwner::Task => s.close_task_integration_sender(id),
             // Preserve sender birth until exact remote readback reconciles it.
             IntegrationOwner::CheckpointSend { .. } => Ok(()),
-            IntegrationOwner::Command => {
-                self.store.clear_integration_process(&self.command_id).await
-            }
-            IntegrationOwner::Resource => {
-                self.store
-                    .bind_git_sender(&self.command_id, false, None)
-                    .await
-            }
-        }
+            IntegrationOwner::Command => s.clear_integration_process(id),
+            IntegrationOwner::Resource => s.bind_git_sender(id, false, None),
+        })
     }
 }
 
@@ -446,7 +412,7 @@ pub(crate) enum ProcessLease {
     Check {
         output_limit: u64,
         #[cfg(target_os = "linux")]
-        store: crate::rpc_latency::StoreHandle,
+        store: crate::store_lock::StoreHandle,
         #[cfg(target_os = "linux")]
         run: Box<eliot_store::TaskCheckRun>,
     },
@@ -478,9 +444,10 @@ impl ProcessLease {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
-            Self::Check { store, run, .. } => {
-                store.admission().await.record_check_process(run, process)
-            }
+            Self::Check { store, run, .. } => store
+                .admission()
+                .await
+                .write(|s, _| s.record_check_process(run, process)),
         }
     }
 }
@@ -544,15 +511,19 @@ impl GitProcess<'static> {
     )]
     pub(crate) async fn start_checkpoint_ref(
         mut command: Command,
-        store: &crate::rpc_latency::StoreHandle,
+        store: &crate::store_lock::StoreHandle,
         id: &str,
         boot: &str,
         effect: CheckpointRefEffect,
     ) -> eliot_core::Result<(Self, eliot_core::ProcessIdentity)> {
         let rejected = || Error::new(ErrorCode::StaleSubject, "Checkpoint pin lease changed");
         let armed = match effect {
-            CheckpointRefEffect::Pin => store.arm_checkpoint_pin(id, boot).await?,
-            CheckpointRefEffect::Release => store.arm_task_checkpoint_release(id, boot).await?,
+            CheckpointRefEffect::Pin => {
+                store.write(|s, now| s.arm_checkpoint_pin(id, boot, now))?
+            }
+            CheckpointRefEffect::Release => {
+                store.write(|s, now| s.arm_task_checkpoint_release(id, boot, now))?
+            }
         };
         if !armed {
             return Err(rejected());
@@ -564,16 +535,11 @@ impl GitProcess<'static> {
             .kill_on_drop(true);
         let record = async |identity: &eliot_core::ProcessIdentity| {
             let recorded = match effect {
-                CheckpointRefEffect::Pin => {
-                    store
-                        .record_checkpoint_pin_process(id, boot, identity)
-                        .await?
-                }
-                CheckpointRefEffect::Release => {
-                    store
-                        .record_task_checkpoint_release_process(id, boot, identity)
-                        .await?
-                }
+                CheckpointRefEffect::Pin => store
+                    .write(|s, now| s.record_checkpoint_pin_process(id, boot, identity, now))?,
+                CheckpointRefEffect::Release => store.write(|s, now| {
+                    s.record_task_checkpoint_release_process(id, boot, identity, now)
+                })?,
             };
             recorded.then_some(()).ok_or_else(rejected)
         };
@@ -585,12 +551,11 @@ impl GitProcess<'static> {
             Ok(child) => child,
             Err(AgentSpawnError::NotSpawned(error) | AgentSpawnError::ProgramUnrunnable(error)) => {
                 let settled = match effect {
-                    CheckpointRefEffect::Pin => store.refuse_checkpoint_pin(id, boot, None).await?,
-                    CheckpointRefEffect::Release => {
-                        store
-                            .reset_unspawned_task_checkpoint_release(id, boot)
-                            .await?
+                    CheckpointRefEffect::Pin => {
+                        store.write(|s, now| s.refuse_checkpoint_pin(id, boot, None, now))?
                     }
+                    CheckpointRefEffect::Release => store
+                        .write(|s, now| s.reset_unspawned_task_checkpoint_release(id, boot, now))?,
                 };
                 if !settled {
                     return Err(rejected());

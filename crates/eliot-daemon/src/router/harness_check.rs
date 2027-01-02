@@ -16,7 +16,6 @@
 
 use super::*;
 use crate::common::OrJsonError;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use tokio::sync::watch;
 
@@ -97,8 +96,7 @@ impl Router {
             let released = self
                 .inner
                 .store
-                .release_interrupted_harness_checks(now)
-                .await?;
+                .write(|s, _| s.release_interrupted_harness_checks(now))?;
             *recover_claims = false;
             if !released.is_empty() {
                 crate::logging::record(
@@ -113,9 +111,11 @@ impl Router {
             if let Some(candidate) = inventory.candidate(harness) {
                 // A version change can restore a prior pass without running a check.
                 let mut store = self.inner.store.admission().await;
-                let blocked = store.harness_check_blocks_automatic(harness)?;
-                store.note_harness_installed(harness, candidate.version.as_deref(), now)?;
-                if blocked && !store.harness_check_blocks_automatic(harness)? {
+                let blocked = store.read()?.harness_check_blocks_automatic(harness)?;
+                store.write(|s, _| {
+                    s.note_harness_installed(harness, candidate.version.as_deref(), now)
+                })?;
+                if blocked && !store.read()?.harness_check_blocks_automatic(harness)? {
                     self.signal_launch_wake();
                 }
             }
@@ -150,18 +150,17 @@ impl Router {
                 let reason = deferred.unwrap_or(eliot_core::NOT_CHECKED_NO_CHEAP_PROFILE);
                 self.inner
                     .store
-                    .defer_harness_check_profile(&harness, reason, now)
-                    .await?;
+                    .write(|s, _| s.defer_harness_check_profile(&harness, reason, now))?;
                 continue;
             };
             let claimed = {
                 let mut store = self.inner.store.admission().await;
                 if super::auth_login::supports_login(&harness)
-                    && store.harness_auth_held(&harness)?
+                    && store.read()?.harness_auth_held(&harness)?
                 {
                     continue;
                 }
-                store.claim_harness_check(&harness, &version, &profile, now)?
+                store.write(|s, _| s.claim_harness_check(&harness, &version, &profile, now))?
             };
             if !claimed {
                 continue;
@@ -340,10 +339,8 @@ impl Router {
     ) {
         self.note_harness_auth_required(harness, Some(error.code.as_str()))
             .await;
-        let result = self
-            .inner
-            .store
-            .record_harness_check_failure(
+        let result = self.inner.store.write(|s, now| {
+            s.record_harness_check_failure(
                 harness,
                 version,
                 profile,
@@ -356,8 +353,9 @@ impl Router {
                     auth_pending: error.code == ErrorCode::AuthRequired
                         && super::auth_login::supports_login(harness),
                 },
+                now,
             )
-            .await;
+        });
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "harness.check_preflight_deferred",
@@ -383,12 +381,9 @@ impl Router {
         match &result {
             Ok(()) => {
                 let mut store = self.inner.store.admission().await;
-                if let Err(error) = store.record_harness_check_passed(
-                    &work.harness,
-                    &work.version,
-                    &work.profile,
-                    now,
-                ) {
+                if let Err(error) = store.write(|s, _| {
+                    s.record_harness_check_passed(&work.harness, &work.version, &work.profile, now)
+                }) {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "daemon.harness_check_pass_unrecorded",
@@ -448,10 +443,8 @@ impl Router {
                 && matches!(error.code.as_str(), "unsupported" | "native_protocol"));
         let key = (!quota && attributable)
             .then(|| json!([step, error.code, work.profile_digest]).to_string());
-        let record = self
-            .inner
-            .store
-            .record_harness_check_failure(
+        let record = self.inner.store.write(|s, now| {
+            s.record_harness_check_failure(
                 &work.harness,
                 &work.version,
                 &work.profile,
@@ -464,8 +457,9 @@ impl Router {
                     auth_pending: error.code == ErrorCode::AuthRequired
                         && super::auth_login::supports_login(&work.harness),
                 },
+                now,
             )
-            .await;
+        });
         if let Err(record_error) = record {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
@@ -954,25 +948,25 @@ impl Router {
         loop {
             {
                 let mut store = self.inner.store.admission().await;
-                if let Some(current) = store.get_agent(agent)?
+                if let Some(current) = store.read()?.get_agent(agent)?
                     && current.is_harness_check()
                     && current.state.is_terminal()
                     && store
+                        .read()?
                         .list_source_states(agent, current.generation)?
                         .iter()
                         .any(|source| source["source"] == "git" && source["state"] == "open")
                 {
-                    let closed = store.set_git_source_status(
-                        agent,
-                        current.generation,
-                        "stale",
-                        true,
-                        now_ms(),
-                    )?;
+                    let closed = store.write(|s, now| {
+                        s.set_git_source_status(agent, current.generation, "stale", true, now)
+                    })?;
                     self.publish_locked(&closed);
                 }
             }
-            let inspected = self.inner.store.inspect_agent_delete(id, agent, None).await;
+            let inspected = self
+                .inner
+                .store
+                .write(|s, now| s.inspect_agent_delete(id, agent, None, now));
             match inspected {
                 Ok(_) => break,
                 Err(error)

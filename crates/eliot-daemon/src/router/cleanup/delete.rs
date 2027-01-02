@@ -9,15 +9,14 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        let agents = self
-            .inner
-            .store
-            .inspect_agent_delete(
+        let agents = self.inner.store.write(|s, now| {
+            s.inspect_agent_delete(
                 &request.id,
                 &request.agent,
                 request.native_subtree_generation,
+                now,
             )
-            .await?;
+        })?;
         self.delete_inspected_agents(request, agents).await
     }
 
@@ -86,7 +85,10 @@ impl Router {
                 }
             }
         }
-        let change = self.inner.store.delete_agent_tree(&request.agent).await?;
+        let change = self
+            .inner
+            .store
+            .write(|s, now| s.delete_agent_tree(&request.agent, now))?;
         self.publish_locked(&change.events);
         cleanup_reply(change.value)
     }

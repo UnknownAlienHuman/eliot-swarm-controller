@@ -63,17 +63,19 @@ impl Router {
             if publication_stopping(&shutdown) {
                 return Ok(());
             }
-            store.begin_integration_push(
-                &step.id,
-                TaskPushTarget {
-                    transport: &step.transport,
-                    old_oid: &before,
-                    origin_tree: &origin_tree,
-                },
-                &sender_boot,
-                ci_observed_at,
-                now_ms(),
-            )
+            store.write(|s, now| {
+                s.begin_integration_push(
+                    &step.id,
+                    TaskPushTarget {
+                        transport: &step.transport,
+                        old_oid: &before,
+                        origin_tree: &origin_tree,
+                    },
+                    &sender_boot,
+                    ci_observed_at,
+                    now,
+                )
+            })
         };
         match committed {
             Ok(TaskPushAdmission::Sending(events)) => self.publish_locked(&events),
@@ -106,7 +108,10 @@ impl Router {
         new_oid: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<ExternalCiPreflight> {
-        let work = self.inner.store.external_ci_work(&step.id).await?;
+        let work = self
+            .inner
+            .store
+            .write(|s, now| s.external_ci_work(&step.id, now))?;
         let probe = match work {
             TaskExternalCiWork::NotRequired => return Ok(ExternalCiPreflight::NotRequired),
             TaskExternalCiWork::Settled(events) => {
@@ -153,8 +158,7 @@ impl Router {
             let events = self
                 .inner
                 .store
-                .record_pr_remark(&step.id, &probe, &finding)
-                .await?;
+                .write(|s, now| s.record_pr_remark(&step.id, &probe, &finding, now))?;
             if !events.is_empty() {
                 self.publish_locked(&events);
                 return Ok(ExternalCiPreflight::Waiting);
@@ -176,11 +180,9 @@ impl Router {
         if *shutdown.borrow() {
             return Ok(ExternalCiPreflight::Waiting);
         }
-        let (observed_at, events) = self
-            .inner
-            .store
-            .record_external_ci(&step.id, &probe, repository_id, &observations)
-            .await?;
+        let (observed_at, events) = self.inner.store.write(|s, now| {
+            s.record_external_ci(&step.id, &probe, repository_id, &observations, now)
+        })?;
         self.publish_locked(&events);
         Ok(match observed_at {
             Some(observed_at) => ExternalCiPreflight::Ready(observed_at),
@@ -274,11 +276,9 @@ impl Router {
             old_oid: expected_old.clone(),
         };
         let sender_boot = boot_id()?;
-        let committed = self
-            .inner
-            .store
-            .begin_integration_forge(&step.id, &intent, &observed_main, &sender_boot)
-            .await;
+        let committed = self.inner.store.write(|s, now| {
+            s.begin_integration_forge(&step.id, &intent, &observed_main, &sender_boot, now)
+        });
         if let Err(error) = committed {
             if error.code == ErrorCode::Conflict {
                 return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
@@ -482,11 +482,9 @@ impl Router {
             intent: Box::new(intent.clone()),
         };
         let sender_boot = boot_id()?;
-        let committed = self
-            .inner
-            .store
-            .begin_integration_forge(&step.id, &forge_intent, &observed_main, &sender_boot)
-            .await;
+        let committed = self.inner.store.write(|s, now| {
+            s.begin_integration_forge(&step.id, &forge_intent, &observed_main, &sender_boot, now)
+        });
         if let Err(error) = committed {
             return self
                 .defer_unsent_publication(step, error, &shutdown)
@@ -581,16 +579,13 @@ impl Router {
         }
         self.inner
             .store
-            .close_observed_pr_sender(&step.id, boot, step.sender_process.as_ref())
-            .await
+            .write(|s, _| s.close_observed_pr_sender(&step.id, boot, step.sender_process.as_ref()))
     }
 
     async fn requalify_moved_publication(&self, step: &TaskIntegrationStep) -> Result<()> {
-        let events = self
-            .inner
-            .store
-            .requalify_unpublished_integration(&step.id, "integration_origin_changed")
-            .await?;
+        let events = self.inner.store.write(|s, now| {
+            s.requalify_unpublished_integration(&step.id, "integration_origin_changed", now)
+        })?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -603,8 +598,7 @@ impl Router {
         let (events, successor) = self
             .inner
             .store
-            .settle_integration_forge(&step.id, outcome)
-            .await?;
+            .write(|s, now| s.settle_integration_forge(&step.id, outcome, now))?;
         self.publish_locked(&events);
         Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep))
     }

@@ -10,7 +10,7 @@
 //! extension configuration, exactly as the foreground launcher reads it.
 
 use crate::config::local_config;
-use crate::rpc_latency::StoreHandle;
+use crate::store_lock::StoreHandle;
 use eliot_core::api::ProcessProfile;
 use eliot_core::{Error, ErrorCode, Result};
 use serde_json::Value;

@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{
     ClaimListRequest, GitView, MAX_WAIT_CHANGED_FILES, MAX_WAIT_COMMITS, MAX_WAIT_FILE_PATH_BYTES,
     WaitChangedFile, WaitChangedFiles, WaitFact, WaitFacts, WaitGoalCheck, advisory_claim_matches,
@@ -217,7 +216,7 @@ impl Router {
     }
 
     fn wait_snapshot_locked(
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         request: &SwarmWaitRequest,
         principal: &Principal,
         mailbox: Option<&str>,

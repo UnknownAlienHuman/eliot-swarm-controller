@@ -10,7 +10,6 @@ use super::{
     Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
 };
 use crate::common::now_ms;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     AgentState, Error, Event, Result,
@@ -74,12 +73,9 @@ impl Router {
         })?;
         let change = {
             let mut store = self.inner.store.admission().await;
-            let change = store.mail_send(
-                &principal.admission_caller(),
-                &request,
-                self.inner.mail.limits(),
-                now_ms(),
-            )?;
+            let change = store.authorized(&principal.admission_caller(), |s, name| {
+                s.mail_send(name, &request, self.inner.mail.limits(), now_ms())
+            })?;
             self.publish_locked(&change.events);
             change
         };
@@ -89,10 +85,11 @@ impl Router {
 
     pub(super) fn service_mail_locked(
         &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
+        store: &mut crate::store_lock::StoreAdmission<'_>,
         request: &MailSendRequest,
     ) -> Result<MailSendResult> {
-        let change = store.mail_send_as_swarm(request, self.inner.mail.limits(), now_ms())?;
+        let change =
+            store.write(|s, now| s.mail_send_as_swarm(request, self.inner.mail.limits(), now))?;
         self.publish_locked(&change.events);
         Ok(change)
     }
@@ -200,7 +197,10 @@ impl Router {
         })?;
         let name = principal_name(principal);
         let change = {
-            let change = self.inner.store.mail_ack(&name, &request).await?;
+            let change = self
+                .inner
+                .store
+                .write(|s, now| s.mail_ack(&name, &request, now))?;
             self.publish_locked(&change.events);
             change
         };
@@ -224,7 +224,7 @@ impl Router {
         let name = principal_name(principal);
         let change = {
             let mut store = self.inner.store.admission().await;
-            let change = store.var_set(&name, &request, now_ms())?;
+            let change = store.write(|s, now| s.var_set(&name, &request, now))?;
             self.publish_locked(&change.events);
             change
         };
@@ -318,11 +318,13 @@ impl Router {
     }
 
     async fn offer_task_mail(&self, task: &str, delivery: &str) -> Result<()> {
-        if let Some(admission) = self.inner.store.admission().await.offer_task_mail(
-            task,
-            delivery,
-            crate::common::now_ms(),
-        )? {
+        if let Some(admission) = self
+            .inner
+            .store
+            .admission()
+            .await
+            .write(|s, now| s.offer_task_mail(task, delivery, now))?
+        {
             self.publish_locked(&admission.events);
             self.schedule_admission(&admission);
         }
@@ -331,12 +333,8 @@ impl Router {
 
     /// A busy Agent queues this ordinary send behind its current turn.
     pub(super) async fn offer_notice(&self, recipient: &str) {
-        let agent = {
-            let store = self.inner.store.admission().await;
-            match store.get_agent(recipient) {
-                Ok(Some(agent)) => agent,
-                _ => return,
-            }
+        let Ok(Some(agent)) = self.inner.store.read(|s| s.get_agent(recipient)) else {
+            return;
         };
         if !wake_enabled(&agent.profile_snapshot)
             || agent.generation < 1

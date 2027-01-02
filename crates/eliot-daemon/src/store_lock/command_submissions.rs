@@ -84,7 +84,7 @@ impl CommandSubmissionQueue {
         let flush = self.flush.try_lock().ok()?;
         let ready = self.ready.lock_recover();
         if ready.callers.is_empty() {
-            Some((store.try_command_admission().ok()?, flush))
+            Some((store.try_admission().ok()?, flush))
         } else {
             None
         }
@@ -137,7 +137,7 @@ pub(crate) struct OwnerDecisionBinding {
 }
 
 impl OwnerDecisionBinding {
-    pub(crate) fn check(&self, store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
+    pub(crate) fn check(&self, store: &eliot_store::Store) -> Result<()> {
         store.check_owner_decision(&self.item, &self.action_id, now_ms())
     }
 }
@@ -148,7 +148,7 @@ tokio::task_local! {
 
 /// An inbox choice adds a snapshot check fenced by the admission epoch.
 /// Direct calls continue to use their normal admission rules.
-pub(crate) fn check_binding(store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
+pub(crate) fn check_binding(store: &eliot_store::Store) -> Result<()> {
     OWNER_DECISION
         .try_with(|binding| binding.check(store))
         .unwrap_or(Ok(()))
@@ -174,7 +174,7 @@ pub(crate) struct CommandSubmitDelivery {
 /// answer-target read. Single and grouped admission share it so both
 /// refuse the same submissions before any COMMIT.
 pub(crate) fn preflight_command_submission(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     principal: &str,
     request: &SubmitCommand,
     context: SubmissionContext<'_>,
@@ -294,10 +294,7 @@ fn restart_send_preparation(
         .map(|lease| lease.id.clone())
 }
 
-fn validate_answer_request(
-    store: &impl crate::rpc_latency::StoreChecks,
-    request: &SubmitCommand,
-) -> Result<()> {
+fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) -> Result<()> {
     if store.get_command(&request.id)?.is_some() {
         // Store enforces the retained principal/payload binding on this retry.
         return Ok(());
@@ -399,15 +396,17 @@ impl StoreLock {
                 .map_or(std::time::Duration::ZERO, |queued| {
                     acquired_at.saturating_duration_since(queued)
                 });
-            match preflight_command_submission(
-                &store,
-                &pending.item.principal,
-                pending.item.submission.request(),
-                submission_context,
-                &context.mode,
-                &context.restart_lease,
-                pending.owner_decision.as_ref(),
-            ) {
+            match store.read().and_then(|s| {
+                preflight_command_submission(
+                    s,
+                    &pending.item.principal,
+                    pending.item.submission.request(),
+                    submission_context,
+                    &context.mode,
+                    &context.restart_lease,
+                    pending.owner_decision.as_ref(),
+                )
+            }) {
                 Ok(preflight) => {
                     if let Some(retained) = preflight.retained {
                         replies.push(Some(Ok(CommandSubmitReceipt {
@@ -442,11 +441,14 @@ impl StoreLock {
         }
         if !group.is_empty() {
             let measured = positions.iter().any(|position| queued[*position].is_some());
+            let submit = || store.write(|s, now| Ok(s.submit_command_group(group, now)));
             let (results, commit) = if measured {
-                eliot_store::observe_commit(|| store.submit_command_group(group, now_ms()))
+                eliot_store::observe_commit(submit)
             } else {
-                (store.submit_command_group(group, now_ms()), None)
+                (submit(), None)
             };
+            let results = results
+                .unwrap_or_else(|error| positions.iter().map(|_| Err(error.clone())).collect());
             for (position, result) in positions.into_iter().zip(results) {
                 replies[position] = Some(result.map(|admission| {
                     let commit = commit.filter(|_| queued[position].is_some() && admission.is_new);

@@ -717,7 +717,7 @@ async fn update_fast_forward(
 
 pub(crate) async fn execute(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreHandle,
+    store: &crate::store_lock::StoreHandle,
     command_id: &str,
     frozen: &FrozenGitIntegrate,
     registration: &ProjectRegistrationView,
@@ -850,7 +850,10 @@ pub(crate) async fn execute(
             Some("git_integrate_custody_unavailable"),
         );
     };
-    if store.reserve_integration_custody(&record).await.is_err() {
+    if store
+        .write(|s, _| s.reserve_integration_custody(&record))
+        .is_err()
+    {
         return execution(
             frozen,
             CommandState::Rejected,

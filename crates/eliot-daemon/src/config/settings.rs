@@ -841,7 +841,7 @@ pub(crate) fn read_snapshot(
 
 pub(crate) async fn save(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
     projects: Option<&[eliot_store::ProjectRegistrationInput]>,
@@ -872,8 +872,7 @@ pub(crate) async fn save(
         && let Some(inputs) = projects
     {
         store
-            .reconcile_project_registrations("owner", inputs)
-            .await
+            .write(|s, now| s.reconcile_project_registrations("owner", inputs, now))
             .map_err(|_| {
                 core::Error::new(
                     ErrorCode::Unknown,
@@ -906,7 +905,7 @@ pub(crate) fn require_project_unused(store: &Store, id: &str, path: &str) -> cor
 /// exactly the removed registrations. Unselected paths may also be missing.
 pub(crate) async fn remove_stale_projects(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     revision: &str,
     projects: JsonMap<String, JsonValue>,
     removed: &[String],
@@ -936,8 +935,7 @@ pub(crate) async fn remove_stale_projects(
         ));
     }
     store
-        .remove_project_registrations(removed)
-        .await
+        .write(|s, _| s.remove_project_registrations(removed))
         .map_err(|_| {
             core::Error::new(
                 ErrorCode::Unknown,
@@ -948,7 +946,7 @@ pub(crate) async fn remove_stale_projects(
 
 pub(crate) async fn save_internal(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     expected_revision: Option<&str>,
     sections: &BTreeMap<SettingsSection, JsonValue>,
     author: SettingsAuthor,
@@ -974,9 +972,7 @@ pub(crate) async fn save_internal(
     if !dry_run && !changed_sections.is_empty() {
         // Settle any earlier exact file publication before planning from the
         // current accepted routes revision.
-        store
-            .reconcile_settings_history(current_revision.as_deref())
-            .await?;
+        store.write(|s, _| s.reconcile_settings_history(current_revision.as_deref()))?;
     }
     let routes = if changed_sections.contains(&SettingsSection::Profiles) {
         store.read(|reader| plan_profile_routes(reader, original, &candidate, policy))?
@@ -1294,7 +1290,7 @@ struct SettingsPublication<'a> {
 
 async fn commit_candidate_locked(
     data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
     original: Option<&str>,
     publication: SettingsPublication<'_>,
     changed_sections: Vec<SettingsSection>,
@@ -1313,15 +1309,16 @@ async fn commit_candidate_locked(
         ));
     }
     let new_revision = profiles_edit::revision_of(candidate);
-    let history_revision = store
-        .prepare_settings_history(
+    let history_revision = store.write(|s, now| {
+        s.prepare_settings_history(
             previous_revision.as_deref(),
             &new_revision,
             &changed_sections,
             author.as_str(),
+            now,
             routes,
         )
-        .await?;
+    })?;
     if let Err(error) = crate::platform::data_dir::replace_private_file(
         data_root,
         "config.toml",
@@ -1348,8 +1345,7 @@ async fn commit_candidate_locked(
             },
         );
         if store
-            .settle_settings_history(history_revision, status)
-            .await
+            .write(|s, _| s.settle_settings_history(history_revision, status))
             .is_err()
             || status != SettingsHistoryStatus::NotApplied
         {
@@ -1365,8 +1361,7 @@ async fn commit_candidate_locked(
         .readers()
         .publish_task_routing(history_revision, task_routing(Some(candidate)));
     if store
-        .settle_settings_history(history_revision, SettingsHistoryStatus::Applied)
-        .await
+        .write(|s, _| s.settle_settings_history(history_revision, SettingsHistoryStatus::Applied))
         .is_err()
     {
         return Err(core::Error::new(

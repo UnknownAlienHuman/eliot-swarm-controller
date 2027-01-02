@@ -329,8 +329,7 @@ impl Router {
         // the removal rows a previous life parked as not allowed.
         self.inner
             .store
-            .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
-            .await?;
+            .write(|s, now| s.rearm_parked_git_resources(None, GitParkReason::NotAllowed, now))?;
         let mut initial = true;
         let mut wakes = Wakes {
             rebuild: true,
@@ -543,7 +542,7 @@ impl Router {
                             // A scoped readback or ledger failure stays with its
                             // slot and retries there. Only a faulted Store writer
                             // fails the controller closed like every other path.
-                            if self.inner.store.admission().await.is_write_faulted() {
+                            if self.inner.store.last_write_faulted() {
                                 return Err(error);
                             }
                                 resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
@@ -630,7 +629,7 @@ impl Router {
                             Ok(_) => {}
                             // Still eligible is not a wake. A concurrent change
                             // survives in pass; otherwise wait for its source.
-                            Err(error) => self.defer_task_reconcile(&key, &error, &mut queue.deferred).await?,
+                            Err(error) => self.defer_task_reconcile(&key, &error, &mut queue.deferred)?,
                         }
                         queue.finish_pass(&key, pass);
                         completed = reconciles.try_join_next_with_id();
@@ -666,9 +665,7 @@ impl Router {
             && matches!(dispatch, TaskDispatch::Analysis(_))
             && transient_admission_change(error)
         {
-            return self
-                .defer_task_reconcile(&task, error, &mut queue.deferred)
-                .await;
+            return self.defer_task_reconcile(&task, error, &mut queue.deferred);
         }
         let failure = result.as_ref().err().map(|error| {
             let policy = self.secret_policy_snapshot();
@@ -746,8 +743,7 @@ impl Router {
                         .and_then(|seq| seq.parse::<i64>().ok())
                 {
                     if let Err(write_error) = self.defer_task_submission(&task, seq, error).await {
-                        self.defer_task_reconcile(&task, &write_error, &mut queue.deferred)
-                            .await?;
+                        self.defer_task_reconcile(&task, &write_error, &mut queue.deferred)?;
                     }
                     return Ok(());
                 }
@@ -759,10 +755,7 @@ impl Router {
                 queue.changed_waits.insert(task.clone());
                 queue.wake(&task);
             }
-            Err(error) => {
-                self.defer_task_reconcile(&task, &error, &mut queue.deferred)
-                    .await?
-            }
+            Err(error) => self.defer_task_reconcile(&task, &error, &mut queue.deferred)?,
             Ok(None) => match result {
                 Ok(_) => match dispatch {
                     TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
@@ -777,10 +770,7 @@ impl Router {
                     }
                 },
                 Err(_) if matches!(dispatch, TaskDispatch::Agent(..)) => {}
-                Err(error) => {
-                    self.defer_task_reconcile(&task, &error, &mut queue.deferred)
-                        .await?
-                }
+                Err(error) => self.defer_task_reconcile(&task, &error, &mut queue.deferred)?,
             },
         }
         Ok(())
@@ -858,8 +848,7 @@ impl Router {
             });
             self.inner
                 .store
-                .sync_task_dispatch_wait(&task, wait.as_ref())
-                .await?;
+                .write(|s, now| s.sync_task_dispatch_wait(&task, wait.as_ref(), now))?;
         }
         let rebuild = wakes.rebuild;
         queue.worktrees.extend(wakes.worktrees.drain());
@@ -1081,12 +1070,9 @@ impl Router {
                     }
                     let policy = self.secret_policy_snapshot();
                     let detail = policy.redact_bounded(&error.message, 512);
-                    let events = self.inner.store.admission().await.refuse_task_agent_start(
-                        &scope,
-                        error.code.as_str(),
-                        &detail,
-                        now_ms(),
-                    )?;
+                    let events = self.inner.store.admission().await.write(|s, now| {
+                        s.refuse_task_agent_start(&scope, error.code.as_str(), &detail, now)
+                    })?;
                     self.publish_locked(&events);
                     crate::logging::record(
                         &policy,

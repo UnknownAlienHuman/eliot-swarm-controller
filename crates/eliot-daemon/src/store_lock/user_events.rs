@@ -1,7 +1,6 @@
 //! Store-owned FIFO dispatch for commands whose effect is a local event.
 use super::StoreLock;
-use crate::rpc_latency::StoreChecks as _;
-use crate::{bus::Bus, common::now_ms};
+use crate::bus::Bus;
 use eliot_core::{Error, ErrorCode};
 use eliot_plugin::sync::LockExt;
 use eliot_store::{GroupedUserEventOutcome, MAX_DISPATCH_GROUP, UserEventDispatch};
@@ -95,7 +94,28 @@ impl StoreLock {
                 .collect()
         } else {
             let ids: Vec<_> = batch.iter().map(|item| item.id.clone()).collect();
-            store.dispatch_user_event_group(&ids, &context.secrets, now_ms())
+            let secrets = context
+                .secrets
+                .lock_recover()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            store
+                .write(|s, now| {
+                    Ok(s.dispatch_user_event_group(
+                        &ids,
+                        |v| crate::redaction::redact_outcome(v, &secrets),
+                        now,
+                    ))
+                })
+                .unwrap_or_else(|error| {
+                    ids.iter()
+                        .map(|_| GroupedUserEventOutcome {
+                            dispatch: Err(error.clone()),
+                            effect: None,
+                        })
+                        .collect()
+                })
         };
         // Publish after COMMIT in dispatch/effect order before releasing
         // the flush gate to the next queued batch.

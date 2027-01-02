@@ -3,7 +3,7 @@
 use crate::{
     common::now_ms,
     platform::{RestartCustody, restart_custody},
-    rpc_latency::StoreHandle,
+    store_lock::StoreHandle,
 };
 use eliot_core::{Event, Result};
 use eliot_store::RetainedGeneration;
@@ -28,7 +28,7 @@ pub(crate) async fn probe_custody(
 
 /// Release proven-closed capacity or record a change in the missing proof.
 pub(crate) fn commit(
-    store: &mut crate::rpc_latency::StoreAdmission<'_>,
+    store: &mut crate::store_lock::StoreAdmission<'_>,
     generation: &RetainedGeneration,
     custody: RestartCustody,
 ) -> Result<Vec<Event>> {
@@ -37,18 +37,22 @@ pub(crate) fn commit(
         RestartCustody::Closed {
             evidence,
             orphan_possible,
-        } => store.release_restart_closed_generation(
-            &generation.agent,
-            generation.generation,
-            evidence,
-            orphan_possible,
-            now,
-        ),
-        RestartCustody::Retained { missing } => store.record_restart_capacity_retained(
-            &generation.agent,
-            generation.generation,
-            missing,
-            now,
-        ),
+        } => store.write(|s, _| {
+            s.release_restart_closed_generation(
+                &generation.agent,
+                generation.generation,
+                evidence,
+                orphan_possible,
+                now,
+            )
+        }),
+        RestartCustody::Retained { missing } => store.write(|s, _| {
+            s.record_restart_capacity_retained(
+                &generation.agent,
+                generation.generation,
+                missing,
+                now,
+            )
+        }),
     }
 }

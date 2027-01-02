@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectAssignmentClaimRequest, ProjectAssignmentGetRequest, ProjectAssignmentLaunchRequest,
@@ -70,7 +69,8 @@ impl Router {
         crate::config::settings::validate_owner_rules_text(&request.words, &policy)?;
         crate::config::settings::validate_owner_rules_text(&request.document, &policy)?;
         let mut store = self.inner.store.admission().await;
-        let receipt = store.edit_project_owner_decision("owner", &request, &policy, now_ms())?;
+        let receipt =
+            store.write(|s, now| s.edit_project_owner_decision("owner", &request, &policy, now))?;
         encode_assignment(receipt)
     }
 
@@ -138,7 +138,7 @@ impl Router {
             )
             .then(|| crate::config::load_remote_manager_grants(&self.inner.data_root));
             let mut store = self.inner.store.admission_with_managers(managers).await;
-            if let Some(retained) = self.replay_project_transfer(&store, &request)? {
+            if let Some(retained) = self.replay_project_transfer(store.read()?, &request)? {
                 return encode_assignment(retained);
             }
             if !matches!(request.action, ProjectTransferAction::Cancel { .. })
@@ -149,8 +149,9 @@ impl Router {
                     "drain prevents new project transfer actions",
                 ));
             }
-            let change =
-                store.project_transfer(&request, prepared, &policy, owner_process, now_ms())?;
+            let change = store.write(|s, now| {
+                s.project_transfer(&request, prepared, &policy, owner_process, now)
+            })?;
             self.publish_locked(&change.events);
             if !change.events.is_empty()
                 && change.value.outcome == ProjectTransferOutcome::LaunchAdmitted
@@ -172,12 +173,12 @@ impl Router {
 
     fn replay_project_transfer(
         &self,
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         request: &ProjectTransferRequest,
     ) -> Result<Option<ProjectTransferResult>> {
         let retained = store.replay_project_transfer(request, now_ms())?;
         if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
-            && !store.is_write_faulted()
+            && !self.inner.store.last_write_faulted()
             && let Some(handoff) = retained.as_ref().and_then(|value| value.handoff.as_ref())
         {
             // Use the same accepted/queued filter as startup recovery. The
@@ -220,9 +221,9 @@ impl Router {
             request.manager.as_ref(),
             Some(ProjectManagerIdentity::Remote { .. })
         ) {
-            store.claim_remote_project_manager(&name, &request, now_ms())?
+            store.write(|s, now| s.claim_remote_project_manager(&name, &request, now))?
         } else {
-            store.claim_project_manager(&name, &request, now_ms())?
+            store.write(|s, now| s.claim_project_manager(&name, &request, now))?
         };
         self.publish_locked(&change.events);
         self.signal_progress();
@@ -260,8 +261,7 @@ impl Router {
         let change = self
             .inner
             .store
-            .release_project_manager(&principal_name(principal), &request)
-            .await?;
+            .write(|s, now| s.release_project_manager(&principal_name(principal), &request, now))?;
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_wake();
@@ -373,6 +373,7 @@ impl Router {
         let prepared = prepared.and_then(|(launch, preparation)| {
             self.check_command_admission_mode("launch")?;
             if !store
+                .read()?
                 .get_project_registration("owner", &request.project)?
                 .is_some_and(|current| current.revision == registration.revision)
             {
@@ -383,8 +384,8 @@ impl Router {
             }
             Ok((launch, preparation))
         });
-        let (change, linked_id) =
-            store.launch_project_manager(&request, prepared, owner_process, now_ms())?;
+        let (change, linked_id) = store
+            .write(|s, now| s.launch_project_manager(&request, prepared, owner_process, now))?;
         if !change.events.is_empty() {
             self.publish_locked(&change.events);
             if let Some(id) = &change.value.command_id {

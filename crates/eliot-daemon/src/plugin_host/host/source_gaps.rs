@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 impl PluginHost {
     pub(crate) fn take_late_batch_cause(&self, agent: &str, generation: i64) -> Option<String> {
@@ -166,10 +165,10 @@ pub(super) async fn record_source_gap(
             )
         })?;
         let can_continue = match &boundary {
-            Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
+            Some(boundary) => allow_compaction_gap(store.read()?, &gap, boundary)?,
             None => false,
         };
-        let result = store.record_controlled_source_gap(gap, can_continue, now_ms());
+        let result = store.write(|s, now| s.record_controlled_source_gap(gap, can_continue, now));
         if let Ok(change) = &result {
             bus.publish(&change.events);
         }
@@ -198,7 +197,7 @@ pub(super) async fn record_source_gap(
 }
 
 fn allow_compaction_gap(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     gap: &SourceGap,
     boundary: &eliot_core::CompactionGapBoundary,
 ) -> Result<bool> {

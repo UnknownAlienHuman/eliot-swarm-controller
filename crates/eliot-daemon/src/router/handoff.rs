@@ -33,8 +33,9 @@ impl Router {
                     "handoff request contains a known credential",
                 ));
             }
-            let change =
-                store.handoff(&principal, &request, &policy, owner_process, &git, now_ms())?;
+            let change = store.write(|s, now| {
+                s.handoff(&principal, &request, &policy, owner_process, &git, now)
+            })?;
             self.publish_locked(&change.events);
             // No await between commit and scheduling: cancellation cannot strand inputs.
             if change.is_new {
@@ -70,9 +71,10 @@ impl Router {
         request.validate()?;
         let change = {
             let mut store = self.inner.store.admission().await;
-            super::check_binding(&store)?;
-            let change =
-                store.cancel_handoff_input(&principal_name(principal), &request, now_ms())?;
+            super::check_binding(store.read()?)?;
+            let change = store.write(|s, now| {
+                s.cancel_handoff_input(&principal_name(principal), &request, now)
+            })?;
             self.publish_locked(&change.events);
             change
         };

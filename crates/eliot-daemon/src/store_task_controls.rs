@@ -1,4 +1,4 @@
-use crate::rpc_latency::StoreLock;
+use crate::store_lock::StoreLock;
 use eliot_core::api::TaskControlResponse;
 
 impl StoreLock {

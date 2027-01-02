@@ -184,11 +184,11 @@ impl Router {
                         break;
                     };
                     let detail = self.conflict_detail(&paths);
-                    let rejected = self
-                        .inner
-                        .store
-                        .reject_conflicting_follower(&step.id, ticket, &candidate, base, &detail)
-                        .await;
+                    let rejected = self.inner.store.write(|s, now| {
+                        s.reject_conflicting_follower(
+                            &step.id, ticket, &candidate, base, &detail, now,
+                        )
+                    });
                     match rejected {
                         Ok(events) if events.is_empty() => break,
                         Ok(events) => self.publish_locked(&events),
@@ -305,7 +305,7 @@ impl Router {
             .store
             .control_admission()
             .await
-            .begin_integration_preparation(&step.id, now_ms())?;
+            .write(|s, now| s.begin_integration_preparation(&step.id, now))?;
         let mut git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
         let base = git.qualify_target().await?;
         if step.candidate.base != base {
@@ -326,12 +326,10 @@ impl Router {
         }
         if members.is_empty() && step.candidate.base == base {
             let next = Ulid::generate().to_string();
-            let (events, successor) = self
-                .inner
-                .store
-                .control_admission()
-                .await
-                .record_integration_current_base(&step.id, &next, &base, now_ms())?;
+            let (events, successor) =
+                self.inner.store.control_admission().await.write(|s, now| {
+                    s.record_integration_current_base(&step.id, &next, &base, now)
+                })?;
             self.publish_locked(&events);
             return Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
         }
@@ -348,16 +346,15 @@ impl Router {
                 Merge::Clean(rebuild) => rebuild,
                 Merge::Conflict(paths) => {
                     let detail = self.conflict_detail(&paths);
-                    let events = self
-                        .inner
-                        .store
-                        .settle_task_integration(
+                    let events = self.inner.store.write(|s, now| {
+                        s.settle_task_integration(
                             &step.id,
                             IntegrationOutcome::Conflict,
                             Some(&base),
                             Some(&detail),
+                            now,
                         )
-                        .await?;
+                    })?;
                     self.publish_locked(&events);
                     return Ok(PublicationProgress::Idle);
                 }
@@ -383,7 +380,7 @@ impl Router {
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
-            let events = store.record_integration_rebuild(input, now_ms())?;
+            let events = store.write(|s, now| s.record_integration_rebuild(input, now))?;
             self.publish_locked(&events);
             if publication_stopping(&shutdown)
                 || !events.iter().any(|event| {
@@ -447,16 +444,15 @@ impl Router {
                     } else {
                         IntegrationOutcome::Unexpected
                     };
-                    let events = self
-                        .inner
-                        .store
-                        .settle_task_integration(
+                    let events = self.inner.store.write(|s, now| {
+                        s.settle_task_integration(
                             &step.id,
                             outcome,
                             Some(&rebuild.base),
                             Some(&detail),
+                            now,
                         )
-                        .await?;
+                    })?;
                     self.publish_locked(&events);
                     if events
                         .iter()
@@ -510,7 +506,7 @@ impl Router {
                             .store
                             .control_admission()
                             .await
-                            .finish_integration_rebuild(&step.id, now_ms())?;
+                            .write(|s, now| s.finish_integration_rebuild(&step.id, now))?;
                         let rebuilt_ready = events.iter().any(|event| {
                             committed_rebuild_for(
                                 event,
@@ -535,8 +531,7 @@ impl Router {
             let (events, passed) = self
                 .inner
                 .store
-                .settle_integration_check(&step.id, run, outcome)
-                .await?;
+                .write(|s, now| s.settle_integration_check(&step.id, run, outcome, now))?;
             self.publish_locked(&events);
             if publication_stopping(&shutdown) {
                 break;

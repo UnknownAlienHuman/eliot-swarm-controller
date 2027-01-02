@@ -532,7 +532,7 @@ impl Router {
             .store
             .control_admission()
             .await
-            .refresh_merge_gates(now_ms())?;
+            .write(|s, now| s.refresh_merge_gates(now))?;
         self.publish_locked(&gates);
         self.read_snapshot(move |store| {
             let now = now_ms();
@@ -592,10 +592,12 @@ impl Router {
                 let mut store = router.inner.store.control_admission().await;
                 let result = match repair {
                     PublicationRepair::Inputs(task) => {
-                        store.recheck_publication_inputs(&task, now_ms())
+                        store.write(|s, now| s.recheck_publication_inputs(&task, now))
                     }
                     PublicationRepair::Reservation(task) => store
-                        .release_expired_integration_review_reservation(&task, now_ms())
+                        .write(|s, now| {
+                            s.release_expired_integration_review_reservation(&task, now)
+                        })
                         .map(|event| event.into_iter().collect()),
                 };
                 drop(store);
@@ -768,15 +770,14 @@ impl Router {
                     // A committed send always retains its readback path, even
                     // if the worker failed before returning its next Step.
                     if scheduled_step && !publication_stopping(&shutdown) {
-                        let recorded = router
-                            .inner
-                            .store
-                            .record_publication_failure(
+                        let recorded = router.inner.store.write(|s, now| {
+                            s.record_publication_failure(
                                 &id,
                                 publication_wait_reason(&error),
                                 &error,
+                                now,
                             )
-                            .await;
+                        });
                         match recorded {
                             Ok(events) => router.publish_locked(&events),
                             Err(write_error) => crate::logging::record(
@@ -871,11 +872,9 @@ impl Router {
         let Some(reason) = publication_wait_reason(&error) else {
             return Ok(PublicationExit::Waiting(task.to_owned()));
         };
-        let Some(events) = self
-            .inner
-            .store
-            .wait_for_publication_preflight(task, attempted, ticket, reason, &error)
-            .await?
+        let Some(events) = self.inner.store.write(|s, now| {
+            s.wait_for_publication_preflight(task, attempted, ticket, reason, &error, now)
+        })?
         else {
             // This exact queued head is waiting for a remote probe.
             return Ok(PublicationExit::Waiting(task.to_owned()));
@@ -901,7 +900,9 @@ impl Router {
             if publication_stopping(shutdown) || !self.task_admission_open() {
                 return Ok(None);
             }
-            store.plan_task_integration(&id, candidate, &transport, wake_ticket, now_ms())?
+            store.write(|s, now| {
+                s.plan_task_integration(&id, candidate, &transport, wake_ticket, now)
+            })?
         };
         let Some(event) = event else {
             return Ok(None);
@@ -1013,7 +1014,7 @@ impl Router {
                 .store
                 .control_admission()
                 .await
-                .cancel_unpublished_integration(&step.id, now_ms())?;
+                .write(|s, now| s.cancel_unpublished_integration(&step.id, now))?;
             if let Some((events, released_initial)) = events {
                 self.publish_locked(&events);
                 return Ok(if released_initial {
@@ -1045,8 +1046,7 @@ impl Router {
                     let events = self
                         .inner
                         .store
-                        .finish_unsent_origin_wait(&step.id, &tip)
-                        .await?;
+                        .write(|s, now| s.finish_unsent_origin_wait(&step.id, &tip, now))?;
                     self.publish_locked(&events);
                 }
                 Err(error) => {
@@ -1066,7 +1066,7 @@ impl Router {
                     .store
                     .control_admission()
                     .await
-                    .begin_integration_preparation(&step.id, now_ms());
+                    .write(|s, now| s.begin_integration_preparation(&step.id, now));
                 if let Err(error) = started {
                     return self
                         .defer_unsent_publication(step, error, &shutdown)
@@ -1092,12 +1092,10 @@ impl Router {
                 match result {
                     Ok(new_oid) => {
                         let next = Ulid::generate().to_string();
-                        let (events, successor) = self
-                            .inner
-                            .store
-                            .control_admission()
-                            .await
-                            .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
+                        let (events, successor) =
+                            self.inner.store.control_admission().await.write(|s, now| {
+                                s.record_integration_squash(&step.id, &next, &new_oid, now)
+                            })?;
                         self.publish_locked(&events);
                         return Ok(successor
                             .map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
@@ -1219,13 +1217,11 @@ impl Router {
         let events = if remote {
             self.inner
                 .store
-                .wait_for_integration_origin(&step.id, reason)
-                .await?
+                .write(|s, now| s.wait_for_integration_origin(&step.id, reason, now))?
         } else {
             self.inner
                 .store
-                .hold_unsent_publication(&step.id, reason, &error)
-                .await?
+                .write(|s, now| s.hold_unsent_publication(&step.id, reason, &error, now))?
         };
         self.publish_locked(&events);
         Ok(())
@@ -1288,16 +1284,15 @@ impl Router {
     ) -> Result<()> {
         let safe = self.secret_policy_snapshot().redact_text(finding);
         let detail = eliot_core::fence_untrusted_text(&safe);
-        let events = self
-            .inner
-            .store
-            .settle_task_integration(
+        let events = self.inner.store.write(|s, now| {
+            s.settle_task_integration(
                 &step.id,
                 IntegrationOutcome::Rejected,
                 observed,
                 Some(&detail),
+                now,
             )
-            .await?;
+        })?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -1311,8 +1306,7 @@ impl Router {
         let events = self
             .inner
             .store
-            .settle_task_integration(&step.id, outcome, observed, None)
-            .await?;
+            .write(|s, now| s.settle_task_integration(&step.id, outcome, observed, None, now))?;
         self.publish_locked(&events);
         Ok(())
     }

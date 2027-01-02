@@ -192,17 +192,17 @@ fn verify_registration_link(scratch: &Scratch) -> Result<()> {
 
 /// Read custody once per wake. False means the owner can inspect the retained wait.
 pub(crate) async fn reconcile(
-    store: &crate::rpc_latency::StoreHandle,
+    store: &crate::store_lock::StoreHandle,
     data_root: &Path,
     command_id: &str,
 ) -> Result<bool> {
-    let Some(record) = store.integration_cleanup(command_id).await? else {
+    let Some(record) = store.write(|s, _| s.integration_cleanup(command_id))? else {
         return Ok(true);
     };
     if remove_scratch(data_root, &record).await.is_err() {
         return Ok(false);
     }
-    store.complete_integration_cleanup(command_id).await?;
+    store.write(|s, _| s.complete_integration_cleanup(command_id))?;
     Ok(true)
 }
 

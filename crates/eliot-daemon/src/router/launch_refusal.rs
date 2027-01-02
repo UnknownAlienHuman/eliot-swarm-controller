@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 impl Router {
@@ -27,6 +26,7 @@ impl Router {
                 return Ok(());
             }
             let Some(agent) = store
+                .read()?
                 .get_agent(id)?
                 .filter(|agent| agent.generation == generation)
             else {
@@ -37,6 +37,7 @@ impl Router {
                     return Ok(());
                 };
                 if store
+                    .read()?
                     .refused_initial_model_workspace(&agent, turn, None)?
                     .is_none()
                 {
@@ -83,7 +84,9 @@ impl Router {
                         Some(&error),
                     );
                 }
-                let Some(workspace) = store.refused_launch_cleanup_workspace(&agent, command_id)?
+                let Some(workspace) = store
+                    .read()?
+                    .refused_launch_cleanup_workspace(&agent, command_id)?
                 else {
                     return Ok(());
                 };
@@ -97,7 +100,7 @@ impl Router {
             };
             request.target = Some(agent.id);
             request.expected_generation = Some(generation);
-            let admission = store.submit("owner", request, now_ms())?;
+            let admission = store.write(|s, now| s.submit("owner", request, now))?;
             self.publish_locked(&admission.events);
             admission
         };

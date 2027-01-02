@@ -12,7 +12,6 @@ use super::{
     source_state_binding,
 };
 use super::{native_children, source_handoff};
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
@@ -163,14 +162,11 @@ impl ReadyToolBatches {
                         }
                         let count = batches.len();
                         let group_bytes = batches.iter().map(ReadyToolBatch::encoded_bytes).sum();
-                        let now = now_ms();
-                        let started = Instant::now();
-                        let results = if count == 1 {
-                            vec![writer
-                                .put_batch(batches.pop().expect("one ready batch").into_batch(), now)]
-                        } else {
-                            writer.put_tool_batch_group(batches, now)
-                        };
+let started = Instant::now();
+let results = writer.write(|s, now| Ok(if count == 1 {
+vec![s.put_batch(batches.pop().expect("one ready batch").into_batch(), now)]
+} else {s.put_tool_batch_group(batches, now)}))
+.unwrap_or_else(|e| vec![Err(e); count]);
                         let elapsed = started.elapsed();
                         for commit in results.iter().filter_map(|result| result.as_ref().ok()) {
                             bus.publish(&commit.events);
@@ -504,28 +500,13 @@ async fn dispatch_agent_request(
             "source.state" => {
                 if is_producer {
                     match source_state_binding(&params, agent_id, generation) {
-                        Ok(source_name) => match timeout_at(request_deadline, store.admission())
-                            .await
-                        {
-                            Ok(store) => {
-                                match store.read_source_state(agent_id, generation, &source_name) {
-                                    Ok(mut source_state) => {
-                                        crate::redaction::redact_value(
-                                            &mut source_state,
-                                            source_credentials,
-                                        );
-                                        Ok(source_state)
-                                    }
-                                    Err(error) => {
-                                        Err(redact_native_error(error, source_credentials))
-                                    }
-                                }
-                            }
-                            Err(_) => Err(Error::new(
-                                ErrorCode::Busy,
-                                "Store lock deadline elapsed for source.state",
-                            )),
-                        },
+                        Ok(source_name) => store
+                            .read(|s| s.read_source_state(agent_id, generation, &source_name))
+                            .map(|mut state| {
+                                crate::redaction::redact_value(&mut state, source_credentials);
+                                state
+                            })
+                            .map_err(|error| redact_native_error(error, source_credentials)),
                         Err(error) => Err(error),
                     }
                 } else {
@@ -535,9 +516,7 @@ async fn dispatch_agent_request(
                         agent_id,
                         generation,
                         source_credentials,
-                        request_deadline,
                     )
-                    .await
                 }
             }
             "child" => {
@@ -572,13 +551,15 @@ async fn dispatch_agent_request(
                     ))
                 }
                 Ok(event) => match timeout_at(request_deadline, store.admission()).await {
-                    Ok(mut store) => match store.hook_context(
-                        agent_id,
-                        generation,
-                        &event.turn_id,
-                        &event.consumer_id,
-                        now_ms(),
-                    ) {
+                    Ok(mut store) => match store.write(|s, now| {
+                        s.hook_context(
+                            agent_id,
+                            generation,
+                            &event.turn_id,
+                            &event.consumer_id,
+                            now,
+                        )
+                    }) {
                         Ok(change) => {
                             bus.publish(&change.events);
                             serde_json::to_value(HookResponse {
@@ -677,7 +658,7 @@ async fn record_journal_full(
         "Runtime journal is full and the Owner Envelope could not be recorded before the Store deadline",
     ))?;
     store
-        .sync_runtime_journal_wait(scope, true, now_ms())
+        .write(|s, now| s.sync_runtime_journal_wait(scope, true, now))
         .map_err(|error| error.with_where(journal::CAPACITY_LOCATION))
 }
 
@@ -739,13 +720,15 @@ async fn put_usage_sample(
     request.validate()?;
 
     let latest = match timeout_at(until, store.admission()).await {
-        Ok(mut store) => store.put_session_usage_sample(
-            bound_agent,
-            bound_generation,
-            request.turn_id.as_deref(),
-            request.usage,
-            now_ms(),
-        ),
+        Ok(mut store) => store.write(|s, now| {
+            s.put_session_usage_sample(
+                bound_agent,
+                bound_generation,
+                request.turn_id.as_deref(),
+                request.usage,
+                now,
+            )
+        }),
         Err(_) => Err(Error::new(
             ErrorCode::Busy,
             "Store lock deadline elapsed for usage.sample",
@@ -973,14 +956,16 @@ async fn put_events(
                     let now = now_ms();
                     let started = Instant::now();
                     let result = if is_child {
-                        store.put_native_child_batch(
-                            binding.agent_id,
-                            binding.generation,
-                            batch,
-                            now,
-                        )
+                        store.write(|s, _| {
+                            s.put_native_child_batch(
+                                binding.agent_id,
+                                binding.generation,
+                                batch,
+                                now,
+                            )
+                        })
                     } else {
-                        store.put_batch(batch, now)
+                        store.write(|s, _| s.put_batch(batch, now))
                     };
                     let store_elapsed = started.elapsed();
                     if let Ok(commit) = &result {
@@ -988,7 +973,8 @@ async fn put_events(
                     }
                     let latest_usage = if result.is_ok() && contains_session_usage {
                         store
-                            .get_session_usage(&gap.agent_id, gap.generation)
+                            .read()
+                            .and_then(|s| s.get_session_usage(&gap.agent_id, gap.generation))
                             .unwrap_or(None)
                     } else {
                         None
@@ -1340,11 +1326,9 @@ async fn persist_rejected_batch_gap(
         let Ok(mut store) = timeout_at(until, store.admission()).await else {
             return false;
         };
-        match store.record_rejected_batch_gap(
-            gap.clone(),
-            (binding.agent_id, binding.generation),
-            now_ms(),
-        ) {
+        match store.write(|s, now| {
+            s.record_rejected_batch_gap(gap.clone(), (binding.agent_id, binding.generation), now)
+        }) {
             Ok(change) => {
                 bus.publish(&change.events);
                 return true;

@@ -60,15 +60,13 @@ impl Router {
                         return self.retain_checkpoint(&step, Some(process), reason).await;
                     }
                     let settled = if release {
-                        self.inner
-                            .store
-                            .settle_task_checkpoint_release(&id, boot, process)
-                            .await?
+                        self.inner.store.write(|s, now| {
+                            s.settle_task_checkpoint_release(&id, boot, process, now)
+                        })?
                     } else {
-                        self.inner
-                            .store
-                            .refuse_checkpoint_pin(&id, boot, Some(process))
-                            .await?
+                        self.inner.store.write(|s, now| {
+                            s.refuse_checkpoint_pin(&id, boot, Some(process), now)
+                        })?
                     };
                     if !settled {
                         return Ok(Waiting);
@@ -165,8 +163,7 @@ impl Router {
         let events = self
             .inner
             .store
-            .retain_task_checkpoint(step, closed_process, reason)
-            .await?;
+            .write(|s, now| s.retain_task_checkpoint(step, closed_process, reason, now))?;
         if events.is_empty() {
             return Ok(CheckpointProgress::Waiting);
         }
@@ -196,18 +193,15 @@ impl Router {
         let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
         let policy = self.secret_policy_snapshot();
         paths.retain(|path| !policy.contains_sensitive_output(path));
-        let mail = self
-            .inner
-            .store
-            .admission()
-            .await
-            .prepare_task_checkpoint_send(
+        let mail = self.inner.store.admission().await.write(|s, now| {
+            s.prepare_task_checkpoint_send(
                 id,
                 old.as_deref(),
                 &paths,
                 self.inner.mail.limits(),
-                now_ms(),
-            )?;
+                now,
+            )
+        })?;
         if let Some(mail) = mail {
             self.publish_checkpoint_mail(mail);
             return Ok(CheckpointProgress::Advanced);
@@ -251,8 +245,7 @@ impl Router {
             return self
                 .inner
                 .store
-                .refresh_task_checkpoint_lease(step, prefix)
-                .await
+                .write(|s, now| s.refresh_task_checkpoint_lease(step, prefix, now))
                 .map(CheckpointProgress::committed);
         }
         self.checkpoint_fast_forward(step, &git, expected_old)
@@ -277,12 +270,9 @@ impl Router {
             return Ok(CheckpointProgress::Waiting);
         }
         if let Err(error) = scan {
-            let mail = self.inner.store.admission().await.reject_task_checkpoint(
-                step,
-                &error.message,
-                self.inner.mail.limits(),
-                now_ms(),
-            )?;
+            let mail = self.inner.store.admission().await.write(|s, now| {
+                s.reject_task_checkpoint(step, &error.message, self.inner.mail.limits(), now)
+            })?;
             self.publish_checkpoint_mail(mail);
             return Ok(CheckpointProgress::Terminal);
         }
@@ -346,8 +336,7 @@ impl Router {
             return self
                 .inner
                 .store
-                .record_checkpoint_lease_rejection(&current)
-                .await
+                .write(|s, now| s.record_checkpoint_lease_rejection(&current, now))
                 .map(CheckpointProgress::committed);
         }
         self.read_checkpoint_origin(&current, shutdown).await
@@ -401,8 +390,7 @@ impl Router {
     ) -> Result<CheckpointProgress> {
         self.inner
             .store
-            .settle_task_checkpoint_tip(step, &step.tip, already_present)
-            .await
+            .write(|s, now| s.settle_task_checkpoint_tip(step, &step.tip, already_present, now))
             .map(CheckpointProgress::committed)
     }
 

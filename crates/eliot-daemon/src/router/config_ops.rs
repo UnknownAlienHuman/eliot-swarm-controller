@@ -60,7 +60,7 @@ impl Router {
             &self.inner.data_root,
             request.definition.process_profiles.values(),
         )?;
-        let receipt = store.edit_extension_config(&request).await?;
+        let receipt = store.write(|s, now| s.edit_extension_config(&request, now))?;
         let export = store
             .read(eliot_store::Store::extension_config)
             .and_then(|accepted| {
@@ -152,7 +152,10 @@ impl Router {
         )?;
 
         let _settings = self.inner.store.settings.read().await;
-        let change = self.inner.store.edit_routes(&request).await?;
+        let change = self
+            .inner
+            .store
+            .write(|s, now| s.edit_routes(&request, now))?;
         self.publish_locked(&change.events);
         self.signal_launch_wake();
         self.signal_task_policy();
@@ -185,7 +188,10 @@ impl Router {
             &request.definition,
             &self.secret_policy_snapshot(),
         )?;
-        let response = self.inner.store.edit_workflow(&request).await?;
+        let response = self
+            .inner
+            .store
+            .write(|s, now| s.edit_workflow(&request, now))?;
         self.inner.publication_wake.notify_one();
         self.signal_launch_wake();
         self.signal_task_policy();
@@ -226,7 +232,10 @@ impl Router {
                 crate::automation::schedule::next_after(&schedule, now_ms())?;
             }
         }
-        let response = self.inner.store.edit_triggers(&request).await?;
+        let response = self
+            .inner
+            .store
+            .write(|s, now| s.edit_triggers(&request, now))?;
         request
             .validate_response(&response)
             .map_err(|error| post_write_validation("triggers.edit", error))?;
@@ -448,12 +457,9 @@ impl Router {
                 .sections
                 .contains_key(&eliot_core::api::SettingsSection::Automation)
         {
-            match self
-                .inner
-                .store
-                .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
-                .await
-            {
+            match self.inner.store.write(|s, now| {
+                s.rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed, now)
+            }) {
                 Ok(_) => rearmed = true,
                 Err(error) => {
                     let policy = self.secret_policy_snapshot();
@@ -485,7 +491,7 @@ impl Router {
 fn settings_agent(
     principal: &Principal,
     repair_only: bool,
-    store: &crate::rpc_latency::StoreLock,
+    store: &crate::store_lock::StoreLock,
 ) -> Result<Option<String>> {
     if matches!(principal, Principal::Owner) {
         return Ok(None);

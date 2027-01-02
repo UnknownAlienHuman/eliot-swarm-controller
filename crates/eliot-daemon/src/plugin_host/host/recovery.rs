@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 #[cfg(any(windows, target_os = "linux"))]
 struct AdoptableAgent {
@@ -133,7 +132,7 @@ pub(super) async fn replay_agent_source(
                     .events
                     .iter()
                     .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-            let commit = host.store.put_batch(batch).await;
+            let commit = host.store.write(|s, now| s.put_batch(batch, now));
             match commit {
                 Ok(commit) => {
                     host.bus.publish(&commit.events);
@@ -155,8 +154,7 @@ pub(super) async fn replay_agent_source(
             return Ok(false);
         }
         host.store
-            .sync_runtime_journal_wait(&binding.scope, false)
-            .await?;
+            .write(|s, now| s.sync_runtime_journal_wait(&binding.scope, false, now))?;
         Ok(true)
     }
     .await;
@@ -217,13 +215,16 @@ async fn replay_exited_child_frame(
     let source = batch.source.clone();
     let prepared = prepare_agent_source_frame(host, producer.0, batch).await;
     let mut store = host.store.admission().await;
-    store.ensure_committed_reads()?;
+
     let attempt = match prepared {
         Ok(prepared) => {
-            if let Some(ack) = store.restore_agent_source_ack(&prepared, Some(producer))? {
+            if let Some(ack) = store
+                .read()?
+                .restore_agent_source_ack(&prepared, Some(producer))?
+            {
                 return Ok(Some(ack));
             }
-            store.put_native_child_batch(producer.0, producer.1, prepared, now_ms())
+            store.write(|s, now| s.put_native_child_batch(producer.0, producer.1, prepared, now))
         }
         Err(error) => Err(error),
     };
@@ -252,12 +253,14 @@ async fn replay_exited_child_frame(
                         | ErrorCode::StaleGeneration
                 ) =>
         {
-            let events = store.record_unreplayable_child_gap(
-                producer,
-                (&child_id, child_generation),
-                &source,
-                now_ms(),
-            )?;
+            let events = store.write(|s, now| {
+                s.record_unreplayable_child_gap(
+                    producer,
+                    (&child_id, child_generation),
+                    &source,
+                    now,
+                )
+            })?;
             host.bus.publish(&events);
             Ok(None)
         }
@@ -559,8 +562,7 @@ impl PluginHost {
         let events = self
             .state
             .store
-            .recover_on_restart(&readbacks, &sessions)
-            .await?;
+            .write(|s, now| s.recover_on_restart(&readbacks, &sessions, now))?;
         #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
@@ -748,19 +750,15 @@ impl PluginHost {
                 "Runtime native scope differs from its retained Agent",
             ));
         }
-        if !self
-            .state
-            .store
-            .admission()
-            .await
-            .matches_agent_runtime_start(
+        if !self.state.store.read(|s| {
+            s.matches_agent_runtime_start(
                 &agent.id,
                 generation,
                 &start.id,
                 &identity,
                 (&native_scope, &native_ref),
-            )?
-        {
+            )
+        })? {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "Authenticated Agent Runtime differs from the retained start or native session",

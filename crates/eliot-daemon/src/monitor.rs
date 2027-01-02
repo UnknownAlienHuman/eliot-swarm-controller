@@ -1,7 +1,6 @@
 //! OS facts and ephemeral counters, independent of the native lifecycle source.
 #[cfg(target_os = "linux")]
 use crate::platform::unix::{LinuxProcessSweep, enumerate_process_sweep};
-use crate::rpc_latency::StoreChecks as _;
 use crate::{
     bus::Bus,
     common::{OrJsonError, PAGE_MAX, now_ms},
@@ -157,7 +156,7 @@ mod wakes;
 
 struct State {
     wakes: wakes::WakeHints,
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     projection_readers: Arc<eliot_store::ProjectionReaders>,
     bus: Bus,
     secrets: SecretSet,
@@ -363,7 +362,7 @@ impl Monitoring {
     }
 
     pub(crate) fn new(
-        store: crate::rpc_latency::StoreHandle,
+        store: crate::store_lock::StoreHandle,
         projection_readers: Arc<eliot_store::ProjectionReaders>,
         bus: Bus,
         secrets: SecretSet,
@@ -451,9 +450,11 @@ impl Monitoring {
             )
         })?;
         let mut store = self.inner.store.admission().await;
-        let events = store.ensure_process_source(&agent.id, agent.generation, now_ms())?;
+        let events =
+            store.write(|s, now| s.ensure_process_source(&agent.id, agent.generation, now))?;
         self.inner.bus.publish(&events);
-        let events = store.ensure_git_source(&agent.id, agent.generation, workspace, now_ms())?;
+        let events = store
+            .write(|s, now| s.ensure_git_source(&agent.id, agent.generation, workspace, now))?;
         self.inner.bus.publish(&events);
         drop(store);
         self.bind_git_workspace(agent, workspace);
@@ -471,9 +472,11 @@ impl Monitoring {
             )
         })?;
         let mut store = self.inner.store.admission().await;
-        let events = store.ensure_git_source(&agent.id, agent.generation, workspace, now_ms())?;
+        let events = store
+            .write(|s, now| s.ensure_git_source(&agent.id, agent.generation, workspace, now))?;
         self.inner.bus.publish(&events);
         if store
+            .read()?
             .read_source_state(&agent.id, agent.generation, "git")?
             .get("state")
             .and_then(Value::as_str)
@@ -551,11 +554,9 @@ impl Monitoring {
         &self,
         context: &WorkspaceProcessContext,
     ) -> Result<()> {
-        let events = self
-            .inner
-            .store
-            .ensure_workspace_process_source(&context.agent, context.target_generation)
-            .await?;
+        let events = self.inner.store.write(|s, now| {
+            s.ensure_workspace_process_source(&context.agent, context.target_generation, now)
+        })?;
         self.inner.bus.publish(&events);
         Ok(())
     }
@@ -564,16 +565,15 @@ impl Monitoring {
         &self,
         context: &WorkspaceProcessContext,
     ) -> Result<()> {
-        let events = self
-            .inner
-            .store
-            .set_workspace_process_source_status(
+        let events = self.inner.store.write(|s, now| {
+            s.set_workspace_process_source_status(
                 &context.agent,
                 context.target_generation,
                 "error",
                 false,
+                now,
             )
-            .await?;
+        })?;
         self.inner.bus.publish(&events);
         Ok(())
     }
@@ -685,24 +685,21 @@ impl Monitoring {
         }
         {
             let mut store = self.inner.store.admission().await;
-            let current = store.get_agent(agent)?.ok_or_else(|| {
+            let current = store.read()?.get_agent(agent)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "process.put Agent was not found")
             })?;
             if current.generation != generation
                 || current.is_terminal()
-                || store.get_agent_token(agent, generation)?.is_none()
+                || store.read()?.get_agent_token(agent, generation)?.is_none()
             {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "process.put generation is no longer controlled",
                 ));
             }
-            let events = store.observe_processes(
-                agent,
-                generation,
-                std::slice::from_ref(&sample.record),
-                now_ms(),
-            )?;
+            let events = store.write(|s, now| {
+                s.observe_processes(agent, generation, std::slice::from_ref(&sample.record), now)
+            })?;
             self.inner.bus.publish(&events);
         }
         serde_json::to_value(sample.record).or_json_error(
@@ -750,14 +747,16 @@ impl Monitoring {
         }
         let mut store = self.inner.store.admission().await;
         if store
+            .read()?
             .exited_agent_job_namespace(&agent.id, agent.generation)?
             .as_deref()
             != Some(namespace.as_str())
         {
             return Ok(false);
         }
-        let events =
-            store.set_process_source_status(&agent.id, agent.generation, "ok", true, now_ms())?;
+        let events = store.write(|s, now| {
+            s.set_process_source_status(&agent.id, agent.generation, "ok", true, now)
+        })?;
         self.inner.bus.publish(&events);
         Ok(true)
     }
@@ -2013,33 +2012,37 @@ impl Monitoring {
                     Error::new(ErrorCode::Internal, "Git hints could not be encoded")
                 })?)?;
                 if metadata_gap {
-                    let change = store.record_source_gap(
-                        SourceGap {
-                            gap_id: format!(
-                                "git-file-hints:{}:{}:{}",
-                                input.key.0, input.key.1, input.page.through
-                            ),
-                            agent_id: input.key.0.clone(),
-                            generation: input.key.1,
-                            source: "git".to_owned(),
-                            families: vec!["file".to_owned()],
-                            reason: "native_file_change_metadata_incomplete".to_owned(),
-                            from: Some(input.cursor.to_string()),
-                            to: Some(input.page.through.to_string()),
-                        },
-                        now_ms(),
-                    )?;
+                    let change = store.write(|s, now| {
+                        s.record_source_gap(
+                            SourceGap {
+                                gap_id: format!(
+                                    "git-file-hints:{}:{}:{}",
+                                    input.key.0, input.key.1, input.page.through
+                                ),
+                                agent_id: input.key.0.clone(),
+                                generation: input.key.1,
+                                source: "git".to_owned(),
+                                families: vec!["file".to_owned()],
+                                reason: "native_file_change_metadata_incomplete".to_owned(),
+                                from: Some(input.cursor.to_string()),
+                                to: Some(input.page.through.to_string()),
+                            },
+                            now,
+                        )
+                    })?;
                     self.inner.bus.publish(&change.events);
                 }
-                let events = store.record_git_observation(
-                    &input.key.0,
-                    input.key.1,
-                    snapshot,
-                    &hints,
-                    input.page.through,
-                    now_ms(),
-                    checkpoint && (!final_binding || input.page.through >= input.barrier),
-                )?;
+                let events = store.write(|s, now| {
+                    s.record_git_observation(
+                        &input.key.0,
+                        input.key.1,
+                        snapshot,
+                        &hints,
+                        input.page.through,
+                        now,
+                        checkpoint && (!final_binding || input.page.through >= input.barrier),
+                    )
+                })?;
                 self.inner.bus.publish(&events);
             }
             if !final_binding || input.page.through >= input.barrier {
@@ -2096,41 +2099,41 @@ impl Monitoring {
             self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
                 Error::new(ErrorCode::Internal, "Git observation could not be encoded")
             })?)?;
-            let change = store.record_source_gap(
-                SourceGap {
-                    gap_id: format!(
-                        "git-unavailable:{}:{}:{}",
-                        input.key.0, input.key.1, input.page.through
-                    ),
-                    agent_id: input.key.0.clone(),
-                    generation: input.key.1,
-                    source: "git".to_owned(),
-                    families: vec!["git".to_owned(), "file".to_owned()],
-                    reason: "git_observation_unavailable".to_owned(),
-                    from: Some(input.cursor.to_string()),
-                    to: Some(input.page.through.to_string()),
-                },
-                now_ms(),
-            )?;
+            let change = store.write(|s, now| {
+                s.record_source_gap(
+                    SourceGap {
+                        gap_id: format!(
+                            "git-unavailable:{}:{}:{}",
+                            input.key.0, input.key.1, input.page.through
+                        ),
+                        agent_id: input.key.0.clone(),
+                        generation: input.key.1,
+                        source: "git".to_owned(),
+                        families: vec!["git".to_owned(), "file".to_owned()],
+                        reason: "git_observation_unavailable".to_owned(),
+                        from: Some(input.cursor.to_string()),
+                        to: Some(input.page.through.to_string()),
+                    },
+                    now,
+                )
+            })?;
             self.inner.bus.publish(&change.events);
-            let events = store.record_git_observation(
-                &input.key.0,
-                input.key.1,
-                &snapshot,
-                &[],
-                input.page.through,
-                now_ms(),
-                false,
-            )?;
-            self.inner.bus.publish(&events);
-            if input.page.through >= input.barrier {
-                let events = store.set_git_source_status(
+            let events = store.write(|s, now| {
+                s.record_git_observation(
                     &input.key.0,
                     input.key.1,
-                    "error",
-                    true,
-                    now_ms(),
-                )?;
+                    &snapshot,
+                    &[],
+                    input.page.through,
+                    now,
+                    false,
+                )
+            })?;
+            self.inner.bus.publish(&events);
+            if input.page.through >= input.barrier {
+                let events = store.write(|s, now| {
+                    s.set_git_source_status(&input.key.0, input.key.1, "error", true, now)
+                })?;
                 self.inner.bus.publish(&events);
                 drop(store);
                 self.inner.git_bindings.lock_recover().remove(&input.key);
@@ -2144,7 +2147,9 @@ impl Monitoring {
             }
             input.cursor = input.page.through;
             input.page =
-                store.git_hint_page(&input.key.0, input.key.1, input.cursor, PAGE_LIMIT)?;
+                store
+                    .read()?
+                    .git_hint_page(&input.key.0, input.key.1, input.cursor, PAGE_LIMIT)?;
         }
     }
 
@@ -2152,8 +2157,7 @@ impl Monitoring {
         let events = self
             .inner
             .store
-            .set_git_source_status(&key.0, key.1, health, closed)
-            .await?;
+            .write(|s, now| s.set_git_source_status(&key.0, key.1, health, closed, now))?;
         self.inner.bus.publish(&events);
         Ok(())
     }
@@ -2386,19 +2390,23 @@ impl Monitoring {
             let mut result = Ok(());
             for samples in snapshot.samples.chunks(PAGE_LIMIT) {
                 let events = if target.workspace.is_some() {
-                    store.observe_workspace_processes(
-                        &target.agent,
-                        target.generation,
-                        &ProcessSnapshot {
-                            samples: samples.to_vec(),
-                            complete: snapshot.complete,
-                        },
-                        sampled_at,
-                    )
+                    store.write(|s, _| {
+                        s.observe_workspace_processes(
+                            &target.agent,
+                            target.generation,
+                            &ProcessSnapshot {
+                                samples: samples.to_vec(),
+                                complete: snapshot.complete,
+                            },
+                            sampled_at,
+                        )
+                    })
                 } else {
                     let records: Vec<ProcessRecord> =
                         samples.iter().map(|sample| sample.record.clone()).collect();
-                    store.observe_processes(&target.agent, target.generation, &records, sampled_at)
+                    store.write(|s, _| {
+                        s.observe_processes(&target.agent, target.generation, &records, sampled_at)
+                    })
                 };
                 match events {
                     Ok(events) => self.inner.bus.publish(&events),
@@ -2514,23 +2522,22 @@ impl Monitoring {
             read_bytes,
             written_bytes,
         };
-        use crate::rpc_latency::{StallSubject, StallWrite};
-        let subject = match &target.key {
-            ProcessKey::Agent(agent, generation) => StallSubject::Agent(agent, *generation),
-            ProcessKey::Workspace(_) => unreachable!("workspace observation has no native turn"),
+        let ProcessKey::Agent(agent, generation) = &target.key else {
+            unreachable!("workspace observation has no native turn")
         };
-        let events = self
-            .inner
-            .store
-            .apply(StallWrite {
-                subject,
-                pulse: &target.turn_progress,
-                expected: pulse_at_sample,
-                turn,
-                evidence,
-                sampled_at,
-            })
-            .await?;
+        let events = self.inner.store.write(|s, _| {
+            // A pulse can arrive while queued. Never wait for the observer under the writer.
+            use std::sync::TryLockError;
+            let pulse = match target.turn_progress.try_lock() {
+                Ok(pulse) => pulse,
+                Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            };
+            if pulse.0 != pulse_at_sample {
+                return Ok(Vec::new());
+            }
+            s.record_agent_turn_stall(agent, *generation, turn, evidence, sampled_at)
+        })?;
         self.inner.bus.publish(&events);
         Ok(())
     }
@@ -2677,18 +2684,15 @@ impl Monitoring {
         let mut published = Vec::new();
         {
             for episode in heavy {
-                if let Ok(event) = self
-                    .inner
-                    .store
-                    .commit_observe_event(
+                if let Ok(event) = self.inner.store.write(|s, _| {
+                    s.commit_observe_event(
                         Some(&target.agent),
                         Some(target.generation),
                         eliot_core::ACTIVITY_HEAVY_KIND,
                         episode.payload(),
                         now,
                     )
-                    .await
-                {
+                }) {
                     published.push(event);
                 }
             }
@@ -2701,21 +2705,19 @@ impl Monitoring {
     async fn set_source_status(&self, target: &Target, health: &str, closed: bool) -> Result<()> {
         let mut store = self.inner.store.admission().await;
         let events = if target.workspace.is_some() {
-            store.set_workspace_process_source_status(
-                &target.agent,
-                target.generation,
-                health,
-                false,
-                now_ms(),
-            )?
+            store.write(|s, now| {
+                s.set_workspace_process_source_status(
+                    &target.agent,
+                    target.generation,
+                    health,
+                    false,
+                    now,
+                )
+            })?
         } else {
-            store.set_process_source_status(
-                &target.agent,
-                target.generation,
-                health,
-                closed,
-                now_ms(),
-            )?
+            store.write(|s, now| {
+                s.set_process_source_status(&target.agent, target.generation, health, closed, now)
+            })?
         };
         self.inner.bus.publish(&events);
         Ok(())

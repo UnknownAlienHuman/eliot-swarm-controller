@@ -2,7 +2,6 @@
 
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
-use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
     ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, run_check_process,
     wait_for_cancellation,
@@ -90,8 +89,8 @@ impl Router {
             };
             drop(rebuild);
             let mut store = self.inner.store.admission().await;
-            if store.cargo_check_target_has_writer(&target.key)? {
-                store.set_check_custody_wait(&run.id, true, now_ms())?;
+            if store.read()?.cargo_check_target_has_writer(&target.key)? {
+                store.write(|s, now| s.set_check_custody_wait(&run.id, true, now))?;
                 return match phase {
                     CheckPhase::Initial(_) => Err(Error::new(
                         ErrorCode::CustodyUnproven,
@@ -100,7 +99,7 @@ impl Router {
                     CheckPhase::Rebuild(_) => Ok(None),
                 };
             }
-            store.set_check_custody_wait(&run.id, false, now_ms())?;
+            store.write(|s, now| s.set_check_custody_wait(&run.id, false, now))?;
             Some(target)
         } else {
             None
@@ -126,26 +125,30 @@ impl Router {
             let mut store = self.inner.store.control_admission().await;
             match phase {
                 CheckPhase::Initial(task) => {
-                    if !store.begin_task_check(
-                        task,
-                        run,
-                        &environment_digest,
-                        &diagnostic_digest,
-                        receipt.clone(),
-                        now,
-                    )? {
+                    if !store.write(|s, _| {
+                        s.begin_task_check(
+                            task,
+                            run,
+                            &environment_digest,
+                            &diagnostic_digest,
+                            receipt.clone(),
+                            now,
+                        )
+                    })? {
                         return Ok(None);
                     }
                 }
                 CheckPhase::Rebuild(step) => {
-                    let Some(key) = store.begin_integration_check(
-                        step,
-                        run,
-                        &environment_digest,
-                        &diagnostic_digest,
-                        &mut receipt,
-                        now,
-                    )?
+                    let Some(key) = store.write(|s, _| {
+                        s.begin_integration_check(
+                            step,
+                            run,
+                            &environment_digest,
+                            &diagnostic_digest,
+                            &mut receipt,
+                            now,
+                        )
+                    })?
                     else {
                         return Ok(None);
                     };
@@ -209,10 +212,8 @@ impl Router {
                 loop {
                     tokio::select! {
                         Some(stall) = stalls.recv() => {
-                            self.inner.store.record_task_check_stall(
-                                &run.id, &run.check_id, stall.quiet_ms, stall.cpu_time_ns,
-                                stall.read_bytes, stall.written_bytes, stall.output_bytes,
-                            ).await?;
+                            self.inner.store.write(|s, now| s.record_task_check_stall(&run.id, &run.check_id, stall.quiet_ms, stall.cpu_time_ns,
+                                stall.read_bytes, stall.written_bytes, stall.output_bytes, now))?;
                         }
                         _ = wait_for_cancellation(&mut shutdown) => return Ok(()),
                         _ = tick.tick() => {
@@ -260,8 +261,7 @@ impl Router {
         };
         self.inner
             .store
-            .record_local_check_outcome(run, outcome.clone())
-            .await?;
+            .write(|s, _| s.record_local_check_outcome(run, outcome.clone()))?;
         self.release_check_resources(run, &receipt).await?;
         Ok(Some(outcome))
     }
@@ -393,8 +393,7 @@ impl Router {
             )? {
                 self.inner
                     .store
-                    .set_check_custody_wait(&run.id, true)
-                    .await?;
+                    .write(|s, now| s.set_check_custody_wait(&run.id, true, now))?;
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
                     "Waiting for the check process group to exit",
@@ -427,10 +426,10 @@ impl Router {
             let detail = self
                 .secret_policy_snapshot()
                 .redact_bounded(&error.message, 2048);
-            store.set_check_cleanup_wait(run, &detail, now_ms())?;
+            store.write(|s, now| s.set_check_cleanup_wait(run, &detail, now))?;
             return Err(Error::new(ErrorCode::CustodyUnproven, detail));
         }
-        store.finish_local_check_cleanup(run, now_ms())
+        store.write(|s, now| s.finish_local_check_cleanup(run, now))
     }
 }
 

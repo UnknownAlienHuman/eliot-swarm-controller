@@ -59,7 +59,7 @@ use crate::platform::unix::runtime as runtime_platform;
 use crate::platform::windows::runtime as runtime_platform;
 use crate::platform::{OwnedChild, minimal_plugin_environment};
 use crate::redaction::SecretSet;
-use crate::rpc_latency::StoreHandle;
+use crate::store_lock::StoreHandle;
 use crate::{
     common::now_ms,
     config::{build_process_environment, insert_environment},

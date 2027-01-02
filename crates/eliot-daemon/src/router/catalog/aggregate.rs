@@ -7,7 +7,6 @@ use super::models::{
 use super::quota::{ScopedQuota, availability, quota_fresh};
 use crate::adhoc::DiscoveryFailure;
 use crate::router::{MODE_OPEN, Principal, Router, RpcParams, RpcReply, now_ms, require_owner};
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::harness::{ModelsCatalogWatchRequest, ModelsCatalogWatchResponse};
 use eliot_core::api::{
     HarnessCapabilities, HarnessEntry, HarnessModelsRequest, HarnessModelsResponse,
@@ -117,7 +116,7 @@ impl Router {
             if self.catalog_key(deadline).await.as_ref().ok() != Some(&snapshot.key) {
                 return Err(invalid_catalog_cursor());
             }
-            let response = self.catalog_page(request, &snapshot, deadline).await?;
+            let response = self.catalog_page(request, &snapshot)?;
             self.inner
                 .catalog_cache
                 .lock_recover()
@@ -145,7 +144,7 @@ impl Router {
             if snapshot.refresh_due() {
                 self.inner.catalog_refresh.notify_one();
             }
-            return self.catalog_page(request, &snapshot, deadline).await;
+            return self.catalog_page(request, &snapshot);
         }
         if can_restore && let Some(current) = key.as_ref() {
             let snapshot = {
@@ -154,7 +153,7 @@ impl Router {
             };
             if let Some(snapshot) = snapshot {
                 self.inner.catalog_refresh.notify_one();
-                return self.catalog_page(request, &snapshot, deadline).await;
+                return self.catalog_page(request, &snapshot);
             }
         }
         if let Some(error) = retry {
@@ -177,7 +176,7 @@ impl Router {
         {
             return Err(catalog_source_changed());
         }
-        self.catalog_page(request, &snapshot, deadline).await
+        self.catalog_page(request, &snapshot)
     }
 
     pub(crate) async fn run_catalog_refresh(
@@ -273,10 +272,7 @@ impl Router {
     }
 
     async fn catalog_key(&self, deadline: Instant) -> Result<CatalogKey> {
-        let durable_auth = tokio::time::timeout_at(deadline.into(), self.inner.store.admission())
-            .await
-            .map_err(|_| crate::adhoc::discovery_timeout())?
-            .catalogue_auth_fingerprint()?;
+        let durable_auth = self.inner.store.read(|s| s.catalogue_auth_fingerprint())?;
         let router = self.clone();
         crate::adhoc::blocking_discovery(deadline, move || {
             let root = &router.inner.data_root;
@@ -631,11 +627,10 @@ impl Router {
 
     /// Page the retained metadata and project availability from committed holds
     /// and fresh quota evidence.
-    async fn catalog_page(
+    fn catalog_page(
         &self,
         request: &ModelsCatalogRequest,
         snapshot: &catalog::CachedAggregate,
-        deadline: Instant,
     ) -> Result<ModelsCatalogResponse> {
         use eliot_core::api::catalog_matches;
 
@@ -685,10 +680,10 @@ impl Router {
             }
         }
         if !exact_scopes.is_empty() {
-            let holds = tokio::time::timeout_at(deadline.into(), self.inner.store.admission())
-                .await
-                .map_err(|_| crate::adhoc::discovery_timeout())?
-                .provider_holds_for_scopes(&exact_scopes)?;
+            let holds = self
+                .inner
+                .store
+                .read(|s| s.provider_holds_for_scopes(&exact_scopes))?;
             let now = now_ms();
             for model in models.iter_mut() {
                 if let Some(profile) = model.profile.as_deref() {

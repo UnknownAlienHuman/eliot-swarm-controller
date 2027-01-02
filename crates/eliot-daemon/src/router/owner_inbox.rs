@@ -2,8 +2,7 @@ use super::{
     DispatchTarget, Principal, Router, SubmissionContext, registered_method, require_owner,
 };
 use super::{RpcParams, RpcReply};
-use crate::rpc_latency::StoreChecks as _;
-use crate::rpc_latency::command_submissions::{OWNER_DECISION, OwnerDecisionBinding};
+use crate::store_lock::command_submissions::{OWNER_DECISION, OwnerDecisionBinding};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
@@ -134,15 +133,14 @@ impl Router {
         }
         let request: OwnerDecideRequest = params.decode()?;
         request.validate()?;
+        let action_id = ulid::Ulid::generate().to_string();
+        let confirmed = self.confirmed_stuck();
         let admission = self
             .inner
             .store
-            .admit_owner_decision(
-                &request,
-                ulid::Ulid::generate().to_string(),
-                &self.confirmed_stuck(),
-            )
-            .await?;
+            .control_record()
+            .await
+            .write(|s, now| s.admit_owner_decision(&request, action_id, now, &confirmed))?;
         let (id, mut action) = match admission {
             OwnerDecisionAdmission::Action { id, action } => (id, action),
             OwnerDecisionAdmission::Snoozed => return decision_reply(true, None),
@@ -288,8 +286,7 @@ impl Router {
         };
         self.inner
             .store
-            .settle_work_commit(&request, &item, &proof)
-            .await
+            .write(|s, now| s.settle_work_commit(&request, &item, &proof, now))
     }
 
     pub(super) async fn sweep_liveness(&self) -> Result<StuckStates> {
@@ -302,8 +299,7 @@ impl Router {
         if !sweep.retired_snoozes.is_empty() {
             self.inner
                 .store
-                .prune_owner_inbox_snoozes(&sweep.retired_snoozes)
-                .await?;
+                .write(|s, now| s.prune_owner_inbox_snoozes(&sweep.retired_snoozes, now))?;
         }
         Ok(sweep.candidates)
     }
@@ -352,7 +348,7 @@ impl Router {
     async fn notify_stuck_command(&self, subject: &str, id: &str, reason: &str) -> Result<()> {
         let (request, change) = {
             let mut store = self.inner.store.admission().await;
-            let Some(command) = store.get_command(id)? else {
+            let Some(command) = store.read()?.get_command(id)? else {
                 return Ok(());
             };
             let Some((issuer, _)) = command
@@ -364,8 +360,10 @@ impl Router {
             };
             let key = eliot_core::hex_digest(&Sha256::digest(format!("{reason}:{id}")));
             let thread = format!("{LIVENESS_MAIL_THREAD_PREFIX}{key}");
-            if store.swarm_mail_thread_exists(&thread, issuer)?
-                || !store.command_still_stuck(subject, reason, super::now_ms())?
+            if store.read()?.swarm_mail_thread_exists(&thread, issuer)?
+                || !store
+                    .read()?
+                    .command_still_stuck(subject, reason, super::now_ms())?
             {
                 return Ok(());
             }

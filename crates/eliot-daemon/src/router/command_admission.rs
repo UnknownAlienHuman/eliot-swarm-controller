@@ -1,7 +1,6 @@
 //! Command submission, preparation and retained admission readback.
 
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 pub(crate) struct PreparedSubmission {
     pub(crate) request: SubmitCommand,
@@ -325,7 +324,7 @@ impl Router {
     // when an identical admission won during asynchronous preparation.
     pub(super) fn admit_prepared_submission(
         &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
+        store: &mut crate::store_lock::StoreAdmission<'_>,
         principal: &str,
         prepared: PreparedSubmission,
         context: SubmissionContext<'_>,
@@ -368,39 +367,42 @@ impl Router {
 
     pub(super) fn admit_submission(
         &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
+        store: &mut crate::store_lock::StoreAdmission<'_>,
         principal: &str,
         submission: CommandSubmission,
         workspace: Option<WorkspacePreparationInput>,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
         let request = submission.request();
-        let preflight = self.preflight_command_submission(store, principal, request, context)?;
+        let preflight =
+            self.preflight_command_submission(store.read()?, principal, request, context)?;
         if let Some(admission) = preflight.retained {
             return Ok(admission);
         }
         crate::rpc_latency::measure_admission(|| {
-            store.submit_with_context(
-                principal,
-                submission,
-                workspace,
-                SubmissionContext {
-                    restart_send: preflight.restart_send.as_deref(),
-                    ..context
-                },
-                now_ms(),
-            )
+            store.write(|s, now| {
+                s.submit_with_context(
+                    principal,
+                    submission,
+                    workspace,
+                    SubmissionContext {
+                        restart_send: preflight.restart_send.as_deref(),
+                        ..context
+                    },
+                    now,
+                )
+            })
         })
     }
 
     pub(super) fn preflight_command_submission(
         &self,
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         principal: &str,
         request: &SubmitCommand,
         context: SubmissionContext<'_>,
     ) -> Result<CommandSubmissionPreflight> {
-        let binding = crate::rpc_latency::command_submissions::current_binding();
+        let binding = crate::store_lock::command_submissions::current_binding();
         preflight_command_submission(
             store,
             principal,
@@ -451,7 +453,7 @@ impl Router {
             return Ok(admission);
         }
         // The elected leader may belong to a different RPC.
-        let owner_decision = crate::rpc_latency::command_submissions::current_binding();
+        let owner_decision = crate::store_lock::command_submissions::current_binding();
         let (reply, mut received) = oneshot::channel();
         let _waiter = queue.register(PendingCommandSubmission {
             item: eliot_store::CommandSubmitGroupItem {
@@ -579,7 +581,6 @@ impl Router {
         let replay = {
             let store = self.inner.store.readers().snapshot()?;
             (|| {
-                store.ensure_committed_reads()?;
                 if has_daemon_owned_source {
                     return Err(Error::new(
                         ErrorCode::Invalid,
@@ -937,7 +938,6 @@ impl Router {
             require_owner(principal)?;
         }
         let store = self.inner.store.readers().snapshot()?;
-        store.ensure_committed_reads()?;
         hierarchy::authorize_agent_submit_scope(&store, principal, request)
     }
 
@@ -1228,13 +1228,11 @@ impl Router {
 
     fn hydrate_retained_launch(&self, request: &mut SubmitCommand) -> Result<bool> {
         let store = self.inner.store.readers().snapshot()?;
-        store.ensure_committed_reads()?;
         install_retained_profile(&store, request)
     }
 
     async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
         let store = self.inner.store.readers().snapshot()?;
-        store.ensure_committed_reads()?;
         Self::hydrate_detach_generation_from_store(&store, request)
     }
 

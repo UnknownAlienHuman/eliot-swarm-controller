@@ -22,7 +22,7 @@ impl AclNotices {
     /// Repeats are logged but never notified again.
     pub(crate) async fn report(
         &self,
-        store: &crate::rpc_latency::StoreLock,
+        store: &crate::store_lock::StoreLock,
         bus: &Bus,
         policy: &SecretPolicy,
         data_root: &Path,
@@ -63,7 +63,7 @@ impl AclNotices {
             .collect();
         let mut store = store.admission().await;
         for notice in notices {
-            match store.commit_acl_repair_notice(&notice, crate::common::now_ms()) {
+            match store.write(|s, now| s.commit_acl_repair_notice(&notice, now)) {
                 Ok(event) => bus.publish(&[event]),
                 Err(error) => {
                     drop(store);

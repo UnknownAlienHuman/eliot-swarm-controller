@@ -1,5 +1,5 @@
 use super::{Principal, hierarchy, principal_name};
-use crate::{rpc_latency::StoreHandle, turn_preview::TurnPreviews};
+use crate::{store_lock::StoreHandle, turn_preview::TurnPreviews};
 use eliot_core::{
     Result,
     api::{TurnPreviewWatchRequest, TurnPreviewWatchResponse},

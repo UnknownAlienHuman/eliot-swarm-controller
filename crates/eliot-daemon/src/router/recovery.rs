@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{OwnerInboxItemRef, OwnerInboxKind};
 use eliot_store::RestartResumeCandidate;
 use futures_util::future::{BoxFuture, select_all};
@@ -388,21 +387,23 @@ impl Router {
     ) -> Result<()> {
         if let Some(attempt) = update_attempt {
             let mut store = self.inner.store.admission().await;
-            if let Some(event) = store.import_update_commit(attempt, now_ms())? {
+            if let Some(event) = store.write(|s, now| s.import_update_commit(attempt, now))? {
                 self.publish_locked(&[event]);
             }
         }
         let ids = keys.recv().await.ok_or_else(incomplete_inventory)?;
         drop(keys);
         for id in ids {
-            let (admission, restart_intent) = {
-                let store = self.inner.store.admission().await;
+            let Some((admission, restart_intent)) = self.inner.store.checked_read(|store| {
                 let Some(admission) = store.recover_accepted_admission(&id)? else {
-                    continue;
+                    return Ok(None);
                 };
                 let restart =
                     admission.command.verb == "resume" && store.is_restart_resume_intent(&id)?;
-                (admission, restart)
+                Ok(Some((admission, restart)))
+            })?
+            else {
+                continue;
             };
             if command_needs_worker(&admission.command) {
                 if admission.command.state == CommandState::Dispatched
@@ -688,7 +689,8 @@ impl Router {
         }
         let mut store = self.inner.store.admission().await;
         self.check_command_admission_mode("resume")?;
-        let admission = store.submit_restart_resume(request, candidate.interrupted, now_ms())?;
+        let admission =
+            store.write(|s, now| s.submit_restart_resume(request, candidate.interrupted, now))?;
         if !admission.events.is_empty() {
             self.publish_locked(&admission.events);
         }
@@ -714,19 +716,21 @@ impl Router {
         let record: Result<bool> = {
             let mut store = self.inner.store.admission().await;
             (|| {
-                let Some(current) = store.get_agent(agent)? else {
+                let Some(current) = store.read()?.get_agent(agent)? else {
                     return Ok(false);
                 };
                 if current.generation != generation || !current.is_terminal() || current.archived {
                     return Ok(false);
                 }
-                let event = store.commit_observe_event(
-                    Some(agent),
-                    Some(generation),
-                    "agent.restart_resume_blocked",
-                    data,
-                    now_ms(),
-                )?;
+                let event = store.write(|s, now| {
+                    s.commit_observe_event(
+                        Some(agent),
+                        Some(generation),
+                        "agent.restart_resume_blocked",
+                        data,
+                        now,
+                    )
+                })?;
                 self.publish_locked(&[event]);
                 Ok(true)
             })()

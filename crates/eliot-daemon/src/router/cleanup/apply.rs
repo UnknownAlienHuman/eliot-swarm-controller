@@ -22,9 +22,8 @@ impl Router {
                 Err(_) => {
                     let error =
                         Error::new(ErrorCode::SourceIntegrity, "Git resource row cannot decode");
-                    self.inner
-                        .store
-                        .defer_git_resource(
+                    self.inner.store.write(|s, committed_at| {
+                        s.defer_git_resource(
                             &id,
                             &OwnerWait {
                                 reason: format!(
@@ -37,8 +36,9 @@ impl Router {
                                 next_at_ms: Some(now.saturating_add(60_000)),
                                 owner_action: None,
                             },
+                            committed_at,
                         )
-                        .await?;
+                    })?;
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "resource.git_unreadable",
@@ -110,7 +110,11 @@ impl Router {
                 }
             }
         };
-        if let Some(event) = self.inner.store.settle_git_removal(&row, &outcome).await? {
+        if let Some(event) = self
+            .inner
+            .store
+            .write(|s, now| s.settle_git_removal(&row, &outcome, now))?
+        {
             self.publish_locked(&[event]);
         }
         Ok(())
@@ -134,7 +138,9 @@ impl Router {
             {
                 return Err(Error::new(ErrorCode::NotAllowed, "Resource removal paused"));
             }
-            self.inner.store.begin_git_removal(row, &id, &boot).await
+            self.inner
+                .store
+                .write(|s, _| s.begin_git_removal(row, &id, &boot))
         };
         if !matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
             return crate::workspace_git::branch_retirement::retire_pin(

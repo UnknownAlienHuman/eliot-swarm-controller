@@ -520,7 +520,7 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
 
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
-    store: crate::rpc_latency::StoreHandle,
+    store: crate::store_lock::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
     policy: Arc<SecretPolicy>,
@@ -696,7 +696,7 @@ async fn initialize_runtime(
         crash
     };
     let readers = readers.with_hierarchy_limits(daemon_config.limits);
-    let store = Arc::new(crate::rpc_latency::StoreLock::new(store, readers));
+    let store = Arc::new(crate::store_lock::StoreLock::new(store, readers));
     // Invalid `[mail]` fails startup like invalid retention; the Router keeps
     // the loaded limits for the run instead of re-reading the file per send.
     let mail_config =
@@ -718,7 +718,7 @@ async fn initialize_runtime(
     router.reconcile_harness_logins(None).await?;
     {
         let mut store = store.admission().await;
-        recovered.extend(store.retire_observer_sources(now_ms())?);
+        recovered.extend(store.write(|s, now| s.retire_observer_sources(now))?);
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
@@ -731,9 +731,9 @@ async fn initialize_runtime(
         on_restart: daemon_config.on_restart,
     };
     let first_pass = restart_recovery::inventory(&capacity, true).await?;
-    store
-        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)
-        .await?;
+    store.write(|s, _| {
+        s.bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)
+    })?;
     let automation_config =
         crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
     router.set_git_base_notice_config(automation_config.git_base_notices);
@@ -747,7 +747,7 @@ async fn initialize_runtime(
     // selector admission in this run checks these bounds.
     {
         let mut store = store.admission().await;
-        store.set_hierarchy_limits(daemon_config.limits)?;
+        store.write(|s, _| s.set_hierarchy_limits(daemon_config.limits))?;
     }
     Ok(DaemonRuntime {
         store,

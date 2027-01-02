@@ -19,7 +19,7 @@ const MAX_PENDING_KINDS: usize = 16;
 const MAX_PROCESS_FACTS: usize = 16;
 
 pub(super) fn child_capture_is_current(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     captured: &CapturedAgent,
 ) -> Result<bool> {
     let Some(revision) = captured.children_revision else {

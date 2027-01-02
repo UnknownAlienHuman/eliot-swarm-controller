@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
 /// After the plugin leader exited on its own, how long the rest of its
@@ -324,13 +323,13 @@ pub(super) async fn mark_lost_state_with_exit(
             }
             return;
         }
-        if let Ok(events) =
-            store.mark_lost_with_exit(&key.id, key.generation, now_ms(), reason, &evidence)
+        if let Ok(events) = store
+            .write(|s, now| s.mark_lost_with_exit(&key.id, key.generation, now, reason, &evidence))
         {
             state.bus.publish(&events);
         }
     }
-    forget_if_revoked(&state, key).await;
+    forget_if_revoked(&state, key);
     signal_progress(&state);
 }
 
@@ -340,11 +339,10 @@ pub(super) fn signal_progress(state: &HostState) {
     });
 }
 
-async fn forget_if_revoked(state: &HostState, key: &AgentKey) {
-    let token = {
-        let store = state.store.admission().await;
-        store.get_agent_token(&key.id, key.generation)
-    };
+fn forget_if_revoked(state: &HostState, key: &AgentKey) {
+    let token = state
+        .store
+        .read(|s| s.get_agent_token(&key.id, key.generation));
     if matches!(token, Ok(None)) {
         forget_revoked_agent_token(
             &state.agent_credentials,

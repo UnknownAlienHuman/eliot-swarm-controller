@@ -121,10 +121,9 @@ impl Router {
             else {
                 return Ok(());
             };
-            self.inner
-                .store
-                .select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, true)
-                .await
+            self.inner.store.write(|s, _| {
+                s.select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, true)
+            })
         } else {
             let subscription = trigger.and_then(|t| t.on_event.as_ref());
             // The write rechecks the replay floor, firing and checkpoint CAS.
@@ -160,21 +159,24 @@ impl Router {
             })?;
             match slot {
                 EventSlot::Wait => return Ok(()),
-                EventSlot::Gap => return self.inner.store.hold_trigger_event_gap(checkpoint).await,
-                EventSlot::Advance(cursor, matched) => {
-                    self.inner
+                EventSlot::Gap => {
+                    return self
+                        .inner
                         .store
-                        .select_trigger_slot(checkpoint, cursor, TriggerSlotSource::Event, matched)
-                        .await
+                        .write(|s, now| s.hold_trigger_event_gap(checkpoint, now));
                 }
+                EventSlot::Advance(cursor, matched) => self.inner.store.write(|s, _| {
+                    s.select_trigger_slot(checkpoint, cursor, TriggerSlotSource::Event, matched)
+                }),
             }
         };
         match selected {
             Ok(Some(firing)) => self.dispatch_trigger(&checkpoint.trigger_id, &firing).await,
             Ok(None) => Ok(()),
-            Err(error) if error.code == ErrorCode::HistoryGap => {
-                self.inner.store.hold_trigger_event_gap(checkpoint).await
-            }
+            Err(error) if error.code == ErrorCode::HistoryGap => self
+                .inner
+                .store
+                .write(|s, now| s.hold_trigger_event_gap(checkpoint, now)),
             Err(error) => Err(error),
         }
     }
@@ -183,7 +185,7 @@ impl Router {
         let trigger = TriggerAdmission { trigger_id, firing };
         {
             let mut store = self.inner.store.admission().await;
-            if !store.trigger_firing_needs_dispatch(trigger)? {
+            if !store.write(|s, _| s.trigger_firing_needs_dispatch(trigger))? {
                 return Ok(());
             }
         }
@@ -239,8 +241,7 @@ impl Router {
         };
         self.inner
             .store
-            .settle_trigger(trigger_id, firing, settlement)
-            .await
+            .write(|s, now| s.settle_trigger(trigger_id, firing, settlement, now))
     }
 
     async fn admit_trigger(
@@ -264,9 +265,10 @@ impl Router {
                 if !self.background_admission_open() {
                     return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                 }
-                let scope = Self::bind_task_scope(&store, &request.definition, scope);
-                let change =
-                    store.create_task_from_trigger(trigger, &request, scope, &policy, now_ms())?;
+                let scope = Self::bind_task_scope(store.read()?, &request.definition, scope);
+                let change = store.write(|s, now| {
+                    s.create_task_from_trigger(trigger, &request, scope, &policy, now)
+                })?;
                 self.publish_locked(&change.events);
                 Ok(!change.events.is_empty())
             }
@@ -286,12 +288,9 @@ impl Router {
                     if !self.background_admission_open() {
                         return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                     }
-                    let change = store.mail_send_from_trigger(
-                        trigger,
-                        &request,
-                        self.inner.mail.limits(),
-                        now_ms(),
-                    )?;
+                    let change = store.write(|s, now| {
+                        s.mail_send_from_trigger(trigger, &request, self.inner.mail.limits(), now)
+                    })?;
                     self.publish_locked(&change.events);
                     change
                 };

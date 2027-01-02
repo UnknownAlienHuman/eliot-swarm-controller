@@ -1,7 +1,6 @@
 use super::super::Principal;
 use super::{AttentionReport, CapturedAgent, IncidentKey, IncidentKind, Router};
 use crate::common::{OrJsonError, now_ms};
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::{Error, ErrorCode, Result, api::CommandSubmitRequest};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -197,13 +196,16 @@ async fn claim_step(
     let reason = (!matches!(step, Step::OwnerNotice)).then(|| key.kind.as_str());
     let mut store = router.inner.store.admission().await;
     if store
+        .read()?
         .attention_turn_step(&key.agent, key.generation, turn, step.name(), reason)?
         .is_some()
     {
         return Ok(None);
     }
     let outcome = if let Some(seq) = after_question
-        && store.attention_owner_input_after(&key.agent, key.generation, turn, seq)?
+        && store
+            .read()?
+            .attention_owner_input_after(&key.agent, key.generation, turn, seq)?
     {
         "owner_input"
     } else if matches!(step, Step::Question(None)) {
@@ -219,14 +221,16 @@ async fn claim_step(
         command_id: command_id.clone(),
         turn_id: Some(turn.to_owned()),
     };
-    let Some(event) = store.claim_timed_attention_step(
-        &key.agent,
-        key.generation,
-        reason,
-        &reaction,
-        after_question,
-        now_ms(),
-    )?
+    let Some(event) = store.write(|s, now| {
+        s.claim_timed_attention_step(
+            &key.agent,
+            key.generation,
+            reason,
+            &reaction,
+            after_question,
+            now,
+        )
+    })?
     else {
         return Ok(None);
     };

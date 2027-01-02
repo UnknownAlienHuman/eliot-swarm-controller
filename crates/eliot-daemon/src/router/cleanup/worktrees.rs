@@ -28,12 +28,9 @@ impl Router {
                     .inspect_removal(&workspace, crate::workspace_git::RemovalBranch::At(tip))
                     .await;
                 let mut store = self.inner.store.admission().await;
-                let change = store.settle_workspace_removal(
-                    id,
-                    workspace.target_generation,
-                    outcome,
-                    now_ms(),
-                )?;
+                let change = store.write(|s, now| {
+                    s.settle_workspace_removal(id, workspace.target_generation, outcome, now)
+                })?;
                 self.publish_locked(&change.events);
                 self.signal_progress();
                 return Ok(WorktreeWait::Event);
@@ -123,8 +120,9 @@ impl Router {
             return Ok(false);
         };
         let mut store = self.inner.store.admission().await;
-        let change =
-            store.settle_workspace_removal(&id, workspace.target_generation, outcome, now_ms())?;
+        let change = store.write(|s, now| {
+            s.settle_workspace_removal(&id, workspace.target_generation, outcome, now)
+        })?;
         self.publish_locked(&change.events);
         self.signal_progress();
         Ok(true)

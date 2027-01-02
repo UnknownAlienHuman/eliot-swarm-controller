@@ -380,12 +380,14 @@ async fn retire_finished_child_cohort(
     }
     // Settle only the already-frozen delivery, using its retained IDs.
     deliver_active_incident(router, state, &key).await?;
-    let store = router.inner.store.admission().await;
-    retire_child_incident_if_current(&store, state, &key, captured)
+    router
+        .inner
+        .store
+        .read(|s| retire_child_incident_if_current(s, state, &key, captured))
 }
 
 fn retire_child_incident_if_current(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     state: &Arc<Mutex<AttentionState>>,
     key: &IncidentKey,
     captured: &CapturedAgent,

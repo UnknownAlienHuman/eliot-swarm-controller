@@ -54,8 +54,7 @@ impl WorkspaceManager {
         let events = self
             .inner
             .store
-            .finish_task_cleanup(scope, cleanup.as_ref().err())
-            .await?;
+            .write(|s, now| s.finish_task_cleanup(scope, cleanup.as_ref().err(), now))?;
         self.inner.bus.publish(&events);
         if discard {
             cleanup
@@ -122,7 +121,11 @@ impl WorkspaceManager {
                     }
                 }
             };
-            if let Some(event) = self.inner.store.settle_git_removal(&row, &outcome).await? {
+            if let Some(event) = self
+                .inner
+                .store
+                .write(|s, now| s.settle_git_removal(&row, &outcome, now))?
+            {
                 self.inner.bus.publish(&[event]);
             }
         }
@@ -277,7 +280,9 @@ impl WorkspaceManager {
             let Some(wip) = self.prepare_workspace_wip(&workspace).await? else {
                 return Ok(None);
             };
-            self.inner.store.apply((&start, &wip)).await?;
+            self.inner
+                .store
+                .write(|s, _| s.plan_task_wip(&start, &wip))?;
             wip
         };
         if *shutdown.borrow() {
@@ -489,10 +494,9 @@ impl WorkspaceManager {
                 true
             }
         };
-        self.inner
-            .store
-            .confirm_revoked_task_workspace(stop, saved.workspace_process.as_ref(), present)
-            .await
+        self.inner.store.write(|s, now| {
+            s.confirm_revoked_task_workspace(stop, saved.workspace_process.as_ref(), present, now)
+        })
     }
 
     pub(crate) async fn prepare_task_workspace(
@@ -620,6 +624,7 @@ impl WorkspaceManager {
             };
             let mut store = self.inner.store.admission().await;
             if store
+                .read()?
                 .get_project_registration("owner", &registration.id)?
                 .is_none_or(|current| current.revision != registration.revision)
             {
@@ -628,7 +633,7 @@ impl WorkspaceManager {
                     "Task Project registration changed before reserving its Workspace",
                 ));
             }
-            store.reserve_task_workspace(scope, &input, handoff.as_ref(), now_ms())?
+            store.write(|s, now| s.reserve_task_workspace(scope, &input, handoff.as_ref(), now))?
         };
         let input = saved.preparation.as_ref().ok_or_else(|| {
             problem(
@@ -836,9 +841,7 @@ impl WorkspaceManager {
     ) -> Result<()> {
         self.inner
             .store
-            .admission()
-            .await
-            .require_task_workspace_creation(scope, now_ms())?;
+            .checked_read(|s| s.require_task_workspace_creation(scope, now_ms()))?;
         crate::scripts::process::run_workspace_mutator(
             command,
             #[cfg(windows)]
@@ -847,8 +850,7 @@ impl WorkspaceManager {
             async |identity| {
                 self.inner
                     .store
-                    .record_task_workspace_process(scope, identity)
-                    .await
+                    .write(|s, now| s.record_task_workspace_process(scope, identity, now))
             },
             std::time::Duration::from_secs(crate::config::external_timings().git_secs),
         )

@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 #[derive(Clone, Copy)]
 pub(super) struct StopDeadlines {
@@ -52,17 +51,10 @@ pub(super) async fn wait_for_stop_exit_proof(
             "plugin host is unavailable for stop proof",
         )
     })?;
-    let read_until = until + rpc_grace();
     let last = loop {
-        let proof = timeout_at(read_until, state.store.admission())
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "final stop proof Store readback timed out",
-                )
-            })?
-            .owned_exit_proof(&agent.id, agent.generation)
+        let proof = state
+            .store
+            .read(|s| s.owned_exit_proof(&agent.id, agent.generation))
             .map_err(|error| {
                 Error::new(
                     ErrorCode::Unknown,
@@ -388,8 +380,7 @@ impl PluginHost {
             let result = self
                 .state
                 .store
-                .resolve_failed_custody(request, &snapshot)
-                .await;
+                .write(|s, now| s.resolve_failed_custody(request, &snapshot, now));
             if retry
                 && result
                     .as_ref()
@@ -471,8 +462,7 @@ impl PluginHost {
         let events = self
             .state
             .store
-            .commit_failed_generation_job_exit(&snapshot)
-            .await?;
+            .write(|s, now| s.commit_failed_generation_job_exit(&snapshot, now))?;
         self.state.bus.publish(&events);
         Ok(())
     }

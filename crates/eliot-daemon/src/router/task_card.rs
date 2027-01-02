@@ -13,7 +13,7 @@ const SOURCE_BLOCK_MARKERS: [&str; 2] = [
 ];
 
 pub(super) fn read_task_card(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     agent: &str,
     generation: i64,
     policy: &SecretPolicy,
@@ -50,7 +50,7 @@ pub(super) fn read_task_card(
 /// Owner-set Goal always wins. The first-message fallback feeds only the
 /// `agent.get` default objective; cards never render it.
 pub(super) fn goal_projection(
-    store: &impl crate::rpc_latency::StoreChecks,
+    store: &eliot_store::Store,
     agent: &eliot_core::Agent,
 ) -> Result<(Option<eliot_core::api::GoalView>, Option<String>)> {
     let goal = store

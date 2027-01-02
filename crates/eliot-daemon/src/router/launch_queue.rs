@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::api::LaunchWaitReason;
 use eliot_core::api::{LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest};
@@ -184,17 +183,19 @@ impl Router {
                 .await?;
             let _settings = self.inner.store.settings.read().await;
             let mut store = self.inner.store.admission().await;
-            check_binding(&store)?;
-            self.check_queued_launch(&store, &prepared.request)?;
-            let (view, admission) = store.admit_enqueued_launch(
-                &caller,
-                &original,
-                CommandSubmission::from(prepared.request)
-                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
-                prepared.workspace,
-                context,
-                now_ms(),
-            )?;
+            check_binding(store.read()?)?;
+            self.check_queued_launch(store.read()?, &prepared.request)?;
+            let (view, admission) = store.write(|s, now| {
+                s.admit_enqueued_launch(
+                    &caller,
+                    &original,
+                    CommandSubmission::from(prepared.request)
+                        .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                    prepared.workspace,
+                    context,
+                    now,
+                )
+            })?;
             if let Some(admission) = admission {
                 self.publish_locked(&admission.events);
                 drop(store);
@@ -232,7 +233,7 @@ impl Router {
 
     fn check_queued_launch(
         &self,
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         request: &SubmitCommand,
     ) -> Result<()> {
         self.check_command_admission_mode("launch")?;
@@ -274,18 +275,13 @@ impl Router {
         let view = {
             let _settings = self.inner.store.settings.read().await;
             let mut store = self.inner.store.admission().await;
-            check_binding(&store)?;
+            check_binding(store.read()?)?;
             self.check_command_admission_mode("launch")?;
-            store.enqueue_launch(
-                &caller,
-                original,
-                request,
-                &project,
-                context,
-                direct,
-                reason,
-                now_ms(),
-            )?
+            store.write(|s, now| {
+                s.enqueue_launch(
+                    &caller, original, request, &project, context, direct, reason, now,
+                )
+            })?
         };
         self.signal_progress();
         self.signal_launch_wake();
@@ -439,8 +435,7 @@ impl Router {
             let retained = self
                 .inner
                 .store
-                .retain_launch_source_snapshot(&intent.view.id, &candidate)
-                .await?;
+                .write(|s, _| s.retain_launch_source_snapshot(&intent.view.id, &candidate))?;
             frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
         }
         self.prepare_queued_launch(frozen_request, &principal, intent.metadata.owner_automation)
@@ -477,14 +472,16 @@ impl Router {
             let prepared = self.prepare_launch_intent(&intent, request).await?;
             let _settings = self.inner.store.settings.read().await;
             let mut store = self.inner.store.admission().await;
-            self.check_queued_launch(&store, &prepared.request)?;
-            let admission = store.admit_launch_intent(
-                &intent,
-                CommandSubmission::from(prepared.request)
-                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
-                prepared.workspace,
-                now_ms(),
-            )?;
+            self.check_queued_launch(store.read()?, &prepared.request)?;
+            let admission = store.write(|s, now| {
+                s.admit_launch_intent(
+                    &intent,
+                    CommandSubmission::from(prepared.request)
+                        .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                    prepared.workspace,
+                    now,
+                )
+            })?;
             self.publish_locked(&admission.events);
             Ok::<_, Error>(admission)
         }
@@ -531,7 +528,7 @@ impl Router {
             if store.is_write_faulted() {
                 return Err(error);
             }
-            store.note_launch_wait(&intent, reason, rejected)?;
+            store.write(|s, _| s.note_launch_wait(&intent, reason, rejected))?;
             if rejected {
                 self.signal_progress();
             }

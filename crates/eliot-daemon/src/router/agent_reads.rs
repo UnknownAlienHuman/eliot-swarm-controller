@@ -4,7 +4,6 @@ use super::{
     EVENT_RESPONSE_ENTRIES_MAX_BYTES, Principal, Router, RpcParams, RpcReply, hierarchy,
     patch_digest, require_owner, task_card,
 };
-use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::{OrJsonError, now_ms},
     monitor::{Monitoring, ObservationFacts},
@@ -28,6 +27,7 @@ use std::{collections::HashMap, sync::Arc};
 type FleetObservationFacts = HashMap<String, Arc<ObservationFacts>>;
 
 pub(super) struct FleetObservationCache {
+    reader: eliot_store::Store,
     revision: (i64, u64),
     facts: Arc<FleetObservationFacts>,
 }
@@ -711,14 +711,22 @@ impl Router {
                 now_ms(),
             )
         };
-        // Bracket the summary and observations without waiting for the writer.
-        // A missing stamp disables cache reuse or publication.
+        // SQLite data_version is connection-local. Compare both stamps on
+        // the same unpinned reader, never on the writer or two pooled readers.
         let current_revision = || {
-            self.inner
-                .store
-                .try_admission()
-                .ok()
-                .and_then(|store| store.projection_revision().ok())
+            let mut cache = self.inner.fleet_observations.lock_recover();
+            if let Some(cache) = cache.as_ref() {
+                return cache.reader.projection_revision().ok();
+            }
+            let reader =
+                eliot_store::Store::open_read_only(&self.inner.data_root.join("eliot.db")).ok()?;
+            let revision = reader.projection_revision().ok()?;
+            *cache = Some(FleetObservationCache {
+                reader,
+                revision,
+                facts: Arc::default(),
+            });
+            Some(revision)
         };
         let revision =
             if observations && request.states.is_some() && matches!(principal, Principal::Owner) {
@@ -765,10 +773,10 @@ impl Router {
             .await?;
         if let Some(revision) = revision {
             if current_revision() == Some(revision) {
-                *self.inner.fleet_observations.lock_recover() = Some(FleetObservationCache {
-                    revision,
-                    facts: Arc::new(std::mem::take(&mut observed.facts)),
-                });
+                if let Some(cache) = self.inner.fleet_observations.lock_recover().as_mut() {
+                    cache.revision = revision;
+                    cache.facts = Arc::new(std::mem::take(&mut observed.facts));
+                }
             } else if reused {
                 // A write raced a cached page. Fall through to snapshots so
                 // the normal generation checks run against current rows.

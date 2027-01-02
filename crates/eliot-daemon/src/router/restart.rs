@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::{
     DaemonShutdownRequest, DaemonShutdownResponse, ShutdownMode, WindowRequest, WindowResponse,
 };
@@ -430,14 +429,16 @@ impl Router {
                 ));
             }
             let payload = json!({"mode": mode.as_str()});
-            let write = match store.record_write(
-                &id,
-                &principal_name(principal),
-                "daemon.shutdown",
-                &payload,
-                &result,
-                now_ms(),
-            ) {
+            let write = match store.write(|s, now| {
+                s.record_write(
+                    &id,
+                    &principal_name(principal),
+                    "daemon.shutdown",
+                    &payload,
+                    &result,
+                    now,
+                )
+            }) {
                 Ok(write) => Some(write.result),
                 Err(_error) if mode == ShutdownMode::Force && store.is_write_faulted() => None,
                 Err(error) => return Err(error),
@@ -520,11 +521,13 @@ impl Router {
             Some(RESTART_WRITES_BUSY.to_owned())
         } else if let Ok(store) = self.inner.store.try_admission() {
             let exited = if lossless {
-                store.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
+                store
+                    .read()?
+                    .restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
             } else {
                 Vec::new()
             };
-            self.restart_blocker(&store, lossless, &exited)?
+            self.restart_blocker(store.read()?, lossless, &exited)?
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
@@ -537,7 +540,7 @@ impl Router {
 
     fn restart_blocker(
         &self,
-        store: &impl crate::rpc_latency::StoreChecks,
+        store: &eliot_store::Store,
         lossless: bool,
         exited: &[(String, i64)],
     ) -> Result<Option<String>> {
@@ -638,7 +641,7 @@ impl Router {
             (None, Vec::new())
         };
         let action = request.mode;
-        let validate = |store: &crate::rpc_latency::StoreAdmission<'_>,
+        let validate = |store: &crate::store_lock::StoreAdmission<'_>,
                         lease: &Option<RestartLease>|
          -> Result<bool> {
             let mode = self.inner.mode.load(Ordering::SeqCst);
@@ -670,7 +673,7 @@ impl Router {
             }
             let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
             if action == ShutdownMode::Restart
-                && let Some(blocker) = self.restart_blocker(store, lossless, &exited)?
+                && let Some(blocker) = self.restart_blocker(store.read()?, lossless, &exited)?
             {
                 return Err(Error::new(ErrorCode::RestartBusy, blocker));
             }
@@ -695,27 +698,32 @@ impl Router {
             payload["lossless_drain"] = json!(true);
         }
         let outcome = if action == ShutdownMode::Restart {
-            store.record_restart(
-                &request.id,
-                &owner,
-                &payload,
-                &result,
-                now_ms(),
-                eliot_store::RestartSources {
-                    live: &self.inner.plugin_host.live_source_generations(),
-                    exited: &exited,
-                },
-            )
-        } else {
-            store
-                .record_write(
+            let live = self.inner.plugin_host.live_source_generations();
+            store.write(|s, now| {
+                s.record_restart(
                     &request.id,
                     &owner,
-                    "daemon.shutdown",
                     &payload,
                     &result,
-                    now_ms(),
+                    now,
+                    eliot_store::RestartSources {
+                        live: &live,
+                        exited: &exited,
+                    },
                 )
+            })
+        } else {
+            store
+                .write(|s, now| {
+                    s.record_write(
+                        &request.id,
+                        &owner,
+                        "daemon.shutdown",
+                        &payload,
+                        &result,
+                        now,
+                    )
+                })
                 .map(|admission| (admission, Vec::new()))
         };
         let (admission, restart_events) = outcome?;
@@ -778,12 +786,9 @@ impl Router {
         if rearm_parked {
             let router = self.clone();
             tokio::spawn(async move {
-                if let Err(error) = router
-                    .inner
-                    .store
-                    .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
-                    .await
-                {
+                if let Err(error) = router.inner.store.write(|s, now| {
+                    s.rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed, now)
+                }) {
                     let policy = router.secret_policy_snapshot();
                     let error = error.sanitized(&policy);
                     crate::logging::record(
@@ -820,7 +825,7 @@ impl Router {
                         ExpiryStep::Wait(lease.expires)
                     } else {
                         let unpark_error = if lease.lossless {
-                            match store.expire_parked_restart(id, now_ms()) {
+                            match store.write(|s, now| s.expire_parked_restart(id, now)) {
                                 Ok(change) => {
                                     self.publish_locked(&change.events);
                                     change.value
@@ -852,12 +857,9 @@ impl Router {
             };
             // The expired lease restores open mode: re-arm the rows quiesce
             // parked. A failed re-arm only logs; they stay parked.
-            if let Err(error) = self
-                .inner
-                .store
-                .rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed)
-                .await
-            {
+            if let Err(error) = self.inner.store.write(|s, now| {
+                s.rearm_parked_git_resources(None, eliot_store::GitParkReason::NotAllowed, now)
+            }) {
                 let policy = self.secret_policy_snapshot();
                 let error = error.sanitized(&policy);
                 crate::logging::record(
@@ -1087,8 +1089,7 @@ impl Router {
             Ok(()) => {
                 self.inner
                     .store
-                    .sync_update_stop_wait(&stop.id, None)
-                    .await?;
+                    .write(|s, now| s.sync_update_stop_wait(&stop.id, None, now))?;
                 return Ok(true);
             }
             Err(error) => error,
@@ -1108,8 +1109,7 @@ impl Router {
         };
         self.inner
             .store
-            .sync_update_stop_wait(&stop.id, Some(&wait))
-            .await?;
+            .write(|s, now| s.sync_update_stop_wait(&stop.id, Some(&wait), now))?;
         Ok(false)
     }
 

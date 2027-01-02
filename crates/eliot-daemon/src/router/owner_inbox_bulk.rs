@@ -45,47 +45,45 @@ impl Router {
         let request: OwnerBulkDecideRequest = params.decode()?;
         request.validate()?;
 
-        let (decisions, expired) = if request.decisions.is_empty() && request.items.is_empty() {
-            let id = request.id.clone();
-            let bound = self
-                .read_snapshot(move |store| store.owner_decision_batch(&id, super::now_ms()))
-                .await?;
-            (bound, false)
-        } else {
-            let (payload, submitted) = if request.items.is_empty() {
-                (json!({"decisions": &request.decisions}), request.decisions)
+        let (decisions, expired) =
+            if request.decisions.is_empty() && request.items.is_empty() {
+                let id = request.id.clone();
+                let bound = self
+                    .read_snapshot(move |store| store.owner_decision_batch(&id, super::now_ms()))
+                    .await?;
+                (bound, false)
             } else {
-                let payload = json!({"items": &request.items});
-                let decisions = request
-                    .items
-                    .into_iter()
-                    .map(|item| {
-                        Ok(OwnerDecideRequest {
-                            id: per_item_mutation_id(&request.id, &item)?,
-                            item,
-                            choice: "recommended".to_owned(),
-                            args: None,
+                let (payload, submitted) = if request.items.is_empty() {
+                    (json!({"decisions": &request.decisions}), request.decisions)
+                } else {
+                    let payload = json!({"items": &request.items});
+                    let decisions = request
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            Ok(OwnerDecideRequest {
+                                id: per_item_mutation_id(&request.id, &item)?,
+                                item,
+                                choice: "recommended".to_owned(),
+                                args: None,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                (payload, decisions)
-            };
+                        .collect::<Result<Vec<_>>>()?;
+                    (payload, decisions)
+                };
 
-            match self
-                .inner
-                .store
-                .bind_owner_decision_batch(&request.id, &payload, &submitted)
-                .await
-            {
-                Ok(bound) => (bound, false),
-                // A retained command can outlive its batch. Follow its receipt
-                // without admitting any new work under an expired reservation.
-                Err(error) if request.readback && error.code == ErrorCode::IdExpired => {
-                    (submitted, true)
+                match self.inner.store.control_record().await.write(|s, now| {
+                    s.bind_owner_decision_batch(&request.id, &payload, &submitted, now)
+                }) {
+                    Ok(bound) => (bound, false),
+                    // A retained command can outlive its batch. Follow its receipt
+                    // without admitting any new work under an expired reservation.
+                    Err(error) if request.readback && error.code == ErrorCode::IdExpired => {
+                        (submitted, true)
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            }
-        };
+            };
         let mut result = OwnerBulkDecideResponse::default();
         let mut retry = false;
         for decision in decisions {
@@ -254,7 +252,9 @@ impl Router {
             }
         }
         if !expired && !retry {
-            self.inner.store.retire_owner_batch(&request.id).await?;
+            self.inner
+                .store
+                .write(|s, _| s.retire_owner_batch(&request.id))?;
         }
         RpcReply::encode_internal(result, "owner decision batch could not be encoded")
     }

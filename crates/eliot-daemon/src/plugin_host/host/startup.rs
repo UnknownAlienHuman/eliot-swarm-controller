@@ -1,5 +1,4 @@
 use super::*;
-use crate::rpc_latency::StoreChecks as _;
 
 #[derive(Debug)]
 pub(crate) enum StartError {
@@ -208,7 +207,7 @@ impl PluginHost {
         // Validate the committed credential and frozen environment before
         // creating anything on disk; both are pure reads of admitted state.
         let (agent_token, owner_rules_receipt) = {
-            let store = self.state.store.admission().await;
+            let store = self.state.store.readers().snapshot()?;
             let token = store
                 .get_agent_token(&agent.id, agent.generation)?
                 .ok_or_else(|| {
@@ -395,10 +394,8 @@ impl PluginHost {
         let spawned_at = Instant::now();
         if starting.is_detached() {
             let now = now_ms();
-            let events = self
-                .state
-                .store
-                .observe_processes(
+            let events = self.state.store.write(|s, _| {
+                s.observe_processes(
                     &agent.id,
                     agent.generation,
                     &[eliot_core::ProcessRecord {
@@ -411,7 +408,7 @@ impl PluginHost {
                     }],
                     now,
                 )
-                .await?;
+            })?;
             self.state.bus.publish(&events);
         }
         let credential = starting.source_credential(credential);
@@ -802,15 +799,15 @@ pub(super) async fn initialize_agent(
         )
     })?;
     {
-        state
-            .store
-            .install_plugin_sources(
+        state.store.write(|s, now| {
+            s.install_plugin_sources(
                 &actor.agent.id,
                 actor.agent.generation,
                 &actor.start_command.id,
                 &plan,
+                now,
             )
-            .await?;
+        })?;
     }
     Ok(json!(plan))
 }

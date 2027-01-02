@@ -169,15 +169,14 @@ impl WorkspaceManager {
             }
         }
         if let Some(oid) = branch_tip.as_deref() {
-            let gate = self
-                .inner
-                .store
-                .allow_task_branch_removal(
+            let gate = self.inner.store.write(|s, now| {
+                s.allow_task_branch_removal(
                     scope,
                     archived.then_some(archive.as_str()),
                     tip.unwrap_or(oid),
+                    now,
                 )
-                .await?;
+            })?;
             self.inner.bus.publish(&gate.events);
             if !gate.value {
                 return Ok(false);
@@ -223,8 +222,7 @@ impl WorkspaceManager {
         }
         self.inner
             .store
-            .track_task_archive(workspace, archived.then_some(reference), oid)
-            .await?;
+            .write(|s, _| s.track_task_archive(workspace, archived.then_some(reference), oid))?;
         Ok(archived)
     }
 

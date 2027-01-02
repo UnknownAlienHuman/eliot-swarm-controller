@@ -415,8 +415,8 @@ impl Router {
 }
 
 impl Principal {
-    pub(super) fn admission_caller(&self) -> crate::rpc_latency::AdmissionCaller {
-        use crate::rpc_latency::AdmissionCaller;
+    pub(super) fn admission_caller(&self) -> crate::store_lock::AdmissionCaller {
+        use crate::store_lock::AdmissionCaller;
         match self {
             Principal::RemoteAccess(grant, call) => AdmissionCaller::Remote {
                 call: call.clone(),
@@ -426,10 +426,10 @@ impl Principal {
         }
     }
 
-    pub(super) fn task_caller(&self) -> crate::rpc_latency::AdmissionCaller {
+    pub(super) fn task_caller(&self) -> crate::store_lock::AdmissionCaller {
         match self {
             Principal::Agent { .. } => {
-                crate::rpc_latency::AdmissionCaller::ProjectManager(super::principal_name(self))
+                crate::store_lock::AdmissionCaller::ProjectManager(super::principal_name(self))
             }
             _ => self.admission_caller(),
         }
