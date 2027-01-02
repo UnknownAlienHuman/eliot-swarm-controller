@@ -63,6 +63,9 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str = "(((
         AND NOT EXISTS (SELECT 1 FROM workspaces w
             WHERE w.agent = commands.target AND w.start_command_id = commands.id))
        OR (link_kind = 'handoff' AND state IN ('accepted','queued'))
+       OR (link_kind='send' AND state IN ('accepted','queued') AND EXISTS (
+           SELECT 1 FROM commands p JOIN agents a ON a.id=p.target AND a.generation=p.generation
+           WHERE p.id=commands.parent_command AND p.state='applied' AND a.state IN ('idle','busy','waiting')))
        OR (verb = 'worktree.remove' AND state = 'queued'))
        AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id))
        OR (verb = 'send' AND state IN ('accepted', 'queued') AND turn_id IS NULL

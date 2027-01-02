@@ -1646,8 +1646,6 @@ pub(super) fn submit_tx(
 pub(super) fn submit_restart_resume_tx(
     tx: &Transaction<'_>,
     request: SubmitCommand,
-    continuation_brief: bool,
-    startup_through: Option<i64>,
     now: i64,
     limits: core::api::HierarchyLimits,
 ) -> Result<Admission> {
@@ -1659,10 +1657,13 @@ pub(super) fn submit_restart_resume_tx(
         None,
         now,
         limits,
-        StartAdmission::RestartResume { startup_through },
+        StartAdmission::RestartResume,
     )?;
     if admission.is_new {
-        super::result_page::record_restart_resume_intent_tx(tx, &command_id, continuation_brief)?;
+        db!(tx.execute(
+            "INSERT INTO restart_resume_intents(command_id) VALUES (?1)",
+            [command_id]
+        ));
     }
     Ok(admission)
 }
@@ -1689,7 +1690,7 @@ pub(super) fn admit_task_launch(
 enum StartAdmission<'a> {
     TaskLaunch(&'a str),
     Ordinary,
-    RestartResume { startup_through: Option<i64> },
+    RestartResume,
 }
 
 #[allow(
@@ -1721,7 +1722,7 @@ fn submit_tx_mode(
             "command request exceeds 1 MiB",
         ));
     }
-    let restart_resume = matches!(start, StartAdmission::RestartResume { .. });
+    let restart_resume = matches!(start, StartAdmission::RestartResume);
     if request.trusted_review_labels.is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1742,26 +1743,6 @@ fn submit_tx_mode(
                 format!("Launch requires {reserve} free bytes on the Store and workspace volumes"),
             ));
         }
-    }
-    if let StartAdmission::RestartResume { startup_through } = start {
-        let target = request
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "restart Resume has no Agent target"))?;
-        let generation = request.expected_generation.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "restart Resume has no captured Agent generation",
-            )
-        })?;
-        let resume_text = request.args.get("text").and_then(Value::as_str);
-        capacity::require_restart_resume_candidate_tx(
-            tx,
-            target,
-            generation,
-            resume_text,
-            startup_through,
-        )?;
     }
     if request.selector.is_some() {
         return submit_selector_tx(tx, principal, request, now, limits);

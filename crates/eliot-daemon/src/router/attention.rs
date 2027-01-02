@@ -267,13 +267,10 @@ async fn inspect_agent(router: &Router, key: &AgentKey, check: &mut Check) -> Re
             return Ok(());
         }
         check.retry_loss_after = None;
-        if let Err(error) = router
-            .resume_after_process_loss(&agent.id, agent.generation, seq)
-            .await
-        {
+        if let Err(error) | Ok(Some(error)) = router.resume_after_loss(&agent, Some(seq)).await {
             if !matches!(
                 error.code,
-                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld
+                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld | ErrorCode::Busy
             ) {
                 return Err(error);
             }

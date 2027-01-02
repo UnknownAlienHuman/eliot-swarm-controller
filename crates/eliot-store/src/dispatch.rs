@@ -289,8 +289,8 @@ fn dispatch_resume_tx(
             "a dispatched Stop still targets this Agent generation",
         ));
     }
-    if capacity::owner_stop_fences_restart_resume_tx(tx, agent_num, old_generation)?
-        && (restart_resume || agent.state == AgentState::Lost)
+    if (restart_resume || agent.state == AgentState::Lost)
+        && capacity::owner_stop_fences_resume_tx(tx, agent_num, old_generation, restart_resume)?
         || restart_resume && capacity::restart_ancestor_fences_resume_tx(tx, agent_num)?
     {
         return Err(Error::new(

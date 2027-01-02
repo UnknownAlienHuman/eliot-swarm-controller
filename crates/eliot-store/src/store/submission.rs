@@ -55,42 +55,6 @@ impl Store {
         self.submit_with_context(principal, request, None, SubmissionContext::default(), now)
     }
 
-    /// Admit one internal restart Resume only while its durable restart
-    /// candidate remains eligible in this same Store transaction. The request
-    /// carries no linked input, or only new linked text: a framed Swarm note
-    /// or the exact initial launch input proven undispatched at restart. The
-    /// latter is revalidated against its retained command in this transaction.
-    pub fn submit_restart_resume(
-        &mut self,
-        request: SubmitCommand,
-        continuation_brief: bool,
-        now: i64,
-    ) -> Result<Admission> {
-        let promptless = request.args == json!({});
-        let noted = request
-            .args
-            .as_object()
-            .is_some_and(|args| args.len() == 1 && args.get("text").is_some_and(Value::is_string));
-        if request.verb != "resume"
-            || request.target.is_none()
-            || request.expected_generation.is_none()
-            || request.expected_turn_id.is_some()
-            || request.request_id.is_some()
-            || request.selector.is_some()
-            || !(promptless || noted)
-            || (continuation_brief && !noted)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "restart Resume requires one exact-generation Agent request with no input or only new linked text",
-            ));
-        }
-        self.ensure_writer_healthy()?;
-        let result = self.submit_restart_resume_inner(request, continuation_brief, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     /// Preserve authenticated caller provenance in the original admission transaction.
     /// A retained retry keeps its original provenance and never rewrites history.
     pub fn submit_with_context(
@@ -250,30 +214,6 @@ impl Store {
         admission::replay_command_binding(&self.connection, principal, id)
     }
 
-    fn submit_restart_resume_inner(
-        &mut self,
-        request: SubmitCommand,
-        continuation_brief: bool,
-        now: i64,
-    ) -> Result<Admission> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let admission = admission::submit_restart_resume_tx(
-            &tx,
-            request,
-            continuation_brief,
-            self.startup_recovery.map(|startup| startup.through),
-            now,
-            self.hierarchy_limits,
-        )?;
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(admission)
-    }
-}
-
-impl Store {
     /// Record an authenticated Owner submission before its handler runs.
     pub fn record_owner_submission(
         &mut self,

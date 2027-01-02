@@ -697,11 +697,13 @@ async fn initialize_runtime(
         bus: bus.clone(),
         router: router.clone(),
         policy: Arc::clone(&policy),
-        on_restart: daemon_config.on_restart,
     };
-    let first_pass = restart_recovery::inventory(&capacity, true).await?;
+    let first_pass = restart_recovery::inventory(&capacity)?;
     store.write(|s, _| {
-        s.bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)
+        store.readers().bind_startup_recovery(
+            s,
+            daemon_config.on_restart != crate::config::OnRestart::Hold,
+        )
     })?;
     let automation_config =
         crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
@@ -943,25 +945,12 @@ async fn spawn_workers(
         probes_done,
     ));
     capacity_recheck.spawn(async move {
-        let (accepted, boot) = capacity
+        let boot = capacity
             .router
-            .dispatch_rebuilt_commands(boot_commands, capacity.on_restart, owner_inventory)
+            .dispatch_rebuilt_commands(boot_commands, owner_inventory)
             .await;
-        let accepted_complete = accepted.is_ok();
-        let accepted_retry = matches!(&accepted, Ok(Some(_)));
-        if let Err(error) = accepted {
-            logging::record(
-                &capacity.policy,
-                "daemon.command_recovery_failed",
-                &[
-                    ("producer", "daemon.recovery"),
-                    ("method", "commands.recover"),
-                ],
-                Some(&error),
-            );
-        }
-        let complete = accepted_complete && boot.is_ok();
-        let retry_resume = accepted_retry || boot.as_ref().map_or(true, Option::is_some);
+        let complete = boot.is_ok();
+        let retry_resume = boot.as_ref().map_or(true, Option::is_some);
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,

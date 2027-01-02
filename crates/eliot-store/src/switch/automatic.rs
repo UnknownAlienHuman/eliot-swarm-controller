@@ -248,8 +248,12 @@ impl Store {
             return Ok(None);
         }
         if agent.is_terminal()
-            && (capacity::owner_stop_fences_restart_resume_tx(db, id, generation)?
-                || capacity::startup_resume_pending(db, id, generation, self.startup_recovery)?
+            && (capacity::owner_stop_fences_resume_tx(db, id, generation, true)?
+                || self.recovery_pending(id, generation, true)?
+                || self.startup_recovery.is_some_and(|s| !s.resume)
+                    && self
+                        .latest_lost_event_seq(&agent.id, generation)?
+                        .is_some_and(|seq| self.startup_recovery.is_some_and(|s| seq <= s.through))
                 || has_pending_resume_tx(db, id, generation, "")?)
         {
             return Ok(None);

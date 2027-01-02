@@ -1,85 +1,9 @@
 use super::*;
 use eliot_core::api::{OwnerInboxItemRef, OwnerInboxKind};
-use eliot_store::RestartResumeCandidate;
 use futures_util::future::{BoxFuture, select_all};
 use tokio::task::JoinSet;
 
-fn incomplete_inventory() -> Error {
-    Error::new(ErrorCode::Busy, "accepted command inventory is incomplete")
-}
-
-/// Accepted Resumes are discovered in command order, independently of depth.
-/// Automatic descendants must wait for every accepted ancestor up to the
-/// nearest depth-ordered worker, which already covers the rest of the chain.
-#[derive(Default)]
-pub(crate) struct ResumeOrder {
-    accepted: HashMap<String, Vec<(i64, watch::Receiver<bool>)>>,
-    ordered: HashMap<String, Vec<(i64, watch::Receiver<bool>)>>,
-}
-
-impl ResumeOrder {
-    fn accept(&mut self, agent: &str, generation: i64) -> watch::Sender<bool> {
-        let (done, pending) = watch::channel(false);
-        self.accepted
-            .entry(agent.to_owned())
-            .or_default()
-            .push((generation, pending));
-        done
-    }
-
-    fn owns(&self, candidate: &RestartResumeCandidate) -> bool {
-        self.accepted.get(&candidate.agent).is_some_and(|owned| {
-            owned
-                .iter()
-                .any(|(generation, _)| *generation == candidate.generation)
-        })
-    }
-
-    pub(super) async fn register(
-        &mut self,
-        router: &Router,
-        agent: &str,
-        generation: i64,
-        depth: i64,
-    ) -> Result<(Vec<watch::Receiver<bool>>, watch::Sender<bool>)> {
-        let mut parents = Vec::new();
-        let mut id = agent.to_owned();
-        for _ in 0..depth {
-            let Some(parent) = router
-                .inner
-                .store
-                .read(|snapshot| snapshot.get_agent(&id))?
-                .and_then(|a| a.parent)
-            else {
-                break;
-            };
-            if let Some(accepted) = self.accepted.get(&parent) {
-                parents.extend(accepted.iter().map(|(_, pending)| pending.clone()));
-            }
-            if let Some(pending) = self.ordered.get(&parent) {
-                // This worker already waits for the rest of the ancestry.
-                parents.extend(pending.iter().map(|(_, pending)| pending.clone()));
-                break;
-            }
-            id = parent;
-        }
-        let (done, pending) = watch::channel(false);
-        self.ordered
-            .entry(agent.to_owned())
-            .or_default()
-            .push((generation, pending));
-        Ok((parents, done))
-    }
-
-    pub(super) async fn ready(parents: Vec<watch::Receiver<bool>>) -> bool {
-        for mut parent in parents {
-            if parent.changed().await.is_err() || !*parent.borrow() {
-                return false;
-            }
-        }
-        true
-    }
-}
+type ResumeOrder = HashMap<(String, i64), watch::Receiver<bool>>;
 
 pub(super) struct OwnerBoot {
     order: ResumeOrder,
@@ -152,60 +76,21 @@ impl OwnerBoot {
             );
             return true;
         }
-        for group in [&self.order.accepted, &self.order.ordered] {
-            for (source, done) in group.get(agent).into_iter().flatten() {
-                if source != generation {
-                    continue;
-                }
-                if matches!(done.has_changed(), Ok(false)) {
-                    let mut pending = done.clone();
-                    self.waits.insert(
-                        scope,
-                        Box::pin(async move {
-                            let _ = pending.changed().await;
-                        }),
-                    );
-                    return true;
-                }
-                // A dropped worker or an unresolved Resume cannot authorize
-                // early admission. The post-boot pass still uses Store fences.
-                if !*done.borrow() {
-                    return true;
-                }
+        if let Some(done) = self.order.get(&scope) {
+            if matches!(done.has_changed(), Ok(false)) {
+                let mut pending = done.clone();
+                self.waits.insert(
+                    scope,
+                    Box::pin(async move {
+                        let _ = pending.changed().await;
+                    }),
+                );
+                return true;
             }
+            return !*done.borrow();
         }
         false
     }
-}
-
-/// Drain all admitted workers even if a later Store page fails. A settled
-/// Provider Hold requests a retry without invalidating boot coverage.
-async fn finish_resumes(
-    mut workers: JoinSet<Result<Option<Error>>>,
-    scan: Result<()>,
-) -> Result<Option<Error>> {
-    let mut failure = scan.err();
-    let mut retry = None;
-    while let Some(result) = workers.join_next().await {
-        match result {
-            Ok(Ok(Some(error))) => {
-                retry.get_or_insert(error);
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                failure.get_or_insert(error);
-            }
-            Err(_) => {
-                failure.get_or_insert_with(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "restart Resume command worker ended unexpectedly",
-                    )
-                });
-            }
-        }
-    }
-    failure.map_or(Ok(retry), Err)
 }
 
 fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
@@ -346,207 +231,177 @@ impl Router {
 
     pub(crate) async fn dispatch_rebuilt_commands(
         &self,
-        keys: tokio::sync::mpsc::Receiver<Vec<String>>,
-        on_restart: OnRestart,
-        owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
-    ) -> (Result<Option<Error>>, Result<Option<Error>>) {
-        let mut workers = JoinSet::new();
-        let mut order = ResumeOrder::default();
-        let scan = self
-            .dispatch_admissions(keys, &mut workers, &mut order)
-            .await;
-        if scan.is_err() {
-            return (
-                finish_resumes(workers, scan).await,
-                Err(incomplete_inventory()),
-            );
-        }
-        tokio::join!(
-            finish_resumes(workers, scan),
-            self.recover_ordered_restart_agents(on_restart, order, Some(owner_inventory)),
-        )
-    }
-
-    async fn dispatch_admissions(
-        &self,
         mut keys: tokio::sync::mpsc::Receiver<Vec<String>>,
-        workers: &mut JoinSet<Result<Option<Error>>>,
-        order: &mut ResumeOrder,
-    ) -> Result<()> {
-        let ids = keys.recv().await.ok_or_else(incomplete_inventory)?;
-        drop(keys);
+        owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
+    ) -> Result<Option<Error>> {
+        let ids = keys.recv().await.ok_or_else(|| {
+            Error::new(ErrorCode::Busy, "accepted command inventory is incomplete")
+        })?;
+        let mut accepted = HashMap::new();
         for id in ids {
-            let Some((admission, restart_intent)) = self.inner.store.checked_read(|store| {
-                let Some(admission) = store.recover_accepted_admission(&id)? else {
-                    return Ok(None);
-                };
-                let restart =
-                    admission.command.verb == "resume" && store.is_restart_resume_intent(&id)?;
-                Ok(Some((admission, restart)))
-            })?
+            let Some(admission) = self
+                .inner
+                .store
+                .checked_read(|s| s.recover_accepted_admission(&id))?
             else {
                 continue;
             };
-            if command_needs_worker(&admission.command) {
-                if admission.command.state == CommandState::Dispatched
-                    && is_user_event_verb(&admission.command.verb)
-                {
-                    self.execute_user_event_command(&id, None).await;
-                } else if admission.command.verb == "resume" {
-                    let (agent, generation) = admission
-                        .command
-                        .target
-                        .clone()
-                        .zip(admission.command.generation)
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "accepted Resume scope is missing",
-                            )
-                        })?;
-                    let done = order.accept(&agent, generation);
-                    let router = self.clone();
-                    workers.spawn(async move {
-                        if restart_intent {
-                            router.note_update_boot_request(&agent, generation).await;
-                        }
-                        router.wait_boot_custody(&agent, generation).await;
-                        let target = restart_intent.then_some((agent, generation));
-                        router.run_boot_resume(admission, target, Some(done)).await
-                    });
-                } else {
-                    self.schedule_admission(&admission);
-                }
+            let command = &admission.command;
+            if !command_needs_worker(command) {
+                continue;
+            }
+            if command.state == CommandState::Dispatched && is_user_event_verb(&command.verb) {
+                self.execute_user_event_command(&id, None).await;
+            } else if command.verb == "resume" {
+                let key = command
+                    .target
+                    .clone()
+                    .zip(command.generation)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "accepted Resume scope is missing",
+                        )
+                    })?;
+                accepted.insert(key, admission);
+            } else {
+                self.schedule_admission(&admission);
             }
         }
-        Ok(())
-    }
-
-    /// Reopen eligible retained sessions as soon as their own ancestors settle.
-    pub(crate) async fn recover_restart_agents(
-        &self,
-        on_restart: OnRestart,
-    ) -> Result<Option<Error>> {
-        self.recover_ordered_restart_agents(on_restart, ResumeOrder::default(), None)
+        self.recover_restart_agents(accepted, Some(owner_inventory))
             .await
     }
 
-    async fn recover_ordered_restart_agents(
+    // Accepted commands and new candidates use the same ancestry order.
+    // Siblings and unrelated roots need not wait on each other's probes.
+    pub(crate) async fn recover_restart_agents(
         &self,
-        on_restart: OnRestart,
-        mut order: ResumeOrder,
+        mut accepted: HashMap<(String, i64), Admission>,
         owner_inventory: Option<tokio::sync::oneshot::Sender<ResumeOrder>>,
     ) -> Result<Option<Error>> {
         let mut workers = JoinSet::new();
-        let scan = if on_restart == OnRestart::Hold {
-            Ok(())
-        } else {
-            self.scan_restart_agents(&mut workers, &mut order).await
-        };
-        // Only a complete inventory establishes which scopes have precedence.
-        // Hand off their existing completion watches before draining workers.
-        if scan.is_ok()
-            && let Some(owner) = owner_inventory
-        {
+        let mut order = ResumeOrder::new();
+        let mut keys = self
+            .inner
+            .store
+            .checked_read(|s| s.restart_resume_candidates())?;
+        keys.extend(accepted.keys().cloned());
+        let mut agents = self.inner.store.read(|s| {
+            let mut agents = Vec::new();
+            for (id, generation) in keys {
+                if let Some(agent) = s.get_agent(&id)?.filter(|a| a.generation == generation) {
+                    agents.push(agent);
+                }
+            }
+            Ok(agents)
+        })?;
+        agents.sort_by_key(|a| a.depth);
+        for agent in agents {
+            let key = (agent.id.clone(), agent.generation);
+            if order.contains_key(&key) {
+                continue;
+            }
+            let parent = self.inner.store.read(|s| {
+                let mut parent = agent.parent.clone();
+                while let Some(id) = parent {
+                    let Some(row) = s.get_agent(&id)? else { break };
+                    if let Some(done) = order.get(&(id, row.generation)) {
+                        return Ok(Some(done.clone()));
+                    }
+                    parent = row.parent;
+                }
+                Ok(None)
+            })?;
+            let admission = accepted.remove(&key);
+            let (done, pending) = watch::channel(false);
+            order.insert(key, pending);
+            let router = self.clone();
+            workers.spawn(async move {
+                if let Some(mut parent) = parent {
+                    // Wait for the parent, but never discard an accepted command.
+                    // Store checks the ancestor at admission and dispatch.
+                    let _ = parent.changed().await;
+                }
+                let generation = agent.generation;
+                router.wait_boot_custody(&agent.id, generation).await;
+                let result = if let Some(admission) = admission {
+                    let automatic = router
+                        .inner
+                        .store
+                        .read(|s| s.is_restart_resume_intent(&admission.command.id))?;
+                    if automatic {
+                        router.note_update_boot_request(&agent.id, generation).await;
+                    }
+                    router
+                        .run_boot_resume(admission, automatic.then_some((agent.id, generation)))
+                        .await
+                } else {
+                    router.resume_after_loss(&agent, None).await
+                };
+                done.send_replace(result.is_ok());
+                result
+            });
+        }
+        if let Some(owner) = owner_inventory {
             let _ = owner.send(order);
         }
-        let result = finish_resumes(workers, scan).await;
-        self.signal_progress();
-        result
-    }
-
-    async fn scan_restart_agents(
-        &self,
-        workers: &mut JoinSet<Result<Option<Error>>>,
-        order: &mut ResumeOrder,
-    ) -> Result<()> {
-        let mut after = None;
-        loop {
-            let candidates = {
-                let store = self.inner.store.readers().snapshot()?;
-                store.restart_resume_candidates(
-                    after.as_ref(),
-                    self.attention_config().agent_lost.enabled,
-                    self.boot_probes_pending(),
-                )?
-            };
-            let Some(last) = candidates.last() else {
-                break;
-            };
-            after = Some(last.clone());
-            for candidate in candidates {
-                // The pending-custody branch of the Store query can include
-                // a generation already owned by an accepted Resume.
-                if order.owns(&candidate) {
-                    continue;
+        let mut retry = None;
+        let mut failure = None;
+        while let Some(result) = workers.join_next().await {
+            match result.unwrap_or_else(|error| {
+                Err(crate::maintenance::maintenance_join_error("resume", &error))
+            }) {
+                Ok(Some(error)) => {
+                    retry = Some(error);
                 }
-                let (parents, done) = order
-                    .register(
-                        self,
-                        &candidate.agent,
-                        candidate.generation,
-                        candidate.depth,
-                    )
-                    .await?;
-                let router = self.clone();
-                workers.spawn(async move {
-                    if !ResumeOrder::ready(parents).await {
-                        return Err(Error::new(
-                            ErrorCode::Busy,
-                            "restart ancestor did not settle",
-                        ));
-                    }
-                    let result = router.recover_restart_agent(candidate).await;
-                    done.send_replace(result.is_ok());
-                    result
-                });
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(error);
+                }
             }
-            tokio::task::yield_now().await;
         }
-        Ok(())
+        self.signal_progress();
+        failure.map_or(Ok(retry), Err)
     }
 
-    async fn recover_restart_agent(
+    pub(super) async fn resume_after_loss(
         &self,
-        candidate: RestartResumeCandidate,
+        agent: &Agent,
+        event: Option<i64>,
     ) -> Result<Option<Error>> {
-        if candidate.awaiting_custody {
-            self.wait_boot_custody(&candidate.agent, candidate.generation)
-                .await;
-            if !self
-                .inner
-                .store
-                .read(|snapshot| snapshot.restart_resume_after_custody(&candidate))?
-            {
-                return Ok(None);
-            }
+        if event.is_some()
+            && (!self.attention_config().agent_lost.enabled
+                || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN)
+        {
+            return Ok(None);
         }
-        self.note_update_boot_request(&candidate.agent, candidate.generation)
-            .await;
-        let admission = self.prepare_restart_resume(&candidate).await;
-        let agent = candidate.agent;
-        let generation = candidate.generation;
+        let generation = agent.generation;
+        let id = &agent.id;
+        let admission = {
+            let mut store = self.inner.store.admission().await;
+            self.check_command_admission_mode("resume")?;
+            let result = store.write(|s, now| s.resume_after_loss(id, generation, event, now));
+            if let Ok(Some(admission)) = &result {
+                self.publish_locked(&admission.events);
+            }
+            result
+        };
         match admission {
-            Ok(admission) if admission.is_new && command_needs_worker(&admission.command) => {
-                self.run_boot_resume(admission, Some((agent, generation)), None)
+            Ok(None) => Ok(None),
+            Ok(Some(admission)) => {
+                if event.is_none() {
+                    self.note_update_boot_request(id, generation).await;
+                }
+                self.run_boot_resume(admission, Some((id.clone(), generation)))
                     .await
             }
-            Ok(_) => {
-                self.note_update_boot_not_dispatched(&agent, generation);
-                Ok(None)
-            }
+            Err(error) if error.code == ErrorCode::ProviderHeld => Ok(Some(error)),
+            Err(error) if retry_restart_resume_admission(&error.code) => Err(error),
             Err(error) => {
-                if error.code == ErrorCode::ProviderHeld {
-                    self.note_update_boot_not_dispatched(&agent, generation);
-                    Ok(Some(error))
-                } else if retry_restart_resume_admission(&error.code) {
-                    self.note_update_boot_not_dispatched(&agent, generation);
-                    Err(error)
-                } else {
-                    self.report_restart_resume_blocked(&agent, generation, error)
-                        .await;
-                    Ok(None)
-                }
+                self.note_update_boot_request(id, generation).await;
+                self.report_restart_resume_blocked(id, generation, error)
+                    .await?;
+                Ok(None)
             }
         }
     }
@@ -555,14 +410,9 @@ impl Router {
         &self,
         admission: Admission,
         target: Option<(String, i64)>,
-        accepted_done: Option<watch::Sender<bool>>,
     ) -> Result<Option<Error>> {
-        let id = admission.command.id.clone();
-        let linked = admission
-            .linked_command
-            .as_ref()
-            .map(|command| command.id.clone());
-        drop(admission);
+        let id = admission.command.id;
+        let linked = admission.linked_command.map(|command| command.id);
         self.clone().process_command(id.clone(), linked).await;
         let command = self
             .inner
@@ -574,26 +424,11 @@ impl Router {
                 "restart Resume command worker ended before settlement",
             ));
         };
-        let retry = match target {
-            Some((agent, generation)) => {
-                self.record_boot_resume(&agent, generation, &command).await
-            }
-            None => None,
+        let Some((agent, source_generation)) = target else {
+            return Ok(None);
         };
-        // Unknown is reportable boot evidence, but cannot authorize a child.
-        if let Some(done) = accepted_done {
-            done.send_replace(command.state.is_terminal());
-        }
-        Ok(retry)
-    }
-
-    async fn record_boot_resume(
-        &self,
-        agent: &str,
-        source_generation: i64,
-        command: &Command,
-    ) -> Option<Error> {
-        self.note_update_boot_command(agent, source_generation, command);
+        let agent = agent.as_str();
+        self.note_update_boot_command(agent, source_generation, &command);
         if matches!(command.state, CommandState::Rejected | CommandState::Failed)
             && let Some(outcome) = &command.outcome
         {
@@ -614,131 +449,48 @@ impl Router {
                 && generation == source_generation
                 && error.code == ErrorCode::ProviderHeld
             {
-                return Some(error);
+                return Ok(Some(error));
             }
             self.report_restart_resume_blocked(agent, generation, error)
-                .await;
-        }
-        None
-    }
-
-    async fn prepare_restart_resume(
-        &self,
-        candidate: &RestartResumeCandidate,
-    ) -> Result<Admission> {
-        if candidate.interrupted && candidate.undelivered_send_text.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "restart has both an interrupted turn and an undelivered launch input",
-            ));
-        }
-        let id = ulid::Ulid::generate().to_string();
-        let args = if candidate.interrupted {
-            let text = self
-                .continuation_brief(
-                    &candidate.agent,
-                    candidate.generation,
-                    candidate.turn_id.as_deref(),
-                )
                 .await?;
-            json!({"text": text})
-        } else if let Some(text) = candidate.undelivered_send_text.as_deref() {
-            json!({"text": text})
-        } else {
-            json!({})
-        };
-        let request = SubmitCommand {
-            id,
-            target: Some(candidate.agent.clone()),
-            selector: None,
-            verb: "resume".to_owned(),
-            args,
-            expected_generation: Some(candidate.generation),
-            expected_turn_id: None,
-            request_id: None,
-            trusted_review_labels: None,
-        };
-        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
-        let PreparedSubmission {
-            request, workspace, ..
-        } = prepared;
-        if workspace.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "automatic restart Resume cannot prepare a workspace",
-            ));
         }
-        let mut store = self.inner.store.admission().await;
-        self.check_command_admission_mode("resume")?;
-        let admission =
-            store.write(|s, now| s.submit_restart_resume(request, candidate.interrupted, now))?;
-        if !admission.events.is_empty() {
-            self.publish_locked(&admission.events);
-        }
-        Ok(admission)
+        Ok(None)
     }
 
-    async fn report_restart_resume_blocked(&self, agent: &str, generation: i64, error: Error) {
+    async fn report_restart_resume_blocked(
+        &self,
+        agent: &str,
+        generation: i64,
+        error: Error,
+    ) -> Result<()> {
         let error = self.sanitized_failure(&error, "daemon.restart.resume");
         self.note_update_boot_refusal(agent, generation, &error);
-        let policy = self.secret_policy_snapshot();
-        let generation_field = generation.to_string();
-        let fields = [("agent", agent), ("generation", generation_field.as_str())];
         let detail = eliot_core::bound_chars(&error.message, 360);
         let message = format!(
-            "Automatic resume for {} generation {} was blocked ({}). {}. Run swarm why {} to inspect the generation.",
-            agent,
-            generation,
-            eliot_core::bound_chars(error.code.as_str(), 128),
-            detail.trim_end_matches('.'),
-            agent
+            "Automatic resume for {agent} generation {generation} was blocked ({}). {}. Run swarm why {agent}.",
+            error.code.as_str(),
+            detail.trim_end_matches('.')
         );
-        let data = json!({"message": &message, "detail": detail});
-        let record: Result<bool> = {
+        {
             let mut store = self.inner.store.admission().await;
-            (|| {
-                let Some(current) = store.read()?.get_agent(agent)? else {
-                    return Ok(false);
-                };
-                if current.generation != generation || !current.is_terminal() || current.archived {
-                    return Ok(false);
-                }
-                let event = store.write(|s, now| {
-                    s.commit_observe_event(
-                        Some(agent),
-                        Some(generation),
-                        "agent.restart_resume_blocked",
-                        data,
-                        now,
-                    )
-                })?;
-                self.publish_locked(&[event]);
-                Ok(true)
-            })()
-        };
-        match record {
-            Ok(false) => return,
-            Ok(true) => crate::logging::record(
-                &policy,
-                "daemon.restart_resume_skipped",
-                &fields,
-                Some(&error),
-            ),
-            Err(record_error) => crate::logging::record(
-                &policy,
-                "daemon.restart_resume_record_failed",
-                &fields,
-                Some(&record_error),
-            ),
+            let Some(current) = store.read()?.get_agent(agent)? else {
+                return Ok(());
+            };
+            if current.generation != generation || !current.is_terminal() || current.archived {
+                return Ok(());
+            }
+            let event = store.write(|s, now| {
+                s.commit_observe_event(
+                    Some(agent),
+                    Some(generation),
+                    "agent.restart_resume_blocked",
+                    json!({"message": &message, "detail": detail}),
+                    now,
+                )
+            })?;
+            self.publish_locked(&[event]);
         }
-        if let Err(error) = self.report_daemon_attention(message).await {
-            crate::logging::record(
-                &policy,
-                "daemon.attention_delivery_failed",
-                &fields,
-                Some(&error),
-            );
-        }
+        self.report_daemon_attention(message).await
     }
 
     pub(crate) fn note_workspace_recovery_failure(&self, code: &str) {

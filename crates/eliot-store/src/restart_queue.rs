@@ -2,12 +2,14 @@
 
 use super::*;
 
-// Explicit generation/turn bindings and linked/selector inputs keep their
-// own lifecycle. Only an admitted, never-dispatched ordinary SEND may move.
+// A linked Resume input has an internal generation binding. Once its
+// parent applied it can follow the same native session like a direct send.
 const CAN_PARK: &str = "commands.verb = 'send'
     AND commands.state IN ('accepted','queued')
-    AND commands.parent_command IS NULL AND commands.selector IS NULL
-    AND commands.expected_generation IS NULL AND commands.expected_turn_id IS NULL
+    AND commands.selector IS NULL AND commands.expected_turn_id IS NULL
+    AND ((commands.parent_command IS NULL AND commands.expected_generation IS NULL)
+        OR (commands.link_kind='send' AND EXISTS (SELECT 1 FROM commands p
+           WHERE p.id=commands.parent_command AND p.verb='resume' AND p.state='applied')))
     AND commands.turn_id IS NULL AND commands.principal NOT GLOB 'swarm_note:*'
     AND EXISTS (SELECT 1 FROM agents a WHERE a.id=commands.target
         AND a.generation=commands.generation AND a.observe_only=0 AND a.archived=0

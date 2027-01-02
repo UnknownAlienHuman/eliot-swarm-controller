@@ -375,11 +375,14 @@ impl Router {
             });
         }
         if row.is_terminal()
-            && let Some(blocked) = store.restart_resume_blocked(agent, generation)?
-            && let Some(message) = blocked.get("message").and_then(Value::as_str)
+            && let Some(message) = store.restart_resume_blocked(
+                agent,
+                generation,
+                self.attention_config().agent_lost.enabled,
+            )?
         {
-            unresolved.push(message.to_owned());
-            restart_fences.push((message.to_owned(), "resume_blocked"));
+            unresolved.push(message.clone());
+            restart_fences.push((message, "resume_blocked"));
         }
         if let Some(choice) = row.profile_choice.as_ref()
             && (!choice.skipped.is_empty() || choice.provider_failover.is_some())

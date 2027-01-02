@@ -26,7 +26,6 @@ mod instructions;
 mod launch_queue;
 mod launch_refusal;
 mod local;
-mod loss_recovery;
 mod observations;
 mod organization;
 mod overview;
@@ -114,7 +113,6 @@ use state::STATUS_BLOCKER_MAX;
 use crate::{
     bus::Bus,
     common::{PAGE_MAX, now_ms, valid_environment_name},
-    config::OnRestart,
     harness_capabilities::HarnessCapabilities,
     monitor::Monitoring,
     redaction::SecretSet,

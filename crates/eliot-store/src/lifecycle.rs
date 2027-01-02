@@ -1458,33 +1458,28 @@ pub(super) fn transition_lost_tx(
         return Ok(());
     }
 
-    let process_loss = capacity::is_process_loss(reason);
+    let process_loss = capacity::is_process_loss(reason)
+        || matches!(
+            reason,
+            core::DAEMON_RESTART_REASON
+                | "daemon_force_exit_without_session_terminal"
+                | "stream_task_failed"
+        );
     let mut loss_turn = agent.active_turn.clone();
     if process_loss && loss_turn.is_none() {
         loss_turn = capacity::process_exit_gap_turn(tx, agent_num, generation)?;
     }
     // The daemon can exit between accepting a chat message and dispatching it.
-    if process_loss || reason == core::DAEMON_RESTART_REASON {
+    if process_loss {
         super::restart_queue::park_process_loss(tx, agent_num, generation)?;
     }
 
     // Persist this before loss settlement changes commands and turn state.
-    let undelivered_launch_send_id = if reason == core::DAEMON_RESTART_REASON {
+    let undelivered_launch_send_id = if process_loss {
         undelivered_launch_send_id_tx(tx, agent_num, generation)?
     } else {
         None
     };
-    let restart_undelivered_input = reason == core::DAEMON_RESTART_REASON
-        && (undelivered_launch_send_id.is_some()
-            || tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM commands
-                     WHERE target = ?1 AND generation = ?2 AND verb = 'send'
-                       AND parent_command IS NULL AND state IN ('accepted', 'queued'))",
-                    params![agent_num, generation],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?);
 
     let dispatched = command_ids_in_state(tx, agent_num, generation, "dispatched")?;
     for command_id in dispatched {
@@ -1521,9 +1516,7 @@ pub(super) fn transition_lost_tx(
         )?);
     }
     for command_id in pending_command_ids(tx, agent_num, generation)? {
-        if (reason == core::DAEMON_RESTART_REASON || process_loss)
-            && super::restart_queue::is_parked(tx, &command_id)?
-        {
+        if process_loss && super::restart_queue::is_parked(tx, &command_id)? {
             continue;
         }
         cancel_pending_command_tx(
@@ -1562,11 +1555,8 @@ pub(super) fn transition_lost_tx(
     // for this reason. A failed start on a missing external credential keeps
     // its `environment` origin instead of being retyped as Agent software.
     let mut data = json!({"agent_id": agent.id, "reason": reason, "previous_state": agent.state});
-    if reason == core::DAEMON_RESTART_REASON {
-        data["undelivered_input"] = json!(restart_undelivered_input);
-        if let Some(send_id) = undelivered_launch_send_id {
-            data["undelivered_send_id"] = json!(send_id);
-        }
+    if let Some(send_id) = undelivered_launch_send_id {
+        data["undelivered_send_id"] = json!(send_id);
     }
     if let Some(turn_id) = loss_turn {
         data["turn_id"] = json!(turn_id);

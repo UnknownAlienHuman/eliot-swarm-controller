@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::Mutex};
 pub struct ProjectionReaders {
     path: PathBuf,
     limits: core::api::HierarchyLimits,
+    startup: std::sync::OnceLock<capacity::StartupRecovery>,
     idle: Mutex<Vec<Store>>,
     routing: std::sync::Arc<settings::TaskRouting>,
 }
@@ -63,6 +64,7 @@ impl ProjectionReaders {
         Self {
             path,
             limits: Default::default(),
+            startup: Default::default(),
             idle: Mutex::new(Vec::new()),
             routing: Default::default(),
         }
@@ -104,6 +106,16 @@ impl ProjectionReaders {
     pub fn with_hierarchy_limits(mut self, limits: core::api::HierarchyLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    pub fn bind_startup_recovery(&self, writer: &mut Store, resume: bool) -> Result<()> {
+        let through = writer.high_water()?;
+        writer.startup_recovery = Some(
+            *self
+                .startup
+                .get_or_init(|| capacity::StartupRecovery { through, resume }),
+        );
+        Ok(())
     }
 
     pub fn read<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -148,7 +160,7 @@ impl ProjectionReaders {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        let store = match cached {
+        let mut store = match cached {
             Some(store) => store,
             None => {
                 let mut store = Store::open_read_only(&self.path)?;
@@ -162,6 +174,7 @@ impl ProjectionReaders {
                 store
             }
         };
+        store.startup_recovery = self.startup.get().copied();
         Ok(store)
     }
 

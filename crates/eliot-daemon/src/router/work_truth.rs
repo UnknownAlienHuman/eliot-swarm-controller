@@ -174,28 +174,6 @@ impl Router {
         Ok(BriefFacts { git })
     }
 
-    pub(super) async fn continuation_brief(
-        &self,
-        agent: &str,
-        generation: i64,
-        turn: Option<&str>,
-    ) -> Result<String> {
-        let source = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_agent(agent))?
-            .filter(|source| source.generation == generation)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::StaleGeneration,
-                    "restart source generation changed",
-                )
-            })?;
-        let facts = self.prepare_handoff_facts(&source).await?;
-        self.inner.store.readers().with_reader(|snapshot| {
-            snapshot.prepare_restart_brief(&source, turn, &facts, &self.secret_policy_snapshot())
-        })
-    }
     /// Move owed work off a held or ended session or a withheld response.
     /// Nothing is reserved until a successor is actually eligible.
     pub(crate) async fn automatic_handoff_sources(

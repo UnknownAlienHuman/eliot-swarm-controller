@@ -31,7 +31,6 @@ mod process;
 mod provider_scope;
 mod reducer;
 mod remote_call;
-mod restart;
 mod routing;
 mod secrets;
 mod source;
@@ -139,7 +138,6 @@ pub use remote_call::{
     REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
     RemoteManagerGrant, remote_scope_refusal,
 };
-pub use restart::{RESTART_PRINCIPAL, format_restart_interrupted_turn_note_body};
 pub use routing::{
     AcceptedRouteBinding, CODEX_AMBIGUOUS_RESPONSE_429, CYBER_POLICY_REFUSAL,
     PROVIDER_LAUNCH_OVERRIDE_FIELDS, ProviderHold, ProviderHoldSource, ProviderRestriction,

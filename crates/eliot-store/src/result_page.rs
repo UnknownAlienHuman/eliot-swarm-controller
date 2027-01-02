@@ -154,13 +154,7 @@ impl Store {
     /// A recovered Resume is retryable by startup only when it has the exact
     /// retained restart intent, not merely a target and generation.
     pub fn is_restart_resume_intent(&self, command_id: &str) -> Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM restart_resume_intents WHERE command_id = ?1)",
-                [command_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
+        is_restart_resume_intent_tx(&self.connection, command_id)
     }
 }
 
@@ -175,20 +169,6 @@ pub(super) fn record_generation_reason_tx(
          VALUES (?1, ?2, ?3)
          ON CONFLICT(agent, generation) DO UPDATE SET reason = excluded.reason",
         params![agent, generation, generation_reason_name(reason)],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn record_restart_resume_intent_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    continuation_brief: bool,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO restart_resume_intents(command_id,continuation_brief) VALUES (?1,?2)
-         ON CONFLICT(command_id) DO NOTHING",
-        params![command_id, continuation_brief],
     )
     .map_err(sql_error!())?;
     Ok(())
@@ -213,7 +193,7 @@ pub(super) fn record_handoff_origin_tx(
     Ok(())
 }
 
-pub(super) fn is_restart_resume_intent_tx(tx: &Transaction<'_>, command_id: &str) -> Result<bool> {
+pub(super) fn is_restart_resume_intent_tx(tx: &Connection, command_id: &str) -> Result<bool> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM restart_resume_intents WHERE command_id = ?1)",
         [command_id],

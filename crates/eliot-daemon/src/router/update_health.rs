@@ -102,10 +102,6 @@ impl Router {
             .map(watch::Sender::subscribe)
     }
 
-    pub(super) fn boot_probes_pending(&self) -> bool {
-        !self.inner.update_boot.lock_recover().probes.is_empty()
-    }
-
     pub(crate) fn settle_boot_custody(&self, agent: &str, generation: i64, closed: bool) {
         let mut boot = self.inner.update_boot.lock_recover();
         boot.probes.remove(&(agent.to_owned(), generation));
@@ -327,24 +323,6 @@ impl Router {
             error.origin,
             None,
         );
-    }
-
-    pub(super) fn note_update_boot_not_dispatched(&self, agent: &str, generation: i64) {
-        let mut boot = self.inner.update_boot.lock_recover();
-        if !boot.view.finished
-            && boot.pending.get(&(agent.to_owned(), generation)).copied()
-                == Some(UpdateStartState::Unknown)
-        {
-            set_state(
-                &mut boot,
-                agent,
-                generation,
-                UpdateStartState::NotDispatched,
-                None,
-                None,
-                None,
-            );
-        }
     }
 
     pub(super) fn note_update_boot_command(&self, agent: &str, generation: i64, command: &Command) {

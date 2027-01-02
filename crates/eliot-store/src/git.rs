@@ -31,9 +31,7 @@ pub(super) fn recover_ended_git_sources_tx(
         };
         after = *last;
         for (agent, generation) in page {
-            if capacity::has_exact_restart_custody_tx(tx, agent, generation)?
-                || capacity::owned_exit_proof_tx(tx, agent, generation)?.is_complete()
-            {
+            if capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)? {
                 close_ended_git_source_tx(tx, agent, generation, now, events)?;
             }
         }

@@ -34,35 +34,6 @@ impl Store {
         source_task(&self.connection, agent, "", None)
     }
 
-    /// Render the same bounded brief for an interrupted generation's linked
-    /// restart SEND. There is no transfer to another Agent.
-    pub fn prepare_restart_brief(
-        &self,
-        source: &Agent,
-        turn: Option<&str>,
-        facts: &BriefFacts,
-        policy: &core::SecretPolicy,
-    ) -> Result<String> {
-        self.ensure_committed_reads()?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sql_error!())?;
-        let agent_num = parse_agent_id(&source.id)?;
-        let task = turn
-            .map(|id| load_turn_record(&tx, agent_num, source.generation, id))
-            .transpose()?
-            .flatten()
-            .and_then(|turn| turn.start_command_id)
-            .map(|id| load_command(&tx, &id))
-            .transpose()?
-            .flatten();
-        let directive =
-            core::format_restart_interrupted_turn_note_body(&source.id, source.generation, turn);
-        let (text, _) = brief::build(&tx, source, task.as_ref(), policy, Some(facts), &directive)?;
-        Ok(core::swarm_note(&text, core::RESTART_PRINCIPAL))
-    }
-
     /// Resolve a predecessor only along the committed successor chain.
     pub fn handoff_predecessor_generation(
         &self,

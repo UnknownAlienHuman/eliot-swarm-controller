@@ -138,18 +138,7 @@ impl Store {
             return self
                 .task_write(|tx| providers::enter_task_provider_hold_tx(tx, scope, &route, now));
         }
-        if capacity::startup_resume_pending(
-            &self.connection,
-            parse_agent_id(&agent.id)?,
-            agent.generation,
-            self.startup_recovery.filter(|startup| startup.resume),
-        )? {
-            return Ok(Vec::new());
-        }
-        if live_recovery
-            && let Some(seq) = self.latest_lost_event_seq(&agent.id, agent.generation)?
-            && self.process_loss_resume_evidence(&agent.id, agent.generation, seq)?
-        {
+        if self.recovery_pending(parse_agent_id(&agent.id)?, agent.generation, live_recovery)? {
             return Ok(Vec::new());
         }
         self.task_write(|tx| detector::lost_assignment_tx(tx, scope, now))

@@ -40,8 +40,7 @@ mod status_views;
 
 pub use attribution::{WhoAttemptRow, WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
 pub use capacity::{
-    CapacityIdentity, OwnedExitProof, RecordedProcess, RestartResumeCandidate, RetainedGeneration,
-    account_wait,
+    CapacityIdentity, OwnedExitProof, RecordedProcess, RetainedGeneration, account_wait,
 };
 pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
