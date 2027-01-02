@@ -1367,6 +1367,10 @@ impl Monitoring {
         self.release_inactive_watchers(&HashSet::new(), true);
     }
 
+    pub(crate) fn project_git_fallbacks(&self) -> usize {
+        self.inner.project_readbacks.live_fallbacks()
+    }
+
     pub(crate) async fn project_readbacks(
         &self,
         registrations: &mut [eliot_core::api::ProjectRegistrationView],

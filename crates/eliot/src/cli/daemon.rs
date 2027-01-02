@@ -656,6 +656,12 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
             "healthy"
         }
     );
+    if response.project_git_fallbacks > 0 {
+        outln!(
+            "Project Git watcher fallback: reading Git on demand (repositories: {}).",
+            response.project_git_fallbacks
+        );
+    }
     for check in &response.harness_checks {
         outln!(
             "{} {} self-check: {}",

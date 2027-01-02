@@ -1910,9 +1910,7 @@ impl ProjectRegistrationView {
             ));
         }
         let mut paths = BTreeSet::new();
-        if self.checkouts.len() > 1000
-            || self.checkouts.iter().filter(|entry| entry.main).count() > 1
-        {
+        if self.checkouts.iter().filter(|entry| entry.main).count() > 1 {
             return Err(invalid_response());
         }
         for checkout in &self.checkouts {
@@ -2461,6 +2459,8 @@ pub struct DaemonStatusResponse {
     pub admission: String,
     pub agents: usize,
     pub store_write_faulted: bool,
+    #[serde(default)]
+    pub project_git_fallbacks: usize,
     pub owned_plugins: usize,
     pub observer_readers: usize,
     pub discovery_readers: usize,

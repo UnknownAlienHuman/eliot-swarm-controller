@@ -3,9 +3,7 @@
 mod watch;
 
 use self::watch::project_watcher;
-use super::repository::{
-    Repository, WorkspaceGit, WorktreeEntry, line, metadata_line, path_text, problem,
-};
+use super::repository::{Repository, WorkspaceGit, line, metadata_line, path_text, problem};
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::git_monitor::{GitBinding, canonical_root, git_path_argument, reject_links};
 use crate::platform::is_reparse_point;
@@ -15,7 +13,7 @@ use eliot_core::{Error, ErrorCode, Result, api::is_git_oid};
 use eliot_plugin::sync::LockExt;
 use futures_util::{StreamExt, stream};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -25,12 +23,9 @@ use std::{
 use tokio::time::Instant;
 pub(crate) use watch::watch_checkout;
 
-const MAX_CHECKOUTS: usize = 1_000;
 const CHECKOUT_READBACK_BYTES: usize = 900 * 1024;
 const MAX_UNVERIFIED_PROJECT_READS: u8 = 3;
 const PROJECT_REVISION_QUIET: Duration = Duration::from_secs(10);
-const PROJECT_WATCH_BINDINGS_UNAVAILABLE: &str =
-    "project Git watcher cannot cover the checkout bindings";
 
 pub(crate) enum ProjectReadbackEvent<'a> {
     Failed {
@@ -81,8 +76,14 @@ enum ObserveOutcome {
 
 struct CachedProjectReadback {
     watched: WatchedProject,
+    inventory: ProjectInventory,
+}
+
+#[derive(Default)]
+struct ProjectInventory {
     origin: Option<String>,
     checkouts: Vec<ProjectCheckoutView>,
+    linked_files: Vec<(PathBuf, std::time::SystemTime)>,
 }
 
 struct WatchedProject {
@@ -100,7 +101,6 @@ struct ProjectCheckoutStamp {
 struct ProjectWatch {
     watcher: WorkspaceInvalidation,
     registrations: Vec<String>,
-    checkout_roots: HashSet<String>,
     root_identity: Option<RootIdentity>,
 }
 
@@ -136,6 +136,7 @@ impl ProjectReadCache {
                 .push(registration);
         }
 
+        let shared_budget = groups.len() > 1;
         let git = OnceLock::new();
         stream::iter(groups)
             .for_each_concurrent(4, |(common, group)| {
@@ -152,8 +153,8 @@ impl ProjectReadCache {
                             entry.watched.watch.registrations.iter().eq(paths)
                         };
                         if matched {
-                            let origin = entry.origin.clone();
-                            let checkouts = entry.checkouts.clone();
+                            let origin = entry.inventory.origin.clone();
+                            let checkouts = entry.inventory.checkouts.clone();
                             if entry.watched.current() {
                                 assign_readbacks(group, origin, checkouts);
                                 return;
@@ -197,10 +198,21 @@ impl ProjectReadCache {
                 }
             })
             .await;
-        let mut remaining = CHECKOUT_READBACK_BYTES;
-        for registration in registrations {
-            bound_checkouts(&mut registration.checkouts, &mut remaining);
+        // Each repository is already bounded on read, before caching.
+        if shared_budget {
+            let mut remaining = CHECKOUT_READBACK_BYTES;
+            for registration in registrations {
+                bound_checkouts(&mut registration.checkouts, &mut remaining);
+            }
         }
+    }
+
+    pub(crate) fn live_fallbacks(&self) -> usize {
+        self.entries
+            .lock_recover()
+            .values()
+            .filter(|entry| entry.uses_live_fallback())
+            .count()
     }
 
     pub(crate) async fn changed(&self) {
@@ -250,10 +262,18 @@ impl ProjectReadCache {
         }
         let paths = registrations.to_vec();
         let stamp_common = common.to_owned();
-        let stamps =
-            tokio::task::spawn_blocking(move || project_stamps(&paths, &stamp_common)).await;
-        if !matches!(stamps, Ok(Ok(stamps)) if stamps == entry.watched.stamps && entry.watched.current())
-        {
+        let cached = Arc::clone(entry);
+        let current = tokio::task::spawn_blocking(move || {
+            project_stamps(&paths, &stamp_common)
+                .is_ok_and(|stamps| stamps == cached.watched.stamps)
+                && cached.inventory.linked_files.iter().all(|(path, stamp)| {
+                    path.metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|now| now == *stamp)
+                })
+        })
+        .await;
+        if !matches!(current, Ok(true)) || !entry.watched.current() {
             return false;
         }
         if settling_since.is_some_and(|since| since.elapsed() >= PROJECT_REVISION_QUIET) {
@@ -405,11 +425,9 @@ impl ProjectWatch {
     ) -> Result<Self> {
         // Pin the root before arming the watch so reuse detects a swap during registration.
         let root_identity = project_root_identity(common);
-        let (watcher, checkout_roots) = project_watcher(common, &registrations, wake)?;
         Ok(Self {
-            watcher,
+            watcher: project_watcher(common, wake)?,
             registrations,
-            checkout_roots,
             root_identity,
         })
     }
@@ -429,8 +447,6 @@ fn project_stamps(paths: &[String], common: &str) -> Result<Vec<ProjectCheckoutS
         .iter()
         .map(|path| {
             let checkout = DiffCheckout::open(path, Some(common))?;
-            // The project view shows checkout identities and branch names.
-            // Index edits and commits on the same branch do not change it.
             Ok(ProjectCheckoutStamp {
                 directories: checkout.stamp_directories()?,
                 head_file: read_diff_metadata(checkout.git_dir.file("HEAD")?, 4096)?,
@@ -836,14 +852,14 @@ impl WorkspaceGit {
         common: &str,
         paths: Vec<String>,
     ) -> (Option<String>, Vec<ProjectCheckoutView>, Option<Error>) {
-        let (origin, checkouts, complete) = self.read_project(common, paths, None).await;
+        let (inventory, complete) = self.read_project(common, paths).await;
         let failure = (!complete).then(|| {
             problem(
                 ErrorCode::Unavailable,
                 "live project Git read could not verify the complete checkout inventory",
             )
         });
-        (origin, checkouts, failure)
+        (inventory.origin, inventory.checkouts, failure)
     }
 
     async fn observe_project(
@@ -856,7 +872,7 @@ impl WorkspaceGit {
         let watch_common = common.to_owned();
         let watch_paths = paths.clone();
         let watch_wake = Arc::clone(wake);
-        let (mut watch, mut rebuilt, attempt) = tokio::task::spawn_blocking(move || {
+        let (watch, attempt) = tokio::task::spawn_blocking(move || {
             let (old, attempt) = match previous.as_deref() {
                 Some(ProjectObservation::Current(entry)) => (Some(&entry.watched.watch), 1),
                 Some(ProjectObservation::Settling { readback, .. }) => {
@@ -870,65 +886,17 @@ impl WorkspaceGit {
             if let Some(old) = old
                 && old.reusable(&watch_common, &watch_paths)
             {
-                return Ok((Arc::clone(old), false, attempt));
+                return Ok((Arc::clone(old), attempt));
             }
-            let mut recovering = old
-                .is_some_and(|old| old.registrations == watch_paths && old.watcher.is_degraded());
-            let fresh = match ProjectWatch::open(
-                &watch_common,
-                watch_paths.clone(),
-                Arc::clone(&watch_wake),
-            ) {
-                Err(error)
-                    if !recovering
-                        && error.message.as_str() == PROJECT_WATCH_BINDINGS_UNAVAILABLE =>
-                {
-                    // A discovered path can disappear while the watch set is being armed.
-                    recovering = true;
-                    ProjectWatch::open(&watch_common, watch_paths, watch_wake)?
-                }
-                result => result?,
-            };
-            Ok::<_, Error>((Arc::new(fresh), recovering, attempt))
+            let fresh = ProjectWatch::open(&watch_common, watch_paths, watch_wake)?;
+            Ok::<_, Error>((Arc::new(fresh), attempt))
         })
         .await
         .map_err(|_| problem(ErrorCode::Internal, "project Git watcher task failed"))??;
-
-        loop {
-            let result = self.observe_project_revision(common, &watch, attempt).await;
-            if !watch.watcher.is_degraded() {
-                return result;
-            }
-            drop(result);
-            if rebuilt {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "project Git watcher lost checkout coverage",
-                ));
-            }
-            rebuilt = true;
-            let common = common.to_owned();
-            let paths = paths.clone();
-            let wake = Arc::clone(wake);
-            watch = tokio::task::spawn_blocking(move || {
-                drop(watch);
-                ProjectWatch::open(&common, paths, wake).map(Arc::new)
-            })
-            .await
-            .map_err(|_| problem(ErrorCode::Internal, "project Git watcher task failed"))??;
-        }
-    }
-
-    async fn observe_project_revision(
-        &self,
-        common: &str,
-        watch: &Arc<ProjectWatch>,
-        attempt: u8,
-    ) -> Result<ObserveOutcome> {
         let unverified = || {
             ObserveOutcome::Unverified(PendingProjectWatch {
                 count: attempt,
-                watch: Arc::clone(watch),
+                watch: Arc::clone(&watch),
             })
         };
         let Some(revision) = watch.watcher.revision() else {
@@ -946,13 +914,7 @@ impl WorkspaceGit {
         }
         let stamps = stamps
             .map_err(|_| problem(ErrorCode::Internal, "project checkout stamp task failed"))??;
-        let (origin, mut checkouts, complete) = self
-            .read_project(
-                common,
-                watch.registrations.clone(),
-                Some(&watch.checkout_roots),
-            )
-            .await;
+        let (inventory, complete) = self.read_project(common, paths).await;
         if !is_current() {
             return Ok(unverified());
         }
@@ -963,8 +925,6 @@ impl WorkspaceGit {
             ));
         }
         let after = read_stamps().await;
-        let mut remaining = CHECKOUT_READBACK_BYTES;
-        bound_checkouts(&mut checkouts, &mut remaining);
         if !is_current() {
             return Ok(unverified());
         }
@@ -975,124 +935,70 @@ impl WorkspaceGit {
         }
         Ok(ObserveOutcome::Ready(CachedProjectReadback {
             watched: WatchedProject {
-                watch: Arc::clone(watch),
+                watch,
                 revision,
                 stamps,
             },
-            origin,
-            checkouts,
+            inventory,
         }))
     }
 
     async fn read_project(
         &self,
         common_dir: &str,
-        registration_keys: Vec<String>,
-        watched: Option<&HashSet<String>>,
-    ) -> (Option<String>, Vec<ProjectCheckoutView>, bool) {
-        let (origin, (checkouts, complete)) =
-            tokio::join!(self.project_origin(common_dir), async {
-                let Ok(common) = canonical_root(common_dir) else {
-                    return (Vec::new(), false);
-                };
-                let registered = registration_keys;
-                let (repositories, inventory) = tokio::join!(
-                    tokio::task::spawn_blocking({
-                        let common = common.clone();
-                        move || {
-                            let main = registered
-                                .iter()
-                                .find_map(|checkout| main_checkout(&common, Path::new(checkout)))
-                                .or_else(|| main_checkout(&common, common.parent()?));
-                            let linked = linked_checkouts(&common);
-                            main.into_iter()
-                                .chain(linked)
-                                .take(MAX_CHECKOUTS)
-                                .collect::<Vec<_>>()
-                        }
-                    }),
-                    self.project_entries(&common),
-                );
-                let mut complete = repositories.is_ok() && inventory.is_ok();
-                let inventory = inventory.unwrap_or_default();
-                complete &= watched.is_none_or(|watched| {
-                    // The first Git record is the repository's
-                    // main checkout, which can be outside the
-                    // registration. Only main_checkout selects
-                    // it. All linked records must be watched.
-                    inventory.iter().skip(1).all(|entry| {
-                        entry.path.to_str().is_some_and(|path| {
-                            watched.contains(eliot_core::workspace_path_key(path).as_ref())
-                        })
-                    })
-                });
-                let mut by_path = BTreeMap::new();
-                for entry in &inventory {
-                    if let Some(path) = entry.path.to_str() {
-                        by_path
-                            .entry(eliot_core::workspace_path_key(path))
-                            .and_modify(|value| *value = None)
-                            .or_insert(Some(entry));
-                    }
+        registered: Vec<String>,
+    ) -> (ProjectInventory, bool) {
+        let common = common_dir.to_owned();
+        let (origin, repositories) = tokio::join!(
+            self.project_origin(common_dir),
+            tokio::task::spawn_blocking(move || {
+                let common = canonical_root(&common)?;
+                let main = registered
+                    .iter()
+                    .find_map(|checkout| main_checkout(&common, Path::new(checkout)))
+                    .or_else(|| main_checkout(&common, common.parent()?));
+                let mut linked_files = Vec::new();
+                let mut repositories = linked_checkouts(&common, &mut linked_files);
+                if let Some(main) = main {
+                    repositories.insert(0, main);
                 }
-                let repositories = repositories.unwrap_or_default();
-                let expected = repositories.len();
-                let checkouts: Vec<_> = stream::iter(repositories)
-                    .map(|repo| {
-                        let entry = repo.root.to_str().and_then(|path| {
-                            by_path
-                                .get(&eliot_core::workspace_path_key(path))
-                                .copied()
-                                .flatten()
-                        });
-                        self.checkout_readback(repo, entry.cloned())
-                    })
-                    .buffered(8)
-                    .filter_map(std::future::ready)
-                    .collect()
-                    .await;
-                complete &= checkouts.len() == expected;
-                complete &= watched.is_none_or(|watched| {
-                    checkouts.iter().all(|checkout| {
-                        watched.contains(eliot_core::workspace_path_key(&checkout.path).as_ref())
-                    })
-                });
-                (checkouts, complete)
-            });
-        let complete = complete && origin.is_ok();
-        (origin.ok().flatten(), checkouts, complete)
+                Ok::<_, Error>((repositories, linked_files))
+            })
+        );
+        let mut complete = origin.is_ok();
+        let mut inventory = ProjectInventory {
+            origin: origin.ok().flatten(),
+            ..Default::default()
+        };
+        let Ok(Ok((repositories, linked_files))) = repositories else {
+            return (inventory, false);
+        };
+        let expected = repositories.len();
+        inventory.linked_files = linked_files;
+        inventory.checkouts = stream::iter(repositories)
+            .map(|repo| self.checkout_readback(repo))
+            .buffered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        complete &= inventory.checkouts.len() == expected;
+        let mut remaining = CHECKOUT_READBACK_BYTES;
+        bound_checkouts(&mut inventory.checkouts, &mut remaining);
+        (inventory, complete)
     }
 
-    async fn project_entries(&self, common: &Path) -> Result<Vec<WorktreeEntry>> {
-        let output = self
-            .git
-            .project_git_metadata(common, &["worktree", "list", "--porcelain", "-z"], None)
-            .await?;
-        if output.code != 0 {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Git worktree registry could not be read",
-            ));
-        }
-        Self::parse_worktree_entries(&output.stdout)
-    }
-
-    async fn checkout_readback(
-        &self,
-        repo: Repository,
-        entry: Option<WorktreeEntry>,
-    ) -> Option<ProjectCheckoutView> {
+    async fn checkout_readback(&self, repo: Repository) -> Option<ProjectCheckoutView> {
+        // Only the first symbolic ref is displayed, not the resolved commit.
+        // Ask Git for reftable and unusual HEAD formats.
         let (repo, branch) = tokio::task::spawn_blocking(move || {
-            let head = repo.git_dir.join("HEAD");
-            let branch = entry
-                .as_ref()
-                .and_then(|entry| inventory_head(&repo, &head, entry));
-            if branch.is_none() {
-                reject_links(&head).ok()?;
-                if !fs::symlink_metadata(&head).is_ok_and(|metadata| metadata.is_file()) {
-                    return None;
-                }
-            }
+            let head = metadata_line(&repo.git_dir.join("HEAD")).ok()?;
+            let branch = if is_git_oid(&head) {
+                Some(None)
+            } else {
+                head.strip_prefix("ref: refs/heads/")
+                    .filter(|name| *name != ".invalid")
+                    .map(|name| Some(name.to_owned()))
+            };
             Some((repo, branch))
         })
         .await
@@ -1171,29 +1077,6 @@ fn assign_readbacks(
     }
 }
 
-/// Git resolves symbolic chains in the bulk inventory. Compare the first
-/// reference from the already bound checkout so its result also agrees with
-/// `symbolic-ref --no-recurse`. Unborn, changed or ambiguous entries use Git
-/// directly for that checkout.
-fn inventory_head(repo: &Repository, head: &Path, entry: &WorktreeEntry) -> Option<Option<String>> {
-    if entry.incomplete
-        || entry.prunable
-        || !matches!(fs::symlink_metadata(repo.git_dir.join("config.worktree")), Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return None;
-    }
-    let current = metadata_line(head).ok()?;
-    if let Some(reference) = current.strip_prefix("ref: ")
-        && entry.branch.as_deref() == Some(reference)
-        && let Some(branch) = reference.strip_prefix("refs/heads/")
-    {
-        return Some(Some(branch.to_owned()));
-    }
-    (is_git_oid(&current) && entry.branch.is_none() && entry.head.as_deref() == Some(&current))
-        .then_some(None)
-}
-
 fn main_checkout(common: &Path, checkout: &Path) -> Option<Repository> {
     if !matches!(fs::symlink_metadata(common.join("commondir")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -1214,7 +1097,10 @@ fn main_checkout(common: &Path, checkout: &Path) -> Option<Repository> {
     })
 }
 
-fn linked_checkouts(common: &Path) -> Vec<Repository> {
+fn linked_checkouts(
+    common: &Path,
+    linked_files: &mut Vec<(PathBuf, std::time::SystemTime)>,
+) -> Vec<Repository> {
     let registry = common.join("worktrees");
     if reject_links(&registry).is_err() {
         return Vec::new();
@@ -1224,20 +1110,20 @@ fn linked_checkouts(common: &Path) -> Vec<Repository> {
     };
 
     entries
-        .take(MAX_CHECKOUTS)
         .filter_map(|entry| {
             let entry = entry.ok()?;
             if !entry.file_type().ok()?.is_dir() {
                 return None;
             }
             let admin = entry.path();
-            let common_pointer = metadata_line(&admin.join("commondir")).ok()?;
             let gitdir = metadata_line(&admin.join("gitdir")).ok()?;
-            if !same_path(&pointer_path(&admin, &common_pointer)?, common) {
-                return None;
-            }
             let gitfile = pointer_path(&admin, &gitdir)?;
             if gitfile.file_name()?.to_str()? != ".git" {
+                return None;
+            }
+            let modified = gitfile.metadata().ok()?.modified().ok()?;
+            let common_pointer = metadata_line(&admin.join("commondir")).ok()?;
+            if !same_path(&pointer_path(&admin, &common_pointer)?, common) {
                 return None;
             }
             let root = canonical_root(gitfile.parent()?.to_str()?).ok()?;
@@ -1245,6 +1131,16 @@ fn linked_checkouts(common: &Path) -> Vec<Repository> {
                 || !same_path(&gitfile_target(&root)?, &admin)
             {
                 return None;
+            }
+            // A manual removal or replacement need not touch Git's registry.
+            linked_files.push((gitfile, modified));
+            // Inotify watches membership, not the contents of each admin directory.
+            #[cfg(target_os = "linux")]
+            {
+                let head = admin.join("HEAD");
+                if let Ok(modified) = head.metadata().and_then(|m| m.modified()) {
+                    linked_files.push((head, modified));
+                }
             }
             Some(Repository {
                 root,

@@ -4,9 +4,6 @@ use super::*;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::fs_invalidation::{WatchChange, watch_unavailable};
 
-#[cfg(any(windows, target_os = "linux"))]
-const PROJECT_WATCH_CHECKOUTS: usize = 256;
-
 /// Watch the checkout and verified local Git metadata. A parent watch is
 /// nonrecursive and only invalidates when the watched root itself changes.
 #[cfg(any(windows, target_os = "linux"))]
@@ -140,188 +137,85 @@ pub(crate) fn linked_watch_admin(root: &Path, common: &Path) -> Option<PathBuf> 
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn project_watcher(
     common: &str,
-    registrations: &[String],
     wake: Arc<tokio::sync::Notify>,
-) -> Result<(WorkspaceInvalidation, HashSet<String>)> {
-    use notify::{EventKind, RecursiveMode, event::ModifyKind};
-    use std::collections::BTreeSet;
+) -> Result<WorkspaceInvalidation> {
+    use notify::{EventKind, RecursiveMode::*, event::ModifyKind};
 
-    let unsupported = || problem(ErrorCode::Unsupported, PROJECT_WATCH_BINDINGS_UNAVAILABLE);
-    let common = canonical_root(common).map_err(|_| unsupported())?;
-    let registry = common.join("worktrees");
-    let mut paths = BTreeMap::from([(common.clone(), RecursiveMode::NonRecursive)]);
-    let mut roots = BTreeSet::new();
-    for registration in registrations {
-        roots.insert(canonical_root(registration).map_err(|_| unsupported())?);
-    }
-    roots.insert(common.parent().ok_or_else(unsupported)?.to_owned());
-    let required_roots = roots.clone();
-    match fs::symlink_metadata(&registry) {
-        Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata) => {
-            paths.insert(registry.clone(), RecursiveMode::Recursive);
-            for (i, entry) in fs::read_dir(&registry)
-                .map_err(|_| unsupported())?
-                .enumerate()
-            {
-                if i >= PROJECT_WATCH_CHECKOUTS {
-                    return Err(problem(
-                        ErrorCode::Unsupported,
-                        "project Git watcher checkout limit exceeded",
-                    ));
-                }
-                let entry = entry.map_err(|_| unsupported())?;
-                if !entry.file_type().map_err(|_| unsupported())?.is_dir() {
-                    continue;
-                }
-                let admin = entry.path();
-                let backlink = admin.join("gitdir");
-                let gitdir = match metadata_line(&backlink) {
-                    Ok(gitdir) => gitdir,
-                    // Git can create the registry entry before its backlink,
-                    // or remove the backlink before retiring the entry.
-                    Err(_)
-                        if matches!(fs::symlink_metadata(&backlink), Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return Err(unsupported()),
-                };
-                let pointer = pointer_path(&admin, &gitdir).ok_or_else(unsupported)?;
-                if pointer.file_name().and_then(|name| name.to_str()) != Some(".git") {
-                    return Err(unsupported());
-                }
-                roots.insert(pointer.parent().ok_or_else(unsupported)?.to_owned());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return Err(unsupported()),
-    }
-    // Files-format branch names come from the checkout's HEAD. Reftable can
-    // store that binding in its tables.
-    let reftable = common.join("reftable");
-    if reftable.is_dir() {
-        paths.insert(reftable.clone(), RecursiveMode::Recursive);
-    }
-
-    // Watch every registered checkout pointer, including an absent root
-    // that could appear without a Git administration change. Parent watches
-    // cover deletion, replacement and .git changes without watching content.
-    let mut required_bindings = HashSet::new();
-    let mut linked_bindings = HashSet::new();
-    let mut directories = HashSet::new();
-    let key = |path: &Path| eliot_core::workspace_path_key(&path.to_string_lossy()).into_owned();
-    for root in roots.iter().chain(std::iter::once(&common)) {
-        let bindings = if required_roots.contains(root) || *root == common {
-            &mut required_bindings
-        } else {
-            &mut linked_bindings
-        };
-        bindings.insert(key(&root.join(".git")));
-        if matches!(fs::symlink_metadata(root.join(".git")), Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata))
-        {
-            directories.insert(key(&root.join(".git")));
-        }
-        for path in root.ancestors().filter(|path| path.has_root()) {
-            bindings.insert(key(path));
-            directories.insert(key(path));
-            match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata) => {
-                    paths
-                        .entry(path.to_owned())
-                        .or_insert(RecursiveMode::NonRecursive);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(unsupported()),
-            }
+    let common = canonical_root(common)?;
+    let mut paths = vec![(common.clone(), NonRecursive)];
+    // ReadDirectoryChangesW covers a subtree with one handle. Inotify
+    // would allocate a watch for every worktree, so watch membership
+    // only there and sample linked HEADs on the monitor sweep.
+    let registry = if cfg!(windows) {
+        Recursive
+    } else {
+        NonRecursive
+    };
+    for (name, mode) in [
+        ("worktrees", registry),
+        ("refs", Recursive),
+        ("reftable", Recursive),
+    ] {
+        let path = common.join(name);
+        if path.is_dir() {
+            paths.push((path, mode));
         }
     }
-    if paths.len() > 4 * PROJECT_WATCH_CHECKOUTS {
-        return Err(problem(
-            ErrorCode::Unsupported,
-            "project Git watcher path limit exceeded",
-        ));
-    }
-
-    let checkout_roots = roots.iter().map(|root| key(root)).collect();
-    let scope = [reftable, registry.clone()]
-        .into_iter()
-        .map(|path| {
-            let watched = paths.contains_key(&path);
-            (path, watched)
-        })
-        .collect::<Vec<_>>();
-    let common = key(&common);
-    let registry = key(&registry);
-    let watcher = WorkspaceInvalidation::watch_paths(
-        paths.into_iter().collect(),
+    let common = eliot_core::workspace_path_key(&common.to_string_lossy()).into_owned();
+    WorkspaceInvalidation::watch_paths(
+        paths,
         move || wake.notify_one(),
         move |path, kind| {
-            if path.to_str().is_none() {
+            let Some(path) = path.to_str() else {
                 return WatchChange::Lost;
-            }
-            let path = key(path);
-            let admin = path
-                .strip_prefix(&registry)
-                .and_then(|tail| tail.strip_prefix('/'));
-            let common_tail = path.strip_prefix(&common).and_then(|tail| tail.strip_prefix('/'));
-            let metadata_root = matches!(common_tail, Some("refs" | "objects" | "reftable"));
-            let admin_root = admin.is_some_and(|tail| !tail.contains('/'));
-            let registry_root = path == registry;
-            let directory_modify =
-                matches!(kind, EventKind::Modify(change) if !matches!(change, ModifyKind::Name(_)))
-                    && (directories.contains(&path) || metadata_root || registry_root || admin_root);
-            // Windows also reports directory modifications for scratch
-            // indexes and ref locks. The relevant child events are watched
-            // directly; directory replacement still invalidates the binding.
-            if directory_modify {
-                return WatchChange::Ignore;
-            }
-            if required_bindings.contains(&path) || metadata_root {
-                return WatchChange::Lost;
-            }
-            if linked_bindings.contains(&path)
-                || registry_root
-                || admin_root
-                || admin.is_some_and(|tail| {
-                    tail.ends_with("/gitdir") || tail.ends_with("/commondir")
-                })
-            {
-                return WatchChange::Rebind;
-            }
-            let checkout_metadata = |name: &str| {
-                matches!(name, "HEAD" | "head" | "config" | "config.worktree" | "reftable")
-                    || name.starts_with("reftable/")
             };
-            let common_metadata = common_tail
-                .is_some_and(|file| file == "commondir" || checkout_metadata(file));
-            let worktree_metadata = admin
-                .and_then(|tail| tail.split_once('/'))
-                .is_some_and(|(_, file)| checkout_metadata(file));
-            if common_metadata || worktree_metadata {
+            let path = eliot_core::workspace_path_key(path);
+            let Some(file) = path.strip_prefix(&common).and_then(|s| s.strip_prefix('/')) else {
+                return WatchChange::Lost;
+            };
+            let directory_write =
+                matches!(kind, EventKind::Modify(change) if !matches!(change, ModifyKind::Name(_)));
+            if matches!(file, "worktrees" | "refs" | "reftable") {
+                return if directory_write {
+                    WatchChange::Ignore
+                } else {
+                    WatchChange::Rebind
+                };
+            }
+            let file = match file.strip_prefix("worktrees/") {
+                Some(admin) => match admin.split_once('/') {
+                    Some((_, file)) => file,
+                    None if directory_write => return WatchChange::Ignore,
+                    None => return WatchChange::Content,
+                },
+                None => file,
+            };
+            if matches!(
+                file,
+                "HEAD"
+                    | "head"
+                    | "config"
+                    | "config.worktree"
+                    | "commondir"
+                    | "gitdir"
+                    | "packed-refs"
+                    | "reftable"
+            ) || file.starts_with("refs/heads/")
+                || file.starts_with("reftable/")
+            {
                 WatchChange::Content
             } else {
                 WatchChange::Ignore
             }
         },
     )
-    .map_err(|_| unsupported())?;
-    // A scope that appeared before its parent watch was armed has no create event.
-    if scope
-        .iter()
-        .any(|(path, watched)| path.is_dir() != *watched)
-    {
-        return Err(unsupported());
-    }
-    Ok((watcher, checkout_roots))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn project_watcher(
     _common: &str,
-    _registrations: &[String],
     _wake: Arc<tokio::sync::Notify>,
-) -> Result<(WorkspaceInvalidation, HashSet<String>)> {
+) -> Result<WorkspaceInvalidation> {
     Err(problem(
         ErrorCode::Unsupported,
         "project Git watchers are unavailable on this platform",

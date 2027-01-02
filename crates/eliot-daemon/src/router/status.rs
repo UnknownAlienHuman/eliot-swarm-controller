@@ -222,6 +222,7 @@ impl Router {
             agents: usize::try_from(agent_count)
                 .map_err(|_| Error::new(ErrorCode::Internal, "Agent count is invalid"))?,
             store_write_faulted: write_faulted,
+            project_git_fallbacks: self.inner.monitoring.project_git_fallbacks(),
             owned_plugins: self.inner.plugin_host.live_count(),
             observer_readers: 0,
             discovery_readers: self.inner.plugin_host.reader_count(),
