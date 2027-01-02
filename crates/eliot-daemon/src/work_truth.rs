@@ -1,15 +1,11 @@
 //! The daemon's own Task records live in a daemon-owned bare repository
 //! outside the project's Git common directory.
 
-use crate::git_monitor::{GitProbe, canonical_root};
+use crate::git_monitor::GitProbe;
 use eliot_core::ErrorCode;
-use eliot_core::{Error, Result, SecretPolicy, workspace_path_key};
+use eliot_core::{Error, Result, SecretPolicy};
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
 mod task_inputs;
@@ -484,143 +480,21 @@ pub(crate) const REF_WRITE_REFUSAL: &str = "Managed workspace-write permits edit
 
 /// Only the linked worktree index and object database are needed to stage
 /// changes. Never grant a ref or reflog parent, even if it is empty today.
-pub(crate) async fn commit_roots(
-    workspace: &str,
-    branch: &str,
-    original_branch: &str,
-) -> Result<Vec<String>> {
-    if branch != original_branch {
+pub(crate) async fn commit_roots(workspace: &str, common: &str) -> Result<Vec<String>> {
+    let git = crate::workspace_git::WorkspaceGit::new()?;
+    let repo = git.repository(workspace, None).await?;
+    let objects = repo.common_dir.join("objects");
+    if !crate::workspace_git::git_path_matches(&repo.common_dir, Path::new(common))
+        || repo.git_dir.parent() != Some(repo.common_dir.join("worktrees").as_path())
+    {
         return Err(Error::new(
             ErrorCode::NativeNotDispatched,
-            "workspace-write refused after a verified branch switch: Git writes cannot be confined to the new branch. Your checkout is preserved. Save your work and return to the original managed branch before resuming",
+            "Not a linked project worktree",
         ));
     }
-    staging_roots(workspace, original_branch).await.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NativeNotDispatched,
-            "workspace-write refused: cannot verify the managed branch and Git staging directories",
-        )
-    })
-}
-
-async fn staging_roots(workspace: &str, branch: &str) -> Option<Vec<String>> {
-    let git = GitProbe::new().ok()?;
-    let root = canonical_root(workspace).ok()?;
-    let deadline =
-        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
-    let full_ref = format!("refs/heads/{branch}");
-    let head = read_line(
-        &git,
-        &root,
-        &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
-        deadline,
-    )
-    .await
-    .ok()?;
-    if head != full_ref {
-        return None;
-    }
-    let verified = git
-        .workspace_command(
-            &root,
-            &["show-ref", "--verify", "--quiet", &full_ref],
-            deadline,
-        )
-        .await
-        .ok()?;
-    if verified.code != 0 {
-        return None;
-    }
-    let paths = git
-        .workspace_command(
-            &root,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-dir",
-                "--git-common-dir",
-            ],
-            deadline,
-        )
-        .await
-        .ok()?;
-    if paths.code != 0 {
-        return None;
-    }
-    let text = String::from_utf8(paths.stdout).ok()?;
-    let mut lines = text.lines();
-    let admin = PathBuf::from(lines.next()?);
-    let common = PathBuf::from(lines.next()?);
-    let canonical_admin = fs::canonicalize(&admin).ok()?;
-    let canonical_common = fs::canonicalize(&common).ok()?;
-    if lines.next().is_some()
-        || !same_workspace_path(&canonical_admin, &admin)
-        || !same_workspace_path(&canonical_common, &common)
-        || !same_workspace_path(admin.parent()?, &common.join("worktrees"))
-        || !plain_directory(&common.join("worktrees"))
-        || !plain_file(&admin.join("HEAD"))
-        || !plain_directory(&admin)
-        || !plain_directory(&common)
-    {
-        return None;
-    }
-    let objects = common.join("objects");
-    if !plain_directory(&objects) {
-        return None;
-    }
-
-    // Objects remain shared. Neither directory contains the repository's
-    // branch refs, their locks, packed-refs, or branch reflogs.
-    Some(
-        [admin, objects]
-            .iter()
-            .map(|path| {
-                path.components()
-                    .collect::<PathBuf>()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect(),
-    )
-}
-
-#[cfg(windows)]
-fn single_link(path: &Path, _metadata: &fs::Metadata) -> bool {
-    crate::platform::windows::file_has_single_link(path)
-}
-
-#[cfg(unix)]
-fn single_link(_path: &Path, metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    metadata.nlink() == 1
-}
-
-fn plain_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    metadata.is_file() && !is_reparse_point(&metadata) && single_link(path, &metadata)
-}
-
-fn plain_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-fn same_workspace_path(left: &Path, right: &Path) -> bool {
-    left.to_str()
-        .zip(right.to_str())
-        .is_some_and(|(left, right)| workspace_path_key(left) == workspace_path_key(right))
+    crate::git_monitor::reject_links(&objects)?;
+    Ok([repo.git_dir, objects]
+        .iter()
+        .map(|p| eliot_core::display_path(&p.to_string_lossy()))
+        .collect())
 }

@@ -2,19 +2,12 @@ use super::*;
 use eliot_core::ErrorCode;
 
 mod actions;
-mod checkout;
-mod git_effect;
 mod persistence;
 mod preparation;
 mod queries;
 mod recovery;
 mod removal;
 
-pub(super) use checkout::{checkout_target_matches, native_branch_checkout};
-pub(super) use git_effect::{
-    preserve_native_git_write_marker, preserve_workspace_stop_id,
-    preserve_worktree_creation_identity,
-};
 pub(super) use persistence::{
     admit_workspace_preparation, delete_agent_tree_workspaces_tx, persist_workspace,
     record_work_commit_outcome_tx, reserve_workspace, settle_task_cleanup_workspace_tx,
@@ -26,11 +19,8 @@ pub(super) use preparation::{
     validate_workspace_input, workspace_paths_overlap,
 };
 pub(super) use queries::{load_workspace, load_workspace_by_path, workspace_cancel_requested};
-pub(super) use recovery::{
-    pending_workspace_for_stop, recover_workspace_cancellations, recover_workspaces,
-};
-use removal::removal_target;
+pub(super) use recovery::pending_workspace_for_stop;
 pub(super) use removal::{
-    MISSING_WORKTREE_RESUBMIT_MS, require_workspace_owner_deletable, require_workspace_removable,
-    workspace_has_writers, workspace_removal_fence_tx,
+    require_workspace_owner_deletable, require_workspace_removable, workspace_has_writers,
+    workspace_removal_fence_tx,
 };

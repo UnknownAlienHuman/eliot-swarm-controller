@@ -69,22 +69,6 @@ impl Directory {
     ) -> std::io::Result<Vec<eliot_plugin::FileIdentity>> {
         Ok(vec![eliot_plugin::file_identity(&self.directory_file()?)?])
     }
-    pub(crate) fn identity(&self) -> Result<String> {
-        let id = eliot_plugin::file_identity(&self.directory_file().map_err(io)?).map_err(io)?;
-        serde_json::to_string(&id).map_err(|_| refused())
-    }
-    #[cfg(windows)]
-    pub(crate) fn creation_identity(&self) -> Result<String> {
-        let created = self
-            .path
-            .metadata()
-            .map_err(io)?
-            .created()
-            .map_err(io)?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| refused())?;
-        Ok(format!("{}:{}", self.identity()?, created.as_nanos()))
-    }
     pub(crate) fn descend(mut self, relative: &str) -> Result<(Self, String)> {
         let mut parts = relative.split('/').peekable();
         while let Some(name) = parts.next() {

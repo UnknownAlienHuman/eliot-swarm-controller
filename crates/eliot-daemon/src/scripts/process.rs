@@ -790,15 +790,14 @@ pub(crate) async fn run_workspace_mutator(
     let spawn = spawn_process(command);
     let mut child = spawn.map_err(AgentSpawnError::into_error)?;
     let observer = child.observer().ok();
-    let unknown = || {
-        Error::new(
-            ErrorCode::Unknown,
-            "Task workspace Git creation needs readback",
-        )
-    };
     #[cfg(target_os = "linux")]
     {
-        let identity = child.linux_root_identity().ok_or_else(unknown)?;
+        let identity = child.linux_root_identity().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "git worktree add process is unavailable",
+            )
+        })?;
         if let Err(error) = record(&identity).await {
             terminate_and_wait(&mut child, observer.as_ref()).await;
             return Err(error);
@@ -816,7 +815,10 @@ pub(crate) async fn run_workspace_mutator(
         .await
     {
         Ok((status, ())) if status.success() => Ok(()),
-        Ok(_) => Err(unknown()),
+        Ok((status, ())) => Err(Error::new(
+            ErrorCode::Failed,
+            format!("git worktree add failed ({status})"),
+        )),
         Err(_) => {
             stop_and_wait(
                 running.child,
@@ -825,7 +827,10 @@ pub(crate) async fn run_workspace_mutator(
                 running.status,
             )
             .await;
-            Err(unknown())
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "git worktree add interrupted",
+            ))
         }
     }
 }

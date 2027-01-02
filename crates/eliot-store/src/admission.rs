@@ -1124,7 +1124,6 @@ fn admit_worktree_remove_tx(
         )
     })?;
     let expected_tip = args.get("expected_tip");
-    let discard = args.get("discard");
     let observe_missing = args.get("observe_missing");
     let refused_launch = args.get("refused_launch_command");
 
@@ -1136,18 +1135,12 @@ fn admit_worktree_remove_tx(
         || args.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "discard" | "expected_tip" | "observe_missing" | "refused_launch_command"
+                "expected_tip" | "observe_missing" | "refused_launch_command"
             )
         })
         || observe_missing.is_some_and(|value| value != &Value::Bool(true) || principal != "owner")
         || refused_launch.is_some_and(|value| {
             !value.is_string() || principal != "owner" || observe_missing.is_some()
-        })
-        || discard.is_some_and(|v| {
-            v != &Value::Bool(true)
-                || principal != "owner"
-                || request.expected_generation != Some(agent.generation)
-                || observe_missing.is_some()
         })
         || expected_tip.is_some_and(|tip| !tip.as_str().is_some_and(eliot_core::api::is_git_oid))
     {
@@ -1166,28 +1159,7 @@ fn admit_worktree_remove_tx(
             expected_tip.and_then(Value::as_str),
         )?;
     }
-    if observe_missing.is_some()
-        && tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands
-                 WHERE target = ?1 AND generation = ?2 AND verb = 'worktree.remove'
-                   AND (state IN ('accepted', 'queued', 'dispatched')
-                        OR (created_at > ?3 AND json_extract(args, '$.observe_missing') = 1)))",
-                params![
-                    agent_num,
-                    agent.generation,
-                    now.saturating_sub(workspace::MISSING_WORKTREE_RESUBMIT_MS)
-                ],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error!())?
-    {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "worktree removal is pending or missing-directory reconciliation was attempted recently",
-        ));
-    }
-    if let Some(command_id) = workspace::workspace_removal_fence_tx(tx, agent_num, &workspace)? {
+    if let Some(command_id) = workspace::workspace_removal_fence_tx(tx, agent_num)? {
         return Err(Error::new(
             ErrorCode::PriorCleanupAttempt,
             format!(
@@ -1195,18 +1167,11 @@ fn admit_worktree_remove_tx(
             ),
         ));
     }
-    workspace::require_workspace_removable(
-        tx,
-        &agent,
-        &workspace,
-        now,
-        refused_launch.is_some(),
-        observe_missing.is_some(),
-    )?;
-    let mut args = json!({"target_generation": workspace.target_generation});
-    if discard.is_some() {
-        args["discard"] = json!(true);
+    let removed = workspace.phase == WorkspacePhase::Removed;
+    if !removed {
+        workspace::require_workspace_removable(tx, &agent, &workspace)?;
     }
+    let mut args = json!({"target_generation": workspace.target_generation});
     if let Some(tip) = expected_tip {
         args["expected_tip"] = tip.clone();
     }
@@ -1231,6 +1196,26 @@ fn admit_worktree_remove_tx(
         },
         json!({"command_id": request.id, "verb": "worktree.remove"}),
     )?);
+    if removed {
+        // The missing-directory sweep may have handled this request first.
+        write_command_state(
+            tx,
+            &request.id,
+            CommandState::Applied,
+            workspace.outcome.as_ref(),
+            None,
+            now,
+        )?;
+        events.push(insert_daemon_command_event(
+            tx,
+            now,
+            "command.applied",
+            Some(agent_num),
+            Some(agent.generation),
+            &request.id,
+            json!({"command_id":request.id,"outcome":workspace.outcome}),
+        )?);
+    }
     Ok(())
 }
 
@@ -1255,11 +1240,15 @@ pub(super) fn require_resume_admission_tx(
         if let Some(scope) = &task {
             task_attempts::require_current_task_scope_on(tx, scope)?;
         }
-        workspace::require_managed_path_ready(
-            tx,
-            path,
-            task.as_ref().map(|s| s.attempt_id.as_str()),
-        )?;
+        if !workspace::load_workspace(tx, agent_num)?
+            .is_some_and(|w| w.phase == WorkspacePhase::Removed && w.worktree_path == *path)
+        {
+            workspace::require_managed_path_ready(
+                tx,
+                path,
+                task.as_ref().map(|s| s.attempt_id.as_str()),
+            )?;
+        }
     }
     if !eliot_core::api::is_supported_harness(&agent.harness) {
         return Err(Error::new(

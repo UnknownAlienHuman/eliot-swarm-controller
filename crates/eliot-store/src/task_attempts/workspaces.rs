@@ -255,24 +255,13 @@ impl Store {
                         "Task Workspace must retain the exact rejected Candidate and comparison base"));
                 }
             }
-            let worktree_identity = copy_from.map(|prior| {
-                let source = &prior.scope;
-                let raw: String = tx.query_row(
-                    "SELECT workspace_json FROM task_custody_with_workspace
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
-                    params![source.task, source.r#gen, source.attempt_id],
-                    |row| row.get(0),
-                ).map_err(sql_error!())?;
-                let retained: TaskWorkspaceReadback = tasks::decode(&raw)?;
-                // Keep the original Workspace record for readback, but release its
-                // cleanup and writer custody in the same commit as the successor.
-                workspace::settle_task_cleanup_workspace_tx(tx, source, now)?;
-                Ok::<_, Error>(retained.worktree_identity)
-            }).transpose()?.flatten();
+            if let Some(prior)=copy_from {
+                workspace::settle_task_cleanup_workspace_tx(tx,&prior.scope,now)?;
+            }
             // A bound predecessor relinquishes its path above in this same transaction.
             workspace::reserve_workspace(tx, scope.execution_scope(), &scope.op_id, input,
                 if copy_from.is_some() { core::WorkspacePhase::Ready } else { core::WorkspacePhase::Creating },
-                json!({"handoff":handoff,"worktree_identity":worktree_identity}),now)?;
+                json!({"handoff":handoff}),now)?;
             require_workspace_change(transitions::bind_workspace_tx(tx, scope, now))?;
             read_workspace(tx, scope)
         })
@@ -337,33 +326,10 @@ impl Store {
         })
     }
 
-    pub fn confirm_task_workspace(
-        &mut self,
-        scope: &CommandScope,
-        worktree_identity: Option<&str>,
-        now: i64,
-    ) -> Result<()> {
+    pub fn confirm_task_workspace(&mut self, scope: &CommandScope, now: i64) -> Result<()> {
         self.task_write(|tx| {
-            let intent = planned_workspace_intent(tx, scope, now)?;
-            let workspace = intent.workspace.ok_or_else(stale_workspace)?;
-            if workspace.ready {
-                if let Some(identity) = worktree_identity {
-                    let retained: Option<String> = db!(tx.query_row(
-                        "SELECT json_extract(outcome,'$.worktree_identity') FROM workspaces
-                         WHERE id=(SELECT workspace_id FROM task_attempts WHERE attempt_id=?1)",
-                        [&scope.attempt_id],
-                        |row| row.get(0),
-                    ));
-                    if retained.as_deref() != Some(identity) {
-                        return Err(Error::new(
-                            ErrorCode::IdentityChanged,
-                            "Task Workspace identity cannot be replaced after confirmation",
-                        ));
-                    }
-                }
-                return Ok(());
-            }
-            workspace::settle_task_creation(tx, scope, worktree_identity, true, false, now)
+            planned_workspace_intent(tx, scope, now)?;
+            workspace::settle_task_creation(tx, scope, true, now)
         })
     }
 
@@ -385,7 +351,7 @@ impl Store {
             {
                 return Err(stale_workspace());
             }
-            workspace::settle_task_creation(tx, stop, None, present, true, now)
+            workspace::settle_task_creation(tx, stop, present, now)
         })
     }
 }
@@ -508,7 +474,7 @@ fn planned_workspace_intent(
 
 fn require_unstarted_workspace(intent: WorkspaceAssignment) -> Result<()> {
     if !intent.workspace.is_some_and(|workspace| {
-        workspace.state == "reserved"
+        matches!(workspace.state.as_str(), "reserved" | "ready")
             && workspace.preparation.is_some()
             && workspace.workspace_process.is_none()
     }) {
@@ -557,8 +523,6 @@ pub(crate) struct TaskWorkspaceReadback {
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) worktree_identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,13 +603,6 @@ pub(crate) fn task_checkpoint_watch_on(
     }) {
         return Ok(None);
     }
-    if workspace
-        .worktree_identity
-        .as_deref()
-        .is_some_and(|identity| identity.trim().is_empty())
-    {
-        return Ok(None);
-    }
     Ok(Some(TaskCheckpointWatch {
         runtime,
         revision,
@@ -654,7 +611,6 @@ pub(crate) fn task_checkpoint_watch_on(
         repo_path: input.repo_path.clone(),
         common_dir: input.repo_common_dir.clone(),
         worktree_path: input.worktree_path.clone(),
-        worktree_identity: workspace.worktree_identity,
         comparison_base: comparison_base.to_owned(),
         head_ref: format!("refs/heads/{branch}"),
     }))
@@ -670,9 +626,6 @@ pub struct TaskCheckpointWatch {
     pub repo_path: String,
     pub common_dir: String,
     pub worktree_path: String,
-    // Older Workspace receipts and non-Windows hosts may not have one.
-    // The caller must verify the live Git binding before observing the ref.
-    pub worktree_identity: Option<String>,
     pub comparison_base: String,
     pub head_ref: String,
 }
@@ -718,31 +671,4 @@ pub struct TaskWorkspaceCustodyRow {
     pub attempt_status: AttemptStatus,
     pub custody: TaskWorkspaceCustody,
     pub process_identity: Option<ProcessIdentity>,
-}
-
-impl Store {
-    pub fn task_workspace_cache_identity(
-        &self,
-        task: &str,
-        generation: i64,
-        attempt: &str,
-        path: &str,
-    ) -> Result<Option<String>> {
-        let encoded: Option<String> = db!(
-                self.connection.query_row(
-                    "SELECT workspace_json FROM task_custody_with_workspace
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
-                    params![task, generation, attempt],
-                    |row| row.get(0),
-                ).optional()
-            );
-        let Some(encoded) = encoded else {
-            return Ok(None);
-        };
-        let workspace: TaskWorkspaceReadback = tasks::decode(&encoded)?;
-        Ok(workspace
-            .worktree_identity
-            .filter(|_| workspace.preparation.worktree_path == path))
-    }
 }

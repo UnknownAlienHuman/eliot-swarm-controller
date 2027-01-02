@@ -1,5 +1,4 @@
 use super::*;
-use eliot_core::WorkspacePreparation;
 
 pub(crate) enum WorktreeWait {
     Event,
@@ -8,6 +7,19 @@ pub(crate) enum WorktreeWait {
 }
 
 impl Router {
+    // A file watcher can notice a missing checkout just before its owner
+    // asks to resume or remove it. Finish that sweep before admitting either.
+    pub(in crate::router) async fn worktree_cleanup_lock(
+        &self,
+        agent: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner
+            .workspaces
+            .check_lock(&format!("cleanup/{agent}"))
+            .lock_owned()
+            .await
+    }
+
     pub(crate) async fn reconcile_worktree(&self, agent: &str) -> Result<WorktreeWait> {
         let Some(workspace) = self.inner.store.read(|s| s.get_workspace(agent))? else {
             return Ok(WorktreeWait::Event);
@@ -15,117 +27,43 @@ impl Router {
         if !self.background_admission_open() {
             return Ok(WorktreeWait::Event);
         }
-        if workspace.phase == WorkspacePhase::Unknown {
-            let marker = workspace.marker();
-            if marker.result["code"] == ErrorCode::Busy.as_str()
-                && let (Some(id), Some(tip)) =
-                    (marker.removal_id(), marker.branch_tip_before_remove)
-            {
-                let git = crate::workspace_git::WorkspaceGit::new()?;
-                git.finish_removed_directory(&self.inner.data_root, &workspace)
-                    .await?;
-                let outcome = git
-                    .inspect_removal(&workspace, crate::workspace_git::RemovalBranch::At(tip))
-                    .await;
-                let mut store = self.inner.store.admission().await;
-                let change = store.write(|s, now| {
-                    s.settle_workspace_removal(id, workspace.target_generation, outcome, now)
-                })?;
-                self.publish_locked(&change.events);
-                self.signal_progress();
-                return Ok(WorktreeWait::Event);
-            }
-            self.settle_missing_removal(&workspace).await?;
-            return Ok(WorktreeWait::Event);
-        }
-        if workspace.phase != WorkspacePhase::Ready {
+        if !matches!(
+            workspace.phase,
+            WorkspacePhase::Ready | WorkspacePhase::Failed
+        ) {
             return Ok(WorktreeWait::Event);
         }
         let path = Path::new(&workspace.worktree_path);
-        match crate::workspace_git::observe_worktree_absence(path) {
-            Ok(None) => return Ok(WorktreeWait::Event),
+        let missing = match path.try_exists() {
+            Ok(present) => !present,
             Err(_) => {
                 return Ok(path
                     .parent()
                     .map_or(WorktreeWait::Event, |p| WorktreeWait::Parent(p.to_owned())));
             }
-            Ok(Some(_)) => {}
-        }
-        if self.settle_missing_removal(&workspace).await? {
+        };
+        let busy = workspace
+            .outcome
+            .as_ref()
+            .is_some_and(|v| v["stage"] == "removal" && v["result"]["code"] == "busy");
+        if !missing && !busy {
             return Ok(WorktreeWait::Event);
         }
-        match self
+        if busy && now_ms() < workspace.updated_at + 60_000 {
+            return Ok(WorktreeWait::At(workspace.updated_at + 60_000));
+        }
+        let Ok(generation) = self
             .inner
             .store
-            .read(|s| s.missing_worktree_deadline(agent, now_ms()))
-        {
-            Ok(Some(at)) => return Ok(WorktreeWait::At(at)),
-            Err(e) if e.code == ErrorCode::Busy => return Ok(WorktreeWait::Event),
-            Err(e) => return Err(e),
-            _ => {}
-        }
-        if let Err(error) = self
-            .remove_worktree(agent, workspace.target_generation, true)
-            .await
-            && !matches!(
-                error.code,
-                ErrorCode::PriorCleanupAttempt | ErrorCode::Dirty | ErrorCode::BadState
-            )
-        {
-            return Err(error);
-        }
-        Ok(WorktreeWait::Event)
-    }
-
-    async fn settle_missing_removal(&self, workspace: &WorkspacePreparation) -> Result<bool> {
-        let pending: Option<(String, Option<String>)> = self.inner.store.read(|store| {
-            let Some(id) = store.failed_worktree_removal(workspace)? else {
-                return Ok(None);
-            };
-            let tip = match workspace.marker().branch_tip_before_remove {
-                Some(tip) => Some(tip.to_owned()),
-                None => store.get_command(&id)?.and_then(|command| {
-                    command
-                        .args
-                        .get("expected_tip")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }),
-            };
-            Ok(Some((id, tip)))
-        })?;
-        let Some((id, tip)) = pending else {
-            return Ok(false);
-        };
-        let project_checkout = if tip.is_some() {
-            self.inner.store.read(|store| {
-                let Some(project) = store
-                    .get_agent(&workspace.agent)?
-                    .map(|agent| agent.project)
-                else {
-                    return Ok(None);
-                };
-                Ok(store
-                    .get_project_registration("owner", &project)?
-                    .map(|project| project.checkout))
-            })?
-        } else {
-            None
-        };
-        let git = crate::workspace_git::WorkspaceGit::new()?;
-        let Some(outcome) = git
-            .inspect_settled_missing_removal(workspace, tip.as_deref(), project_checkout.as_deref())
-            .await?
+            .read(|s| s.workspace_removal_eligibility(agent))
         else {
-            return Ok(false);
+            return Ok(WorktreeWait::Event);
         };
-        let mut store = self.inner.store.admission().await;
-        let change = store.write(|s, now| {
-            s.settle_workspace_removal(&id, workspace.target_generation, outcome, now)
-        })?;
-        self.publish_locked(&change.events);
-        self.signal_progress();
-        Ok(true)
+        match self.remove_worktree(agent, generation, missing).await {
+            Err(e) if e.code == ErrorCode::Busy => Ok(WorktreeWait::At(now_ms() + 60_000)),
+            Err(e) if e.code == ErrorCode::PriorCleanupAttempt => Ok(WorktreeWait::Event),
+            result => result.map(|()| WorktreeWait::Event),
+        }
     }
 
     pub(super) async fn remove_worktree(
@@ -134,6 +72,7 @@ impl Router {
         generation: i64,
         missing: bool,
     ) -> Result<()> {
+        let _guard = self.worktree_cleanup_lock(agent).await;
         let mut progress = self.progress_receiver();
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
         request.target = Some(agent.to_owned());
@@ -168,11 +107,8 @@ impl Router {
                 .read(|s| s.get_command(&admission.command.id))?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "worktree command missing"))?;
             if command.state.is_terminal() {
-                // Settled observations wait in the Inbox, not on the resource retry timer.
                 let outcome = command.outcome.as_ref();
-                if command.state == CommandState::Applied
-                    || missing && outcome.is_some_and(|v| v["stage"] == "removal")
-                {
+                if command.state == CommandState::Applied {
                     return Ok(());
                 }
                 let result = outcome.map(|v| v.get("result").unwrap_or(v));

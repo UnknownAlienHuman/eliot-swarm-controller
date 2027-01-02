@@ -56,13 +56,12 @@ impl Store {
         crate::has_in_flight_stop_tx(&self.connection, agent_num, generation)
     }
 
-    /// Watch through Removing so a refused removal restoring Ready does not
-    /// look like a newly registered checkout.
+    /// Keep watching through removal and after a failed or stopped launch.
     pub fn worktree_controller_keys(&self) -> Result<Vec<(String, String)>> {
         self.ensure_committed_reads()?;
         let mut stmt = db!(self.connection.prepare_cached(
             "SELECT 'a'||agent, worktree_path FROM workspaces
-             WHERE agent IS NOT NULL AND phase IN ('ready','unknown','removing')"
+             WHERE agent IS NOT NULL AND phase IN ('ready','failed','removing')"
         ));
         let keys = db!(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))));
         Ok(db!(keys.collect::<rusqlite::Result<_>>()))

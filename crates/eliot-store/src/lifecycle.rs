@@ -885,16 +885,10 @@ fn check_settle_verb_guards(
                 && state == CommandState::Rejected
                 && matches!(record.state, CommandState::Accepted | CommandState::Queued)
                 && !workspace::workspace_cancel_requested(&workspace)
-                && (matches!(
+                && matches!(
                     workspace.phase,
-                    WorkspacePhase::SetupReady | WorkspacePhase::Ready
-                ) || (workspace.phase == WorkspacePhase::Creating
-                    && workspace
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("native_git_write_dispatched"))
-                        .and_then(Value::as_bool)
-                        == Some(false)))))
+                    WorkspacePhase::Creating | WorkspacePhase::Ready
+                )))
             || (record.command.verb == "stop"
                 && workspace
                     .outcome
@@ -1085,124 +1079,32 @@ fn restore_resume_workspace_marker_tx(
     now: i64,
     allow_workspace_cancel: bool,
 ) -> Result<WorkspacePreparation> {
-    let next_generation = old_generation.checked_add(1).ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume workspace generation overflow",
-        )
-    })?;
-    let current_outcome = current.outcome.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume workspace marker has no prior Ready state",
-        )
-    })?;
-    let current_previous = current_outcome.get("resume_previous").ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume workspace lost its prior marker",
-        )
-    })?;
-    let current_reuse = current_outcome.get("reuse").and_then(Value::as_bool) == Some(true);
-    let unknown_no_write_cancel = allow_workspace_cancel
-        && current.phase == WorkspacePhase::Unknown
-        && current_outcome.get("stage").and_then(Value::as_str) == Some("creation")
-        && current_outcome
-            .get("native_git_write_dispatched")
-            .and_then(Value::as_bool)
-            == Some(false)
-        && workspace::workspace_cancel_requested(current);
     if current.start_command_id != command_id
-        || current.target_generation != next_generation
-        || !(matches!(
-            current.phase,
-            WorkspacePhase::Creating | WorkspacePhase::Ready
-        ) || unknown_no_write_cancel)
-        || current.setup_index != current.frozen_setup.len()
-        || !current_reuse
+        || current.target_generation != old_generation + 1
+        || parse_agent_id(&current.agent)? != agent_num
+        || !current.reuse()
         || workspace::workspace_cancel_requested(current) && !allow_workspace_cancel
     {
         return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume withdrawal is not bound to its exact retained workspace marker",
+            ErrorCode::BadState,
+            "Resume no longer owns this worktree",
         ));
     }
-    let previous_start_id = current_previous
-        .get("start_command_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "resume prior marker has no start id",
-            )
-        })?;
-    if current_previous
-        .get("target_generation")
-        .and_then(Value::as_i64)
-        != Some(old_generation)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume prior marker belongs to another generation",
-        ));
-    }
-    let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume workspace Agent was not found"))?;
-    if parse_agent_id(&current.agent)? != agent_num
-        || agent.generation != old_generation
-        || !matches!(
-            agent.state,
-            AgentState::Stopped | AgentState::Failed | AgentState::Lost
-        )
-        || agent.active_turn.is_some()
-        || agent.workspace.as_deref() != Some(current.worktree_path.as_str())
-        || agent
-            .native_scope
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-        || agent
-            .native_ref
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume withdrawal cannot restore a changed old Agent or workspace",
-        ));
-    }
-    let previous_start = load_command_record(tx, previous_start_id)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume prior start command is missing",
-        )
-    })?;
-    if previous_start.target != Some(agent_num)
-        || !is_start_verb(previous_start.command.verb.as_str())
-        || previous_start.command.generation != Some(old_generation)
-        || !matches!(
-            previous_start.state,
-            CommandState::Applied | CommandState::Dispatched
-        )
-        || previous_start
-            .command
-            .expected_generation
-            .is_some_and(|expected| expected.checked_add(1) != Some(old_generation))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "resume prior start command does not own the retained workspace generation",
-        ));
-    }
-    let previous_outcome = current_previous
-        .get("outcome")
-        .cloned()
-        .filter(|outcome| !outcome.is_null());
+    let previous = &current.outcome.as_ref().unwrap()["resume_previous"];
     let mut restored = current.clone();
-    restored.start_command_id = previous_start_id.to_owned();
+    restored.start_command_id = previous["start_command_id"]
+        .as_str()
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Resume has no previous start"))?
+        .to_owned();
     restored.target_generation = old_generation;
-    restored.phase = WorkspacePhase::Ready;
-    restored.outcome = previous_outcome;
+    restored.phase = if previous["phase"] == "removed" {
+        WorkspacePhase::Removed
+    } else {
+        WorkspacePhase::Ready
+    };
+    restored.outcome = None;
     restored.updated_at = now;
+    let _ = tx;
     Ok(restored)
 }
 

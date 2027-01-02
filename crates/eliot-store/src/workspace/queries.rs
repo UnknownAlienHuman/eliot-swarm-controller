@@ -13,7 +13,6 @@ impl TaskWorkspaceCustody {
             ("reserved", false) => WorkspacePhase::Creating,
             ("ready", true) => WorkspacePhase::Ready,
             ("removed", _) => WorkspacePhase::Removed,
-            ("unknown", _) | ("reserved", true) | ("ready", false) => WorkspacePhase::Unknown,
             _ => {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -30,7 +29,7 @@ impl TaskWorkspaceCustody {
 pub(super) const WORKSPACE_COLUMNS: &str =
     "agent, target_generation, start_command_id, project, repo_path,
     repo_common_dir, requested_branch, base_ref, base_oid, worktree_path, frozen_setup,
-    phase, setup_index, outcome, updated_at";
+    phase, outcome, updated_at";
 
 pub(super) fn workspace_from_row(
     row: &rusqlite::Row<'_>,
@@ -47,33 +46,16 @@ pub(super) fn workspace_from_row(
         rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error))
     })?;
     let outcome = row
-        .get::<_, Option<String>>(13)?
+        .get::<_, Option<String>>(12)?
         .map(|value| serde_json::from_str(&value))
         .transpose()
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                13,
+                12,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
         })?;
-    let setup_index = usize::try_from(row.get::<_, i64>(12)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            12,
-            rusqlite::types::Type::Integer,
-            Box::new(error),
-        )
-    })?;
-    if setup_index > frozen_setup.len() {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            12,
-            rusqlite::types::Type::Integer,
-            Box::new(Error::new(
-                ErrorCode::Invalid,
-                "stored setup index exceeds the frozen setup length",
-            )),
-        ));
-    }
     Ok(WorkspacePreparation {
         agent: format_agent_id(row.get(0)?),
         target_generation: row.get(1)?,
@@ -87,9 +69,8 @@ pub(super) fn workspace_from_row(
         worktree_path: row.get(9)?,
         frozen_setup,
         phase,
-        setup_index,
         outcome,
-        updated_at: row.get(14)?,
+        updated_at: row.get(13)?,
     })
 }
 
@@ -122,7 +103,7 @@ pub(crate) fn load_workspace_by_path(
 }
 
 pub(crate) fn workspace_cancel_requested(workspace: &WorkspacePreparation) -> bool {
-    workspace.marker().cancel_requested == Some(true)
+    workspace.stop_command_id().is_some()
 }
 
 impl Store {
@@ -246,7 +227,7 @@ impl Store {
             .prepare(&format!(
                 "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE agent > ?1
              AND phase <> 'removed' AND (
-                 phase IN ('unknown', 'removing') OR EXISTS (
+                 phase = 'removing' OR EXISTS (
                      SELECT 1 FROM processes
                      WHERE owner = 'workspace:a' || workspaces.agent || '#' || workspaces.target_generation
                        AND state = 'unknown'

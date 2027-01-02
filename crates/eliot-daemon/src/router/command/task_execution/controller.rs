@@ -218,18 +218,10 @@ impl TaskQueue {
                     wakes.inventory |= family == "workspace";
                     // Neither starting removal nor restoring Ready on refusal
                     // changes the checkout. Don't wake the same removal again.
-                    // A worktree_parent or writer_custody receipt arms its
-                    // own Agent's wait instead.
                     let restored = family == "workspace"
                         && event.data["outcome"]["stage"] == "removal"
                         && event.data["outcome"]["result"]["state"] == "failed"
-                        && !matches!(
-                            event.data["outcome"]["result"]["where"].as_str(),
-                            Some(
-                                "daemon.workspace.remove.worktree_parent"
-                                    | "daemon.workspace.remove.writer_custody"
-                            )
-                        );
+                        && event.data["outcome"]["result"]["code"] != "busy";
                     // Writer exit and cancellation can release a removal fence
                     // without changing the checkout.
                     if (workspace && event.kind != "workspace.removing" && !restored
@@ -351,7 +343,18 @@ impl Router {
             for (key, dispatch) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
-            resource_retry.retain(|_, at| *at > Instant::now());
+            resource_retry.retain(|slot, at| {
+                if *at > Instant::now() {
+                    return true;
+                }
+                if let Some(task) = slot.strip_prefix("cleanup:") {
+                    if let Some(rows) = queue.suppressed.get_mut(task) {
+                        rows.retain(|(kind, _), _| *kind != "cleanup");
+                    }
+                    queue.wake(task);
+                }
+                false
+            });
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
             wakes.inventory |= queue.watch_retry.is_some_and(|at| at <= now_ms());
@@ -640,6 +643,13 @@ impl Router {
                     while let Some(worker) = completed {
                         let (id, result) = joined(worker);
                         let (task, dispatch) = dispatches.remove(&id).expect("registered dispatch");
+                        let result = match result {
+                            Err(error) if matches!(dispatch, TaskDispatch::Cleanup(_)) && error.code==ErrorCode::Busy => {
+                                resource_retry.insert(format!("cleanup:{task}"),Instant::now()+RESOURCE_SCOPED_RETRY);
+                                Ok(false)
+                            }
+                            other=>other,
+                        };
                         wakes.refresh.insert(task.clone());
                         let again = queue.waiting.remove(&task) || queue.reconciling.contains_key(&task);
                         self.finish_task_dispatch(&mut queue, &mut wakes, task.clone(), dispatch, result).await?;

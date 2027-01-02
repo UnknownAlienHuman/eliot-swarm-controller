@@ -919,7 +919,6 @@ fn project_pending_commands(
                   WHERE w.agent=c.target AND w.start_command_id=c.id AND w.phase='creating'
                     AND c.verb='launch' AND a.state='created' AND a.generation=0
                     AND c.generation=a.generation AND w.target_generation=a.generation+1
-                    AND json_type(w.outcome,'$.native_git_write_dispatched')='false'
                     AND COALESCE(json_type(w.outcome,'$.cancel_requested'),'false')='false'),
                 (EXISTS(SELECT 1 FROM processes p WHERE p.owner='agent:a'||c.target||'#'||c.generation AND p.state IN ('running','unknown'))),
                 EXISTS(SELECT 1 FROM source_state s WHERE s.agent=c.target AND s.generation=c.generation
@@ -1542,11 +1541,11 @@ fn project_worktree_receipts(
         if let Some(start) = failed_start {
             if outcome["result"]["code"] == "dirty" {
                 let target = format!("a{agent}");
-                let discard = action(
-                    "discard",
+                let save = action(
+                    "save_and_remove",
                     "command.submit",
                     json!({
-                        "verb":"worktree.remove","target":target,"expected_generation":generation,"args":{"discard":true}
+                        "verb":"worktree.remove","target":target,"expected_generation":generation,"args":{}
                     }),
                 );
                 let mut held = item(
@@ -1557,17 +1556,18 @@ fn project_worktree_receipts(
                     since,
                     "dirty_workspace",
                     None,
-                    worktree_choices(discard, &worktree),
+                    vec![action("keep", "snooze", json!({})), save],
                 );
                 held.detail = Some(format!("Uncommitted changes: {worktree}"));
                 items.push(held);
                 continue;
             }
-            let Some(id) =
-                crate::Store::failed_worktree_removal_on(db, agent, generation, &start, &outcome)?
-            else {
+            let Some(id) = outcome["command_id"].as_str() else {
                 continue;
             };
+            if outcome["result"]["code"] == "busy" {
+                continue;
+            }
             let mut blocked = item(
                 OwnerInboxKind::Stuck,
                 format!("worktree-removal:a{agent}:g{generation}"),
@@ -1588,8 +1588,6 @@ fn project_worktree_receipts(
                 "Run swarm cmd show {id} to inspect the failed cleanup."
             ));
             blocked.blocks_work = true;
-            blocked.outcome_unknown =
-                result["state"] == "unknown" || outcome["native_git_write_dispatched"] != false;
             items.push(blocked);
             continue;
         }
@@ -1646,106 +1644,6 @@ fn project_worktree_receipts(
         items.push(missing);
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn archived_worktree_keeps_its_fenced_removal_visible() {
-    crate::store_regression_tests::register_test_harness_metadata();
-    let path = std::env::temp_dir().join(format!("swarm-removal-{}.db", ulid::Ulid::generate()));
-    let mut store = crate::Store::open(&path).unwrap();
-    let db = &store.connection;
-    // A legacy removal lacks start_command_id and generation on the marker.
-    db.execute_batch(
-        r#"INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
-               state,origin,observe_only,depth,control,created_at,updated_at,chat,project_scope,archived)
-           VALUES(1,2,'fixture','fixture','fixture','{}','stopped','native',0,0,'self',10,10,0,'fixture',1);
-           INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
-               args,state,outcome,created_at,updated_at,config_revision)
-           VALUES('start','owner','command.submit',zeroblob(32),1,2,'launch','{}','applied',NULL,10,10,0),
-                 ('remove','owner','command.submit',zeroblob(32),1,2,'worktree.remove',
-                  '{"target_generation":2}','failed',
-                  '{"stage":"removal","command_id":"remove","native_git_write_dispatched":true,
-                    "result":{"state":"failed","code":"unavailable"}}',20,20,0);
-           INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,repo_common_dir,
-               requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at,outcome)
-           SELECT 'agent:1',1,2,'start','fixture','repo','common','branch','base','path','[]','ready',20,outcome
-           FROM commands WHERE id='remove';"#,
-    ).unwrap();
-    let read = || {
-        let workspace = store.get_workspace("a1").unwrap().unwrap();
-        let id = store.failed_worktree_removal(&workspace).unwrap();
-        let item = project_item(db, OwnerInboxKind::Stuck, "worktree-removal:a1:g2", 30).unwrap();
-        (id, item)
-    };
-    let (id, item) = read();
-    assert_eq!(id.as_deref(), Some("remove"));
-    let item = item.unwrap();
-    assert!(item.outcome_unknown && item.blocks_work);
-    assert_eq!(item.choices.len(), 1);
-    assert_eq!(item.choices[0].method, "command.get");
-    assert_eq!(item.choices[0].args["id"], "remove");
-    db.execute(
-        r#"UPDATE commands SET args='{"target_generation":1}' WHERE id='remove'"#,
-        [],
-    )
-    .unwrap();
-    assert!(matches!(read(), (None, None)));
-    db.execute(
-        r#"UPDATE commands SET generation=1, args='{"target_generation":2}' WHERE id='remove'"#,
-        [],
-    )
-    .unwrap();
-    assert!(matches!(read(), (Some(_), Some(_))));
-    db.execute("UPDATE commands SET args='{}' WHERE id='remove'", [])
-        .unwrap();
-    assert!(matches!(read(), (None, None)));
-    db.execute("UPDATE commands SET generation=2 WHERE id='remove'", [])
-        .unwrap();
-    assert!(matches!(read(), (Some(_), Some(_))));
-    db.execute_batch(
-        "UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('false')) WHERE id='remove';
-         UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1;"
-    ).unwrap();
-    assert!(matches!(read(), (None, None)));
-    // A complete, no-write absence receipt leaves no owner entry.
-    db.execute_batch(
-        r#"UPDATE commands SET args='{"target_generation":2,"observe_missing":true}',
-           outcome=json_set(outcome,'$.start_command_id','start','$.generation',2,
-                '$.result.code','worktree_frozen_repository_absent') WHERE id='remove';"#,
-    )
-    .unwrap();
-    db.execute("UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1",[]).unwrap();
-    assert!(matches!(read(), (None, None)));
-    let mut items = Vec::new();
-    project_worktree_receipts(db, 30, &mut items, &[]).unwrap();
-    assert!(items.is_empty());
-    db.execute("UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('true')) WHERE id='remove'",[]).unwrap();
-    assert!(matches!(read(), (Some(_), Some(_))));
-    db.execute_batch(
-        "UPDATE commands SET outcome=json_set(outcome,'$.result.code','dirty') WHERE id='remove';
-         UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1;"
-    ).unwrap();
-    let dirty = project_item(db, OwnerInboxKind::CleanupWorktrees, "a1:g2", 30)
-        .unwrap()
-        .unwrap();
-    assert!(dirty.detail.unwrap().contains("path"));
-    assert_eq!(dirty.choices[0].choice, "keep");
-    assert_eq!(dirty.choices[1].choice, "discard");
-    for archived in [false, true] {
-        store
-            .archive_agent_tree(
-                &ulid::Ulid::from_parts(30, u128::from(archived)).to_string(),
-                "a1",
-                archived,
-                30,
-            )
-            .unwrap();
-        assert_eq!(store.get_agent("a1").unwrap().unwrap().archived, archived);
-        assert!(store.get_workspace("a1").unwrap().is_some());
-    }
-    drop(store);
-    std::fs::remove_file(path).unwrap();
 }
 
 fn project_holds(

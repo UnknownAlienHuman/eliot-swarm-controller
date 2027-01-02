@@ -177,8 +177,7 @@ pub(super) async fn resolve_send_config(
     store.send_effective_config(&command.id)
 }
 
-/// An empty grant on resume can leave the native thread's old roots in
-/// place. Never turn a managed branch verification failure into that request.
+/// Staging needs the checkout index and objects, regardless of the current branch.
 pub(super) async fn resolve_commit_roots(actor: &AgentActorConfig) -> Result<Vec<String>> {
     let agent = &actor.agent;
     if !crate::work_truth::needs_commit_roots(&agent.harness, &agent.profile_snapshot) {
@@ -194,33 +193,14 @@ pub(super) async fn resolve_commit_roots(actor: &AgentActorConfig) -> Result<Vec
         )
     })?;
     let path = workspace.to_owned();
-    let id = agent.id.clone();
-    let generation = agent.generation;
-    let branches = crate::common::read_snapshot(&state.projection_readers, move |store| {
-        let workspace = &path;
-        let Some((original_branch, _)) = store.worktree_branch_base(workspace)? else {
-            return Ok(None);
-        };
-        if store
-            .worktree_commit_namespace_owner(workspace, &id, generation)?
-            .is_none()
-        {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "workspace-write refused: managed checkout custody is unverified",
-            ));
-        }
-        let Some(branch) = store.worktree_ready_branch(workspace)? else {
-            // A ready, verified detached checkout has no branch to grant.
-            return Ok(None);
-        };
-        Ok(Some((branch, original_branch)))
+    let managed = crate::common::read_snapshot(&state.projection_readers, move |store| {
+        store.get_workspace_by_path(&path)
     })
     .await?;
-    let Some((branch, original_branch)) = branches else {
-        return Ok(Vec::new());
-    };
-    crate::work_truth::commit_roots(workspace, &branch, &original_branch).await
+    match managed {
+        Some(p) => crate::work_truth::commit_roots(workspace, &p.repo_common_dir).await,
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Effective model/effort overrides for a `resume` running under an

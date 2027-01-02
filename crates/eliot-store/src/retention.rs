@@ -1175,12 +1175,7 @@ fn command_tree_query(tree: &str) -> String {
                       AND EXISTS(SELECT 1 FROM projects a
                                  WHERE a.id=json_extract(c.args, '$.registered_project')
                                    AND a.start_command=c.id))
-                  OR (c.verb = 'worktree.remove' AND c.state = 'failed'
-                      AND (json_extract(c.outcome,'$.native_git_write_dispatched') = 1
-                        OR (json_extract(c.outcome,'$.native_git_write_dispatched') IS NULL
-                            AND COALESCE(json_extract(c.outcome,'$.result.code'),
-                                         json_extract(c.outcome,'$.code'))
-                                IN ('platform_io','store_io','source_integrity'))))
+                  OR EXISTS(SELECT 1 FROM workspaces w WHERE json_extract(w.outcome,'$.resume_previous.start_command_id')=c.id)
                   OR EXISTS(SELECT 1 FROM projects p WHERE p.launch_command = c.id)
                   OR EXISTS(SELECT 1 FROM git_integration_custody j WHERE j.command_id = c.id)),
 

@@ -20,6 +20,7 @@
 | Store: таблица, схема, admission, транзакция | [implementation/store.md](implementation/store.md), [implementation/core.md](implementation/core.md) |
 | Переход задачи, детектор, разбор, учёт расхода, gate | [implementation/task-controller.md](implementation/task-controller.md), [implementation/automata.md](implementation/automata.md), [implementation/config.md](implementation/config.md) |
 | Супервизия, захват, поколения, сверка | [implementation/daemon.md](implementation/daemon.md), [implementation/store.md](implementation/store.md) |
+| Workspace, worktree, чистка | [implementation/workspace.md](implementation/workspace.md), [implementation/integrator.md](implementation/integrator.md) |
 | Runtime агента, доставка сообщений | [implementation/runtime.md](implementation/runtime.md), [implementation/core.md](implementation/core.md) |
 | Интегратор: merge, проверки, push, чистка | [implementation/integrator.md](implementation/integrator.md), [implementation/plugins/checks.md](implementation/plugins/checks.md), [implementation/plugins/github.md](implementation/plugins/github.md) |
 | Хуки и доставка в ход | [implementation/hooks.md](implementation/hooks.md), [implementation/runtime.md](implementation/runtime.md), + плагин харнесса |
@@ -74,6 +75,7 @@
 | [implementation/security.md](implementation/security.md) | Секреты, права агентов и полномочия |
 | [implementation/store.md](implementation/store.md) | Store: единственная правда (eliot-store) |
 | [implementation/task-controller.md](implementation/task-controller.md) | Task controller: цикл задачи до готовности |
+| [implementation/workspace.md](implementation/workspace.md) | Workspace: рабочее дерево Agent, создание, продолжение, удаление |
 | [tools/README.md](tools/README.md) | Инструменты проверок |
 | `swarm-dev ratchet` | храповик: запрещённые рёбра крейтов |
 

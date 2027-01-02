@@ -25,7 +25,6 @@ pub use command_lifecycle::*;
 pub(crate) use commands::*;
 pub use connection::*;
 pub use drain::*;
-pub use event_reads::*;
 pub use events::*;
 pub use gates::*;
 pub use receipts::*;

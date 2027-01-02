@@ -28,15 +28,6 @@ impl<T> Change<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkspaceGitReservation {
-    Reserved,
-    Deferred,
-    /// A fresh ordinary removal was vetoed before recording a native effect.
-    OverlappingAgent,
-    MayHaveBegun,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchCommit {
     pub ack: BatchAck,

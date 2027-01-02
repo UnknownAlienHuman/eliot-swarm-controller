@@ -64,54 +64,11 @@ pub(crate) fn repo_git_write_conflicts_tx(
         return Ok(true);
     }
     tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1
-             FROM workspaces workspace
-             JOIN commands prior ON (
-                 (prior.verb = 'launch' AND prior.id = workspace.start_command_id)
-                 OR (prior.verb = 'worktree.remove' AND prior.target = workspace.agent)
-             )
-             WHERE prior.id <> ?1
-               AND workspace.repo_common_dir = ?2
-               AND (prior.verb <> 'worktree.remove'
-                    OR json_extract(prior.args, '$.target_generation') = workspace.target_generation)
-               AND (
-                   (json_extract(workspace.outcome, '$.native_git_write_dispatched') = 1
-                    AND workspace.phase IN ('creating','removing','unknown')
-                    AND ((prior.verb = 'launch'
-                          AND json_extract(workspace.outcome, '$.stage') = 'creation'
-                          AND NOT (COALESCE(json_extract(workspace.outcome, '$.reuse'), 0) = 1
-                                   AND json_type(workspace.outcome, '$.resume_previous') IS NOT NULL))
-                         OR (prior.verb = 'worktree.remove'
-                             AND json_extract(workspace.outcome, '$.stage') = 'removal'
-                             AND json_extract(workspace.outcome, '$.command_id') = prior.id)))
-                   OR (json_type(workspace.outcome, '$.native_git_write_dispatched') IS NULL
-                       AND workspace.phase IN ('creating','removing','unknown')
-                       AND ((prior.verb = 'launch'
-                             AND json_extract(workspace.outcome, '$.stage') = 'creation'
-                             AND NOT (COALESCE(json_extract(workspace.outcome, '$.reuse'), 0) = 1
-                                      AND json_type(workspace.outcome, '$.resume_previous') IS NOT NULL))
-                            OR (prior.verb = 'worktree.remove'
-                                AND workspace.phase IN ('removing','unknown')
-                                AND json_extract(workspace.outcome, '$.stage') = 'removal'
-                                AND json_extract(workspace.outcome, '$.command_id') = prior.id)))
-                   OR (prior.rowid < ?3
-                       AND prior.state IN ('accepted','queued','dispatched')
-                       AND ((prior.verb = 'launch'
-                             AND json_extract(workspace.outcome, '$.native_git_write_dispatched') = 0
-                             AND workspace.phase = 'creating'
-                             AND json_extract(workspace.outcome, '$.stage') = 'creation'
-                             AND json_extract(workspace.outcome, '$.reuse') IS NOT 1)
-                            OR (prior.verb = 'worktree.remove'
-                                AND ((prior.state IN ('accepted','queued')
-                                      AND workspace.phase IN ('ready','failed'))
-                                     OR (prior.state = 'dispatched'
-                                         AND json_extract(workspace.outcome, '$.native_git_write_dispatched') = 0
-                                         AND workspace.phase = 'removing'
-                                         AND json_extract(workspace.outcome, '$.stage') = 'removal'
-                                         AND json_extract(workspace.outcome, '$.command_id') = prior.id)))))
-               )
-         )",
+        "SELECT EXISTS(SELECT 1 FROM workspaces w JOIN commands c ON c.target=w.agent
+           WHERE w.repo_common_dir=?2 AND c.id<>?1
+             AND c.state IN ('accepted','queued','dispatched')
+             AND ((c.id=w.start_command_id AND w.phase='creating')
+                OR (c.verb='worktree.remove' AND (c.state='dispatched' OR c.rowid<?3))))",
         params![command_id, common_dir, current_rowid],
         |row| row.get(0),
     )

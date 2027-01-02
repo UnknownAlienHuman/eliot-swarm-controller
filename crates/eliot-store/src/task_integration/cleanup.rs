@@ -107,7 +107,9 @@ impl Store {
                 let dirty = error.code == ErrorCode::Dirty;
                 let wait = OwnerWait {
                     reason: if dirty { "task_cleanup_dirty_workspace".into() } else { format!("task_cleanup_{}",error.code.as_str()) },
-                    next_step: format!("{}. Swarm will retry on Task change or daemon start.", error.message),
+                    next_step: if error.code == ErrorCode::Busy {
+                        format!("{}. Swarm will retry on the next cleanup pass.", error.message)
+                    } else {format!("{}. Swarm will retry on Task change or daemon start.", error.message)},
                     next_at_ms: None,
                     owner_action: dirty.then(|| "Keep or discard the uncommitted files.".into()),
                 };

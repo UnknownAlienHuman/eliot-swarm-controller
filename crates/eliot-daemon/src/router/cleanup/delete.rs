@@ -26,7 +26,7 @@ impl Router {
         agents: Vec<Agent>,
     ) -> Result<RpcReply<AgentTreeResponse>> {
         let data = &self.inner.data_root;
-        // A busy or dirty checkout anywhere in the tree must leave every session intact.
+        // A busy checkout anywhere in the tree must leave every session intact.
         for agent in &agents {
             let Some(w) = self.inner.store.read(|s| s.get_workspace(&agent.id))? else {
                 continue;
@@ -34,23 +34,9 @@ impl Router {
             if w.phase == WorkspacePhase::Removed {
                 continue;
             }
-            let path = self
-                .inner
+            self.inner
                 .store
-                .read(|s| s.workspace_removal_eligibility(&agent.id, now_ms()))?
-                .worktree_path;
-            if crate::workspace_git::observe_worktree_absence(Path::new(&path))?.is_some() {
-                continue;
-            }
-            let status = crate::git_monitor::GitProbe::new()?
-                .scope_state(&path)
-                .await?;
-            if !status.changed.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::Dirty,
-                    format!("Uncommitted changes: {path}"),
-                ));
-            }
+                .read(|s| s.workspace_removal_eligibility(&agent.id))?;
         }
         for agent in agents.iter().rev() {
             // Workspace-bound readers need the checkout to open the session.

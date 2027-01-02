@@ -30,12 +30,6 @@ impl Repository {
     pub(crate) fn checkout_and_common(&self) -> Result<(String, String)> {
         Ok((path_text(&self.root)?, path_text(&self.common_dir)?))
     }
-
-    pub(super) fn same_identity(&self, other: &Self) -> bool {
-        git_path_matches(&self.root, &other.root)
-            && git_path_matches(&self.git_dir, &other.git_dir)
-            && git_path_matches(&self.common_dir, &other.common_dir)
-    }
 }
 
 pub(crate) fn git_path_matches(left: &Path, right: &Path) -> bool {
@@ -67,17 +61,14 @@ pub(crate) struct WorktreeEntry {
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
     pub(super) head: Option<String>,
-    pub(super) detached: bool,
-    pub(super) incomplete: bool,
-    pub(super) prunable: bool,
-    pub(super) locked: bool,
+    pub(super) initializing: bool,
 }
 
 pub(super) struct Subject {
-    pub(super) source: Repository,
     pub(super) target: Repository,
     pub(super) branch: Option<String>,
     pub(super) head: String,
+    pub(super) initializing: bool,
 }
 
 impl WorkspaceGit {
@@ -93,14 +84,10 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         deadline: Instant,
     ) -> Result<Option<String>> {
-        let subject = self
-            .subject_inner(preparation, Some(deadline), true)
-            .await?;
+        let subject = self.checkout(preparation, Some(deadline)).await?;
         if subject.branch.is_some() {
             return Ok(None);
         }
-        self.confirm_subject_mode(preparation, &subject, Some(deadline), true)
-            .await?;
         Ok(Some(subject.head))
     }
 
@@ -198,13 +185,16 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         deadline: Option<Instant>,
     ) -> Result<Repository> {
-        if !is_git_oid(&preparation.base_oid) {
-            return Err(problem(
-                ErrorCode::Invalid,
-                "workspace preparation omitted its exact frozen base",
-            ));
-        }
-        let source = self.repository(&preparation.repo_path, deadline).await?;
+        let path = if absent(Path::new(&preparation.repo_path))? {
+            // A child can outlive its parent's linked checkout.
+            Path::new(&preparation.repo_common_dir)
+                .parent()
+                .and_then(Path::to_str)
+                .ok_or_else(|| problem(ErrorCode::Unavailable, "Workspace repository is gone"))?
+        } else {
+            &preparation.repo_path
+        };
+        let source = self.repository(path, deadline).await?;
         verify_source_common_dir(&source, preparation)?;
         Ok(source)
     }
@@ -274,186 +264,70 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         deadline: Option<Instant>,
     ) -> Result<Subject> {
-        self.subject_inner(preparation, deadline, false).await
-    }
-
-    pub(super) async fn subject_inner(
-        &self,
-        preparation: &WorkspacePreparation,
-        deadline: Option<Instant>,
-        allow_branch_drift: bool,
-    ) -> Result<Subject> {
-        let (source, target_path) = self.checkout_paths(preparation, deadline).await?;
-        let entries = self.entries(&source.root, deadline).await?;
-        let mut matches = entries.iter().filter(|entry| entry.path == target_path);
-        let entry = matches.next().ok_or_else(|| {
-            problem(
-                ErrorCode::Unknown,
-                "workspace registration is absent or partial",
-            )
-        })?;
-        if matches.next().is_some()
-            || entry.incomplete
-            || (!allow_branch_drift && entry.detached != self.detached_cleanup.is_some())
-        {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "workspace registration is duplicate, locked, prunable, or incomplete",
-            ));
-        }
-        let subject = self
-            .linked_checkout(
-                preparation,
-                source,
-                &target_path,
-                deadline,
-                allow_branch_drift,
-            )
-            .await?;
-        if entry.head.as_deref() != Some(subject.head.as_str()) {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "workspace HEAD or registration head disagree",
-            ));
-        }
-        if entry.branch != subject.branch || entry.detached != subject.branch.is_none() {
+        let subject = self.checkout(preparation, deadline).await?;
+        let matches = match &self.detached_cleanup {
+            Some(expected) => subject.branch.is_none() && subject.head == *expected,
+            None => subject.branch == Some(branch_ref(&preparation.requested_branch)),
+        };
+        if !matches {
             return Err(problem(
                 ErrorCode::IdentityChanged,
                 &format!(
-                    "registered branch '{}' differs from observed HEAD branch '{}'",
-                    entry.branch.as_deref().unwrap_or("<detached>"),
-                    subject.branch.as_deref().unwrap_or("<detached>")
+                    "Switch back to '{}' before saving or removing this worktree",
+                    preparation.requested_branch
                 ),
             ));
         }
         Ok(subject)
     }
 
-    pub(super) async fn checkout_paths(
+    pub(crate) async fn registered_head(
         &self,
         preparation: &WorkspacePreparation,
-        deadline: Option<Instant>,
-    ) -> Result<(Repository, PathBuf)> {
-        let source = self.source(preparation, deadline).await?;
-        let target_path = destination_path(&preparation.worktree_path)?;
-        separate_target(&source, &target_path)?;
-        Ok((source, target_path))
+    ) -> Result<Option<String>> {
+        if absent(Path::new(&preparation.worktree_path))? {
+            return Ok(None);
+        }
+        Ok(Some(self.checkout(preparation, None).await?.head))
     }
 
-    pub(super) async fn linked_checkout(
+    pub(super) async fn checkout(
         &self,
         preparation: &WorkspacePreparation,
-        source: Repository,
-        target_path: &Path,
         deadline: Option<Instant>,
-        allow_branch_drift: bool,
     ) -> Result<Subject> {
-        let target = self.repository(&path_text(target_path)?, deadline).await?;
-        let registry_root = canonical_root(&path_text(&source.common_dir.join("worktrees"))?)?;
-        if target.common_dir != source.common_dir
-            || target.git_dir.parent() != Some(registry_root.as_path())
+        let source = self.source(preparation, deadline).await?;
+        let target = self
+            .repository(&preparation.worktree_path, deadline)
+            .await?;
+        if !git_path_matches(&target.common_dir, &source.common_dir)
+            || target.git_dir == target.common_dir
         {
             return Err(problem(
                 ErrorCode::IdentityChanged,
-                "workspace is not linked to the frozen source repository",
+                "Folder is not a linked worktree of this project",
             ));
         }
-        let back_pointer = metadata_line(&target.git_dir.join("gitdir"))?;
-        if destination_path(&back_pointer)? != target.root.join(".git") {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "workspace Git registration is not reciprocal",
-            ));
-        }
-        let symbolic = self
-            .git
-            .workspace_command(&target.root, &["symbolic-ref", "--quiet", "HEAD"], deadline)
-            .await?;
-        let branch = match symbolic.code {
-            0 => Some(line(&symbolic.stdout)?),
-            1 if symbolic.stdout.is_empty() => None,
-            _ => {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "workspace HEAD branch cannot be read",
-                ));
-            }
-        };
-        let head = self
-            .read_line(
-                &target.root,
-                &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
-                deadline,
-            )
-            .await?;
-        if !is_git_oid(&head) {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "workspace HEAD is malformed",
-            ));
-        }
-        let full_ref = branch_ref(&preparation.requested_branch);
-        let matches = match &self.detached_cleanup {
-            Some(expected) => branch.is_none() && head == *expected,
-            None => branch.as_deref() == Some(full_ref.as_str()),
-        };
-        if !allow_branch_drift && !matches {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                &format!(
-                    "workspace branch differs: original '{}' and observed '{}' at {}; preserve the current work and switch back to '{}' before retrying",
-                    preparation.requested_branch,
-                    branch
-                        .as_deref()
-                        .and_then(|branch| branch.strip_prefix("refs/heads/"))
-                        .unwrap_or("<detached>"),
-                    target.root.display(),
-                    preparation.requested_branch,
-                ),
-            ));
-        }
+        let entry = self
+            .entries(&source.root, deadline)
+            .await?
+            .into_iter()
+            .find(|entry| git_path_matches(&entry.path, &target.root))
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::IdentityChanged,
+                    "Git does not list this folder as a project worktree",
+                )
+            })?;
+        let head = entry
+            .head
+            .ok_or_else(|| problem(ErrorCode::Unavailable, "Worktree has no commit"))?;
         Ok(Subject {
-            source,
             target,
-            branch,
+            branch: entry.branch,
             head,
+            initializing: entry.initializing,
         })
-    }
-
-    pub(super) async fn confirm_subject(
-        &self,
-        preparation: &WorkspacePreparation,
-        before: &Subject,
-        deadline: Option<Instant>,
-    ) -> Result<()> {
-        self.confirm_subject_mode(preparation, before, deadline, false)
-            .await
-    }
-
-    pub(super) async fn confirm_subject_mode(
-        &self,
-        preparation: &WorkspacePreparation,
-        before: &Subject,
-        deadline: Option<Instant>,
-        allow_branch_drift: bool,
-    ) -> Result<()> {
-        let after = self
-            .subject_inner(preparation, deadline, allow_branch_drift)
-            .await?;
-        if before.source.root != after.source.root
-            || before.source.git_dir != after.source.git_dir
-            || before.source.common_dir != after.source.common_dir
-            || before.target.git_dir != after.target.git_dir
-            || before.target.root != after.target.root
-            || before.branch != after.branch
-            || before.head != after.head
-        {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "workspace identity changed during readback",
-            ));
-        }
-        Ok(())
     }
 
     pub(super) async fn validate_branch(&self, root: &Path, branch: &str) -> Result<()> {
@@ -551,43 +425,21 @@ impl WorkspaceGit {
                     )
                 })?;
             let mut entry = WorktreeEntry {
-                path: destination_path(path)?,
+                path: PathBuf::from(path),
                 branch: None,
                 head: None,
-                detached: false,
-                incomplete: false,
-                prunable: false,
-                locked: false,
+                initializing: false,
             };
             for field in fields {
                 if let Some(branch) = field.strip_prefix("branch ") {
-                    if entry.branch.replace(branch.to_owned()).is_some() {
-                        return Err(problem(
-                            ErrorCode::SourceIntegrity,
-                            "worktree registry repeats its branch",
-                        ));
-                    }
+                    entry.branch = Some(branch.to_owned());
                 } else if let Some(head) = field.strip_prefix("HEAD ") {
-                    if !is_git_oid(head) || entry.head.replace(head.to_owned()).is_some() {
-                        return Err(problem(
-                            ErrorCode::SourceIntegrity,
-                            "worktree registry HEAD is malformed",
-                        ));
+                    if !is_git_oid(head) {
+                        return Err(problem(ErrorCode::SourceIntegrity, "Invalid worktree HEAD"));
                     }
-                } else if field == "detached" {
-                    if std::mem::replace(&mut entry.detached, true) {
-                        return Err(problem(
-                            ErrorCode::SourceIntegrity,
-                            "worktree registry repeats detached HEAD",
-                        ));
-                    }
-                } else if matches!(field, "bare" | "locked" | "prunable")
-                    || field.starts_with("locked ")
-                    || field.starts_with("prunable ")
-                {
-                    entry.incomplete = true;
-                    entry.locked |= field == "locked" || field.starts_with("locked ");
-                    entry.prunable |= field == "prunable" || field.starts_with("prunable ");
+                    entry.head = Some(head.to_owned());
+                } else if field == "locked initializing" {
+                    entry.initializing = true;
                 }
             }
             entries.push(entry);

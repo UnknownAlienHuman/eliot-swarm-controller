@@ -168,6 +168,12 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
+        let _cleanup = match (request.verb.as_str(), request.target.as_deref()) {
+            ("worktree.remove" | "resume", Some(agent)) => {
+                Some(self.worktree_cleanup_lock(agent).await)
+            }
+            _ => None,
+        };
         if request.verb == "worktree.remove"
             && let Some(target) = request.target.as_deref()
             && let Some(workspace) = self.inner.store.read(|store| store.get_workspace(target))?

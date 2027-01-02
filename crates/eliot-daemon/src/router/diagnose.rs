@@ -719,64 +719,8 @@ fn worktree_removal_problem(outcome: Option<&Value>, at: i64) -> Option<Diagnose
     }
     let mut step = command_outcome_step(Some(result), at);
     step.kind = "worktree.remove".to_owned();
-    if step.origin.is_none()
-        && (result["state"] == "failed" || result["code"] == "workspace_git_drain_unknown")
-    {
-        step.origin = Some("swarm".to_owned());
-    }
-    if result["state"] == "failed" {
-        let next = match outcome["native_git_write_dispatched"].as_bool() {
-            Some(false)
-                if result["code"] == crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT =>
-            {
-                "Restore the original checkout and Git common directory at their recorded paths before retrying."
-            }
-            Some(false) if result["where"] == "daemon.workspace.remove.worktree_parent" => {
-                "The worktree's parent directory cannot be read. Restore the daemon's read access to it."
-            }
-            Some(false) if result["where"] == "daemon.workspace.remove.writer_custody" => {
-                "Settle the process, source or native session that still holds this workspace. If the worktree stays registered after that, run swarm worktree remove for this Agent."
-            }
-            Some(true) if result["where"] == "daemon.workspace.remove.archive_ref" => {
-                "A Git write may have run. Inspect the archive ref, branch tip and worktree registration. Do not repeat an unresolved removal."
-            }
-            _ => return Some(step),
-        };
-        step.message = Some(match step.message.filter(|text| !text.is_empty()) {
-            Some(prior) => {
-                let prior = bound_chars(&prior, 1024 - next.len() - " Next: ".len());
-                format!("{prior} Next: {next}")
-            }
-            None => next.to_owned(),
-        });
-    }
+    step.origin.get_or_insert_with(|| "swarm".to_owned());
     Some(step)
-}
-
-#[cfg(test)]
-#[test]
-fn worktree_diagnosis_distinguishes_missing_source_from_uncertain_write() {
-    let mut marker = serde_json::json!({
-        "stage":"removal", "native_git_write_dispatched":false,
-        "result":{"state":"failed","code":crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT,
-                  "message":"Missing source."}
-    });
-    let message = |value: &Value| {
-        worktree_removal_problem(Some(value), 1)
-            .unwrap()
-            .message
-            .unwrap()
-    };
-    assert!(message(&marker).starts_with("Missing source. Next: Restore"));
-    marker["native_git_write_dispatched"] = Value::Bool(true);
-    assert_eq!(message(&marker), "Missing source.");
-    marker["result"] = serde_json::json!({"state":"failed","code":"unavailable",
-        "where":"daemon.workspace.remove.archive_ref","message":"Я".repeat(1024)});
-    let diagnosis = message(&marker);
-    assert_eq!(diagnosis.chars().count(), 1024);
-    assert!(diagnosis.contains("Inspect the archive ref"));
-    marker["result"]["state"] = Value::from("unknown");
-    assert_eq!(message(&marker), "Я".repeat(1024));
 }
 
 /// Core policy for the `why` projection: unmapped native errors stay

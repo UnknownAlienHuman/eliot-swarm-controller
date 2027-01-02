@@ -1,29 +1,24 @@
-//! Managed-worktree orchestration. Store owns intent; setup owns verification;
-//! workspace_git owns Git identity/readback. Only this module runs their mutators.
+//! Manage Agent and Task Git worktrees, setup and cancellation.
 
 use crate::{
     bus::Bus,
     common::now_ms,
-    git_monitor::reject_links,
     monitor::{Monitoring, WorkspaceProcessContext},
     redaction::SecretSet,
     scripts::process::GitProcess,
     setup,
     workspace_git::{
-        MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, confirm_worktree_absence,
-        frozen_worktree_repository_absent, observe_worktree_absence, require_managed_cleanup_path,
+        WorkspaceGit, frozen_worktree_repository_absent, require_managed_cleanup_path,
     },
 };
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 use eliot_core::{
     Agent, Command as CoreCommand, CommandState, Error, ProcessSample, ProcessSnapshot,
-    ProcessState, Result, SecretPolicy, SubmitCommand, WorkspaceCancelOutcome,
-    WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput,
-    WorkspaceRemovalOutcome, WorkspaceSetupOutcome,
+    ProcessState, Result, SecretPolicy, WorkspacePhase, WorkspacePreparation,
+    WorkspacePreparationInput, WorkspaceRemovalOutcome,
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::WorkspaceGitReservation;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -42,7 +37,7 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
+    sync::{Mutex as AsyncMutex, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use ulid::Ulid;
@@ -61,108 +56,23 @@ struct Key {
     target_generation: i64,
 }
 
-#[derive(Default)]
 struct Slot {
-    gate: Arc<AsyncMutex<()>>,
     operation: AsyncMutex<()>,
-    active: Mutex<Option<ActiveRun>>,
-    last: Mutex<Option<RunResult>>,
-    removal: Mutex<Option<RemovalProgress>>,
-}
-
-struct RemovalProgress {
-    command_id: String,
-    may_have_begun: bool,
-}
-
-impl Slot {
-    fn begin_removal(&self, command_id: &str, preparation: &WorkspacePreparation) {
-        let mut removal = self.removal.lock_recover();
-        if removal
-            .as_ref()
-            .is_none_or(|state| state.command_id != command_id)
-        {
-            let may_have_begun = removal.as_ref().is_some_and(|state| state.may_have_begun)
-                || native_removal_may_have_begun(preparation);
-            *removal = Some(RemovalProgress {
-                command_id: command_id.to_owned(),
-                may_have_begun,
-            });
-        }
-    }
-
-    fn note_removal_effect(&self, command_id: &str) {
-        *self.removal.lock_recover() = Some(RemovalProgress {
-            command_id: command_id.to_owned(),
-            may_have_begun: true,
-        });
-    }
-
-    fn removal_may_have_begun(&self, command_id: &str, preparation: &WorkspacePreparation) -> bool {
-        if preparation.phase != WorkspacePhase::Removing {
-            return true;
-        }
-        self.removal
-            .lock_recover()
-            .as_ref()
-            .filter(|state| state.command_id == command_id)
-            .map_or_else(
-                || native_removal_may_have_begun(preparation),
-                |state| state.may_have_begun,
-            )
-    }
-
-    fn refuse_removal(
-        &self,
-        command_id: &str,
-        preparation: &WorkspacePreparation,
-        code: &str,
-        message: &str,
-        location: &str,
-    ) -> WorkspaceRemovalOutcome {
-        if self.removal_may_have_begun(command_id, preparation) {
-            removal_unknown("workspace_removal_may_have_begun")
-        } else {
-            removal_refused(code, message, location)
-        }
-    }
-}
-
-#[derive(Clone)]
-struct ActiveRun {
     cancel: watch::Sender<bool>,
-    done: watch::Receiver<Option<RunResult>>,
 }
-
-#[derive(Clone, Copy)]
-enum RunState {
-    Exited(i32),
-    Interrupted,
-}
-
-#[derive(Clone, Copy)]
-struct RunResult {
-    state: RunState,
-    // Empty known owned scope, not a universal descendant-exit proof on Unix.
-    quiescent: bool,
-    code: &'static str,
+impl Slot {
+    fn stopped(&self) -> bool {
+        *self.cancel.borrow()
+    }
 }
 
 #[derive(Clone, Copy)]
 enum CheckoutOwner<'a> {
-    Agent(&'a Arc<Slot>),
+    Agent(&'a Slot),
     Attempt(
         &'a eliot_core::CommandScope,
         Option<&'a eliot_core::ProcessIdentity>,
     ),
-}
-
-enum WorkspaceRun<'a> {
-    Ordinary,
-    Removal {
-        preparation: &'a WorkspacePreparation,
-        launch_tip: &'a str,
-    },
 }
 
 struct State {
@@ -174,9 +84,8 @@ struct State {
     secrets: SecretSet,
     progress: watch::Sender<u64>,
     monitoring: Monitoring,
-    slots: Mutex<HashMap<Key, Arc<Slot>>>,
+    slots: Mutex<HashMap<Key, Weak<Slot>>>,
     check_locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
-    startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
 }
 
@@ -228,7 +137,6 @@ impl WorkspaceManager {
                 monitoring,
                 slots: Mutex::new(HashMap::new()),
                 check_locks: Mutex::default(),
-                startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
             }),
         }
@@ -325,1017 +233,312 @@ impl WorkspaceManager {
         Ok(input)
     }
 
-    pub(crate) async fn prepare(
-        &self,
-        command_id: &str,
-        stand_store_root: Option<&Path>,
-    ) -> Result<()> {
-        let Some((_, preparation)) = self.start(command_id).await? else {
+    pub(crate) async fn prepare(&self, id: &str, stand_store_root: Option<&Path>) -> Result<()> {
+        let Some((agent, p)) = self.start(id).await? else {
             return Ok(());
         };
-        let result = self
-            .prepare_workspace(command_id, &preparation, stand_store_root)
-            .await;
-        self.retire_slots(&preparation.agent).await;
-        result
-    }
-
-    async fn inspect_resume_git(
-        &self,
-        git: &WorkspaceGit,
-        preparation: &WorkspacePreparation,
-    ) -> WorkspaceCreationOutcome {
-        let prior_generation = preparation.target_generation.saturating_sub(1);
-        let prior_drift = match preparation.marker().previous_creation() {
-            Some(WorkspaceCreationOutcome::Verified { branch_drift, .. }) => branch_drift,
-            _ => None,
-        };
-        git.inspect_resume_retained(
-            preparation,
-            prior_drift.as_deref(),
-            |branch, observed_at| async move {
-                self.inner.store.read(|snapshot| {
-                    snapshot.native_branch_switch_candidates(
-                        &preparation.agent,
-                        prior_generation,
-                        &preparation.worktree_path,
-                        &branch,
-                        observed_at,
-                    )
-                })
-            },
-        )
-        .await
-    }
-
-    async fn prepare_workspace(
-        &self,
-        command_id: &str,
-        preparation: &WorkspacePreparation,
-        stand_store_root: Option<&Path>,
-    ) -> Result<()> {
-        let slot = self.register_slot(preparation).await?;
+        let slot = self.slot(&p);
         let _operation = slot.operation.lock().await;
         let git = WorkspaceGit::new()?;
-        let mut verified_ready = None;
-        loop {
-            let Some((agent, current)) = self.start(command_id).await? else {
-                return Err(problem(
-                    ErrorCode::StaleGeneration,
-                    "workspace preparation disappeared",
-                ));
-            };
-            require_same(preparation, &current)?;
-            let marker = current.marker();
-            if marker.cancel_requested == Some(true) {
-                return Err(problem(
-                    ErrorCode::BadState,
-                    "workspace cancellation is pending",
-                ));
-            }
-            match current.phase {
-                WorkspacePhase::Ready => {
-                    if verified_ready.as_ref() != Some(&current)
-                        && let Err(error) = self
-                            .prepare_checkout(&git, &current, CheckoutOwner::Agent(&slot))
-                            .await
-                    {
-                        if agent.generation > 0 {
-                            return Err(error);
-                        }
-                        return Err(problem(
-                            ErrorCode::Unknown,
-                            "ready workspace identity is unavailable",
-                        ));
-                    }
-                    let _gate = slot.gate.clone().lock_owned().await;
-                    self.require_current(&current, WorkspacePhase::Ready)
-                        .await?;
-                    self.check_managed_worktree_acl(&current).await?;
-                    return Ok(());
-                }
-                WorkspacePhase::Creating => {
-                    let reuse = current.marker().reuse.ok_or_else(|| {
-                        problem(
-                            ErrorCode::Unknown,
-                            "workspace creation does not match its start",
-                        )
-                    })?;
-                    let (outcome, created_here) = if reuse {
-                        (self.inspect_resume_git(&git, &current).await, false)
-                    } else {
-                        let Some(result) = self
-                            .prepare_checkout(&git, &current, CheckoutOwner::Agent(&slot))
-                            .await?
-                        else {
-                            continue;
-                        };
-                        result
-                    };
-                    let _gate = slot.gate.clone().lock_owned().await;
-                    self.require_current(&current, WorkspacePhase::Creating)
-                        .await?;
-                    let failure = workspace_creation_error(&outcome);
-                    // A resume only reads the retained checkout. Its failed
-                    // readback refuses this attempt before any write or setup.
-                    if reuse && let Some(error) = failure {
-                        return Err(error);
-                    }
-
-                    let change = self.inner.store.write(|s, now| {
-                        s.settle_workspace_creation(
-                            command_id,
-                            current.target_generation,
-                            outcome,
-                            now,
-                        )
-                    })?;
-                    self.publish(&change.events);
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
-                    // Creation already confirmed Git identity after checking the
-                    // new checkout. Reuse that proof only for this exact Ready
-                    // record, while this preparation still owns the operation.
-                    if created_here && change.value.phase == WorkspacePhase::Ready {
-                        verified_ready = Some(change.value);
-                    }
-                }
-                WorkspacePhase::SetupReady => {
-                    // Every persisted successful predecessor is identity-checked without
-                    // requiring a pristine worktree or resetting the next setup index.
-                    if !matches!(
-                        git.inspect_retained(&current).await,
-                        WorkspaceCreationOutcome::Verified { .. }
-                    ) {
-                        return Err(problem(
-                            ErrorCode::Unknown,
-                            "workspace identity changed before setup",
-                        ));
-                    }
-                    let gate = slot.gate.clone().lock_owned().await;
-                    self.require_current(&current, WorkspacePhase::SetupReady)
-                        .await?;
-                    self.check_managed_worktree_acl(&current).await?;
-                    let entry = current
-                        .frozen_setup
-                        .get(current.setup_index)
-                        .ok_or_else(|| {
-                            problem(
-                                ErrorCode::SourceIntegrity,
-                                "workspace setup index is invalid",
-                            )
-                        })?;
-                    {
-                        let change = self.inner.store.write(|s, now| {
-                            s.begin_workspace_setup(
-                                command_id,
-                                current.target_generation,
-                                current.setup_index,
-                                now,
-                            )
-                        })?;
-                        self.publish(&change.events);
-                        if change.value.phase != WorkspacePhase::SetupRunning {
-                            return Err(problem(
-                                ErrorCode::Failed,
-                                "frozen setup source is no longer ready; setup was not started",
-                            ));
-                        }
-                    }
-                    // No Store lock is held while reading/verifying frozen files.
-                    let verified = crate::runtime_temp::prepare(
-                        &self.inner.data_root,
-                        &format!("{}-{}", current.agent, current.target_generation),
-                    )
-                    .and_then(|temp| {
-                        build_setup_environment(
-                            &agent.profile_snapshot,
-                            &current.agent,
-                            current.target_generation,
-                            stand_store_root,
-                            temp.as_deref(),
-                        )
-                    })
-                    .and_then(|environment| {
-                        setup::verify_command(
-                            entry,
-                            Path::new(&current.worktree_path),
-                            &environment,
-                        )
-                    });
-                    let command = match verified {
-                        Ok(command) => command,
-                        Err(_) => {
-                            let change = self.inner.store.write(|s, now| {
-                                s.settle_workspace_setup(
-                                    command_id,
-                                    current.target_generation,
-                                    current.setup_index,
-                                    WorkspaceSetupOutcome::NotStarted {
-                                        code: "setup_verification_failed".to_owned(),
-                                        message: "frozen setup verification failed before spawn"
-                                            .to_owned(),
-                                    },
-                                    now,
-                                )
-                            })?;
-                            self.publish(&change.events);
-                            return Err(problem(
-                                ErrorCode::Failed,
-                                "frozen setup command was not started",
-                            ));
-                        }
-                    };
-                    let result = self
-                        .run_owned(
-                            &slot,
-                            command,
-                            Instant::now() + Duration::from_millis(entry.timeout_ms),
-                            gate,
-                            WorkspaceProcessContext::new(
-                                &current,
-                                command_id,
-                                "setup",
-                                Some(current.setup_index),
-                            ),
-                            WorkspaceRun::Ordinary,
-                        )
-                        .await;
-                    let _gate = slot.gate.clone().lock_owned().await;
-                    let (_, fresh) = self.start(command_id).await?.ok_or_else(|| {
-                        problem(ErrorCode::NotFound, "workspace preparation disappeared")
-                    })?;
-                    require_same(&current, &fresh)?;
-                    if fresh.marker().cancel_requested == Some(true) {
-                        return Err(problem(
-                            ErrorCode::BadState,
-                            "workspace cancellation is pending",
-                        ));
-                    }
-                    let outcome = match result.state {
-                        RunState::Exited(0) if result.quiescent => WorkspaceSetupOutcome::Succeeded,
-                        RunState::Exited(exit_code) if result.quiescent => {
-                            WorkspaceSetupOutcome::Failed { exit_code }
-                        }
-                        _ => WorkspaceSetupOutcome::Unknown {
-                            code: result.code.to_owned(),
-                            message: "setup completion or child quiescence is unknown".to_owned(),
-                        },
-                    };
-
-                    let change = self.inner.store.write(|s, now| {
-                        s.settle_workspace_setup(
-                            command_id,
-                            current.target_generation,
-                            current.setup_index,
-                            outcome,
-                            now,
-                        )
-                    })?;
-                    self.publish(&change.events);
-                    if matches!(
-                        change.value.phase,
-                        WorkspacePhase::Unknown | WorkspacePhase::Failed
-                    ) {
-                        return Err(problem(
-                            if change.value.phase == WorkspacePhase::Unknown {
-                                ErrorCode::Unknown
-                            } else {
-                                ErrorCode::Failed
-                            },
-                            "workspace setup did not establish readiness",
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(problem(
-                        ErrorCode::Unknown,
-                        "workspace phase does not authorize preparation replay",
-                    ));
-                }
-            }
+        let result = self
+            .prepare_agent(&git, &agent, &p, &slot, stand_store_root)
+            .await;
+        if slot.stopped() || p.stop_command_id().is_some() {
+            return Err(problem(ErrorCode::Cancelled, "Workspace start was stopped"));
         }
-    }
-
-    pub(crate) async fn remove(&self, command: &CoreCommand) -> Result<Value> {
-        let agent = command
-            .target
-            .as_deref()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "workspace removal has no Agent"))?;
-        let preparation = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_workspace(agent))?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "managed workspace was not found"))?;
-        let result = self.remove_workspace(command, &preparation).await;
-        self.retire_slots(agent).await;
+        if p.phase == WorkspacePhase::Creating && (!p.reuse() || result.is_ok()) {
+            let change = self.inner.store.write(|s, now| {
+                s.settle_workspace_creation(id, p.target_generation, result.clone(), now)
+            })?;
+            self.publish(&change.events);
+        }
         result
     }
 
-    /// Unknown Task custody permits readback after mutator exit, never another
-    /// create. Only a revoked start can settle an absent checkout as removed.
+    async fn prepare_agent(
+        &self,
+        git: &WorkspaceGit,
+        agent: &Agent,
+        p: &WorkspacePreparation,
+        slot: &Slot,
+        stand_store_root: Option<&Path>,
+    ) -> Result<()> {
+        if self.inner.startup_closed.load(Ordering::SeqCst) || p.stop_command_id().is_some() {
+            return Err(problem(ErrorCode::Cancelled, "Workspace start was stopped"));
+        }
+        self.prepare_checkout(git, p, CheckoutOwner::Agent(slot))
+            .await?;
+        let fresh = p.phase == WorkspacePhase::Creating && !p.reuse();
+        let result = async {
+            self.check_managed_worktree_acl(p).await?;
+            if !fresh || p.frozen_setup.is_empty() {
+                return Ok(());
+            }
+            let temp = crate::runtime_temp::prepare(
+                &self.inner.data_root,
+                &format!("{}-{}", p.agent, p.target_generation),
+            )?;
+            let environment = build_setup_environment(
+                &agent.profile_snapshot,
+                &p.agent,
+                p.target_generation,
+                stand_store_root,
+                temp.as_deref(),
+            )?;
+            for (index, entry) in p.frozen_setup.iter().enumerate() {
+                let command =
+                    setup::verify_command(entry, Path::new(&p.worktree_path), &environment)?;
+                self.run_owned(
+                    slot,
+                    command,
+                    Duration::from_millis(entry.timeout_ms),
+                    WorkspaceProcessContext::new(p, &p.start_command_id, "setup", Some(index)),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if fresh && result.is_err() && !slot.stopped() {
+            let _repo = self.check_lock(&p.repo_common_dir).lock_owned().await;
+            // Only a newly-created, still unused checkout is ours to roll back.
+            if git.task_result_head(p).await.as_deref() == Ok(p.base_oid.as_str())
+                && let Ok(command) = git.prepare_remove(p, true).await
+                && self
+                    .run_owned(
+                        slot,
+                        command,
+                        git_timeout(),
+                        WorkspaceProcessContext::new(
+                            p,
+                            &p.start_command_id,
+                            "workspace_rollback",
+                            None,
+                        ),
+                    )
+                    .await
+                    .is_ok()
+            {
+                let _ = git.drop_new_branch(p).await;
+            }
+        }
+        result
+    }
+
     async fn prepare_checkout(
         &self,
         git: &WorkspaceGit,
-        current: &WorkspacePreparation,
+        p: &WorkspacePreparation,
         owner: CheckoutOwner<'_>,
-    ) -> Result<Option<(WorkspaceCreationOutcome, bool)>> {
-        let (outcome, created) = match (current.phase, owner) {
-            (WorkspacePhase::Ready, _) => {
-                return Ok(Some((self.verify_ready_start(git, current).await?, false)));
-            }
-            (WorkspacePhase::Creating, _) => {
-                let Some(result) = self.create_workspace(git, current, owner).await? else {
-                    return Ok(None);
-                };
-                result
-            }
-            (WorkspacePhase::Unknown, CheckoutOwner::Attempt(_, prior)) => {
-                let readback = git.inspect(current).await;
-                if prior.is_none() || !matches!(readback, WorkspaceCreationOutcome::Verified { .. })
-                {
-                    return Err(problem(
-                        ErrorCode::ProcessCustodyUnproven,
-                        "Task Workspace needs verified creation and mutator custody",
-                    ));
-                }
-                (readback, false)
-            }
-            _ => {
+    ) -> Result<String> {
+        let _repo = self.check_lock(&p.repo_common_dir).lock_owned().await;
+        require_managed_cleanup_path(&self.inner.data_root, Path::new(&p.worktree_path))?;
+        let resume = p.phase == WorkspacePhase::Ready || p.reuse();
+        let present = Path::new(&p.worktree_path)
+            .try_exists()
+            .map_err(|_| problem(ErrorCode::Unavailable, "Cannot access worktree"))?;
+        // The Agent name is finalized after launch admission. Don't adopt a
+        // pre-existing checkout or branch on the first add, even at the base.
+        let continuing = resume
+            || match owner {
+                CheckoutOwner::Attempt(_, prior) => prior.is_some(),
+                CheckoutOwner::Agent(_) => self.inner.store.read(|s| {
+                    Ok(s.list_source_states(&p.agent, p.target_generation)?
+                        .iter()
+                        .any(|row| row["source"] == "workspace_process"))
+                })?,
+            };
+        let head = if present {
+            if !continuing {
                 return Err(problem(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Workspace needs reconciliation",
+                    ErrorCode::AlreadyExists,
+                    "Workspace folder already exists",
                 ));
             }
-        };
-        if let CheckoutOwner::Attempt(scope, _) = owner {
-            let (_, identity) = verified_checkout(&outcome)?;
-            self.inner
-                .store
-                .write(|s, now| s.confirm_task_workspace(scope, identity, now))?;
-        }
-        Ok(Some((outcome, created)))
-    }
-
-    /// A single create/readback boundary. Agent commands reserve the repository
-    /// lane and can roll back an unverified checkout. Task starts instead keep
-    /// the exact mutator in durable custody for stop/restart reconciliation.
-    async fn create_workspace(
-        &self,
-        git: &WorkspaceGit,
-        current: &WorkspacePreparation,
-        owner: CheckoutOwner<'_>,
-    ) -> Result<Option<(WorkspaceCreationOutcome, bool)>> {
-        let command_id = &current.start_command_id;
-        if let CheckoutOwner::Attempt(scope, prior) = owner {
-            match git.inspect(current).await {
-                WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => {
+            git.finish_add(p).await?
+        } else {
+            let source = git.source(p, None).await?;
+            let tip = git
+                .branch_oid(&source.root, &p.requested_branch, None)
+                .await?;
+            if resume && tip.is_none() {
+                return Err(problem(
+                    ErrorCode::NotFound,
+                    &format!("Worktree and branch '{}' are both gone", p.requested_branch),
+                ));
+            }
+            if !resume
+                && tip
+                    .as_ref()
+                    .is_some_and(|oid| !continuing || oid != &p.base_oid)
+            {
+                return Err(problem(
+                    ErrorCode::AlreadyExists,
+                    "Requested branch already exists",
+                ));
+            }
+            let command = git.prepare_create(p, tip.is_some()).await?;
+            let added = match owner {
+                CheckoutOwner::Attempt(scope, prior) => {
                     if let Some(identity) = prior {
                         self.inner
                             .store
                             .write(|s, now| s.clear_task_workspace_process(scope, identity, now))?;
                     }
+                    self.run_attempt_mutator(
+                        scope,
+                        #[cfg(windows)]
+                        &p.start_command_id,
+                        command,
+                    )
+                    .await
                 }
-                outcome => return Ok(Some((outcome, false))),
-            }
-        }
-        // Command construction has no Git write; the manager remains the
-        // sole owner that dispatches the worktree mutator.
-        let command = match git.prepare_create(current).await {
-            Ok(command) => command,
-            Err(error) => {
-                let CheckoutOwner::Agent(slot) = owner else {
-                    return Err(error);
-                };
-                let outcome = if !self.git_write_never_dispatched(slot, current).await? {
-                    git.inspect(current).await
-                } else if error.code == ErrorCode::AlreadyExists {
-                    target_exists_refusal(&error)
-                } else {
-                    WorkspaceCreationOutcome::Failed {
-                        code: error.code.as_str().to_owned(),
-                        message: *error.message,
-                        failure_where: Some("store.dispatch.workspace_gate".to_owned()),
-                        origin: Some(eliot_core::FailureOrigin::Swarm),
-                        origin_evidence: Some("Git creation did not dispatch".to_owned()),
-                    }
-                };
-                return Ok(Some((outcome, false)));
-            }
-        };
-        let (slot, result) = match owner {
-            CheckoutOwner::Agent(slot) => {
-                let gate = slot.gate.clone().lock_owned().await;
-                self.require_current(current, WorkspacePhase::Creating)
-                    .await?;
-                let mut progress = self.inner.progress.subscribe();
-                let observed_progress = *progress.borrow_and_update();
-                let reservation = self
-                    .inner
-                    .store
-                    .write(|s, now| s.begin_workspace_git_effect(command_id, current, None, now))?;
-                match reservation {
-                    WorkspaceGitReservation::Reserved => {
-                        let result = self
-                            .run_owned(
-                                slot,
-                                command,
-                                Instant::now()
-                                    + Duration::from_secs(
-                                        crate::config::external_timings().git_secs,
-                                    ),
-                                gate,
-                                WorkspaceProcessContext::new(
-                                    current,
-                                    command_id,
-                                    "workspace_create",
-                                    None,
-                                ),
-                                WorkspaceRun::Ordinary,
-                            )
-                            .await;
-                        (Some(slot), result)
-                    }
-                    WorkspaceGitReservation::Deferred => {
-                        drop(gate);
-                        wait_for_git_write_progress(&mut progress, observed_progress).await;
-                        return Ok(None);
-                    }
-                    WorkspaceGitReservation::OverlappingAgent => {
-                        return Ok(Some((
-                            creation_unknown("workspace_git_reservation_mismatch"),
-                            false,
-                        )));
-                    }
-                    WorkspaceGitReservation::MayHaveBegun => {
-                        drop(gate);
-                        let outcome = if workspace_git_effect_quiescent(slot) {
-                            git.inspect(current).await
-                        } else {
-                            creation_unknown("workspace_git_custody_unknown")
-                        };
-                        return Ok(Some((outcome, false)));
-                    }
+                CheckoutOwner::Agent(slot) => {
+                    self.run_owned(
+                        slot,
+                        command,
+                        git_timeout(),
+                        WorkspaceProcessContext::new(
+                            p,
+                            &p.start_command_id,
+                            "workspace_create",
+                            None,
+                        ),
+                    )
+                    .await
                 }
-            }
-            CheckoutOwner::Attempt(scope, _) => {
-                self.run_attempt_mutator(
-                    scope,
-                    #[cfg(windows)]
-                    command_id,
-                    command,
-                )
-                .await?;
-                (
-                    None,
-                    RunResult {
-                        state: RunState::Exited(0),
-                        quiescent: true,
-                        code: "workspace_create",
-                    },
-                )
-            }
-        };
-        let outcome = self
-            .finish_workspace_create(git, slot, current, result)
-            .await?;
-        let created = matches!(outcome, WorkspaceCreationOutcome::Verified { .. });
-        Ok(Some((outcome, created)))
-    }
-
-    async fn finish_workspace_create(
-        &self,
-        git: &WorkspaceGit,
-        slot: Option<&Arc<Slot>>,
-        preparation: &WorkspacePreparation,
-        result: RunResult,
-    ) -> Result<WorkspaceCreationOutcome> {
-        if !result.quiescent {
-            return Ok(creation_unknown(result.code));
-        }
-        #[cfg(windows)]
-        let created_identity = matches!(result.state, RunState::Exited(0))
-            .then(|| crate::workspace_git::worktree_directory_identity(preparation).ok())
-            .flatten();
-        let mut outcome = git.inspect(preparation).await;
-        let mut verification_error = match &outcome {
-            WorkspaceCreationOutcome::Unknown { message, .. } => Some(message.clone()),
-            _ => None,
-        };
-        // Both owners protect the new directory before confirming it. Only
-        // Agent commands own rollback. An Attempt retains custody on error.
-        if matches!(outcome, WorkspaceCreationOutcome::Verified { .. })
-            && let Err(error) = crate::platform::data_dir::protect_new_managed_dir(Path::new(
-                &preparation.worktree_path,
-            ))
-        {
-            if slot.is_none() {
+            };
+            if let Err(error) = added {
+                if tip.is_none()
+                    && error.code == ErrorCode::Failed
+                    && !Path::new(&p.worktree_path).exists()
+                {
+                    let _ = git.drop_new_branch(p).await;
+                }
                 return Err(error);
             }
-            verification_error = Some(format!(
-                "the created worktree could not be secured: {}",
-                error.message
+            crate::platform::data_dir::protect_new_managed_dir(Path::new(&p.worktree_path))?;
+            tip.unwrap_or_else(|| p.base_oid.clone())
+        };
+        if let CheckoutOwner::Attempt(scope, _) = owner
+            && (p.phase != WorkspacePhase::Ready || !present)
+        {
+            self.inner
+                .store
+                .write(|s, now| s.confirm_task_workspace(scope, now))?;
+        }
+        Ok(head)
+    }
+
+    pub(crate) async fn remove(&self, command: &CoreCommand) -> Result<()> {
+        let agent = command
+            .target
+            .as_deref()
+            .ok_or_else(|| problem(ErrorCode::Invalid, "Removal has no Agent"))?;
+        let p = self
+            .inner
+            .store
+            .read(|s| s.get_workspace(agent))?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "Managed workspace not found"))?;
+        let slot = self.slot(&p);
+        let _operation = slot.operation.lock().await;
+        let _repo = self.check_lock(&p.repo_common_dir).lock_owned().await;
+        if p.removal_id() != Some(&command.id) || p.phase != WorkspacePhase::Removing {
+            return Err(problem(
+                ErrorCode::BadState,
+                "Worktree is not pending removal",
             ));
         }
-        #[cfg(windows)]
-        if verification_error.is_none()
-            && let WorkspaceCreationOutcome::Verified {
-                worktree_identity, ..
-            } = &mut outcome
-        {
-            *worktree_identity = created_identity.filter(|expected| {
-                crate::workspace_git::worktree_directory_identity(preparation)
-                    .is_ok_and(|current| &current == expected)
-            });
-        }
-        // An Attempt with unknown Git readback stays reserved. Its journal
-        // must settle before any rollback or other mutator is considered.
-        let Some(slot) = slot else { return Ok(outcome) };
-        if let Some(verification) = verification_error.as_deref() {
-            let worktree = match git.prepare_created_worktree_rollback(preparation).await {
-                Ok(command) => command,
-                Err(error) => {
-                    return Ok(creation_rollback_failed(
-                        verification,
-                        "worktree",
-                        &error.message,
-                    ));
+        let outcome = match self.remove_checkout(command, &p, &slot).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let policy = SecretPolicy::new(
+                    self.inner
+                        .secrets
+                        .lock_recover()
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                WorkspaceRemovalOutcome::Failed {
+                    code: error.code.as_str().to_owned(),
+                    message: policy.redact_bounded(&error.message, 1024),
+                    failure_where: Some("workspace.remove".to_owned()),
                 }
-            };
-            if let Some(command) = worktree
-                && let Some(failure) = self
-                    .run_creation_rollback(slot, preparation, command, verification, "worktree")
-                    .await?
-            {
-                return Ok(failure);
             }
-            let branch = match git.prepare_failed_checkout_rollback(preparation).await {
-                Ok(command) => command,
-                Err(error) => {
-                    return Ok(creation_rollback_failed(
-                        verification,
-                        "branch",
-                        &error.message,
-                    ));
-                }
-            };
-            if let Some(command) = branch
-                && let Some(failure) = self
-                    .run_creation_rollback(slot, preparation, command, verification, "branch")
-                    .await?
-            {
-                return Ok(failure);
-            }
-            outcome = git.inspect(preparation).await;
-            if !matches!(outcome, WorkspaceCreationOutcome::Failed { .. }) {
-                let reason = match outcome {
-                    WorkspaceCreationOutcome::Unknown { message, .. } => message,
-                    _ => "the worktree or branch still exists".to_owned(),
-                };
-                return Ok(creation_rollback_failed(verification, "readback", &reason));
-            }
-        }
-        if let WorkspaceCreationOutcome::Failed {
-            code,
-            message,
-            origin_evidence,
-            ..
-        } = &mut outcome
-        {
-            match (result.state, verification_error) {
-                (RunState::Exited(exit_code), _) if exit_code != 0 => {
-                    *code = "workspace_checkout_failed".to_owned();
-                    *message = format!(
-                        "Git worktree checkout failed with exit code {exit_code}. The worktree and branch are absent."
-                    );
-                    *origin_evidence = Some(message.clone());
-                }
-                (_, Some(reason)) => {
-                    *code = "workspace_verification_failed".to_owned();
-                    *message = format!(
-                        "Git worktree verification failed: {reason}. The worktree and branch are absent."
-                    );
-                }
-                _ => {}
-            }
-        }
-        Ok(outcome)
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This rollback runner receives the prepared command for a failed worktree create."
-    )]
-    async fn run_creation_rollback(
-        &self,
-        slot: &Arc<Slot>,
-        preparation: &WorkspacePreparation,
-        command: Command,
-        verification: &str,
-        subject: &str,
-    ) -> Result<Option<WorkspaceCreationOutcome>> {
-        let gate = slot.gate.clone().lock_owned().await;
-        self.require_current(preparation, preparation.phase).await?;
-        let result = self
-            .run_owned(
-                slot,
-                command,
-                Instant::now() + Duration::from_secs(crate::config::external_timings().git_secs),
-                gate,
-                WorkspaceProcessContext::new(
-                    preparation,
-                    &preparation.start_command_id,
-                    "workspace_rollback",
-                    None,
-                ),
-                WorkspaceRun::Ordinary,
-            )
-            .await;
-        if !result.quiescent {
-            return Ok(Some(creation_unknown(result.code)));
-        }
-        match result.state {
-            RunState::Exited(0) => Ok(None),
-            RunState::Exited(code) => Ok(Some(creation_rollback_failed(
-                verification,
-                subject,
-                &format!("Git exited with code {code}"),
-            ))),
-            RunState::Interrupted => Ok(Some(creation_rollback_failed(
-                verification,
-                subject,
-                result.code,
-            ))),
-        }
-    }
-
-    async fn remove_workspace(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-    ) -> Result<Value> {
-        let slot = self.register_slot(preparation).await?;
-        let _operation = slot.operation.lock().await;
-        {
-            let _gate = slot.gate.clone().lock_owned().await;
-            slot.begin_removal(&command.id, preparation);
-        }
-        let outcome = match WorkspaceGit::new() {
-            Ok(git) => {
-                self.remove_prepared(command, preparation, &slot, &git)
-                    .await
-            }
-            Err(error) => removal_preflight_error(&error, "git_probe"),
         };
-        let _gate = slot.gate.clone().lock_owned().await;
-        let outcome = if matches!(&outcome, WorkspaceRemovalOutcome::Failed { code,.. } if code!="dirty")
-            && (slot.removal_may_have_begun(&command.id, preparation)
-                || self
-                    .require_failed_removal(preparation, command)
-                    .await
-                    .is_err())
-        {
-            removal_unknown("workspace_removal_marker_changed")
-        } else {
-            outcome
-        };
-        // Bound and redact all removal text, including a Git drain error, before
-        // it reaches the retained command, events or Owner inbox.
-        let outcome = self.redact_removal(outcome);
-        let mut store = self.inner.store.admission().await;
-        let change = store.write(|s, now| {
-            s.settle_workspace_removal(&command.id, preparation.target_generation, outcome, now)
+        let change = self.inner.store.write(|s, now| {
+            s.settle_workspace_removal(&command.id, p.target_generation, outcome, now)
         })?;
         self.publish(&change.events);
-        let command = store
-            .read()?
-            .get_command(&command.id)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
-        Ok(json!({"command_id": command.id, "state": command.state, "outcome": command.outcome}))
-    }
-
-    async fn remove_prepared(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-        slot: &Arc<Slot>,
-        git: &WorkspaceGit,
-    ) -> WorkspaceRemovalOutcome {
-        let deadline =
-            Instant::now() + Duration::from_secs(crate::config::external_timings().git_secs);
-        if slot.removal_may_have_begun(&command.id, preparation) {
-            return removal_unknown("workspace_removal_may_have_begun");
-        }
-        let path = Path::new(&preparation.worktree_path);
-        let observe_missing =
-            command.args.get("observe_missing").and_then(Value::as_bool) == Some(true);
-        if observe_missing && let Err(error) = observe_worktree_absence(path) {
-            return removal_preflight_error(&error, "worktree_parent");
-        }
-        if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path) {
-            return removal_preflight_error(&error, "path_custody");
-        }
-        if observe_missing {
-            let custody = self
-                .inner
-                .store
-                .readers()
-                .snapshot()
-                .map(|store| store.workspace_removal_owner(&preparation.agent));
-            match custody {
-                Ok(Ok(_)) => {}
-                Ok(Err(error))
-                    if error.code == ErrorCode::CustodyUnproven
-                        || error.code == ErrorCode::NativeSessionKept =>
-                {
-                    return removal_preflight_error(&error, "writer_custody");
-                }
-                Ok(Err(_)) | Err(_) => {
-                    return removal_unknown("workspace_writer_custody_unknown");
-                }
-            }
-        }
-        if let Err(error) = self
-            .wait_git_sources_closed(preparation, command, slot, deadline)
-            .await
-        {
-            return WorkspaceRemovalOutcome::Unknown {
-                code: if error.code == ErrorCode::CustodyUnproven {
-                    "workspace_git_custody_unknown"
-                } else {
-                    "workspace_git_drain_unknown"
-                }
-                .to_owned(),
-                message: *error.message,
-            };
-        }
-        if observe_missing
-            && let Ok(Some(parent)) = observe_worktree_absence(path)
-            && matches!(frozen_worktree_repository_absent(preparation), Ok(true))
-        {
-            if let Err(error) = confirm_worktree_absence(path, &parent) {
-                return removal_preflight_error(&error, "missing_path");
-            }
-            // Both the checkout and its frozen repository are provably
-            // absent, and this readback dispatches no Git write: there is
-            // nothing left to remove, so the row settles to its final phase
-            // with the absence evidence kept, like a Task row. The branch
-            // was never read, so branch_absent_before_remove stays false:
-            // the closure proves the owning repository is gone, not that
-            // the branch was verified absent. branch_retained stays false
-            // so the unchecked branch is never presented as merged.
-            return WorkspaceRemovalOutcome::Removed {
-                repo_common_dir: preparation.repo_common_dir.clone(),
-                worktree_path: preparation.worktree_path.clone(),
-                branch: preparation.requested_branch.clone(),
-                branch_retained: false,
-                directory_absent_before_remove: true,
-                branch_absent_before_remove: false,
-                reason: Some("source_repository_absent".to_owned()),
-            };
-        }
-        let expected_tip = command.args.get("expected_tip").and_then(Value::as_str);
-        let mut outcome = match git
-            .prepare_missing_remove(preparation, expected_tip, deadline)
-            .await
-        {
-            Ok(None) if observe_missing => {
-                return removal_refused(
-                    ErrorCode::WorktreePresent.as_str(),
-                    "the managed worktree directory exists at reconciliation",
-                    "missing_path",
-                );
-            }
-            Ok(None) => {
-                return self
-                    .remove_present(command, preparation, slot, git, deadline)
-                    .await;
-            }
-            Ok(Some(MissingWorktreeRemoval { parent, branch_tip })) => {
-                let branch = branch_tip
-                    .as_deref()
-                    .map_or(RemovalBranch::Absent, RemovalBranch::At);
-                let outcome = git.inspect_removal(preparation, branch).await;
-                if let Err(error) = crate::workspace_git::confirm_worktree_absence(path, &parent) {
-                    return removal_preflight_error(&error, "missing_path");
-                }
-                outcome
-            }
-            Err(error) => return removal_preflight_error(&error, "missing_path"),
-        };
-        if let WorkspaceRemovalOutcome::Removed {
-            directory_absent_before_remove,
-            ..
-        } = &mut outcome
-        {
-            *directory_absent_before_remove = true;
-        }
-        outcome
-    }
-
-    async fn remove_present(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-        slot: &Arc<Slot>,
-        git: &WorkspaceGit,
-        deadline: Instant,
-    ) -> WorkspaceRemovalOutcome {
-        let path = Path::new(&preparation.worktree_path);
-        if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path)
-            .and_then(|()| reject_links(path))
-            .and_then(|()| require_present_worktree_identity(preparation))
-        {
-            return removal_preflight_error(&error, "preflight");
-        }
-        if !workspace_git_effect_quiescent(slot) {
-            return removal_unknown("workspace_git_custody_unknown");
-        }
-        let tip = match verified_checkout(&git.inspect_retained(preparation).await) {
-            Ok((tip, _)) => tip.to_owned(),
-            Err(error) => return removal_preflight_error(&error, "worktree_identity"),
-        };
-        self.run_removal_mutator(command, preparation, slot, git, &tip, deadline)
-            .await
-    }
-
-    async fn run_removal_mutator(
-        &self,
-        command: &CoreCommand,
-        preparation: &WorkspacePreparation,
-        slot: &Arc<Slot>,
-        git: &WorkspaceGit,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> WorkspaceRemovalOutcome {
-        let gate = slot.gate.clone().lock_owned().await;
-        if self.inner.startup_closed.load(Ordering::SeqCst)
-            || self.require_removing(preparation, command).await.is_err()
-        {
-            return removal_unknown("workspace_removal_marker_changed");
-        }
-        let mutator = match timeout_at(
-            deadline,
-            git.prepare_remove(
-                preparation,
-                expected_tip,
-                command.args["discard"] == true,
-                deadline,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(mutator)) => mutator,
-            Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
-            Err(_) => return removal_unknown("workspace_remove_deadline"),
-        };
-        let result = self
-            .run_owned(
-                slot,
-                mutator,
-                deadline,
-                gate,
-                WorkspaceProcessContext::new(preparation, &command.id, "workspace_remove", None),
-                WorkspaceRun::Removal {
-                    preparation,
-                    launch_tip: expected_tip,
-                },
-            )
-            .await;
-        if !result.quiescent {
-            return removal_unknown(result.code);
-        }
-        if matches!(result.state, RunState::Exited(_))
-            && let Err(error) = git
-                .finish_removed_directory(&self.inner.data_root, preparation)
-                .await
-        {
-            if error.code == ErrorCode::Dirty {
-                return removal_refused("dirty", &error.message, "git_remove");
-            }
-            return WorkspaceRemovalOutcome::Unknown {
-                code: error.code.as_str().to_owned(),
-                message: *error.message,
-            };
-        }
-        timeout_at(
-            deadline,
-            git.inspect_removal(preparation, RemovalBranch::At(expected_tip)),
-        )
-        .await
-        .unwrap_or_else(|_| removal_unknown("workspace_removal_unconfirmed"))
-    }
-    async fn wait_git_sources_closed(
-        &self,
-        preparation: &WorkspacePreparation,
-        command: &CoreCommand,
-        slot: &Arc<Slot>,
-        deadline: Instant,
-    ) -> Result<()> {
-        loop {
-            let open = timeout_at(deadline, async {
-                let _gate = slot.gate.clone().lock_owned().await;
-                self.require_removing(preparation, command).await?;
-                let store = self.inner.store.readers().snapshot()?;
-                store.has_open_git_sources_within(&preparation.worktree_path)
-            })
-            .await
-            .map_err(|_| problem(ErrorCode::Unknown, "Git source drain deadline elapsed"))??;
-            if Instant::now() >= deadline {
-                return Err(problem(
-                    ErrorCode::Unknown,
-                    "Git source drain deadline elapsed",
-                ));
-            }
-            if !open {
-                return Ok(());
-            }
-            // Source closure follows the monitor's final flush and Git child
-            // quiescence. No Store lock or cancellation/spawn gate is held while waiting.
-            sleep_until((Instant::now() + Duration::from_millis(100)).min(deadline)).await;
-        }
-    }
-
-    /// Binding and marker checks for settling a Failed removal, without the
-    /// writer-custody proof: the receipt itself records unsettled writers,
-    /// which would otherwise turn every such Failed into Unknown.
-    async fn require_failed_removal(
-        &self,
-        expected: &WorkspacePreparation,
-        command: &CoreCommand,
-    ) -> Result<Agent> {
-        let store = self.inner.store.readers().snapshot()?;
-        let current = store
-            .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        let retained = store
-            .get_command(&command.id)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
-        let owner = store
-            .get_agent(&expected.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
-        Self::check_removal_marker(expected, command, &current, &retained, &owner)?;
-        Ok(owner)
-    }
-
-    async fn require_removing(
-        &self,
-        expected: &WorkspacePreparation,
-        command: &CoreCommand,
-    ) -> Result<Agent> {
-        let store = self.inner.store.readers().snapshot()?;
-        let current = store
-            .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        let retained = store
-            .get_command(&command.id)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
-        let owner = store.workspace_removal_owner(&expected.agent)?;
-        Self::check_removal_marker(expected, command, &current, &retained, &owner)?;
-        Ok(owner)
-    }
-
-    /// Binding and outcome-marker checks shared by the custody-proving and
-    /// the receipt-settling removal wrappers.
-    fn check_removal_marker(
-        expected: &WorkspacePreparation,
-        command: &CoreCommand,
-        current: &WorkspacePreparation,
-        retained: &CoreCommand,
-        owner: &Agent,
-    ) -> Result<()> {
-        let marker = current.marker();
-        if *current != *expected
-            || current.phase != WorkspacePhase::Removing
-            || marker.cancel_requested == Some(true)
-            || retained.verb != "worktree.remove"
-            || retained.state != CommandState::Dispatched
-            || retained.target.as_deref() != Some(expected.agent.as_str())
-            || retained.generation != Some(owner.generation)
-            || !owner.is_terminal()
-            || owner.active_turn.is_some()
-            || marker.removal_id() != Some(command.id.as_str())
-        {
-            return Err(problem(
-                ErrorCode::Unknown,
-                "workspace removal marker or authority changed",
-            ));
-        }
         Ok(())
     }
 
-    // Caller holds the spawn gate. The former daemon was the sole holder of
-    // each anonymous Windows kill-on-close Job. Check every retained birth too;
-    // on Linux the former daemon's death alone says nothing about its groups.
+    async fn remove_checkout(
+        &self,
+        command: &CoreCommand,
+        p: &WorkspacePreparation,
+        slot: &Slot,
+    ) -> Result<WorkspaceRemovalOutcome> {
+        let path = Path::new(&p.worktree_path);
+        require_managed_cleanup_path(&self.inner.data_root, path)?;
+        let git = WorkspaceGit::new()?;
+        let missing = !path
+            .try_exists()
+            .map_err(|_| problem(ErrorCode::Busy, "Cannot access worktree"))?;
+        let source_gone = missing && frozen_worktree_repository_absent(p)?;
+        let retained = if source_gone {
+            false
+        } else if missing {
+            git.prune(p).await?
+        } else {
+            if command.args["observe_missing"] == true {
+                return Err(problem(ErrorCode::WorktreePresent, "Worktree is present"));
+            }
+            if self
+                .inner
+                .store
+                .read(|s| s.has_open_git_sources_within(&p.worktree_path))?
+            {
+                return Err(problem(
+                    ErrorCode::Busy,
+                    "Workspace Git monitor is still running",
+                ));
+            }
+            if let Some(expected) = command.args["expected_tip"].as_str()
+                && git.task_result_head(p).await? != expected
+            {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "Worktree branch moved since preview",
+                ));
+            }
+            git.save_changes(p).await?;
+            let remove = git.prepare_remove(p, false).await?;
+            self.run_owned(
+                slot,
+                remove,
+                git_timeout(),
+                WorkspaceProcessContext::new(p, &command.id, "workspace_remove", None),
+            )
+            .await?;
+            true
+        };
+        Ok(WorkspaceRemovalOutcome::Removed {
+            repo_common_dir: p.repo_common_dir.clone(),
+            worktree_path: p.worktree_path.clone(),
+            branch: p.requested_branch.clone(),
+            branch_retained: retained,
+            directory_absent_before_remove: missing,
+            branch_absent_before_remove: !retained && !source_gone,
+            reason: source_gone.then(|| "source_repository_absent".to_owned()),
+        })
+    }
+
     async fn reconcile_previous_processes(
         &self,
-        slot: &Slot,
         preparation: &WorkspacePreparation,
     ) -> Result<bool> {
-        if slot.active.lock_recover().is_some() || slot.last.lock_recover().is_some() {
-            return Ok(workspace_git_effect_quiescent(slot));
-        }
         let agent = &preparation.agent;
         let generation = preparation.target_generation;
         let owner = crate::monitor::workspace_owner(agent, generation);
@@ -1376,7 +579,7 @@ impl WorkspaceManager {
             }
         }
         if exits.is_empty() || !cfg!(any(windows, target_os = "linux")) {
-            return Ok(cfg!(windows));
+            return Ok(true);
         }
         #[cfg(target_os = "linux")]
         if exits.iter().all(|sample| sample.record.role == "child") {
@@ -1403,23 +606,11 @@ impl WorkspaceManager {
                 )
             })?);
         }
-        *slot.last.lock_recover() = Some(RunResult {
-            state: RunState::Interrupted,
-            quiescent: true,
-            code: "workspace_restart_readback",
-        });
         Ok(true)
     }
 
-    pub(crate) async fn recheck_removal_custody(
-        &self,
-        preparation: &WorkspacePreparation,
-    ) -> Result<()> {
-        let slot = self.register_slot(preparation).await?;
-        let _gate = slot.gate.lock().await;
-        // Store admission checks the remaining writers, including unknown rows.
-        self.reconcile_previous_processes(&slot, preparation)
-            .await?;
+    pub(crate) async fn recheck_removal_custody(&self, p: &WorkspacePreparation) -> Result<()> {
+        self.reconcile_previous_processes(p).await?;
         Ok(())
     }
 
@@ -1431,250 +622,24 @@ impl WorkspaceManager {
             if page.is_empty() {
                 return Ok(forward);
             }
-            after = page.last().map(|preparation| preparation.agent.clone());
-            for preparation in page {
-                let result = self.recover_workspace(&preparation).await;
-                self.retire_slots(&preparation.agent).await;
-                if let Some(id) = result? {
-                    forward.push(id);
+            after = page.last().map(|p| p.agent.clone());
+            for p in page {
+                if !self.reconcile_previous_processes(&p).await? {
+                    continue;
+                }
+                if let Some(id) = p.removal_id()
+                    && p.phase == WorkspacePhase::Removing
+                {
+                    if let Some(command) = self.inner.store.read(|s| s.get_command(id))? {
+                        self.remove(&command).await?;
+                    }
+                } else if let Some(stop) = p.stop_command_id() {
+                    self.cancel(stop).await?;
+                } else {
+                    forward.push(p.start_command_id);
                 }
             }
         }
-    }
-
-    async fn verify_ready_start(
-        &self,
-        git: &WorkspaceGit,
-        preparation: &WorkspacePreparation,
-    ) -> Result<WorkspaceCreationOutcome> {
-        let marker = preparation.marker();
-        let recorded_drift = (marker.reuse == Some(true))
-            .then_some(marker.result)
-            .filter(|result| {
-                result["branch_drift"].is_object() || result["state"] == "verified_detached"
-            });
-        let readback = if recorded_drift.is_some() {
-            self.inspect_resume_git(git, preparation).await
-        } else {
-            git.inspect_retained(preparation).await
-        };
-        if recorded_drift.is_none() {
-            verified_checkout(&readback)?;
-        } else if let Some(error) = workspace_creation_error(&readback) {
-            return Err(error);
-        }
-        if let Some(recorded) = recorded_drift {
-            let same = match &readback {
-                WorkspaceCreationOutcome::Verified { branch, head, .. } => {
-                    recorded["state"] == "verified"
-                        && recorded["branch"].as_str() == Some(branch)
-                        && recorded["head"].as_str() == Some(head)
-                }
-                WorkspaceCreationOutcome::VerifiedDetached { head, .. } => {
-                    recorded["state"] == "verified_detached"
-                        && recorded["head"].as_str() == Some(head)
-                }
-                _ => false,
-            };
-            if !same {
-                return Err(problem(
-                    ErrorCode::SourceIntegrity,
-                    "workspace changed after resume verification",
-                ));
-            }
-        }
-        Ok(readback)
-    }
-
-    async fn pending_start(&self, preparation: &WorkspacePreparation) -> Result<bool> {
-        if !(matches!(
-            preparation.phase,
-            WorkspacePhase::Ready | WorkspacePhase::SetupReady
-        ) || (preparation.phase == WorkspacePhase::Creating
-            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)))
-            || preparation.marker().cancel_requested == Some(true)
-        {
-            return Ok(false);
-        }
-        let store = self.inner.store.readers().snapshot()?;
-        let command = store
-            .get_command(&preparation.start_command_id)?
-            .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "workspace start is missing"))?;
-        let agent = store
-            .get_agent(&preparation.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace Agent disappeared"))?;
-        Ok(
-            matches!(command.state, CommandState::Accepted | CommandState::Queued)
-                && agent.generation.checked_add(1) == Some(preparation.target_generation)
-                && command.generation == Some(agent.generation),
-        )
-    }
-
-    async fn recover_workspace(
-        &self,
-        preparation: &WorkspacePreparation,
-    ) -> Result<Option<String>> {
-        let marker = preparation.marker();
-        let readback = preparation.phase == WorkspacePhase::Unknown
-            && (marker.stage == Some("removal")
-                || marker.stage == Some("creation") && marker.cancel_requested != Some(true));
-        if require_managed_cleanup_path(
-            &self.inner.data_root,
-            Path::new(&preparation.worktree_path),
-        )
-        .is_err()
-        {
-            return Ok(None);
-        }
-        if preparation.phase == WorkspacePhase::Creating
-            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)
-        {
-            return Ok(Some(preparation.start_command_id.clone()));
-        }
-        let slot = self.register_slot(preparation).await?;
-        let _operation = slot.operation.lock().await;
-        let quiescent = {
-            let _gate = slot.gate.lock().await;
-            self.reconcile_previous_processes(&slot, preparation).await
-        };
-        if !quiescent? {
-            return Ok(None);
-        }
-        if preparation.phase == WorkspacePhase::Unknown
-            && matches!(marker.stage, Some("setup" | "cancel"))
-            && marker.cancel_requested == Some(true)
-            && let Some(stop) = marker.stop_command_id
-            && self
-                .inner
-                .store
-                .read(|store| store.get_command(stop))?
-                .is_some_and(|cmd| {
-                    matches!(
-                        cmd.state,
-                        CommandState::Dispatched | CommandState::Interrupted
-                    )
-                })
-        {
-            self.cancel(stop).await?;
-            return Ok(None);
-        }
-        if !readback && !self.pending_start(preparation).await? {
-            return Ok(None);
-        }
-        let git = WorkspaceGit::new()?;
-        if preparation.phase == WorkspacePhase::Unknown {
-            match marker.stage {
-                Some("creation") if marker.cancel_requested != Some(true) => {
-                    if self
-                        .inner
-                        .store
-                        .read(|s| s.get_command(&preparation.start_command_id))?
-                        .is_none_or(|c| c.state.is_terminal())
-                    {
-                        return Ok(None);
-                    }
-                    let Some(reuse) = preparation.marker().reuse else {
-                        return Ok(None);
-                    };
-                    let outcome = if reuse {
-                        self.inspect_resume_git(&git, preparation).await
-                    } else {
-                        self.finish_workspace_create(
-                            &git,
-                            Some(&slot),
-                            preparation,
-                            RunResult {
-                                state: RunState::Interrupted,
-                                quiescent: true,
-                                code: "workspace_restart_readback",
-                            },
-                        )
-                        .await?
-                    };
-                    if !matches!(outcome, WorkspaceCreationOutcome::Unknown { .. }) {
-                        let _gate = slot.gate.clone().lock_owned().await;
-
-                        match self.inner.store.write(|s, now| {
-                            s.settle_workspace_creation(
-                                &preparation.start_command_id,
-                                preparation.target_generation,
-                                outcome,
-                                now,
-                            )
-                        }) {
-                            Ok(change) => self.publish(&change.events),
-                            Err(error) if error.code == ErrorCode::StaleAssignment => {
-                                return Ok(None);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                Some("removal") => {
-                    let id = marker.command_id.ok_or_else(|| {
-                        problem(
-                            ErrorCode::SourceIntegrity,
-                            "unknown removal has no command id",
-                        )
-                    })?;
-                    if preparation
-                        .outcome
-                        .as_ref()
-                        .is_some_and(|outcome| outcome["result"]["code"] == "identity_changed")
-                    {
-                        return Ok(None);
-                    }
-                    if marker.native_git_write_dispatched == Some(false) {
-                        let _gate = slot.gate.clone().lock_owned().await;
-                        let change = self.inner.store.write(|s, now| {
-                            s.settle_workspace_removal(
-                                id,
-                                preparation.target_generation,
-                                removal_refused(
-                                    "workspace_git_not_dispatched",
-                                    "Git worktree removal was never dispatched.",
-                                    "restart_readback",
-                                ),
-                                now,
-                            )
-                        })?;
-                        self.publish(&change.events);
-                        return Ok(None);
-                    }
-                    let branch = marker
-                        .branch_tip_before_remove
-                        .map_or(RemovalBranch::Retained, RemovalBranch::At);
-                    if let outcome @ WorkspaceRemovalOutcome::Removed { .. } =
-                        git.inspect_removal(preparation, branch).await
-                    {
-                        let _gate = slot.gate.clone().lock_owned().await;
-
-                        let change = self.inner.store.write(|s, now| {
-                            s.settle_workspace_removal(
-                                id,
-                                preparation.target_generation,
-                                outcome,
-                                now,
-                            )
-                        })?;
-                        self.publish(&change.events);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let agent = preparation.agent.clone();
-        let current = crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
-            store.get_workspace(&agent)
-        })
-        .await?
-        .ok_or_else(|| problem(ErrorCode::NotFound, "workspace disappeared during recovery"))?;
-        if self.pending_start(&current).await?
-            && self.verify_ready_start(&git, &current).await.is_ok()
-        {
-            return Ok(Some(current.start_command_id));
-        }
-        Ok(None)
     }
 
     pub(crate) fn has_owned_processes(&self) -> bool {
@@ -1682,7 +647,7 @@ impl WorkspaceManager {
             .slots
             .lock_recover()
             .values()
-            .any(|slot| slot.active.lock_recover().is_some() || slot.operation.try_lock().is_err())
+            .any(|slot| slot.strong_count() > 0)
     }
 
     pub(crate) fn close_startup_admission(&self) {
@@ -1691,143 +656,23 @@ impl WorkspaceManager {
 
     pub(crate) async fn stop_all(&self, force: bool) {
         if !force {
-            // Drain rejects new starts in Router and waits for this manager's blockers.
             return;
         }
         self.close_startup_admission();
-        let slots: Vec<_> = {
-            // A spawn already inside this gate must register its cancellation
-            // owner before the snapshot. Later registrations/effects refuse.
-            let _startup = self.inner.startup_gate.lock().await;
-            self.inner.slots.lock_recover().values().cloned().collect()
-        };
-        // In-memory custody cancellation must still run if Store cannot read or
-        // persist cancellation. Durable unsettled effects remain unknown.
-        let mut after = None;
-        loop {
-            let Ok(page) = self.preparations(after.as_deref()).await else {
-                break;
-            };
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().map(|preparation| preparation.agent.clone());
-            for preparation in page {
-                if preparation.phase == WorkspacePhase::Removing {
-                    let slot = self.slot(&preparation);
-                    let _gate = slot.gate.clone().lock_owned().await;
-                    let Some(id) = preparation.marker().removal_id() else {
-                        continue;
-                    };
-                    let mut store = self.inner.store.admission().await;
-                    let Ok(Some(current)) = store
-                        .read()
-                        .and_then(|s| s.get_workspace(&preparation.agent))
-                    else {
-                        continue;
-                    };
-                    // A worker may have settled while the preparation snapshot was
-                    // collected. Never replace an already uncertain/settled outcome.
-                    if current.phase != WorkspacePhase::Removing {
-                        continue;
-                    }
-                    let Ok(change) = store.write(|s, now| {
-                        s.settle_workspace_removal(
-                            id,
-                            preparation.target_generation,
-                            slot.refuse_removal(
-                                id,
-                                &current,
-                                "daemon_stopping",
-                                "daemon shutdown interrupted worktree removal before effects",
-                                "shutdown",
-                            ),
-                            now,
-                        )
-                    }) else {
-                        continue;
-                    };
-                    self.publish(&change.events);
-                    drop(store);
-                    if let Some(active) = slot.active.lock_recover().as_ref() {
-                        active.cancel.send_replace(true);
-                    }
-                    continue;
-                }
-                let id = if let Some(id) = preparation.marker().stop_command_id {
-                    id.to_owned()
-                } else {
-                    let mut store = self.inner.store.admission().await;
-                    let Ok(Some(start)) = store
-                        .read()
-                        .and_then(|s| s.get_command(&preparation.start_command_id))
-                    else {
-                        continue;
-                    };
-                    if !matches!(start.state, CommandState::Accepted | CommandState::Queued) {
-                        continue;
-                    }
-                    let Ok(Some(agent)) =
-                        store.read().and_then(|s| s.get_agent(&preparation.agent))
-                    else {
-                        continue;
-                    };
-                    let id = Ulid::generate().to_string();
-                    let request = SubmitCommand {
-                        id: id.clone(),
-                        target: Some(agent.id),
-                        selector: None,
-                        verb: "stop".to_owned(),
-                        args: json!({"force": true}),
-                        expected_generation: Some(agent.generation),
-                        expected_turn_id: None,
-                        request_id: None,
-                        trusted_review_labels: None,
-                    };
-                    let Ok(admission) = store.write(|s, now| s.submit("owner", request, now))
-                    else {
-                        continue;
-                    };
-                    self.publish(&admission.events);
-                    id
-                };
-                let (code, error) = match self.cancel(&id).await {
-                    Ok(true) => continue,
-                    Ok(false) => ("daemon.workspace_shutdown_cancel_not_applied", None),
-                    Err(error) => ("daemon.workspace_shutdown_cancel_failed", Some(error)),
-                };
-                let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
-                crate::logging::record(
-                    &SecretPolicy::new(secrets),
-                    code,
-                    &[("agent", &preparation.agent), ("command", &id)],
-                    error.as_ref(),
-                );
-            }
+        let slots: Vec<_> = self
+            .inner
+            .slots
+            .lock_recover()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for slot in &slots {
+            slot.cancel.send_replace(true);
         }
-        // Removal cancellation also waits for the owner, without replaying a signal.
+        let deadline = Instant::now() + CANCEL_TIME;
         for slot in slots {
-            // Healthy Store cancellation above commits its marker first. FORCE
-            // still owns cleanup if those reads/writes failed; the closed gate
-            // prevents any later child from escaping this cancellation owner.
-            let active = {
-                let _gate = slot.gate.clone().lock_owned().await;
-                let active = slot.active.lock_recover().clone();
-                if let Some(active) = &active {
-                    active.cancel.send_replace(true);
-                }
-                active
-            };
-            if let Some(mut active) = active {
-                let deadline = Instant::now() + CANCEL_TIME;
-                while active.done.borrow().is_none() {
-                    if !matches!(
-                        timeout_at(deadline, active.done.changed()).await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
-                }
+            if timeout_at(deadline, slot.operation.lock()).await.is_err() {
+                break;
             }
         }
     }
@@ -1866,47 +711,6 @@ impl WorkspaceManager {
         Ok(Some((agent, preparation)))
     }
 
-    /// Whether this creating preparation's Store marker still says no Git
-    /// write was dispatched. Read under the slot gate, which every Git write
-    /// reservation holds, so no reservation can be in progress.
-    async fn git_write_never_dispatched(
-        &self,
-        slot: &Slot,
-        expected: &WorkspacePreparation,
-    ) -> Result<bool> {
-        let _gate = slot.gate.clone().lock_owned().await;
-        let store = self.inner.store.readers().snapshot()?;
-        let actual = store
-            .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        require_same(expected, &actual)?;
-        Ok(actual.phase == WorkspacePhase::Creating
-            && actual.marker().native_git_write_dispatched == Some(false))
-    }
-
-    async fn require_current(
-        &self,
-        expected: &WorkspacePreparation,
-        phase: WorkspacePhase,
-    ) -> Result<()> {
-        let store = self.inner.store.readers().snapshot()?;
-        let actual = store
-            .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        require_same(expected, &actual)?;
-        if actual.phase != phase
-            || actual.setup_index != expected.setup_index
-            || actual.marker().cancel_requested == Some(true)
-        {
-            return Err(problem(
-                ErrorCode::BadState,
-                "workspace marker changed or cancellation is pending",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Only a private-directory ACL refusal on a Git-verified root permits repair.
     async fn check_managed_worktree_acl(&self, preparation: &WorkspacePreparation) -> Result<()> {
         let path = Path::new(&preparation.worktree_path);
         require_managed_cleanup_path(&self.inner.data_root, path)?;
@@ -1916,7 +720,6 @@ impl WorkspaceManager {
             Err(error) if eliot_client::data_dir::repairable_data_dir_acl(&error) => {}
             Err(error) => return Err(error),
         }
-        require_present_worktree_identity(preparation)?;
         let foreign_aces = crate::platform::repair_managed_dir_acl(path)?;
         if foreign_aces.is_empty() {
             return Ok(());
@@ -1937,80 +740,21 @@ impl WorkspaceManager {
     }
 
     fn slot(&self, preparation: &WorkspacePreparation) -> Arc<Slot> {
-        // Cancellation reserves this same gate even before the first spawn slot exists.
-        self.inner
-            .slots
-            .lock_recover()
-            .entry(Key {
-                agent: preparation.agent.clone(),
-                target_generation: preparation.target_generation,
-            })
-            .or_default()
-            .clone()
-    }
-
-    async fn register_slot(&self, preparation: &WorkspacePreparation) -> Result<Arc<Slot>> {
-        let _startup = self.inner.startup_gate.lock().await;
-        if self.inner.startup_closed.load(Ordering::SeqCst) {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "workspace startup is closed",
-            ));
+        let mut slots = self.inner.slots.lock_recover();
+        let key = Key {
+            agent: preparation.agent.clone(),
+            target_generation: preparation.target_generation,
+        };
+        if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
+            return slot;
         }
-        self.retire_slots_locked(&preparation.agent).await;
-        Ok(self.slot(preparation))
-    }
-
-    async fn retire_slots(&self, agent: &str) {
-        let _startup = self.inner.startup_gate.lock().await;
-        self.retire_slots_locked(agent).await;
-    }
-
-    // Caller holds startup_gate, as do registration, spawn and FORCE's snapshot.
-    // Keep Store through map removal so the retained identity cannot change
-    // between the durable decision and retirement. All slot lookups use this map.
-    async fn retire_slots_locked(&self, agent: &str) {
-        let Ok(store) = self.inner.store.readers().snapshot() else {
-            return;
-        };
-        let current = match store.get_workspace(agent) {
-            Ok(current) => current,
-            Err(_) => return,
-        };
-        let needs_current = match current.as_ref() {
-            Some(current) => match current.phase {
-                WorkspacePhase::Removed => false,
-                WorkspacePhase::Ready | WorkspacePhase::Failed => {
-                    match store.get_command(&current.start_command_id) {
-                        Ok(Some(command)) => {
-                            matches!(command.state, CommandState::Accepted | CommandState::Queued)
-                        }
-                        _ => return,
-                    }
-                }
-                _ => true,
-            },
-            None => false,
-        };
-        self.inner.slots.lock_recover().retain(|key, slot| {
-            if key.agent != agent
-                || (needs_current
-                    && current
-                        .as_ref()
-                        .is_some_and(|current| key.target_generation == current.target_generation))
-            {
-                return true;
-            }
-            // Strong references cover callers waiting on operation/cancel/run.
-            // Checking while holding the lookup map prevents two independent
-            // gates for one key. Unconfirmed custody remains live evidence even
-            // when the durable workspace has advanced to another generation.
-            Arc::strong_count(slot) != 1
-                || Arc::strong_count(&slot.gate) != 1
-                || slot.operation.try_lock().is_err()
-                || slot.active.lock_recover().is_some()
-                || slot.last.lock_recover().is_some_and(|last| !last.quiescent)
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        let slot = Arc::new(Slot {
+            operation: AsyncMutex::new(()),
+            cancel: watch::channel(false).0,
         });
+        slots.insert(key, Arc::downgrade(&slot));
+        slot
     }
 
     fn publish(&self, events: &[eliot_core::Event]) {
@@ -2022,16 +766,6 @@ impl WorkspaceManager {
         self.inner
             .progress
             .send_modify(|value| *value = value.wrapping_add(1));
-    }
-
-    fn redact_removal(&self, mut outcome: WorkspaceRemovalOutcome) -> WorkspaceRemovalOutcome {
-        if let WorkspaceRemovalOutcome::Failed { message, .. }
-        | WorkspaceRemovalOutcome::Unknown { message, .. } = &mut outcome
-        {
-            let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
-            *message = SecretPolicy::new(secrets).redact_bounded(message, 1024);
-        }
-        outcome
     }
 
     fn check_nonsecret(&self, value: Value) -> Result<()> {
@@ -2076,115 +810,33 @@ impl WorkspaceManager {
             }
             preparation
         };
-        let result = self.cancel_workspace(stop_command_id, &preparation).await;
-        self.retire_slots(&preparation.agent).await;
-        result
-    }
-
-    async fn cancel_workspace(
-        &self,
-        stop_command_id: &str,
-        preparation: &WorkspacePreparation,
-    ) -> Result<bool> {
-        let slot = self.slot(preparation);
-        let gate = slot.gate.clone().lock_owned().await;
-        let current = {
-            let mut store = self.inner.store.admission().await;
-            let mut current = store
-                .read()?
-                .get_workspace(&preparation.agent)?
-                .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-            require_same(preparation, &current)?;
-            let marker = current.marker();
-            if marker.cancel_requested == Some(true) {
-                if marker.stop_command_id != Some(stop_command_id) {
-                    return Err(problem(
-                        ErrorCode::Unknown,
-                        "another workspace cancellation is unresolved",
-                    ));
-                }
-            } else {
-                let change = store.write(|s, now| {
-                    s.request_workspace_cancel(
-                        stop_command_id,
-                        &current.start_command_id,
-                        current.target_generation,
-                        now,
-                    )
-                })?;
-                self.publish(&change.events);
-                current = change.value;
-            }
-            current
-        };
-        let marker = current.marker();
-        let creation = matches!(
-            current.phase,
-            WorkspacePhase::Creating | WorkspacePhase::Unknown
-        ) && marker.stage == Some("creation");
-        let no_git_write = creation && marker.native_git_write_dispatched == Some(false);
-        // The durable marker is committed before any cancellation signal is sent.
-        let active = slot.active.lock_recover().clone();
-        if let Some(active) = &active {
-            active.cancel.send_replace(true);
+        let slot = self.slot(&preparation);
+        if preparation.stop_command_id() != Some(stop_command_id) {
+            let change = self.inner.store.write(|s, now| {
+                s.request_workspace_cancel(
+                    stop_command_id,
+                    &preparation.start_command_id,
+                    preparation.target_generation,
+                    now,
+                )
+            })?;
+            self.publish(&change.events);
         }
-        let quiescent = match active {
-            Some(mut active) => {
-                drop(gate);
-                let deadline = Instant::now() + CANCEL_TIME;
-                loop {
-                    if let Some(result) = *active.done.borrow() {
-                        break result.quiescent;
-                    }
-                    if !matches!(
-                        timeout_at(deadline, active.done.changed()).await,
-                        Ok(Ok(()))
-                    ) {
-                        break false;
-                    }
-                }
-            }
-            None => {
-                let drained = if matches!(
-                    current.phase,
-                    WorkspacePhase::Unknown | WorkspacePhase::SetupRunning
-                ) && !no_git_write
-                {
-                    self.reconcile_previous_processes(&slot, &current)
-                        .await
-                        .unwrap_or(false)
-                } else {
-                    slot.last
-                        .lock_recover()
-                        .is_none_or(|result| result.quiescent)
-                };
-                drop(gate);
-                drained
-            }
-        };
-        let _gate = slot.gate.clone().lock_owned().await;
-        let mut store = self.inner.store.admission().await;
-        // Empty custody proves the process stopped, but cannot resolve whether
-        // an interrupted Git write left a worktree or branch behind.
-        let outcome = if creation && !no_git_write {
-            WorkspaceCancelOutcome::Unknown {
-                code: "workspace_git_write_unknown".to_owned(),
-                message: "Git creation may have run. Verify the reserved path, registration and branch before resolving the start and stop commands.".to_owned(),
-            }
-        } else if quiescent {
-            WorkspaceCancelOutcome::Stopped
-        } else {
-            WorkspaceCancelOutcome::Unknown {
-                code: "workspace_custody_unknown".to_owned(),
-                message: "workspace process quiescence is not confirmed".to_owned(),
-            }
-        };
-        let change = store.write(|s, now| {
+        slot.cancel.send_replace(true);
+        let _operation = timeout_at(Instant::now() + CANCEL_TIME, slot.operation.lock())
+            .await
+            .map_err(|_| problem(ErrorCode::Busy, "Workspace process has not stopped"))?;
+        if !self.reconcile_previous_processes(&preparation).await? {
+            return Err(problem(
+                ErrorCode::Busy,
+                "Workspace process is still running",
+            ));
+        }
+        let change = self.inner.store.write(|s, now| {
             s.settle_workspace_cancel(
                 stop_command_id,
                 &preparation.start_command_id,
                 preparation.target_generation,
-                outcome,
                 now,
             )
         })?;
@@ -2192,133 +844,36 @@ impl WorkspaceManager {
         Ok(true)
     }
 
-    // Caller holds the same per-target gate used by cancel, and has checked/committed
-    // the exact Store marker. The gate is released only after handle registration.
     #[expect(
         clippy::disallowed_types,
-        reason = "This runner executes the admitted worktree command through process custody."
+        reason = "Run the prepared Git or setup process under cancellation"
     )]
     async fn run_owned(
         &self,
-        slot: &Arc<Slot>,
+        slot: &Slot,
         command: Command,
-        deadline: Instant,
-        gate: OwnedMutexGuard<()>,
+        timeout: Duration,
         context: WorkspaceProcessContext,
-        run: WorkspaceRun<'_>,
-    ) -> RunResult {
-        // Pair the close flag with cleanup's gate, rather than checking once
-        // before an await. Hold through observation preparation and active
-        // registration so cleanup cannot miss an owned child.
-        let startup = self.inner.startup_gate.lock().await;
-        if self.inner.startup_closed.load(Ordering::SeqCst) {
-            let result = RunResult {
-                state: RunState::Interrupted,
-                quiescent: true,
-                code: "workspace_process_not_started",
-            };
-            *slot.last.lock_recover() = Some(result);
-            return result;
+    ) -> Result<()> {
+        let mut cancellation = slot.cancel.subscribe();
+        if *cancellation.borrow() || self.inner.startup_closed.load(Ordering::SeqCst) {
+            return Err(problem(ErrorCode::Cancelled, "Workspace process stopped"));
         }
-        // Commit observation ownership before spawning, without advancing the
-        // Agent's native generation or granting any control authority.
-        if self
-            .inner
+        self.inner
             .monitoring
             .prepare_workspace_process(&context)
-            .await
-            .is_err()
-            || Instant::now() >= deadline
-        {
-            let result = RunResult {
-                state: RunState::Interrupted,
-                quiescent: true,
-                code: "workspace_process_not_started",
-            };
-            *slot.last.lock_recover() = Some(result);
-            drop(gate);
-            return result;
-        }
-
-        if let WorkspaceRun::Removal {
-            preparation,
-            launch_tip,
-        } = run
-        {
-            let code = {
-                let mut store = self.inner.store.admission().await;
-                let identity = require_present_worktree_identity(preparation);
-                if let Err(error) = identity {
-                    Some(if error.code == ErrorCode::IdentityChanged {
-                        "workspace_remove_creation_identity_changed"
-                    } else {
-                        "workspace_remove_creation_identity_unconfirmed"
-                    })
-                } else {
-                    match store.write(|s, now| {
-                        s.begin_workspace_git_effect(
-                            &context.command_id,
-                            preparation,
-                            Some(launch_tip),
-                            now,
-                        )
-                    }) {
-                        Ok(WorkspaceGitReservation::Reserved) => None,
-                        Ok(WorkspaceGitReservation::Deferred) => {
-                            Some("workspace_remove_repository_busy")
-                        }
-                        Ok(WorkspaceGitReservation::OverlappingAgent) => {
-                            Some("workspace_remove_overlapping_agent")
-                        }
-                        Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
-                            Some("workspace_removal_marker_changed")
-                        }
-                    }
-                }
-            };
-            if let Some(code) = code {
-                let _ = self
-                    .inner
-                    .monitoring
-                    .workspace_process_unavailable(&context)
-                    .await;
-                let result = RunResult {
-                    state: RunState::Interrupted,
-                    quiescent: true,
-                    code,
-                };
-                *slot.last.lock_recover() = Some(result);
-                return result;
-            }
-            slot.note_removal_effect(&context.command_id);
-        }
+            .await?;
         let mut child = match GitProcess::start(command, true, None) {
             Ok(child) => child,
-            Err(_) => {
+            Err(error) => {
                 let _ = self
                     .inner
                     .monitoring
                     .workspace_process_unavailable(&context)
                     .await;
-                let result = RunResult {
-                    state: RunState::Interrupted,
-                    quiescent: false,
-                    code: "workspace_spawn_unknown",
-                };
-                *slot.last.lock_recover() = Some(result);
-                drop(gate);
-                return result;
+                return Err(error);
             }
         };
-
-        let (cancel, mut cancellation) = watch::channel(false);
-        let (done, done_rx) = watch::channel(None);
-        *slot.active.lock_recover() = Some(ActiveRun {
-            cancel,
-            done: done_rx,
-        });
-        drop(startup);
-        drop(gate);
         let observation = match child.observer.as_ref() {
             Some(observer) => self
                 .inner
@@ -2328,91 +883,39 @@ impl WorkspaceManager {
                 .ok(),
             None => None,
         };
-        if observation.is_none() {
-            let _ = self
-                .inner
-                .monitoring
-                .workspace_process_unavailable(&context)
-                .await;
-        }
-        let capture = child.workspace(deadline, Some(&mut cancellation)).await;
-        let quiescent = capture.quiescence_class.is_none();
-        let result = match capture.result {
-            Ok((status, _, _)) => match status.code() {
-                Some(code) => RunResult {
-                    state: RunState::Exited(code),
-                    quiescent,
-                    code: "workspace_process_exit",
-                },
-                None => RunResult {
-                    state: RunState::Interrupted,
-                    quiescent,
-                    code: "workspace_exit_unknown",
-                },
-            },
-            Err(error) => RunResult {
-                state: RunState::Interrupted,
-                quiescent,
-                code: match error.code {
-                    ErrorCode::Cancelled => "workspace_cancelled",
-                    ErrorCode::Timeout => "workspace_timeout",
-                    ErrorCode::ProcessPipes => "workspace_pipes_unavailable",
-                    _ if !quiescent => "workspace_exit_unknown",
-                    _ => "workspace_capture_unknown",
-                },
-            },
-        };
-
-        // Persist the terminal edge while the exact owned child/observer still
-        // exists; the periodic sampler alone would miss short-lived setup.
+        let capture = child
+            .workspace(Instant::now() + timeout, Some(&mut cancellation))
+            .await;
         if let Some(observation) = observation {
-            let _ = self
-                .inner
+            self.inner
                 .monitoring
                 .finish_workspace_process(&observation)
-                .await;
+                .await?;
+        } else {
+            self.inner
+                .monitoring
+                .workspace_process_unavailable(&context)
+                .await?;
         }
-        let _gate = slot.gate.clone().lock_owned().await;
-        *slot.last.lock_recover() = Some(result);
-        *slot.active.lock_recover() = None;
-        let _ = done.send_replace(Some(result));
-        self.inner
-            .progress
-            .send_modify(|value| *value = value.wrapping_add(1));
-        result
+        if capture.quiescence_class.is_some() {
+            return Err(problem(ErrorCode::Busy, "Workspace process has not exited"));
+        }
+        let (status, _, stderr) = capture.result?;
+        if !status.success() {
+            let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
+            let details = SecretPolicy::new(secrets)
+                .redact_bounded(String::from_utf8_lossy(&stderr).trim(), 1024);
+            return Err(problem(
+                ErrorCode::Failed,
+                &format!("{} failed ({status}): {details}", context.role),
+            ));
+        }
+        Ok(())
     }
 }
 
-async fn wait_for_git_write_progress(progress: &mut watch::Receiver<u64>, observed: u64) {
-    if *progress.borrow_and_update() == observed {
-        let _ = progress.changed().await;
-    }
-}
-
-fn workspace_git_effect_quiescent(slot: &Slot) -> bool {
-    if slot.active.lock_recover().is_some() {
-        return false;
-    }
-    // `last` records the owned process-family result. After exclusive daemon
-    // acquisition, Windows Job close proves a prior child family empty; Unix
-    // cannot infer quiescence when no birth-checked result was retained.
-    match *slot.last.lock_recover() {
-        Some(result) => result.quiescent,
-        None => cfg!(windows),
-    }
-}
-
-fn require_same(expected: &WorkspacePreparation, actual: &WorkspacePreparation) -> Result<()> {
-    if expected.agent != actual.agent
-        || expected.target_generation != actual.target_generation
-        || expected.start_command_id != actual.start_command_id
-    {
-        return Err(problem(
-            ErrorCode::StaleGeneration,
-            "workspace preparation identity changed",
-        ));
-    }
-    Ok(())
+fn git_timeout() -> Duration {
+    Duration::from_secs(crate::config::external_timings().git_secs)
 }
 
 fn problem(code: ErrorCode, message: &str) -> Error {
@@ -2456,164 +959,4 @@ fn build_setup_environment(
             Ok((OsString::from(name), OsString::from(value)))
         })
         .collect()
-}
-
-fn removal_refused(code: &str, message: &str, location: &str) -> WorkspaceRemovalOutcome {
-    WorkspaceRemovalOutcome::Failed {
-        code: code.to_owned(),
-        message: message.to_owned(),
-        failure_where: Some(format!("daemon.workspace.remove.{location}")),
-    }
-}
-
-#[cfg(windows)]
-fn retained_worktree_identity(preparation: &WorkspacePreparation) -> Option<&str> {
-    preparation.marker().worktree_identity
-}
-
-fn require_present_worktree_identity(preparation: &WorkspacePreparation) -> Result<()> {
-    #[cfg(not(windows))]
-    let _ = preparation;
-    #[cfg(windows)]
-    if let Some(expected) = retained_worktree_identity(preparation)
-        && crate::workspace_git::worktree_directory_identity(preparation)? != expected
-    {
-        return Err(problem(
-            ErrorCode::IdentityChanged,
-            "directory is not the originally created worktree",
-        ));
-    }
-    Ok(())
-}
-
-fn native_removal_may_have_begun(preparation: &WorkspacePreparation) -> bool {
-    // Recovery marks interrupted removals Unknown: a false Git marker alone
-    // cannot rule out scratch deletion before restart. Only a live Removing
-    // intent can seed no-effect progress; missing markers stay conservative.
-    if preparation.phase != WorkspacePhase::Removing {
-        return true;
-    }
-    preparation.marker().native_git_write_dispatched != Some(false)
-}
-
-fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOutcome {
-    if matches!(error.code.as_str(), "unknown" | "timeout") {
-        WorkspaceRemovalOutcome::Unknown {
-            code: error.code.as_str().to_owned(),
-            message: error.message.to_string(),
-        }
-    } else {
-        WorkspaceRemovalOutcome::Failed {
-            code: error.code.as_str().to_owned(),
-            message: error.message.to_string(),
-            failure_where: Some(error.failure_where.as_deref().map_or_else(
-                || format!("daemon.workspace.remove.{location}"),
-                str::to_owned,
-            )),
-        }
-    }
-}
-
-fn creation_rollback_failed(
-    verification: &str,
-    subject: &str,
-    reason: &str,
-) -> WorkspaceCreationOutcome {
-    let message = format!(
-        "Git worktree verification failed ({verification}). Git {subject} rollback failed ({reason}). Verify and clean up the remaining workspace artifacts."
-    );
-    WorkspaceCreationOutcome::Failed {
-        code: "workspace_rollback_failed".to_owned(),
-        origin_evidence: Some(message.clone()),
-        message,
-        failure_where: Some("store.dispatch.workspace_gate".to_owned()),
-        origin: Some(eliot_core::FailureOrigin::Swarm),
-    }
-}
-
-fn verified_checkout(outcome: &WorkspaceCreationOutcome) -> Result<(&str, Option<&str>)> {
-    match outcome {
-        WorkspaceCreationOutcome::Verified {
-            head,
-            worktree_identity,
-            ..
-        } => Ok((head, worktree_identity.as_deref())),
-        other => Err(workspace_creation_error(other).unwrap_or_else(|| {
-            problem(
-                ErrorCode::Unknown,
-                "Workspace branch identity is unconfirmed",
-            )
-        })),
-    }
-}
-
-fn workspace_creation_error(outcome: &WorkspaceCreationOutcome) -> Option<Error> {
-    let (code, message, failure_where, origin, origin_evidence) = match outcome {
-        WorkspaceCreationOutcome::Verified { .. }
-        | WorkspaceCreationOutcome::VerifiedDetached { .. } => return None,
-        WorkspaceCreationOutcome::Failed {
-            code,
-            message,
-            failure_where,
-            origin,
-            origin_evidence,
-        }
-        | WorkspaceCreationOutcome::Unknown {
-            code,
-            message,
-            failure_where,
-            origin,
-            origin_evidence,
-        } => (code, message, failure_where, origin, origin_evidence),
-    };
-    let Some(code) = ErrorCode::decode_wire(code) else {
-        return Some(problem(
-            ErrorCode::InvalidReply,
-            "stored workspace creation error code is invalid",
-        ));
-    };
-    let mut error = problem(code, message).with_where(
-        failure_where
-            .as_deref()
-            .unwrap_or("store.dispatch.workspace_gate"),
-    );
-    if let (Some(origin), Some(evidence)) = (origin, origin_evidence) {
-        error = error.with_origin(*origin, evidence.as_str());
-    }
-    Some(error)
-}
-
-fn creation_unknown(code: &str) -> WorkspaceCreationOutcome {
-    WorkspaceCreationOutcome::Unknown {
-        code: code.to_owned(),
-        message: "workspace creation or child quiescence is unknown".to_owned(),
-        failure_where: Some("store.dispatch.workspace_gate".to_owned()),
-        origin: Some(eliot_core::FailureOrigin::Swarm),
-        origin_evidence: Some(
-            "managed workspace preparation gate left the creation state unresolved".to_owned(),
-        ),
-    }
-}
-
-fn removal_unknown(code: &str) -> WorkspaceRemovalOutcome {
-    WorkspaceRemovalOutcome::Unknown {
-        code: code.to_owned(),
-        message: "workspace removal or child quiescence is unknown".to_owned(),
-    }
-}
-
-const WORKSPACE_TARGET_EXISTS: &str = "workspace_target_exists";
-
-/// A creation refused before any Git write because its branch or worktree
-/// registration already exists elsewhere: definite, not unknown.
-fn target_exists_refusal(error: &Error) -> WorkspaceCreationOutcome {
-    WorkspaceCreationOutcome::Failed {
-        code: WORKSPACE_TARGET_EXISTS.to_owned(),
-        message: error.message.to_string(),
-        failure_where: Some("daemon.workspace.create.preflight".to_owned()),
-        origin: Some(eliot_core::FailureOrigin::Swarm),
-        origin_evidence: Some(
-            "the target already existed and this preparation dispatched no Git write".to_owned(),
-        ),
-    }
 }

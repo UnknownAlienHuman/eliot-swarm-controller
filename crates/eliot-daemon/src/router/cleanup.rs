@@ -195,11 +195,7 @@ impl Router {
                                 ArtifactKind::Worktree,
                                 "Managed worktree",
                             );
-                            let refusal = if !measure && w.marker().result["code"] == "dirty" {
-                                Some(Error::new(ErrorCode::Dirty, "uncommitted changes"))
-                            } else {
-                                s.workspace_removal_eligibility(&agent.id, now_ms()).err()
-                            };
+                            let refusal = s.workspace_removal_eligibility(&agent.id).err();
                             items.push(CleanupCandidate {
                                 artifact: a,
                                 bytes: None,

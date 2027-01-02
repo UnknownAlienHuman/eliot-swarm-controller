@@ -983,7 +983,6 @@ impl Store {
         }
         drop(dispatched_statement);
 
-        recover_workspaces(&tx, now, &mut events)?;
         let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
         Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;
         for (command_id, target, generation, verb, encoded_outcome) in dispatched_commands {
@@ -1121,7 +1120,6 @@ impl Store {
         git::recover_ended_git_sources_tx(&tx, now, &mut events)?;
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
-        workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }

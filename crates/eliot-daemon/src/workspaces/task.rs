@@ -56,7 +56,7 @@ impl WorkspaceManager {
             .store
             .write(|s, now| s.finish_task_cleanup(scope, cleanup.as_ref().err(), now))?;
         self.inner.bus.publish(&events);
-        if discard {
+        if discard || matches!(&cleanup, Err(error) if error.code == ErrorCode::Busy) {
             cleanup
         } else {
             Ok(cleanup.is_ok())
@@ -206,12 +206,6 @@ impl WorkspaceManager {
         if binding.git_dir == binding.common_dir {
             return Err(changed());
         }
-        #[cfg(windows)]
-        if let Some(expected) = &watch.worktree_identity
-            && checkout.root.creation_identity()? != *expected
-        {
-            return Err(changed());
-        }
         let output = GitProbe::new()?
             .workspace_command_bound(
                 &checkout.root.path,
@@ -344,27 +338,6 @@ impl WorkspaceManager {
                 "Task Workspace HEAD changed during result observation",
             ));
         }
-        // A replacement can carry a copy of the original .git pointer.
-        #[cfg(windows)]
-        let creation_identity = {
-            self.inner.store.read(|s| {
-                s.task_workspace_cache_identity(
-                    &scope.task,
-                    scope.r#gen,
-                    &scope.attempt_id,
-                    &input.worktree_path,
-                )
-            })?
-        };
-        #[cfg(windows)]
-        if let Some(expected) = creation_identity
-            && crate::workspace_git::worktree_directory_identity(&preparation)? != expected
-        {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "Task result directory is not the originally created worktree",
-            ));
-        }
         Ok((commit, state))
     }
 
@@ -486,14 +459,10 @@ impl WorkspaceManager {
         }
         let preparation = saved.git_preparation()?;
         prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref()).await?;
-        let outcome = WorkspaceGit::new()?.inspect(&preparation).await;
-        let present = match outcome {
-            WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => false,
-            other => {
-                verified_checkout(&other)?;
-                true
-            }
-        };
+        let present = WorkspaceGit::new()?
+            .registered_head(&preparation)
+            .await?
+            .is_some();
         self.inner.store.write(|s, now| {
             s.confirm_revoked_task_workspace(stop, saved.workspace_process.as_ref(), present, now)
         })
@@ -655,34 +624,27 @@ impl WorkspaceManager {
             ));
         }
         let preparation = saved.git_preparation()?;
-        if preparation.phase == WorkspacePhase::Unknown
-            || (preparation.phase == WorkspacePhase::Creating && saved.workspace_process.is_some())
-        {
-            // A live or unproven Git writer defers dispatch. Refusing the
-            // native start would incorrectly claim confirmed absence.
+        if saved.workspace_process.is_some() {
             prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref())
-                .await
-                .map_err(|error| error.with_code(ErrorCode::ProcessCustodyUnproven))?;
+                .await?;
         }
-        let (verified, _) = self
+        let head = self
             .prepare_checkout(
                 &git,
                 &preparation,
                 CheckoutOwner::Attempt(scope, saved.workspace_process.as_ref()),
             )
-            .await?
-            .ok_or_else(|| problem(ErrorCode::Busy, "Workspace creation deferred"))?;
+            .await?;
         if saved.ready
             && let Some(base) = launch
                 .as_ref()
                 .and_then(|binding| binding.base_oid.as_deref())
         {
-            let (head, _) = verified_checkout(&verified)?;
             require_task_seed_ancestry(
                 &preparation.repo_path,
                 &preparation.repo_common_dir,
                 base,
-                head,
+                &head,
             )
             .await?;
         }
@@ -800,14 +762,7 @@ impl WorkspaceManager {
         }
         prove_task_workspace_mutator_exit(&source.scope, source.workspace_process.as_ref()).await?;
         let preparation = input;
-        let WorkspaceCreationOutcome::Verified { head, .. } =
-            git.inspect_retained(&preparation).await
-        else {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Previous Task Workspace branch tip could not be verified for handoff",
-            ));
-        };
+        let head = git.task_result_head(&preparation).await?;
         let tip = if let Some(wip) = &source.wip {
             require_task_wip(&preparation, wip, &head).await?;
             wip.commit.clone()
@@ -894,10 +849,7 @@ fn wip_identity_changed() -> Error {
 
 async fn retain_task_wip(preparation: &WorkspacePreparation, wip: &TaskWip) -> Result<()> {
     let git = WorkspaceGit::new()?;
-    let WorkspaceCreationOutcome::Verified { head, .. } = git.inspect_retained(preparation).await
-    else {
-        return Err(wip_identity_changed());
-    };
+    let head = git.task_result_head(preparation).await?;
     if head != wip.parent {
         return Err(wip_identity_changed());
     }

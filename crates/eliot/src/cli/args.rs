@@ -2315,7 +2315,7 @@ pub(crate) struct ProjectShowArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum WorktreeCommand {
-    /// Remove a terminal Agent's clean worktree while retaining its branch.
+    /// Save changes on the terminal Agent's branch and remove its worktree.
     Remove(WorktreeRemoveArgs),
 }
 

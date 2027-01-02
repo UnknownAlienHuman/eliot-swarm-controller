@@ -242,17 +242,6 @@ impl PluginHost {
             &agent_token,
             true,
         )?;
-        if self
-            .state
-            .store
-            .read(|snapshot| snapshot.get_workspace(&agent.id))?
-            .is_some_and(|workspace| {
-                workspace.start_command_id == command.id
-                    && workspace.target_generation == agent.generation
-            })
-        {
-            add_checkout_evidence_environment(&mut target_environment, workspace, &command.id)?;
-        }
         let mcp_environment = Some(mcp_environment);
         let root = crate::router::cleanup::agent_artifact_root(
             &self.state.data_root,

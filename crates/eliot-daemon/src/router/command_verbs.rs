@@ -61,6 +61,12 @@ impl Router {
                 return;
             }
         };
+        let _repo = self
+            .inner
+            .workspaces
+            .check_lock(&registration.repo_common_dir)
+            .lock_owned()
+            .await;
         let execution = crate::git_integration::execute(
             &self.inner.data_root,
             &self.inner.store,

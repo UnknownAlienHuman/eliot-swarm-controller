@@ -53,6 +53,12 @@ impl Router {
     }
 
     async fn reconcile_one_git_resource(&self, row: eliot_store::GitResource) -> Result<()> {
+        let _repo = self
+            .inner
+            .workspaces
+            .check_lock(&row.common)
+            .lock_owned()
+            .await;
         let removal = self.remove_git_resource(&row).await;
         let outcome = match removal {
             Ok(()) => eliot_store::GitRemovalOutcome::Removed,

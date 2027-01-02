@@ -93,7 +93,6 @@ impl ObservationFacts {
 struct WorkspaceFacts {
     generation: i64,
     phase: WorkspacePhase,
-    setup_index: usize,
     processes: Vec<ProcessRecord>,
     source: Option<SourceState>,
 }
@@ -1086,7 +1085,6 @@ impl Monitoring {
         Ok(Some(WorkspaceFacts {
             generation,
             phase: preparation.phase,
-            setup_index: preparation.setup_index,
             processes,
             source,
         }))
@@ -1101,7 +1099,6 @@ impl Monitoring {
             owner: workspace_owner(agent, facts.generation),
             target_generation: facts.generation,
             phase: facts.phase,
-            setup_index: facts.setup_index,
             processes_truncated: processes.len() == PAGE_LIMIT,
             processes,
             stats: stats_view(&cache, unavailable, now_ms()),

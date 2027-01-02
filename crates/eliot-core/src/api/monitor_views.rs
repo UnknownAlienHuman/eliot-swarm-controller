@@ -117,7 +117,6 @@ pub struct WorkspaceObservation {
     pub owner: String,
     pub target_generation: i64,
     pub phase: WorkspacePhase,
-    pub setup_index: usize,
     pub processes_truncated: bool,
     #[serde(deserialize_with = "process_records")]
     pub processes: Vec<ProcessRecord>,

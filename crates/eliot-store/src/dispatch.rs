@@ -529,19 +529,7 @@ fn dispatch_worktree_remove_tx(
 ) -> Result<Option<Command>> {
     let mut workspace = workspace::load_workspace(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "managed worktree was not found"))?;
-    workspace::require_workspace_removable(
-        tx,
-        agent,
-        &workspace,
-        now,
-        command.command.args["refused_launch_command"].is_string(),
-        command
-            .command
-            .args
-            .get("observe_missing")
-            .and_then(Value::as_bool)
-            == Some(true),
-    )?;
+    workspace::require_workspace_removable(tx, agent, &workspace)?;
     if command_generation != agent.generation
         || command
             .command
@@ -563,11 +551,7 @@ fn dispatch_worktree_remove_tx(
     }
     let old = workspace.clone();
     workspace.phase = WorkspacePhase::Removing;
-    let mut marker = json!({"stage": "removal", "command_id": id, "previous_phase": old.phase,
-        "native_git_write_dispatched": false});
-    workspace::preserve_workspace_stop_id(old.outcome.as_ref(), &mut marker);
-    workspace::preserve_worktree_creation_identity(old.outcome.as_ref(), &mut marker);
-    workspace.outcome = Some(marker);
+    workspace.outcome = Some(json!({"command_id":id,"previous_phase":old.phase}));
     workspace.updated_at = now;
     workspace::persist_workspace(tx, &old, &workspace)?;
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;

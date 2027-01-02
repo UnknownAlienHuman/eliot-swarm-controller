@@ -1,6 +1,6 @@
 //! Workspace preparation, checkout outcomes and Git observations.
 
-use crate::{Event, ExecutionScope, FailureOrigin, api};
+use crate::{Event, ExecutionScope, api};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -60,10 +60,7 @@ pub struct WorkspacePreparationInput {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspacePhase {
     Creating,
-    SetupReady,
-    SetupRunning,
     Ready,
-    Unknown,
     Failed,
     Removing,
     Removed,
@@ -83,123 +80,21 @@ pub struct WorkspacePreparation {
     pub worktree_path: String,
     pub frozen_setup: Vec<WorkspaceSetup>,
     pub phase: WorkspacePhase,
-    pub setup_index: usize,
     pub outcome: Option<Value>,
     pub updated_at: i64,
 }
 
-/// Borrowed view of the Agent checkout receipt. Keep the original JSON for
-/// exact replay, compare-and-swap and restoration, including unrecognized keys.
-/// A missing flag is not evidence that an operation was never dispatched.
-#[derive(Clone, Copy)]
-pub struct WorkspaceMarker<'a> {
-    raw: &'a Value,
-    pub stage: Option<&'a str>,
-    pub reuse: Option<bool>,
-    pub native_git_write_dispatched: Option<bool>,
-    pub cancel_requested: Option<bool>,
-    pub stop_command_id: Option<&'a str>,
-    pub command_id: Option<&'a str>,
-    pub previous_phase: Option<WorkspacePhase>,
-    pub branch_tip_before_remove: Option<&'a str>,
-    pub reason: Option<&'a str>,
-    pub worktree_identity: Option<&'a str>,
-    pub resume_previous: Option<&'a Value>,
-    pub result: &'a Value,
-    pub verified_creation: Option<&'a Value>,
-}
-
 impl WorkspacePreparation {
-    pub fn marker(&self) -> WorkspaceMarker<'_> {
-        WorkspaceMarker::read(self.outcome.as_ref().unwrap_or(&Value::Null))
+    pub fn reuse(&self) -> bool {
+        self.outcome.as_ref().is_some_and(|v| v["reuse"] == true)
     }
 
-    /// The stored `reuse` flag tells a fresh launch from a retained checkout.
-    /// Every writer sets it; a creation row without it is unknown, never
-    /// evidence of either form.
-    pub fn creation_reuse(&self, start: &crate::Command) -> Option<bool> {
-        let marker = self.marker();
-        if marker.stage != Some("creation")
-            || start.id != self.start_command_id
-            || start.target.as_deref() != Some(&self.agent)
-            || start.generation?.checked_add(1)? != self.target_generation
-        {
-            return None;
-        }
-        marker.reuse
-    }
-}
-
-impl<'a> WorkspaceMarker<'a> {
-    pub fn read(value: &'a Value) -> Self {
-        let stage = value["stage"].as_str();
-        let result = &value["result"];
-        let verified = stage == Some("creation")
-            && matches!(
-                result["state"].as_str(),
-                Some("verified" | "verified_detached")
-            );
-        Self {
-            raw: value,
-            stage,
-            reuse: value["reuse"].as_bool(),
-            native_git_write_dispatched: value["native_git_write_dispatched"].as_bool(),
-            cancel_requested: value["cancel_requested"].as_bool(),
-            stop_command_id: value["stop_command_id"].as_str(),
-            command_id: value["command_id"].as_str(),
-            previous_phase: value
-                .get("previous_phase")
-                .and_then(|phase| WorkspacePhase::deserialize(phase).ok()),
-            branch_tip_before_remove: value["branch_tip_before_remove"].as_str(),
-            reason: value["reason"].as_str(),
-            worktree_identity: value["worktree_identity"].as_str(),
-            resume_previous: value.get("resume_previous"),
-            result,
-            verified_creation: verified
-                .then_some(result)
-                .or_else(|| value.get("verified_creation")),
-        }
+    pub fn stop_command_id(&self) -> Option<&str> {
+        self.outcome.as_ref()?["stop_command_id"].as_str()
     }
 
-    pub fn no_write_creation(self) -> bool {
-        self.stage == Some("creation") && self.native_git_write_dispatched == Some(false)
-    }
-
-    pub fn removal_id(self) -> Option<&'a str> {
-        self.command_id.filter(|_| self.stage == Some("removal"))
-    }
-
-    pub fn matches_removal_scope(self, start: &str, generation: i64) -> bool {
-        self.raw.get("start_command_id").is_none_or(|v| v == start)
-            && self.raw.get("generation").is_none_or(|v| v == generation)
-    }
-
-    pub fn failure_may_have_effect(self) -> bool {
-        if self.result["code"] == "dirty" {
-            return false;
-        }
-        match self.native_git_write_dispatched {
-            Some(dispatched) => dispatched,
-            // Old command failures could store the result directly.
-            None => matches!(
-                self.raw.get("result").unwrap_or(self.raw)["code"].as_str(),
-                Some("platform_io" | "store_io" | "source_integrity")
-            ),
-        }
-    }
-
-    pub fn previous_creation(self) -> Option<WorkspaceCreationOutcome> {
-        let previous = Self::read(&self.resume_previous?["outcome"]);
-        WorkspaceCreationOutcome::deserialize(previous.verified_creation?).ok()
-    }
-
-    pub fn previous_start(self) -> Option<&'a str> {
-        self.resume_previous?["start_command_id"].as_str()
-    }
-
-    pub fn creation_identity(self) -> Option<&'a str> {
-        self.worktree_identity
-            .or_else(|| self.result["worktree_identity"].as_str())
+    pub fn removal_id(&self) -> Option<&str> {
+        self.outcome.as_ref()?["command_id"].as_str()
     }
 }
 
@@ -235,141 +130,10 @@ impl WorkspacePreparationInput {
             worktree_path: self.worktree_path,
             frozen_setup: self.frozen_setup,
             phase,
-            setup_index: 0,
             outcome: None,
             updated_at,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum WorkspaceCreationOutcome {
-    Verified {
-        repo_path: String,
-        repo_common_dir: String,
-        worktree_path: String,
-        branch: String,
-        head: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree_identity: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        branch_drift: Option<Box<WorkspaceBranchDrift>>,
-    },
-    /// A retained Agent Resume may verify an attributed detached HEAD. The
-    /// original requested branch remains the Workspace cleanup identity.
-    VerifiedDetached {
-        repo_path: String,
-        repo_common_dir: String,
-        worktree_path: String,
-        head: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree_identity: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkout_drift: Option<Box<WorkspaceDetachedDrift>>,
-    },
-    Failed {
-        code: String,
-        message: String,
-        /// Typed failure location for the preparation failure
-        /// (`store.dispatch.workspace_gate` and below). Optional for
-        /// backward compatibility with persisted outcomes.
-        #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
-        failure_where: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<FailureOrigin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin_evidence: Option<String>,
-    },
-    Unknown {
-        code: String,
-        message: String,
-        /// Typed failure location for the preparation failure. Optional
-        /// for backward compatibility with persisted outcomes.
-        #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
-        failure_where: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<FailureOrigin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin_evidence: Option<String>,
-    },
-}
-
-/// Exact previously verified HEAD identity, distinct from the frozen cleanup
-/// branch. A detached OID is never interpreted as a branch or ref grant.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorkspaceHeadIdentity {
-    Symbolic { branch: String, head: String },
-    Detached { head: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceDetachedDrift {
-    pub original_branch: String,
-    pub prior: WorkspaceHeadIdentity,
-    pub reflog_from: String,
-    pub reflog_to: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_checkout: Option<WorkspaceGitCheckout>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_event_seq: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_start_seq: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_generation: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_started_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceBranchDrift {
-    pub original_branch: String,
-    pub observed_branch: String,
-    /// Branch recorded by the ready workspace for the exact prior generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_generation_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_from_branch: Option<String>,
-    /// A committed Git HEAD ref transaction observed in the originating generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_checkout: Option<WorkspaceGitCheckout>,
-    /// Exact native completion event that proves an older branch switch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_event_seq: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_start_seq: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_generation: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_started_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceGitCheckout {
-    pub start_command_id: String,
-    pub head: String,
-    pub at_ms: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum WorkspaceSetupOutcome {
-    Succeeded,
-    Failed { exit_code: i32 },
-    NotStarted { code: String, message: String },
-    Unknown { code: String, message: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum WorkspaceCancelOutcome {
-    Stopped,
-    Unknown { code: String, message: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,16 +151,11 @@ pub enum WorkspaceRemovalOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Proven no destructive effect: the registered checkout remains intact.
     Failed {
         code: String,
         message: String,
         #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
         failure_where: Option<String>,
-    },
-    Unknown {
-        code: String,
-        message: String,
     },
 }
 

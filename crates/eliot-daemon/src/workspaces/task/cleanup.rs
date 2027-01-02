@@ -32,6 +32,10 @@ impl WorkspaceManager {
             ));
         }
         prove_task_workspace_mutator_exit(scope, workspace.workspace_process.as_ref()).await?;
+        let _repo = self
+            .check_lock(&preparation.repo_common_dir)
+            .lock_owned()
+            .await;
         let mut git = WorkspaceGit::new()?;
         let source = git.source(&preparation, None).await?;
         let entries = git.entries(&source.root, None).await?;
@@ -39,7 +43,6 @@ impl WorkspaceManager {
             .iter()
             .any(|entry| git_path_matches(&entry.path, path));
         let branch_ref = format!("refs/heads/{branch}");
-        let branch_tip = git.branch_oid(&source.root, &branch, None).await?;
         if entries.iter().any(|entry| {
             entry.branch.as_ref() == Some(&branch_ref) && !git_path_matches(&entry.path, path)
         }) {
@@ -48,57 +51,46 @@ impl WorkspaceManager {
                 "Task branch is in use by another checkout",
             ));
         }
-        if observe_worktree_absence(path)?.is_none() {
-            require_managed_cleanup_path(&self.inner.data_root, path)?;
-            if !registered || observe_worktree_absence(&path.join(".git"))?.is_some() {
-                // Git can lose .git or unregister the checkout before deleting all files.
-                // Without a preserved tip, only the Owner can discard unknown files.
-                if !discard && workspace.archive_oid.is_none() {
-                    std::fs::remove_dir(path).map_err(|_| {
-                        problem(
-                            ErrorCode::Dirty,
-                            "Files remain in a Task folder without a checkout",
-                        )
-                    })?;
-                } else {
-                    crate::workspace_git::remove_worktree_residue(
-                        &self.inner.data_root,
-                        &preparation.worktree_path,
-                    )?;
-                }
-            } else {
-                let deadline = Instant::now()
-                    + Duration::from_secs(crate::config::external_timings().git_secs);
-                if role == eliot_core::AttemptRole::Reviewer
-                    && let Some(head) = git.reviewer_head(&preparation, deadline).await?
-                {
-                    git.pin_detached_cleanup(head);
-                }
-                let (_, _, changed) = git.task_wip_paths(&preparation, deadline).await?;
-                if !discard {
-                    if let Some(file) = changed.first() {
-                        return Err(problem(
-                            ErrorCode::Dirty,
-                            &format!("Uncommitted changes: {file}"),
-                        ));
-                    }
-                    if path.join(".swarm/task.md").exists() {
-                        let dir = Directory::open(&path.join(".swarm"))?;
-                        let bytes = crate::platform::script_file::read(&mut dir.file("task.md")?)?;
-                        if !self.matches_retained_task_card(workspace, &bytes)? {
-                            return Err(problem(
-                                ErrorCode::Dirty,
-                                "Task card has uncommitted edits",
-                            ));
-                        }
-                    }
-                }
+        require_managed_cleanup_path(&self.inner.data_root, path)?;
+        let present = path
+            .try_exists()
+            .map_err(|_| problem(ErrorCode::Busy, "Cannot access Task checkout"))?;
+        if present {
+            if !registered {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "Git does not list this Task checkout",
+                ));
             }
+            let deadline =
+                Instant::now() + Duration::from_secs(crate::config::external_timings().git_secs);
+            if role == eliot_core::AttemptRole::Reviewer
+                && let Some(head) = git.reviewer_head(&preparation, deadline).await?
+            {
+                git.pin_detached_cleanup(head);
+            }
+            if !discard {
+                if path.join(".swarm/task.md").exists() {
+                    let dir = Directory::open(&path.join(".swarm"))?;
+                    let bytes = crate::platform::script_file::read(&mut dir.file("task.md")?)?;
+                    if !self.matches_retained_task_card(workspace, &bytes)? {
+                        return Err(problem(ErrorCode::Dirty, "Task card has uncommitted edits"));
+                    }
+                }
+                git.save_changes(&preparation).await?;
+            } else {
+                git.task_result_head(&preparation).await?;
+            }
+        } else {
+            git.prune(&preparation).await?;
         }
+        let branch_tip = git.branch_oid(&source.root, &branch, None).await?;
         let own = scope.workspace_branch(role);
         let archive = format!("refs/swarm/archive/{}", own.trim_start_matches("swarm/"));
         let mut tip = branch_tip.as_deref();
-        if let Some(wip) = &workspace.wip {
+        if let Some(wip) = &workspace.wip
+            && tip.is_none_or(|oid| oid == wip.parent)
+        {
             require_task_wip(&preparation, wip, tip.unwrap_or(&wip.parent)).await?;
             tip = Some(&wip.commit);
         }
@@ -111,30 +103,8 @@ impl WorkspaceManager {
             self.archive_task_tip(workspace, &format!("{archive}-detached"), head)
                 .await?;
         }
-        if registered {
-            let target = crate::git_monitor::git_path_argument(path)?;
-            let mut args = vec!["worktree", "remove"];
-            if discard {
-                args.push("--force");
-            }
-            args.extend(["--", &target]);
-            // Worktree removal runs a child Git status; it is not a leaf probe.
-            let command = GitProbe::new()?
-                .prepare_workspace_command_with_config_roots(
-                    &source.root,
-                    &args,
-                    GitBinding {
-                        git_dir: &source.git_dir,
-                        common_dir: &source.common_dir,
-                    },
-                    if path.exists() {
-                        std::slice::from_ref(&path)
-                    } else {
-                        &[]
-                    },
-                    None,
-                )
-                .await?;
+        if present {
+            let command = git.prepare_remove(&preparation, discard).await?;
             use crate::scripts::process::{ProcessOutcome, run_check_process};
             match run_check_process(
                 command,

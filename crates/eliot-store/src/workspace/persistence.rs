@@ -8,8 +8,7 @@ pub(crate) fn delete_agent_tree_workspaces_tx(tx: &Transaction<'_>) -> rusqlite:
     )
 }
 
-/// Rebind the operational receipt and Git artifacts to the successor's exact
-/// generation. Preserve the first preparation identity and all Git/setup facts.
+/// Transfer the worktree to the successor using the same checkout.
 pub(crate) fn transfer_workspace_custody(
     tx: &Transaction<'_>,
     path: &str,
@@ -41,18 +40,9 @@ pub(crate) fn transfer_workspace_custody(
         // assignment may still transfer, but it has no start receipt to bind.
         return Ok(());
     };
-    let original = json!({"agent": workspace.agent, "generation": workspace.target_generation,
-        "start_command_id": workspace.start_command_id});
     db!(tx.execute(
-        "UPDATE workspaces SET agent=?1,target_generation=?2,start_command_id=?3,
-         original_preparation=COALESCE(original_preparation,?4) WHERE agent=?5",
-        params![
-            to_num,
-            to.generation,
-            start,
-            encode_json(&original)?,
-            from_num
-        ],
+        "UPDATE workspaces SET agent=?1,target_generation=?2,start_command_id=?3 WHERE agent=?4",
+        params![to_num, to.generation, start, from_num],
     ));
     close_drained_workspace_process_source(tx, from_num, workspace.target_generation, now, events)?;
     Ok(())
@@ -61,10 +51,7 @@ pub(crate) fn transfer_workspace_custody(
 fn workspace_phase_name(phase: WorkspacePhase) -> &'static str {
     match phase {
         WorkspacePhase::Creating => "creating",
-        WorkspacePhase::SetupReady => "setup_ready",
-        WorkspacePhase::SetupRunning => "setup_running",
         WorkspacePhase::Ready => "ready",
-        WorkspacePhase::Unknown => "unknown",
         WorkspacePhase::Failed => "failed",
         WorkspacePhase::Removing => "removing",
         WorkspacePhase::Removed => "removed",
@@ -83,12 +70,11 @@ pub(crate) fn persist_workspace(
         ));
     }
     let changed = tx.execute(
-        "UPDATE workspaces SET target_generation = ?1, start_command_id = ?2, phase = ?3, setup_index = ?4, outcome = ?5, updated_at = ?6
-         WHERE agent = ?7 AND start_command_id = ?8 AND target_generation = ?9 AND phase = ?10 AND setup_index = ?11 AND outcome IS ?12",
-        params![next.target_generation, next.start_command_id, workspace_phase_name(next.phase), next.setup_index as i64,
+        "UPDATE workspaces SET target_generation=?1, start_command_id=?2, phase=?3, outcome=?4, updated_at=?5
+         WHERE agent=?6 AND start_command_id=?7",
+        params![next.target_generation, next.start_command_id, workspace_phase_name(next.phase),
             next.outcome.as_ref().map(encode_json).transpose()?, next.updated_at, parse_agent_id(&old.agent)?,
-            old.start_command_id, old.target_generation, workspace_phase_name(old.phase), old.setup_index as i64,
-            old.outcome.as_ref().map(encode_json).transpose()?],
+            old.start_command_id],
     ).map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
@@ -112,7 +98,7 @@ pub(crate) fn workspace_event(
         Some(parse_agent_id(&workspace.agent)?),
         Some(workspace.target_generation),
         json!({"start_command_id": workspace.start_command_id, "phase": workspace.phase,
-            "setup_index": workspace.setup_index, "target_generation": workspace.target_generation, "outcome": workspace.outcome}),
+            "target_generation": workspace.target_generation, "outcome": workspace.outcome}),
     )
 }
 
@@ -147,27 +133,6 @@ fn last_available_git_observation(
     }))
 }
 
-pub(super) fn preparation_marker(
-    previous: core::WorkspaceMarker<'_>,
-    previous_outcome: Option<&Value>,
-    mut marker: Value,
-) -> Value {
-    preserve_native_git_write_marker(previous_outcome, &mut marker);
-    preserve_worktree_creation_identity(previous_outcome, &mut marker);
-    // Setup replaces result, not the creation evidence needed by the next resume.
-    let current = core::WorkspaceMarker::read(&marker);
-    let reuse = current.reuse;
-    if let Some(verified) = current.verified_creation.or(previous.verified_creation) {
-        marker["verified_creation"] = verified.clone();
-    }
-    if reuse == Some(true)
-        && let Some(saved) = previous.resume_previous
-    {
-        marker["resume_previous"] = saved.clone();
-    }
-    marker
-}
-
 pub(super) fn removal_marker(
     tx: &Transaction<'_>,
     agent: i64,
@@ -175,21 +140,7 @@ pub(super) fn removal_marker(
     command_id: &str,
     outcome: &WorkspaceRemovalOutcome,
 ) -> Result<Value> {
-    let previous = workspace.marker();
-    let mut marker = json!({
-        "stage": "removal", "command_id": command_id, "result": outcome,
-        "start_command_id": workspace.start_command_id, "generation": workspace.target_generation,
-        "previous_phase": previous.previous_phase
-    });
-    if matches!(outcome, WorkspaceRemovalOutcome::Unknown { code, .. }
-        if code == "workspace_git_drain_unknown")
-    {
-        marker["result"]["where"] = json!("workspace.remove.git_drain");
-        marker["result"]["origin"] = json!(core::FailureOrigin::Swarm);
-    }
-    if let Some(tip) = previous.branch_tip_before_remove {
-        marker["branch_tip_before_remove"] = json!(tip);
-    }
+    let mut marker = json!({"stage":"removal","command_id":command_id,"result":outcome});
     if matches!(
         outcome,
         WorkspaceRemovalOutcome::Removed {
@@ -200,60 +151,7 @@ pub(super) fn removal_marker(
         marker["last_available_git_observation"] =
             last_available_git_observation(tx, agent, workspace)?;
     }
-    preserve_native_git_write_marker(workspace.outcome.as_ref(), &mut marker);
-    preserve_worktree_creation_identity(workspace.outcome.as_ref(), &mut marker);
-    if let Some(stop) = previous.stop_command_id {
-        marker["stop_command_id"] = json!(stop);
-    }
     Ok(marker)
-}
-
-pub(super) fn apply_removed_workspace(
-    tx: &Transaction<'_>,
-    workspace: &mut WorkspacePreparation,
-    outcome: &WorkspaceRemovalOutcome,
-) -> Result<()> {
-    let WorkspaceRemovalOutcome::Removed {
-        repo_common_dir,
-        worktree_path,
-        branch,
-        branch_retained,
-        directory_absent_before_remove,
-        branch_absent_before_remove,
-        reason,
-    } = outcome
-    else {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "workspace removal has no definite readback",
-        ));
-    };
-    // An unretained branch with a proven-absent checkout also settles when
-    // the branch itself was never verified: the frozen repository that owned
-    // its refs is proven absent, or an old interrupted observation proves the
-    // registration and branch are gone. branch_retained stays false so the
-    // unchecked branch is never presented as merged.
-    let absent_before_remove = !branch_retained
-        && *directory_absent_before_remove
-        && (workspace.marker().native_git_write_dispatched == Some(false)
-            || *branch_absent_before_remove
-            || reason.as_deref() == Some("source_repository_absent"));
-    if repo_common_dir != &workspace.repo_common_dir
-        || worktree_path != &workspace.worktree_path
-        || branch != &workspace.requested_branch
-        || !(*branch_retained && !branch_absent_before_remove || absent_before_remove)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "removal readback must prove exact absence and either retain the branch or close it unretained with a proven-absent checkout and a recorded reason",
-        ));
-    }
-    workspace.phase = WorkspacePhase::Removed;
-    db!(agent_edits::delete_workspace_edits_tx(
-        tx,
-        &workspace.worktree_path
-    ));
-    Ok(())
 }
 
 /// Record an owner-verified work commit proof on the Agent workspace
@@ -344,7 +242,7 @@ pub(crate) fn workspace_mutator(
     require_workspace_change(tx.execute(
         "UPDATE workspaces SET process_json=?4,updated_at=?5
          WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
-           AND phase='creating' AND process_json IS ?6",
+           AND phase IN ('creating','ready') AND process_json IS ?6",
         params![scope.task,scope.r#gen,scope.attempt_id,next.map(encode_json).transpose()?,now,
             prior.map(encode_json).transpose()?],
     ))
@@ -353,25 +251,14 @@ pub(crate) fn workspace_mutator(
 pub(crate) fn settle_task_creation(
     tx: &Transaction<'_>,
     scope: &core::CommandScope,
-    identity: Option<&str>,
     present: bool,
-    revoked: bool,
     now: i64,
 ) -> Result<()> {
-    if identity.is_some_and(|id| id.trim().is_empty()) {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "Workspace identity is empty",
-        ));
-    }
     require_workspace_change(tx.execute(
-        "UPDATE workspaces SET phase=?4,updated_at=?5,
-             outcome=CASE WHEN ?6 IS NULL THEN outcome ELSE json_set(outcome,'$.worktree_identity',?6) END
+        "UPDATE workspaces SET phase=?4,updated_at=?5,process_json=NULL
          WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
-           AND phase IN ('creating','unknown') AND (?7 OR process_json IS NOT NULL)
-           AND (?6 IS NULL OR json_extract(outcome,'$.worktree_identity') IS NULL
-                OR json_extract(outcome,'$.worktree_identity')=?6)",
-        params![scope.task,scope.r#gen,scope.attempt_id,if present {"ready"} else {"removed"},now,identity,revoked],
+           AND phase IN ('creating','ready')",
+        params![scope.task,scope.r#gen,scope.attempt_id,if present {"ready"} else {"removed"},now],
     ))
 }
 
@@ -420,7 +307,7 @@ pub(crate) fn admit_workspace_preparation(
         let Some(input) = input else {
             return Ok(());
         };
-        require_workspace_sources_ready(tx, &input.repo_path, &input.frozen_setup, 0)?;
+        require_workspace_sources_ready(tx, &input.repo_path, &input.frozen_setup)?;
         // A generated standard is finalized here, where the admitted Agent
         // ID is known. Uniqueness comes from that ID, never from caller
         // command-id syntax; an explicitly requested branch always wins.
@@ -442,7 +329,7 @@ pub(crate) fn admit_workspace_preparation(
             &request.id,
             &input,
             WorkspacePhase::Creating,
-            json!({"stage":"creation","reuse":false,"native_git_write_dispatched":false}),
+            json!({}),
             now,
         )?;
         if input.generated.is_some() {
@@ -457,10 +344,11 @@ pub(crate) fn admit_workspace_preparation(
         }
         events.push(workspace_event(tx, &workspace, now)?);
     } else if let Some(mut workspace) = load_workspace(tx, agent_num)? {
-        if workspace.phase != WorkspacePhase::Ready
-            || workspace_cancel_requested(&workspace)
+        if !matches!(
+            workspace.phase,
+            WorkspacePhase::Ready | WorkspacePhase::Removed
+        ) || workspace_cancel_requested(&workspace)
             || workspace.target_generation != agent.generation
-            || workspace.setup_index != workspace.frozen_setup.len()
         {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -477,33 +365,14 @@ pub(crate) fn admit_workspace_preparation(
                 ));
             }
         }
-        require_workspace_sources_ready(
-            tx,
-            &workspace.repo_path,
-            &workspace.frozen_setup,
-            workspace.setup_index,
-        )?;
+        require_managed_path_ready(tx, &workspace.repo_path, None)?;
         let old = workspace.clone();
-        let mut previous_outcome = old.outcome.clone().unwrap_or(Value::Null);
-        if let Some(outcome) = previous_outcome.as_object_mut() {
-            outcome.remove("resume_previous");
-        }
-        let resume_previous = json!({
-            "start_command_id": old.start_command_id.as_str(),
-            "target_generation": old.target_generation,
-            "outcome": previous_outcome,
-        });
         workspace.start_command_id = request.id.clone();
         workspace.target_generation = target;
         workspace.phase = WorkspacePhase::Creating;
-        let mut outcome = json!({
-            "stage": "creation",
-            "reuse": true,
-            "native_git_write_dispatched": false,
-            "resume_previous": resume_previous,
-        });
-        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut outcome);
-        workspace.outcome = Some(outcome);
+        workspace.outcome = Some(json!({"reuse":true, "resume_previous":{
+            "start_command_id":old.start_command_id, "phase":old.phase
+        }}));
         workspace.updated_at = now;
         persist_workspace(tx, &old, &workspace)?;
         events.push(workspace_event(tx, &workspace, now)?);

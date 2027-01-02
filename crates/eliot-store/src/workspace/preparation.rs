@@ -315,28 +315,16 @@ pub(crate) fn require_managed_path_ready(
         ));
     }
 
-    require_managed_path_ready_for(connection, path, None)
-}
-
-fn require_managed_path_ready_for(
-    connection: &Connection,
-    path: &str,
-    setup_owner: Option<i64>,
-) -> Result<()> {
     // During unresolved removal an Agent rooted above the worktree can
     // still write into it. Other preparation phases gate only descendants.
     let mut statement = connection
         .prepare(
-            "SELECT worktree_path, CASE WHEN phase = 'removing'
-                     OR (phase = 'unknown' AND json_extract(outcome, '$.stage') = 'removal')
-                     THEN 1 ELSE 0 END
-             FROM workspaces
-             WHERE agent IS NOT NULL AND (phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1)
-               AND (?1 IS NULL OR agent <> ?1)",
+            "SELECT worktree_path,phase='removing' FROM workspaces
+             WHERE agent IS NOT NULL AND (phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1)",
         )
         .map_err(sql_error!())?;
     let roots = statement
-        .query_map([setup_owner], |row| {
+        .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })
         .map_err(sql_error!())?;
@@ -448,28 +436,13 @@ pub(super) fn require_workspace_sources_ready(
     connection: &Connection,
     repo_path: &str,
     setup: &[core::WorkspaceSetup],
-    index: usize,
 ) -> Result<()> {
-    require_workspace_sources_ready_for(
-        connection,
-        repo_path,
-        &setup[index.min(setup.len())..],
-        None,
-    )
-}
-
-pub(super) fn require_workspace_sources_ready_for(
-    connection: &Connection,
-    repo_path: &str,
-    setup: &[core::WorkspaceSetup],
-    setup_owner: Option<i64>,
-) -> Result<()> {
-    require_managed_path_ready_for(connection, repo_path, setup_owner)?;
+    require_managed_path_ready(connection, repo_path, None)?;
     for entry in setup {
-        require_managed_path_ready_for(connection, &entry.program.canonical_path, setup_owner)?;
+        require_managed_path_ready(connection, &entry.program.canonical_path, None)?;
         for arg in &entry.args {
             if let WorkspaceSetupArg::File(file) = arg {
-                require_managed_path_ready_for(connection, &file.canonical_path, setup_owner)?;
+                require_managed_path_ready(connection, &file.canonical_path, None)?;
             }
         }
     }
@@ -554,13 +527,9 @@ pub(crate) fn settle_preparation_command(
             "workspace start is already settled or dispatched",
         ));
     }
-    let marker = workspace.marker();
-    let mut outcome = json!({"stage": "workspace", "native_dispatched": marker.native_git_write_dispatched, "target_generation": workspace.target_generation, "detail": workspace.outcome});
-    if let Some(identity) = marker.creation_identity() {
-        outcome["worktree_identity"] = json!(identity);
-    }
+    let mut outcome = json!({"stage":"workspace","native_dispatched":false,"target_generation":workspace.target_generation,"detail":workspace.outcome});
     if matches!(state, CommandState::Failed | CommandState::Interrupted) {
-        let result = marker.result;
+        let result = &workspace.outcome.as_ref().unwrap_or(&Value::Null)["result"];
         for key in [
             "code",
             "message",

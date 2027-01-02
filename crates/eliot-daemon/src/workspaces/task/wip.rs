@@ -42,10 +42,8 @@ pub(crate) async fn prepare_task_wip(
         .await
         .map_err(|error| {
             let path = Path::new(&preparation.worktree_path);
-            if error.code == ErrorCode::Unavailable
-                && let Ok(Some(parent)) = observe_worktree_absence(path)
+            if matches!(path.try_exists(), Ok(false))
                 && matches!(frozen_worktree_repository_absent(&preparation), Ok(true))
-                && confirm_worktree_absence(path, &parent).is_ok()
             {
                 return unavailable("The frozen Task WIP checkout and repository are absent")
                     .with_where(WorkspaceManager::MISSING_WIP_SOURCE);

@@ -1,232 +1,18 @@
 use super::*;
 
-// Admission freezes the checkout separately from the Agent generation.
-// Only commands predating that argument use a single generation for both.
-pub(super) fn removal_target(cmd: &Command) -> Option<i64> {
-    cmd.args
-        .get("target_generation")
-        .map_or(cmd.generation, Value::as_i64)
-}
-
-/// Resolve a durable, workspace-scoped worktree removal fence. The retained
-/// command row catches accepted/queued removals before dispatch has written a
-/// workspace marker; the marker preserves exact readback for dispatched and
-/// legacy rows.
 pub(crate) fn workspace_removal_fence_tx(
     connection: &Connection,
-    agent_num: i64,
-    workspace: &WorkspacePreparation,
+    agent: i64,
 ) -> Result<Option<String>> {
-    if parse_agent_id(&workspace.agent)? != agent_num {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "workspace removal fence belongs to another Agent",
-        ));
-    }
-
-    let marker = workspace.marker();
-    let marker_command_id = marker.removal_id();
-    if marker.stage == Some("removal") && marker_command_id.is_none() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "workspace removal marker has no exact command ID",
-        ));
-    }
-
-    let uncertain = marker.failure_may_have_effect();
-    if let Some(command_id) = marker_command_id
-        && let Some(command) = load_command_record(connection, command_id)?
-    {
-        if command.target != Some(agent_num)
-            || command.command.verb != "worktree.remove"
-            || command
-                .command
-                .args
-                .get("target_generation")
-                .is_some_and(|generation| generation.as_i64() != Some(workspace.target_generation))
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "workspace removal marker does not match its exact command scope",
-            ));
-        }
-        match command.state {
-            CommandState::Accepted
-            | CommandState::Queued
-            | CommandState::Dispatched
-            | CommandState::Interrupted => return Ok(Some(command_id.to_owned())),
-            CommandState::Applied if workspace.phase == WorkspacePhase::Removed => {
-                return Ok(Some(command_id.to_owned()));
-            }
-            CommandState::Applied => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "applied worktree removal does not match the retained workspace phase",
-                ));
-            }
-            CommandState::Failed
-                if command
-                    .command
-                    .outcome
-                    .as_ref()
-                    .is_some_and(worktree_failure_may_have_effect)
-                    || uncertain =>
-            {
-                return Ok(Some(command_id.to_owned()));
-            }
-            CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
-                if matches!(
-                    workspace.phase,
-                    WorkspacePhase::Removing | WorkspacePhase::Unknown | WorkspacePhase::Removed
-                ) =>
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "settled worktree removal does not match the retained workspace phase",
-                ));
-            }
-            CommandState::Rejected | CommandState::Failed | CommandState::Cancelled => {}
-        }
-    } else if let Some(command_id) = marker_command_id
-        && !(matches!(
-            workspace.phase,
-            WorkspacePhase::Ready | WorkspacePhase::Failed
-        ) && marker.result["state"] == "failed"
-            && !uncertain)
-    {
-        // A retained marker can prove a refusal after command pruning.
-        // Missing or uncertain settlement stays fenced.
-        return Ok(Some(command_id.to_owned()));
-    }
-
-    let mut statement = connection
-        .prepare(
-            "SELECT id, generation, args, state, outcome FROM commands
-             WHERE target = ?1 AND verb = 'worktree.remove'
-               AND state IN ('accepted', 'queued', 'dispatched', 'interrupted', 'failed')
-             ORDER BY created_at, id",
+    connection
+        .query_row(
+            "SELECT id FROM commands WHERE target=?1 AND verb='worktree.remove'
+        AND state IN ('accepted','queued','dispatched') LIMIT 1",
+            [agent],
+            |row| row.get(0),
         )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map([agent_num], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for retained in rows {
-        let (command_id, generation, args, state, outcome) = retained.map_err(sql_error!())?;
-        if state == "failed" {
-            let outcome = outcome.as_deref().map(decode_json).transpose()?;
-            if !outcome
-                .as_ref()
-                .is_some_and(worktree_failure_may_have_effect)
-            {
-                continue;
-            }
-        }
-        let args: Value = serde_json::from_str(&args).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "retained worktree removal arguments are invalid",
-            )
-        })?;
-        match args.get("target_generation") {
-            Some(value) => {
-                let target_generation = value.as_i64().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "retained worktree removal has an invalid target generation",
-                    )
-                })?;
-                if target_generation == workspace.target_generation {
-                    return Ok(Some(command_id));
-                }
-            }
-            None if generation == Some(workspace.target_generation) => {
-                // Older commands without a target_generation argument are
-                // scoped by their retained command generation.
-                return Ok(Some(command_id));
-            }
-            None => {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("legacy worktree removal {command_id} has no exact workspace scope"),
-                ));
-            }
-        }
-    }
-
-    Ok(None)
-}
-
-fn worktree_failure_may_have_effect(outcome: &Value) -> bool {
-    core::WorkspaceMarker::read(outcome).failure_may_have_effect()
-}
-
-impl Store {
-    pub fn worktree_failure_may_have_effect(outcome: &Value) -> bool {
-        worktree_failure_may_have_effect(outcome)
-    }
-
-    /// The same retained refusal drives both the reconciliation hint and Inbox.
-    /// This never resolves an effect or replaces the admission fence.
-    pub fn failed_worktree_removal(
-        &self,
-        workspace: &WorkspacePreparation,
-    ) -> Result<Option<String>> {
-        let Some(marker) = &workspace.outcome else {
-            return Ok(None);
-        };
-        Self::failed_worktree_removal_on(
-            &self.connection,
-            parse_agent_id(&workspace.agent)?,
-            workspace.target_generation,
-            &workspace.start_command_id,
-            marker,
-        )
-    }
-
-    pub(crate) fn failed_worktree_removal_on(
-        conn: &Connection,
-        agent: i64,
-        generation: i64,
-        start: &str,
-        marker: &Value,
-    ) -> Result<Option<String>> {
-        // Older markers omit the two scope fields. Never ignore a mismatch.
-        let receipt = core::WorkspaceMarker::read(marker);
-        if !receipt.matches_removal_scope(start, generation) {
-            return Ok(None);
-        }
-        let Some(id) = receipt.removal_id() else {
-            return Ok(None);
-        };
-        let Some(record) = load_command_record(conn, id)? else {
-            return Ok(None);
-        };
-        let cmd = record.command;
-        let exact = record.target == Some(agent)
-            && cmd.verb == "worktree.remove"
-            && removal_target(&cmd) == Some(generation);
-        let blocked = match (cmd.state, receipt.result["state"].as_str()) {
-            (CommandState::Interrupted, Some("unknown")) => true,
-            (CommandState::Failed, Some("failed")) => {
-                receipt.failure_may_have_effect()
-                    || cmd
-                        .outcome
-                        .as_ref()
-                        .is_some_and(worktree_failure_may_have_effect)
-                    || (cmd.args["observe_missing"] == true && receipt.result["where"].is_string())
-            }
-            _ => false,
-        };
-        Ok((exact && blocked).then_some(cmd.id))
-    }
+        .optional()
+        .map_err(sql_error!())
 }
 
 pub(crate) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
@@ -294,7 +80,7 @@ pub(super) fn require_no_unsettled_workspace_writer(
         false,
         None,
     )? {
-        return Err(Error::new(ErrorCode::CustodyUnproven, blocker.detail));
+        return Err(Error::new(ErrorCode::Busy, blocker.detail));
     }
     Ok(())
 }
@@ -303,29 +89,6 @@ pub(crate) fn require_workspace_removable(
     connection: &Connection,
     agent: &Agent,
     workspace: &WorkspacePreparation,
-    now: i64,
-    fresh_refusal: bool,
-    skip_writer_custody: bool,
-) -> Result<()> {
-    check_workspace_removal(
-        connection,
-        agent,
-        workspace,
-        now,
-        fresh_refusal,
-        skip_writer_custody,
-        &mut None,
-    )
-}
-
-fn check_workspace_removal(
-    connection: &Connection,
-    agent: &Agent,
-    workspace: &WorkspacePreparation,
-    now: i64,
-    fresh_refusal: bool,
-    skip_writer_custody: bool,
-    next_check: &mut Option<i64>,
 ) -> Result<()> {
     // A worktree bound to a current project assignment is never removed,
     // borrowed or not: release the assignment first.
@@ -359,27 +122,12 @@ fn check_workspace_removal(
             "cancel the pending start before removing its workspace",
         ));
     }
-    // A missing-directory readback records this refusal on its own receipt
-    // instead of failing admission, so the owner sees one record and the
-    // next wake re-checks it.
-    if !skip_writer_custody {
-        require_no_unsettled_workspace_writer(connection, agent)?;
-    }
+    require_no_unsettled_workspace_writer(connection, agent)?;
     crate::work_truth::require_workspace_agents_idle(
         connection,
         &workspace.worktree_path,
         Some(parse_agent_id(&agent.id)?),
     )?;
-    if !fresh_refusal {
-        let until = workspace_quiet_until(connection, agent, workspace)?;
-        if until > now {
-            *next_check = Some(next_check.map_or(until, |at| at.min(until)));
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "worktree has not been quiet for the required removal period",
-            ));
-        }
-    }
     // Exclude only the owner. Task workspaces have a NULL agent.
     let mut sources = connection
         .prepare(
@@ -406,34 +154,24 @@ fn check_workspace_removal(
     }
     let mut inputs = connection
         .prepare(
-            "SELECT w.frozen_setup, w.setup_index FROM workspaces w
+            "SELECT w.frozen_setup FROM workspaces w
          JOIN commands c ON c.id = w.start_command_id
-         WHERE w.phase <> 'removed' AND w.setup_index < json_array_length(w.frozen_setup)
+         WHERE w.phase='creating' AND json_array_length(w.frozen_setup)>0
            AND c.state IN ('accepted','queued','dispatched')",
         )
         .map_err(sql_error!())?;
     let inputs = inputs
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
+        .query_map([], |row| row.get::<_, String>(0))
         .map_err(sql_error!())?;
     for input in inputs {
-        let (setup, index) = input.map_err(sql_error!())?;
+        let setup = input.map_err(sql_error!())?;
         let setup: Vec<core::WorkspaceSetup> = serde_json::from_str(&setup).map_err(|error| {
             Error::new(
                 ErrorCode::Internal,
                 format!("invalid retained setup input: {error}"),
             )
         })?;
-        let index = usize::try_from(index)
-            .map_err(|_| Error::new(ErrorCode::Internal, "invalid retained setup index"))?;
-        if index > setup.len() {
-            return Err(Error::new(
-                ErrorCode::Internal,
-                "retained setup index exceeds input length",
-            ));
-        }
-        for entry in setup.iter().skip(index) {
+        for entry in &setup {
             let referenced =
                 managed_path_contains(&workspace.worktree_path, &entry.program.canonical_path)
                     || entry.args.iter().any(|arg| match arg {
@@ -453,9 +191,6 @@ fn check_workspace_removal(
     Ok(())
 }
 
-pub(crate) const WORKSPACE_REMOVAL_QUIET_MS: i64 = 60_000;
-pub(crate) const MISSING_WORKTREE_RESUBMIT_MS: i64 = 300_000;
-
 pub(crate) fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
     let mut statement = connection
         .prepare("SELECT workspace_path FROM projects WHERE workspace_path IS NOT NULL")
@@ -472,80 +207,6 @@ pub(crate) fn assignment_overlaps_workspace(connection: &Connection, path: &str)
         }
     }
     Ok(false)
-}
-
-fn workspace_quiet_until(
-    connection: &Connection,
-    owner: &Agent,
-    workspace: &WorkspacePreparation,
-) -> Result<i64> {
-    let mut latest = terminal_agent_ended_at(
-        connection,
-        parse_agent_id(&owner.id)?,
-        owner.generation,
-        owner.updated_at,
-    )?;
-    let mut statement = connection
-        .prepare("SELECT id, workspace, state, generation, updated_at FROM agents WHERE id <> ?1 AND workspace IS NOT NULL")
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map([parse_agent_id(&owner.id)?], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (agent, path, state, generation, updated_at) = row.map_err(sql_error!())?;
-        if managed_path_contains(&workspace.worktree_path, &path)
-            || managed_path_contains(&path, &workspace.worktree_path)
-        {
-            if !matches!(state.as_str(), "stopped" | "failed" | "lost") {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "a borrower has no terminal quiet period",
-                ));
-            }
-            latest = latest.max(terminal_agent_ended_at(
-                connection, agent, generation, updated_at,
-            )?);
-        }
-    }
-    latest
-        .checked_add(WORKSPACE_REMOVAL_QUIET_MS)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "worktree quiet-period timestamp overflowed",
-            )
-        })
-}
-
-fn terminal_agent_ended_at(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    updated_at: i64,
-) -> Result<i64> {
-    // The terminal projection is conservative when retention pruned the end
-    // event or the vendor timestamp predates the Store's committed end.
-    // Intersect the terminal kinds with this Agent's sequence range in
-    // the indexes before fetching timestamps, not every turn and tool row.
-    connection
-        .query_row(
-            "SELECT MAX(?3, COALESCE(MAX(ts), ?3)) FROM events WHERE agent=?1 AND generation=?2
-             AND seq IN (SELECT seq FROM events
-               WHERE kind IN ('session.ended','agent.stopped','agent.failed','agent.lost')
-                 AND seq BETWEEN (SELECT MIN(seq) FROM events WHERE agent=?1)
-                             AND (SELECT MAX(seq) FROM events WHERE agent=?1))",
-            params![agent, generation, updated_at],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
 }
 
 impl Store {
@@ -579,84 +240,21 @@ impl Store {
         Ok(false)
     }
 
-    /// The instant a missing-worktree wait ends on a Store clock, if any:
-    /// the later of the removal quiet-period end and the missing-directory
-    /// resubmission window end. `Ok(None)` means no future Store deadline.
-    /// `Err` with `Busy` means a nonterminal borrower overlaps the path,
-    /// which raises no event for this Agent. Any other error stays an error.
-    pub fn missing_worktree_deadline(&self, agent: &str, now: i64) -> Result<Option<i64>> {
-        self.ensure_committed_reads()?;
-        let id = parse_agent_id(agent)?;
-        let owner: Agent = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner disappeared"))?;
-        if !owner.is_terminal() {
-            return Ok(None);
-        }
-        let workspace = load_workspace(&self.connection, id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        let quiet_end = workspace_quiet_until(&self.connection, &owner, &workspace)?;
-        let window_end: Option<i64> = self
-            .connection
-            .query_row(
-                "SELECT MAX(created_at) FROM commands WHERE target = ?1 AND generation = ?2
-                 AND verb = 'worktree.remove' AND json_extract(args, '$.observe_missing') = 1",
-                params![id, workspace.target_generation],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .map_err(sql_error!())?
-            .map(|attempt| attempt.saturating_add(MISSING_WORKTREE_RESUBMIT_MS));
-        let end = window_end.map_or(quiet_end, |window| quiet_end.max(window));
-        Ok(if end > now { Some(end) } else { None })
-    }
-
-    pub fn terminal_agent_end_time(&self, agent: &Agent) -> Result<i64> {
-        self.ensure_committed_reads()?;
-        terminal_agent_ended_at(
-            &self.connection,
-            parse_agent_id(&agent.id)?,
-            agent.generation,
-            agent.updated_at,
-        )
-    }
-
-    /// Return the retained preparation only when its durable Agent facts pass
-    /// the same removal eligibility gate used by `worktree.remove` admission.
-    pub fn workspace_removal_eligibility(
-        &self,
-        agent: &str,
-        now: i64,
-    ) -> Result<WorkspacePreparation> {
-        self.workspace_removal_check(agent, now, &mut None)
-    }
-
-    /// Automatic planning also needs the exact quiet deadline, including borrowers.
-    pub fn workspace_removal_check(
-        &self,
-        agent: &str,
-        now: i64,
-        next_check: &mut Option<i64>,
-    ) -> Result<WorkspacePreparation> {
+    /// Removal targets the owner, who may have stopped before the checkout's generation started.
+    pub fn workspace_removal_eligibility(&self, agent: &str) -> Result<i64> {
         self.ensure_committed_reads()?;
         let id = parse_agent_id(agent)?;
         let preparation = load_workspace(&self.connection, id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "managed workspace was not found"))?;
         let owner = load_agent_by_num(&self.connection, id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
-        if let Some(command_id) = workspace_removal_fence_tx(&self.connection, id, &preparation)? {
+        if let Some(command_id) = workspace_removal_fence_tx(&self.connection, id)? {
             return Err(Error::new(
                 ErrorCode::PriorCleanupAttempt,
                 format!("worktree removal {command_id} already owns this workspace scope"),
             ));
         }
-        check_workspace_removal(
-            &self.connection,
-            &owner,
-            &preparation,
-            now,
-            false,
-            false,
-            next_check,
-        )?;
-        Ok(preparation)
+        require_workspace_removable(&self.connection, &owner, &preparation)?;
+        Ok(owner.generation)
     }
 }
