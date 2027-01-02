@@ -108,7 +108,6 @@ pub(super) fn admit_detach(
     tx: &Transaction<'_>,
     principal: &str,
     request: &SubmitCommand,
-    digest: &[u8],
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -164,13 +163,7 @@ pub(super) fn admit_detach(
         &CommandInsert {
             expected_generation: Some(agent.generation),
             expected_turn_id: None,
-            ..CommandInsert::admitted(
-                principal,
-                request,
-                digest,
-                (agent_num, agent.generation),
-                now,
-            )
+            ..CommandInsert::admitted(principal, request, (agent_num, agent.generation), now)
         },
         json!({"command_id": request.id, "verb": request.verb, "mode": "observe"}),
     )?);

@@ -262,8 +262,6 @@ impl Router {
             .prepare_submission_with_routing(
                 launch,
                 &Principal::Owner,
-                false,
-                super::SubmissionScope::Verify,
                 routing::LaunchRouting {
                     owner_automation,
                     provider_source: provider_failure

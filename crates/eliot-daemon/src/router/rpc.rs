@@ -579,39 +579,3 @@ pub(super) fn required_text<'a>(params: &'a Value, field: &str) -> Result<&'a st
             )
         })
 }
-
-pub(super) fn optional_text<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>> {
-    match params.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text)),
-        _ => Err(Error::new(
-            ErrorCode::Invalid,
-            format!("{field} must be a non-empty string"),
-        )),
-    }
-}
-
-pub(super) fn reject_unknown_keys(params: &Value, allowed: &[&str], method: &str) -> Result<()> {
-    let object = params.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            format!("{method} params must be an object"),
-        )
-    })?;
-    reject_unknown_map_keys(object, allowed, method)
-}
-
-fn reject_unknown_map_keys(
-    object: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-    method: &str,
-) -> Result<()> {
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            format!("{method} field {key} is unsupported"),
-        ))
-    } else {
-        Ok(())
-    }
-}

@@ -7,7 +7,6 @@
 use crate::ErrorCode;
 use crate::{AgentControl, Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
 pub const MAX_GIT_INTEGRATE_BRANCHES: usize = 32;
@@ -49,18 +48,6 @@ impl GitIntegrateDefinitionArgs {
             literal(timeout, "timeout", 64)?;
         }
         Ok(())
-    }
-
-    pub fn binding_args(&self) -> Result<Value> {
-        self.validate()?;
-        serde_json::to_value(Self {
-            repository: self.repository.clone(),
-            base_branch: self.base_branch.clone(),
-            branches: self.branches.clone(),
-            fast_forward_to: self.fast_forward_to.clone(),
-            timeout: None,
-        })
-        .map_err(|_| invalid("git.integrate binding args cannot be encoded"))
     }
 }
 
@@ -152,21 +139,6 @@ impl FrozenGitIntegrate {
             target.validate()?;
         }
         Ok(())
-    }
-
-    pub fn binding_args(&self) -> Result<Value> {
-        self.validate()?;
-        GitIntegrateDefinitionArgs {
-            repository: self.repository.clone(),
-            base_branch: self.base_branch.clone(),
-            branches: self.branches.iter().map(|pin| pin.branch.clone()).collect(),
-            fast_forward_to: self
-                .fast_forward
-                .as_ref()
-                .map(|target| target.branch.clone()),
-            timeout: None,
-        }
-        .binding_args()
     }
 }
 

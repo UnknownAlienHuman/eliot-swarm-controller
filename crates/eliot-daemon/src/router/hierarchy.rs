@@ -1,25 +1,11 @@
-//! Controller-launched hierarchy enforcement for the Router (L5.3 part 1).
-//!
-//! Agent submit policy, Agent launch confinement, launch project inheritance,
-//! selector child scheduling, and Agent read scope. Store admission re-checks
-//! launch parents (project, root, controlled parent) and selector scope
-//! transactionally; targeted-verb submit scope and read scope are
-//! Router-enforced here against the Store's one scope walk.
+//! Bind Agent requests, prepare child profiles and scope reads. Store checks
+//! caller generation, parent and target authority when it admits the command.
 
 use super::auth::{authorize_agent_read_self, authorize_command_read_self};
 use super::*;
 use eliot_core::AgentControl;
 use eliot_core::ErrorCode;
 use eliot_store::Store;
-
-/// Check the current Agent generation before preparing a fresh launch.
-/// Retained retries return their existing admission before this check.
-pub(super) fn authorize_agent_submit(store: &Store, principal: &Principal) -> Result<()> {
-    if matches!(principal, Principal::Agent { .. }) {
-        store.authorize_agent_child_launch(&principal_name(principal))?;
-    }
-    Ok(())
-}
 
 /// Bind the caller's parent or self-target before scope checks and replay.
 pub(super) fn bind_agent_submit(
@@ -79,16 +65,7 @@ pub(super) fn bind_agent_submit(
         return Ok(());
     }
     request.target = Some(id.to_owned());
-    if request
-        .expected_generation
-        .is_some_and(|expected| expected != generation)
-    {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "command generation does not match the caller",
-        ));
-    }
-    request.expected_generation = Some(generation);
+    request.expected_generation.get_or_insert(generation);
     Ok(())
 }
 
@@ -299,43 +276,6 @@ fn not_allowed_scope() -> Error {
         ErrorCode::NotAllowed,
         "command is outside the caller's scope",
     )
-}
-
-/// Submit scope for Agent principals past `authorize_command`. Targeted
-/// verbs honor frozen control and fill a missing expected generation from
-/// the target row, mirroring the self case. Targeted-verb scope is
-/// Router-enforced here; the Store re-checks only launch parents and
-/// selector members at admission. Launch parents and selector members pass
-/// through to that transactional check. A missing target row passes through
-/// so the Store reports `not_found` at admission.
-pub(super) fn authorize_agent_submit_scope(
-    store: &Store,
-    principal: &Principal,
-    request: &mut SubmitCommand,
-) -> Result<()> {
-    let Principal::Agent { id, .. } = principal else {
-        return Ok(());
-    };
-    if request.verb == "launch" || request.selector.is_some() {
-        return Ok(());
-    }
-    let Some(target) = request.target.as_deref() else {
-        return Ok(());
-    };
-    if target == id {
-        return Ok(());
-    }
-    let caller = caller_row(store, id)?;
-    let Some(target_agent) = store.get_agent(target)? else {
-        return Ok(());
-    };
-    if !store.agent_in_scope(&caller, target)? {
-        return Err(not_allowed_scope());
-    }
-    if request.expected_generation.is_none() {
-        request.expected_generation = Some(target_agent.generation);
-    }
-    Ok(())
 }
 
 /// Workspace default for a child: an omitted workspace inherits the

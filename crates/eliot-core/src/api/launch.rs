@@ -12,8 +12,7 @@ const SELECTOR_FIELDS: [&str; 5] = [
 ];
 
 /// Launch selectors shared by the CLI, Router and Store. The original
-/// envelope remains authoritative for key presence, adapter extensions and
-/// the replay digest. Boundary validators still refuse malformed fields.
+/// envelope remains authoritative for key presence and adapter extensions.
 #[derive(Debug, Default, Serialize)]
 pub struct LaunchCommandArgs {
     #[serde(skip_serializing_if = "Option::is_none")]

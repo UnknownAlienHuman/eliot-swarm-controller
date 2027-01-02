@@ -65,8 +65,6 @@ impl Router {
         context: SubmissionContext<'_>,
         reason: LaunchWaitReason,
     ) -> Result<Value> {
-        reject_launch_derived_keys(&original.args)?;
-        self.reject_secret_command_args(original)?;
         original.validate()?;
         if original.selector.is_some() {
             return Err(Error::new(ErrorCode::Invalid, "launch takes no selector"));
@@ -74,23 +72,13 @@ impl Router {
         if let Some(text) = original.args.get("text").and_then(Value::as_str) {
             eliot_core::validate_persisted_command_text_len(text.len())?;
         }
-        let result = self
+        let view = self
             .persist_launch_intent(principal, original, original.clone(), context, true, reason)
-            .await;
-        match result {
-            Ok(view) => self.direct_launch_result(view).await,
-            Err(error) => {
-                // A concurrent fast admission can win during project discovery.
-                let mut retry = original.clone();
-                let replay = self
-                    .replay_command_submission(&mut retry, principal, context.remote)
-                    .await;
-                super::command_admission::settle_admission_reply(error, replay)
-            }
-        }
+            .await?;
+        self.direct_launch_result(view)
     }
 
-    pub(super) async fn direct_launch_result(
+    pub(super) fn direct_launch_result(
         &self,
         view: eliot_core::api::LaunchIntentView,
     ) -> Result<Value> {
@@ -152,7 +140,6 @@ impl Router {
             if let Some(view) = store.replay_launch_intent(&caller, &original)? {
                 return encode(view);
             }
-            hierarchy::authorize_agent_submit(&store, principal)?;
         }
         authorize_command(principal, &mut request)?;
         self.check_command_admission_mode("launch")?;
@@ -167,8 +154,6 @@ impl Router {
                 "queued launch contains a known credential",
             ));
         }
-        self.authorize_submission_scope(&mut request, principal)
-            .await?;
         if self
             .admit_managed_goal_launch(&request, principal, task_intake)
             .await?
@@ -371,8 +356,6 @@ impl Router {
         self.prepare_submission_with_routing(
             request,
             principal,
-            false,
-            SubmissionScope::Verify,
             routing::LaunchRouting {
                 owner_automation,
                 ..Default::default()

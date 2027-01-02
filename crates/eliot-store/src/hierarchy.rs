@@ -222,13 +222,6 @@ pub(super) fn scope_allows(
 }
 
 impl Store {
-    /// Check the live caller before launch preparation. Admission repeats
-    /// the same policy inside the writer transaction.
-    pub fn authorize_agent_child_launch(&self, principal: &str) -> Result<()> {
-        self.ensure_committed_reads()?;
-        parse_caller(&self.connection, principal)?.require_child_launch_control()
-    }
-
     /// Whether `target_id` is in `caller`'s frozen scope, for Router reads.
     pub fn agent_in_scope(&self, caller: &Agent, target_id: &str) -> Result<bool> {
         scope_allows(
@@ -377,108 +370,6 @@ pub(super) fn check_child_fanout(
     Ok(())
 }
 
-/// Frozen `control` of a launch from its profile snapshot: absent reads
-/// `self`, any other value parses through the one scope parser.
-pub(super) fn control_from_snapshot(snapshot: &Value) -> Result<String> {
-    match snapshot.get("control") {
-        None => Ok(AgentControl::Slf.as_str().to_owned()),
-        Some(Value::String(control)) => AgentControl::parse(control)
-            .map(|_| control.clone())
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "profile_snapshot.control must be self, tree, or project",
-                )
-            }),
-        Some(_) => Err(Error::new(
-            ErrorCode::Invalid,
-            "profile_snapshot.control must be self, tree, or project",
-        )),
-    }
-}
-
-/// The exception to the Store admission guard that a launch
-/// `profile_snapshot` must not carry a dispatch-derived
-/// `native_store_binding`: an authenticated nonterminal Agent launching its own
-/// controlled child, either reusing the parent's frozen snapshot verbatim
-/// (same profile, harness, workspace, full snapshot, control narrowed or
-/// equal) or naming a profile from the parent snapshot's captured
-/// `child_profiles` allow-list (same harness and workspace, control narrowed
-/// or equal, carried binding exactly equal to the parent's). The binding
-/// still flows through the dispatch-owned path, and any drift surfaces as
-/// `source_integrity` there; the Router freezes and authorizes the snapshot
-/// before Store admission. Owner, Run, and every other caller keep the
-/// existing rejection.
-pub(super) fn admission_allows_carried_parent_binding(
-    tx: &Transaction<'_>,
-    principal: &str,
-    args: &Value,
-) -> Result<bool> {
-    let caller = parse_caller(tx, principal)?;
-    let Caller::Agent { id: caller_id, .. } = &caller else {
-        return Ok(false);
-    };
-    let Some(parent_id) = args.get("parent").and_then(Value::as_str) else {
-        return Ok(false);
-    };
-    if caller_id != parent_id {
-        return Ok(false);
-    }
-    let Some(parent) = resolve_launch_parent(tx, principal, args)? else {
-        return Ok(false);
-    };
-    let child_control =
-        control_from_snapshot(args.get("profile_snapshot").unwrap_or(&Value::Null))?;
-    let child_control = AgentControl::parse(&child_control)?;
-    if child_control > parent.control {
-        return Ok(false);
-    }
-    if !args
-        .get("harness")
-        .and_then(Value::as_str)
-        .is_some_and(|harness| harness == parent.harness)
-        || !args
-            .get("workspace")
-            .and_then(Value::as_str)
-            .is_some_and(|workspace| {
-                parent.workspace.as_deref().map(core::workspace_path_key)
-                    == Some(core::workspace_path_key(workspace))
-            })
-    {
-        return Ok(false);
-    }
-    if args
-        .get("profile")
-        .and_then(Value::as_str)
-        .is_some_and(|name| name == parent.profile)
-    {
-        let launch = core::api::LaunchCommandArgs::read(args)?;
-        let expected = inherited_launch_snapshot(&parent.profile_snapshot, &launch)?;
-        return Ok(args.get("profile_snapshot") == Some(&expected));
-    }
-    let Some(child_snapshot) = args.get("profile_snapshot") else {
-        return Ok(false);
-    };
-    // A carried binding can only ever be the parent's own: the Router
-    // inherits it verbatim, so anything else is not a Router-frozen child.
-    if child_snapshot.get("native_store_binding")
-        != parent.profile_snapshot.get("native_store_binding")
-    {
-        return Ok(false);
-    }
-    Ok(args
-        .get("profile")
-        .and_then(Value::as_str)
-        .is_some_and(|name| {
-            name != parent.profile
-                && parent
-                    .profile_snapshot
-                    .get("child_profiles")
-                    .and_then(Value::as_array)
-                    .is_some_and(|allowed| allowed.iter().any(|entry| entry.as_str() == Some(name)))
-        }))
-}
-
 pub(super) fn inherited_launch_snapshot(
     parent: &Value,
     launch: &core::api::LaunchCommandArgs,
@@ -539,7 +430,6 @@ pub(super) fn admit_selector_expansion(
     tx: &Transaction<'_>,
     principal: &str,
     request: &SubmitCommand,
-    payload_digest: &[u8],
     limits: HierarchyLimits,
     now: i64,
 ) -> Result<Admission> {
@@ -572,16 +462,11 @@ pub(super) fn admit_selector_expansion(
         let mut member_request = SubmitCommand::new(child_id.clone(), request.verb.clone());
         member_request.target = Some(member.id.clone());
         member_request.args = request.args.clone();
-        let member_digest = canonical::digest(&admission::command_semantic_payload(
-            &member_request,
-            member_request.args.clone(),
-        )?)?;
         match request.verb.as_str() {
             "send" => admission::admit_send_member(
                 tx,
                 principal,
                 &member_request,
-                &member_digest,
                 member,
                 now,
                 &mut events,
@@ -590,7 +475,6 @@ pub(super) fn admit_selector_expansion(
                 tx,
                 principal,
                 &member_request,
-                &member_digest,
                 member,
                 now,
                 &mut events,
@@ -609,7 +493,6 @@ pub(super) fn admit_selector_expansion(
         id: &request.id,
         principal,
         method: COMMAND_METHOD,
-        payload_digest,
         target: None,
         selector: Some(selector),
         expected_generation: None,

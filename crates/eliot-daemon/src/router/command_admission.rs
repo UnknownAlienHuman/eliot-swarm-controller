@@ -9,11 +9,6 @@ pub(crate) struct PreparedSubmission {
     pub(super) disk_available: Option<u64>,
 }
 
-pub(super) enum SubmissionScope {
-    Verify,
-    Verified,
-}
-
 impl Router {
     pub(super) async fn rpc_command_submit(
         &self,
@@ -21,18 +16,10 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<RpcReply<CommandSubmitResponse>> {
-        let request = params.decode();
-        let result = match request {
-            Ok(request) => self.submit_decoded(request, principal, context).await,
-            Err(error) => Err(error),
-        };
-        // Mark a preflight refusal only when this exact ID was never admitted.
-        let result = match result {
-            Err(error) => Err(self
-                .mark_admission_preflight(params.as_value(), error)
-                .await),
-            ok => ok,
-        };
+        let result = self
+            .submit_decoded(params.decode()?, principal, context)
+            .await
+            .map_err(eliot_core::AdmissionRefusal::at_preflight);
         if let Err(error) = &result
             && eliot_core::AdmissionRefusal::of(error).is_some()
             && let Some(id) = params.as_value().get("id").and_then(Value::as_str)
@@ -63,27 +50,6 @@ impl Router {
             .await
     }
 
-    /// Mark a refused submission as an admission preflight refusal only when
-    /// the Store proves no command exists under the caller's exact ID.
-    async fn mark_admission_preflight(&self, params: &Value, error: Error) -> Error {
-        let Some(id) = params
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| ulid::Ulid::from_string(id).is_ok())
-        else {
-            return error;
-        };
-        let admitted = !matches!(
-            self.inner.store.read(|store| store.get_command(id)),
-            Ok(None)
-        );
-        if admitted {
-            error
-        } else {
-            eliot_core::AdmissionRefusal::at_preflight(error)
-        }
-    }
-
     pub(super) async fn submit_bound(
         &self,
         params: &Value,
@@ -100,73 +66,52 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        if let Some(scope) = request.task_configure_scope()? {
-            require_owner(principal)?;
-            self.reject_secret_command_args(&request)?;
-            let store = self.inner.store.readers().snapshot()?;
-            if let Some(value) = store.task_configure_replay(&request)? {
-                return Ok(json!(value));
-            }
-            let agent = store
-                .task_agent(&scope.attempt_id)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Agent not found"))?;
-            let current = store
-                .agent_task_scope(eliot_core::parse_agent_id(&agent.id)?)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::StaleGeneration, "Task assignment has ended")
-                })?;
-            if scope.task != current.task
-                || scope.r#gen != current.r#gen
-                || scope.rev != current.rev
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    "Task assignment has changed",
-                ));
-            }
-            request
-                .args
-                .as_object_mut()
-                .expect("scope belongs to an object")
-                .remove("scope");
-            request.target = Some(agent.id);
-            request.expected_generation = Some(agent.generation);
-        }
-        if request.verb == "git.integrate" {
-            request.validate()?;
-            let definition = eliot_core::api::discovery::decode_params_at::<
-                eliot_core::api::GitIntegrateDefinitionArgs,
-            >(request.args.clone(), "params.args")?;
-            definition.validate()?;
-            authorize_command(principal, &mut request)?;
-            self.authorize_submission_scope(&mut request, principal)
-                .await?;
-            return self
-                .submit_git_command(&definition, request, principal, context)
-                .await;
-        }
-        let remote = context.remote;
-
         authorize_command(principal, &mut request)?;
-        self.authorize_submission_scope(&mut request, principal)
-            .await?;
+        if is_attachment_verb(&request.verb) || request.verb == "worktree.remove" {
+            require_owner(principal)?;
+        }
         let launch = request.verb == "launch";
         let task_intake = launch && take_task_launch_intake(&mut request.args, principal);
-        let replay_request = request.clone();
-        match self
-            .replay_command_submission(&mut request, principal, remote)
-            .await
+        // A retry must not need the original checkout, profile or source files.
+        let task_configure = request.verb == "configure" && request.args.get("scope").is_some();
+        if matches!(
+            request.verb.as_str(),
+            "launch" | "git.integrate" | "worktree.remove" | "steer" | "attach"
+        ) || request.args.get("sources").is_some()
+            || task_configure
+            || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
-            Ok(Some(result)) => return Ok(result),
-            Ok(None) => {}
-            Err(error) if task_intake && error.code == ErrorCode::IdConflict => {
-                let receipt = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.launch_task_receipt(&replay_request))?;
-                return receipt.map(task_launch_submit_result).ok_or(error);
+            let caller = principal_name(principal);
+            let store = self.inner.store.readers().snapshot()?;
+            if task_configure && let Some(value) = store.task_configure_replay(&request)? {
+                return Ok(json!(value));
             }
-            Err(error) => return Err(error),
+            if let Some(admission) = store.replay_command_submission(&caller, &request.id)? {
+                return self.retained_command_result(admission);
+            }
+            if launch && let Some(intent) = store.direct_launch_intent(&caller, &request.id)? {
+                return self.direct_launch_result(intent);
+            }
+            // A hook-delivered steer needs a runtime advertising this capability.
+            if request.verb == "steer"
+                && request.args["interrupt"] != true
+                && let Some(id) = request.target.as_deref()
+                && let Some(agent) = store.get_agent(id)?
+            {
+                self.inner.plugin_host.check_steer_target(&agent)?;
+            }
+        }
+        if [
+            sources::RETAINED_SOURCE_SNAPSHOT,
+            eliot_store::SEND_SOURCE_BASE_BYTES_ARG,
+        ]
+        .iter()
+        .any(|key| request.args.get(key).is_some())
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "source delivery metadata is daemon-owned",
+            ));
         }
         let _cleanup = match (request.verb.as_str(), request.target.as_deref()) {
             ("worktree.remove" | "resume", Some(agent)) => {
@@ -184,84 +129,41 @@ impl Router {
                 .recheck_removal_custody(&workspace)
                 .await?;
         }
-        // A managed Goal commits a ready Task before its executor competes
-        // for capacity. Never turn that Task into a plain Agent intent.
         if launch
             && let Some(receipt) = self
-                .admit_managed_goal_launch(&replay_request, principal, task_intake)
+                .admit_managed_goal_launch(&request, principal, task_intake)
                 .await?
         {
             return Ok(task_launch_submit_result(receipt));
         }
-        let defer = |reason| self.defer_direct_launch(&replay_request, principal, context, reason);
-        let (submission, workspace) = match async {
-            if is_user_event_verb(&request.verb) {
-                request.validate_no_agent_bindings(
-                    "notify/emit must be targetless and have no Agent or request bindings",
-                )?;
-                let submission = CommandSubmission::user_event(request)?;
-                self.check_command_admission_mode(&submission.request().verb)?;
-                self.reject_secret_command_args(submission.request())?;
-                Ok::<_, Error>((submission, None))
-            } else {
-                let PreparedSubmission {
+        let original = launch.then(|| request.clone());
+        let result = async {
+            let prepared = self
+                .prepare_submission_with_routing(
                     request,
-                    workspace,
-                    owner_rules,
-                    disk_available,
-                } = self
-                    .prepare_submission_with_routing(
-                        request,
-                        principal,
-                        false,
-                        SubmissionScope::Verified,
-                        routing::LaunchRouting {
-                            owner_automation: context.owner_automation,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                Ok((
-                    CommandSubmission::from(request)
-                        .with_launch_inputs(owner_rules, disk_available),
-                    workspace,
-                ))
-            }
+                    principal,
+                    routing::LaunchRouting {
+                        owner_automation: context.owner_automation,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            self.admit_grouped_submission(principal, prepared, context)
+                .await
         }
-        .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let mut retry = replay_request.clone();
-                if let Some(result) = self
-                    .replay_command_submission(&mut retry, principal, remote)
-                    .await?
-                {
-                    return Ok(result);
-                }
-                if launch && let Some(reason) = eliot_store::account_wait(&error) {
-                    return defer(reason).await;
-                }
-                return Err(error);
-            }
-        };
-        let admission = match self
-            .admit_grouped_submission(principal, submission, workspace, context)
-            .await
-        {
+        .await;
+        let admission = match result {
             Ok(admission) => admission,
-            Err(error) if launch && let Some(reason) = eliot_store::account_wait(&error) => {
-                return defer(reason).await;
-            }
-            Err(error) => {
-                let mut retry = replay_request;
-                let replay = self
-                    .replay_command_submission(&mut retry, principal, remote)
+            Err(error)
+                if let Some(original) = original
+                    && let Some(reason) = eliot_store::account_wait(&error) =>
+            {
+                return self
+                    .defer_direct_launch(&original, principal, context, reason)
                     .await;
-                return settle_admission_reply(error, replay);
             }
+            Err(error) => return Err(error),
         };
-        self.signal_progress();
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
             "command.admitted",
@@ -271,21 +173,9 @@ impl Router {
             ],
             &[],
         );
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "command admission result could not be encoded",
-            )
-        })
+        self.retained_command_result(admission)
     }
 
-    // Caller shares the mode fence with other admissions. Retained reads
-    // precede both the shutdown gate and Store's writer-health check, including
-    // when an identical admission won during asynchronous preparation.
     pub(super) fn admit_prepared_submission(
         &self,
         store: &mut crate::store_lock::StoreAdmission<'_>,
@@ -293,19 +183,20 @@ impl Router {
         prepared: PreparedSubmission,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
-        let PreparedSubmission {
-            request,
-            workspace,
-            owner_rules,
-            disk_available,
-        } = prepared;
-        self.admit_submission(
-            store,
-            principal,
-            CommandSubmission::from(request).with_launch_inputs(owner_rules, disk_available),
-            workspace,
-            context,
-        )
+        check_binding(store.read()?)?;
+        self.check_command_admission_mode(&prepared.request.verb)?;
+        crate::rpc_latency::measure_admission(|| {
+            store.write(|s, now| {
+                s.submit_with_context(
+                    principal,
+                    CommandSubmission::from(prepared.request)
+                        .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                    prepared.workspace,
+                    context,
+                    now,
+                )
+            })
+        })
     }
 
     pub(super) async fn admit_prepared_owner_submission(
@@ -329,45 +220,6 @@ impl Router {
         Ok(admission)
     }
 
-    pub(super) fn admit_submission(
-        &self,
-        store: &mut crate::store_lock::StoreAdmission<'_>,
-        principal: &str,
-        submission: CommandSubmission,
-        workspace: Option<WorkspacePreparationInput>,
-        context: SubmissionContext<'_>,
-    ) -> Result<Admission> {
-        let request = submission.request();
-        if let Some(admission) =
-            self.preflight_command_submission(store.read()?, principal, request, context.remote)?
-        {
-            return Ok(admission);
-        }
-        crate::rpc_latency::measure_admission(|| {
-            store.write(|s, now| {
-                s.submit_with_context(principal, submission, workspace, context, now)
-            })
-        })
-    }
-
-    pub(super) fn preflight_command_submission(
-        &self,
-        store: &eliot_store::Store,
-        principal: &str,
-        request: &SubmitCommand,
-        remote: Option<&eliot_core::RemoteCallContext>,
-    ) -> Result<Option<Admission>> {
-        let binding = crate::store_lock::command_submissions::current_binding();
-        preflight_command_submission(
-            store,
-            principal,
-            request,
-            remote,
-            &self.inner.mode,
-            binding.as_ref(),
-        )
-    }
-
     /// Admit one prepared submission, grouping it with already-ready
     /// submissions under a single COMMIT when the writer is contended. The
     /// fast path commits alone exactly like the previous single admission;
@@ -376,8 +228,7 @@ impl Router {
     async fn admit_grouped_submission(
         &self,
         principal: &Principal,
-        submission: CommandSubmission,
-        workspace: Option<WorkspacePreparationInput>,
+        prepared: PreparedSubmission,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
         let _settings = self.inner.store.settings.read().await;
@@ -386,7 +237,7 @@ impl Router {
         // A ready Owner Stop competes for the writer directly, not for
         // leadership of an ordinary submission batch.
         if let Some((mut store, flush)) =
-            if matches!(principal, Principal::Owner) && submission.request().verb == "stop" {
+            if matches!(principal, Principal::Owner) && prepared.request.verb == "stop" {
                 Some((self.inner.store.control_admission().await, None))
             } else {
                 queue
@@ -396,7 +247,7 @@ impl Router {
         {
             let principal = principal_name(principal);
             let admission =
-                self.admit_submission(&mut store, &principal, submission, workspace, context)?;
+                self.admit_prepared_submission(&mut store, &principal, prepared, context)?;
             if !admission.events.is_empty() {
                 self.publish_locked(&admission.events);
             }
@@ -412,8 +263,9 @@ impl Router {
         let _waiter = queue.register(PendingCommandSubmission {
             item: eliot_store::CommandSubmitGroupItem {
                 principal: principal_name(principal),
-                submission,
-                workspace,
+                submission: CommandSubmission::from(prepared.request)
+                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                workspace: prepared.workspace,
                 remote: context.remote.cloned(),
                 owner_process: context.owner_process.cloned(),
                 owner_automation: context.owner_automation,
@@ -489,278 +341,44 @@ impl Router {
         check_command_admission_mode(&self.inner.mode, verb)
     }
 
-    pub(super) async fn replay_command_submission(
+    pub(super) fn retained_command_result(&self, admission: Admission) -> Result<Value> {
+        self.signal_progress();
+        Ok(json!(submit_result(
+            &admission.command,
+            admission.linked_command.as_ref()
+        )))
+    }
+
+    async fn prepare_git_integrate(
         &self,
         request: &mut SubmitCommand,
         principal: &Principal,
-        remote: Option<&eliot_core::RemoteCallContext>,
-    ) -> Result<Option<Value>> {
-        let has_daemon_owned_source = [
-            sources::RETAINED_SOURCE_SNAPSHOT,
-            eliot_store::SEND_SOURCE_BASE_BYTES_ARG,
-        ]
-        .iter()
-        .any(|key| request.args.get(key).is_some());
-        if is_user_event_verb(&request.verb)
-            && !request.has_agent_bindings()
-            && request.selector.is_none()
-            && !has_daemon_owned_source
-        {
-            // Targetless event replay needs only committed rows. Admission
-            // rechecks a miss under the writer before creating a command.
-            let readers = Arc::clone(&self.inner.projection_readers);
-            let request = request.clone();
-            let principal = principal_name(principal);
-            let remote = remote.cloned();
-            let admission = tokio::task::spawn_blocking(move || {
-                readers.read(|store| {
-                    store.replay_command_submission(&principal, &request, remote.as_ref())
-                })
-            })
-            .await
-            .map_err(|_| {
-                Error::new(ErrorCode::Internal, "command replay snapshot reader failed")
-            })??;
-            return admission
-                .map(|admission| self.retained_command_result(admission))
-                .transpose();
-        }
-        let replay = {
-            let store = self.inner.store.readers().snapshot()?;
-            (|| {
-                if has_daemon_owned_source {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "source delivery metadata is daemon-owned",
-                    ));
-                }
-                if request.verb == "launch" {
-                    reject_launch_derived_keys(&request.args)?;
-                    if let Some(intent) =
-                        store.replay_direct_launch(&principal_name(principal), request)?
-                    {
-                        return Ok((Some(intent), None));
-                    }
-                }
-                // A same-ID retry of a launch or send with `sources` replays the text
-                // its first admission delivered, when that text is this request's
-                // prompt plus the delivered block.
-                if matches!(request.verb.as_str(), "launch" | "send")
-                    && request.args.get("sources").is_some()
-                    && let Some(retained) = store.get_command(&request.id)?
-                    && let Some(stored) = eliot_store::input_before_owner_rules(&retained)
-                    && sources::is_delivery_of(
-                        stored,
-                        request
-                            .args
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    )
-                {
-                    request.args["text"] = json!(stored);
-                    if let Some(args) = request.args.as_object_mut() {
-                        args.remove("sources");
-                    }
-                }
-                match request.verb.as_str() {
-                    "launch" => {
-                        install_retained_profile(&store, request)?;
-                    }
-                    "attach" => {
-                        normalize_attach(request)?;
-                        install_retained_attach_profile(&store, request)?;
-                    }
-                    "detach" => Self::hydrate_detach_generation_from_store(&store, request)?,
-                    "resume" => normalize_resume(request)?,
-                    _ => {}
-                }
-
-                let admission =
-                    store.replay_command_submission(&principal_name(principal), request, remote)?;
-                let retained = admission
-                    .map(|admission| self.retained_command_result(admission))
-                    .transpose()?;
-                Ok((None, retained))
-            })()
-        };
-        let (intent, retained) = replay?;
-        match intent {
-            Some(intent) => self.direct_launch_result(intent).await.map(Some),
-            None => Ok(retained),
-        }
-    }
-
-    pub(super) fn retained_command_result(&self, admission: Admission) -> Result<Value> {
-        let Admission {
-            mut command,
-            linked_command,
-            ..
-        } = admission;
-        self.signal_progress();
-        self.adjust_command_for_read(&mut command);
-        serde_json::to_value(submit_result(&command, linked_command.as_ref())).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "retained command result could not be encoded",
-            )
-        })
-    }
-
-    async fn submit_git_command(
-        &self,
-        definition: &eliot_core::api::GitIntegrateDefinitionArgs,
-        request: CommandSubmitRequest,
-        principal: &Principal,
-        context: SubmissionContext<'_>,
-    ) -> Result<Value> {
-        if let Some(response) = self.retained_git_submit(principal, &request)? {
-            return Ok(response);
-        }
-
-        let prepared = match self
-            .prepare_git_integrate_submission(request.clone(), principal, definition)
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(response) = self.retained_git_submit(principal, &request)? {
-                    return Ok(response);
-                }
-                return Err(error);
-            }
-        };
-        let saved_principal = principal_name(principal);
-        let admission = {
-            let _settings = self.inner.store.settings.read().await;
-            let mut store = self.inner.store.admission().await;
-            self.admit_prepared_submission(&mut store, &saved_principal, prepared, context)
-                .inspect(|admission| self.publish_locked(&admission.events))
-        };
-        let admission = match admission {
-            Ok(admission) => admission,
-            Err(error) => {
-                let replay = self.retained_git_submit(principal, &request);
-                return settle_admission_reply(error, replay);
-            }
-        };
-        self.note_and_schedule_admission(&admission);
-        self.signal_progress();
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("{} admission result could not be encoded", request.verb),
-            )
-        })
-    }
-
-    fn retained_git_submit(
-        &self,
-        principal: &Principal,
-        request: &CommandSubmitRequest,
-    ) -> Result<Option<Value>> {
-        let admission = {
-            let store = self.inner.store.readers().snapshot()?;
-            let principal = principal_name(principal);
-            store.replay_git_integrate_submission(&principal, request)
-        }?;
-        let Some(admission) = admission else {
-            return Ok(None);
-        };
-        self.signal_progress();
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map(Some)
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("retained {} result could not be encoded", request.verb),
-            )
-        })
-    }
-
-    async fn prepare_git_integrate_submission(
-        &self,
-        mut request: SubmitCommand,
-        principal: &Principal,
-        definition: &eliot_core::api::GitIntegrateDefinitionArgs,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "git.integrate"
-            || request.selector.is_some()
-            || request.has_agent_bindings()
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.integrate must be targetless and have no Agent command bindings",
-            ));
-        }
-        self.reject_secret_command_args(&request)?;
+    ) -> Result<()> {
+        let definition: eliot_core::api::GitIntegrateDefinitionArgs =
+            eliot_core::api::discovery::decode_params_at(request.args.clone(), "params.args")?;
+        let registration = self
+            .inner
+            .store
+            .read(|s| s.get_project_registration("owner", &definition.repository))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Git integration repository is not registered",
+                )
+            })?;
         let caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {
-                let (agent, registration) = {
-                    let store = self.inner.store.readers().snapshot()?;
-                    let agent = store.get_agent(id)?.ok_or_else(|| {
-                        Error::new(ErrorCode::StaleGeneration, "manager Agent is absent")
-                    })?;
-                    let registration = store
-                        .get_project_registration("owner", &definition.repository)?
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::NotAllowed,
-                                "git.integrate repository is not registered",
-                            )
-                        })?;
-                    (agent, registration)
-                };
-                if agent.generation != *generation
-                    || agent.is_terminal()
-                    || agent.observe_only
-                    || !matches!(
-                        agent.control,
-                        eliot_core::AgentControl::Tree | eliot_core::AgentControl::Project
-                    )
-                    || !registration
-                        .actions
-                        .iter()
-                        .any(|action| action == "git.integrate")
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.integrate requires a current manager in its approved registered project",
-                    ));
-                }
-                let retained_workspace = agent.workspace.as_deref().ok_or_else(|| {
-                    Error::new(ErrorCode::NotAllowed, "manager has no retained workspace")
+                let agent = self.inner.store.read(|s| s.get_agent(id))?.ok_or_else(|| {
+                    Error::new(ErrorCode::StaleGeneration, "manager Agent is absent")
                 })?;
-                let (canonical, common_dir) = crate::workspace_git::WorkspaceGit::new()?
-                    .repository_identity(retained_workspace)
-                    .await?;
-                if canonical != retained_workspace || common_dir != registration.repo_common_dir {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "manager workspace is outside the registered Git repository",
-                    ));
-                }
-                if let Some(target) = &definition.fast_forward_to
-                    && agent.branch.as_deref() != Some(target.as_str())
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.integrate fast-forward target must be the manager's own branch",
-                    ));
-                }
                 Some(eliot_core::api::GitIntegrateCaller {
                     agent: id.clone(),
                     generation: *generation,
-                    workspace: retained_workspace.to_owned(),
                     project_scope: agent.project_scope().to_owned(),
+                    workspace: agent.workspace.ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "manager has no workspace")
+                    })?,
                     control: agent.control,
                 })
             }
@@ -771,45 +389,9 @@ impl Router {
                 ));
             }
         };
-        self.check_command_admission_mode(&request.verb)?;
-        let registration = match principal {
-            Principal::Owner => self
-                .inner
-                .store
-                .read(|snapshot| {
-                    snapshot.get_project_registration("owner", &definition.repository)
-                })?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "Git integration repository is not registered",
-                    )
-                })?,
-            Principal::Agent { .. } => self
-                .inner
-                .store
-                .read(|snapshot| {
-                    snapshot.get_project_registration("owner", &definition.repository)
-                })?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.integrate repository was removed",
-                    )
-                })?,
-            _ => unreachable!(),
-        };
-        registration.validate()?;
-        crate::project_registration::verify_project_registration(&registration).await?;
-        let frozen = crate::git_integration::freeze(&registration, definition, caller).await?;
-        request.args = serde_json::to_value(frozen).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "frozen git.integrate intent cannot be encoded",
-            )
-        })?;
-        self.prepare_submission_after_authorization(request, principal, true, false)
-            .await
+        request.args =
+            json!(crate::git_integration::freeze(&registration, &definition, caller).await?);
+        Ok(())
     }
 
     pub(super) async fn prepare_submission(
@@ -818,174 +400,98 @@ impl Router {
         principal: &Principal,
     ) -> Result<PreparedSubmission> {
         authorize_command(principal, &mut request)?;
-        self.prepare_submission_after_authorization(request, principal, false, false)
+        self.prepare_submission_with_routing(request, principal, Default::default())
             .await
-    }
-
-    pub(super) async fn authorize_submission_scope(
-        &self,
-        request: &mut SubmitCommand,
-        principal: &Principal,
-    ) -> Result<()> {
-        if is_attachment_verb(request.verb.as_str()) {
-            require_owner(principal)?;
-        }
-        if request.verb == "worktree.remove" {
-            require_owner(principal)?;
-        }
-        let store = self.inner.store.readers().snapshot()?;
-        hierarchy::authorize_agent_submit_scope(&store, principal, request)
-    }
-
-    async fn prepare_submission_after_authorization(
-        &self,
-        request: SubmitCommand,
-        principal: &Principal,
-        project_authority_preverified: bool,
-        submission_scope_preverified: bool,
-    ) -> Result<PreparedSubmission> {
-        self.prepare_submission_with_routing(
-            request,
-            principal,
-            project_authority_preverified,
-            if submission_scope_preverified {
-                SubmissionScope::Verified
-            } else {
-                SubmissionScope::Verify
-            },
-            routing::LaunchRouting::default(),
-        )
-        .await
     }
 
     pub(super) async fn prepare_submission_with_routing(
         &self,
         mut request: SubmitCommand,
         principal: &Principal,
-        project_authority_preverified: bool,
-        submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
             .as_object_mut()
             .and_then(|args| args.remove(sources::RETAINED_SOURCE_SNAPSHOT));
-        if matches!(submission_scope, SubmissionScope::Verify) {
-            self.authorize_submission_scope(&mut request, principal)
-                .await?;
-        }
-        if !project_authority_preverified {
-            self.verify_native_control_target(&request).await?;
-        }
-        self.check_safe_point_steer_target(&request).await?;
-        self.check_command_admission_mode(&request.verb)?;
-        if request.verb == "detach" {
-            self.hydrate_detach_generation(&mut request).await?;
-        }
         let mut workspace = None;
         let mut owner_rules = None;
         if request.verb == "launch" {
-            reject_launch_derived_keys(&request.args)?;
-            if self.hydrate_retained_launch(&mut request)? {
-                workspace = retained_preparation(&request.args)?;
-            } else {
-                let frozen = async {
-                    {
-                        let store = self.inner.store.readers().snapshot()?;
-                        hierarchy::authorize_agent_submit(&store, principal)?;
-                        hierarchy::default_child_workspace(&store, &mut request)?;
-                    }
-                    let chat = match request.args.get("chat") {
-                        None => false,
-                        Some(Value::Bool(value)) => *value,
-                        _ => {
-                            return Err(Error::new(
-                                ErrorCode::Invalid,
-                                "launch chat must be a boolean",
-                            ));
-                        }
-                    };
-                    if chat {
-                        require_owner(principal)?;
-                        if ["workspace", "worktree", "base", "parent", "project"]
-                            .iter()
-                            .any(|key| request.args.get(*key).is_some())
-                        {
-                            return Err(Error::new(
-                                ErrorCode::Invalid,
-                                "chat launch omits workspace, project, parent and worktree",
-                            ));
-                        }
-                        let configured = crate::config::load_daemon_config(&self.inner.data_root)?;
-                        let root = crate::config::validate_chats_location(
-                            &self.inner.data_root,
-                            configured.chats_root.as_deref(),
-                        )?;
-                        // Same repair rule as the data-root start: the probe
-                        // and the start share one check and one repair.
-                        // Report before propagating: a repair must not be
-                        // lost to a later refusal.
-                        let (root, removed) = cleanup::private_chat_root(&root)?;
-                        self.report_acl_repairs(
-                            &self.secret_policy_snapshot(),
-                            &self.inner.data_root,
-                            removed,
-                        )
-                        .await;
-                        let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
-                            Error::new(ErrorCode::Unavailable, "data root unavailable")
-                        })?;
-                        if (root.starts_with(&data) || data.starts_with(&root))
-                            && crate::config::stand_store_root(&data)?.is_none()
-                        {
-                            return Err(Error::new(
-                                ErrorCode::Invalid,
-                                "chats_root must be outside the daemon data directory",
-                            ));
-                        }
-                        request.args["workspace"] = json!(root.to_string_lossy());
-                    }
-                    normalize_launch(&mut request, principal)?;
-                    let parent_workspace = {
-                        let store = self.inner.store.readers().snapshot()?;
-                        hierarchy::inherit_launch_project_scope(&store, &mut request)?
-                    };
-                    let resolve_project = !chat && request.args.get("parent").is_none();
-                    let input = self
-                        .freeze_launch_admission(
-                            principal,
-                            &mut request,
-                            resolve_project,
-                            parent_workspace.as_deref(),
-                            routing,
-                        )
-                        .await?;
-                    Ok(input)
+            self.inner
+                .store
+                .read(|s| hierarchy::default_child_workspace(s, &mut request))?;
+            let chat = match request.args.get("chat") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "launch chat must be a boolean",
+                    ));
                 }
+            };
+            if chat {
+                require_owner(principal)?;
+                if ["workspace", "worktree", "base", "parent", "project"]
+                    .iter()
+                    .any(|key| request.args.get(*key).is_some())
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "chat launch omits workspace, project, parent and worktree",
+                    ));
+                }
+                let configured = crate::config::load_daemon_config(&self.inner.data_root)?;
+                let root = crate::config::validate_chats_location(
+                    &self.inner.data_root,
+                    configured.chats_root.as_deref(),
+                )?;
+                // Same repair rule as the data-root start: the probe
+                // and the start share one check and one repair.
+                // Report before propagating: a repair must not be
+                // lost to a later refusal.
+                let (root, removed) = cleanup::private_chat_root(&root)?;
+                self.report_acl_repairs(
+                    &self.secret_policy_snapshot(),
+                    &self.inner.data_root,
+                    removed,
+                )
                 .await;
-                workspace = match frozen {
-                    Ok(input) => {
-                        owner_rules = self.prepare_launch_owner_rules(&mut request)?;
-                        input
-                    }
-                    Err(error) => {
-                        // Another identical admission can win while config/Git
-                        // readback is in flight. Reuse its original frozen input.
-                        if self.hydrate_retained_launch(&mut request)? {
-                            retained_preparation(&request.args)?
-                        } else {
-                            return Err(error);
-                        }
-                    }
-                };
+                let data = std::fs::canonicalize(&self.inner.data_root)
+                    .map_err(|_| Error::new(ErrorCode::Unavailable, "data root unavailable"))?;
+                if (root.starts_with(&data) || data.starts_with(&root))
+                    && crate::config::stand_store_root(&data)?.is_none()
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "chats_root must be outside the daemon data directory",
+                    ));
+                }
+                request.args["workspace"] = json!(root.to_string_lossy());
             }
+            normalize_launch(&mut request, principal)?;
+            let parent_workspace = {
+                let store = self.inner.store.readers().snapshot()?;
+                hierarchy::inherit_launch_project_scope(&store, &mut request)?
+            };
+            let resolve_project = !chat && request.args.get("parent").is_none();
+            workspace = self
+                .freeze_launch_admission(
+                    principal,
+                    &mut request,
+                    resolve_project,
+                    parent_workspace.as_deref(),
+                    routing,
+                )
+                .await?;
+            owner_rules = self.prepare_launch_owner_rules(&mut request)?;
+        } else if request.verb == "git.integrate" {
+            self.prepare_git_integrate(&mut request, principal).await?;
         } else if request.verb == "attach" {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 "Live Agent attachment has retired. Use swarm discover for inventory or swarm task adopt for controlled work",
             ));
-        } else if request.verb == "resume" {
-            normalize_resume(&mut request)?;
         } else if matches!(
             request.verb.as_str(),
             "send" | "steer" | "inject" | "interrupt" | "approve" | "deny" | "answer"
@@ -1007,17 +513,6 @@ impl Router {
         }
         self.reject_secret_command_args(&request)?;
         let policy = self.secret_policy_snapshot();
-        if let Some(input) = &workspace {
-            let metadata = serde_json::to_value(input).map_err(|_| {
-                Error::new(ErrorCode::Internal, "workspace input could not be encoded")
-            })?;
-            if policy.contains_payload_secret(&metadata) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "workspace input contains a known credential",
-                ));
-            }
-        }
         if [&request.request_id, &request.expected_turn_id]
             .into_iter()
             .flatten()
@@ -1057,148 +552,6 @@ impl Router {
         Ok(())
     }
 
-    async fn verify_native_control_target(&self, request: &SubmitCommand) -> Result<()> {
-        if is_native_control_verb(&request.verb)
-            && let Some(target) = request.target.as_deref()
-        {
-            let store = self.inner.store.readers().snapshot()?;
-            // Preserve idempotent command retries; Store checks new controls
-            // transactionally after resolving an existing command binding.
-            if store.get_command(&request.id)?.is_none() {
-                let agent = store.get_agent(target)?.ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, format!("Agent {target} was not found"))
-                })?;
-                if agent.observe_only {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "native control is unavailable for an observe-only Agent",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// A safe-point steer waits in Store for a hook, so a live runtime that
-    /// cannot take it is refused before acceptance (#906). Stale generation
-    /// and turn bindings keep their Store errors; direct-RPC steers settle
-    /// from their plugin. A read failure here refuses nothing: Store admission
-    /// still owns the decision.
-    async fn check_safe_point_steer_target(&self, request: &SubmitCommand) -> Result<()> {
-        if request.verb != "steer" || request.args["interrupt"] == true {
-            return Ok(());
-        }
-        let Some(target) = request.target.as_deref() else {
-            return Ok(());
-        };
-        let agent = {
-            let store = self.inner.store.readers().snapshot()?;
-            if !matches!(store.get_command(&request.id), Ok(None)) {
-                return Ok(());
-            }
-            let Ok(Some(agent)) = store.get_agent(target) else {
-                return Ok(());
-            };
-            agent
-        };
-        if request
-            .expected_generation
-            .is_none_or(|expected| expected == agent.generation)
-            && matches!(agent.state, AgentState::Busy | AgentState::Waiting)
-            && agent.active_turn.as_deref().is_some_and(|turn| {
-                request
-                    .expected_turn_id
-                    .as_deref()
-                    .is_none_or(|expected| expected == turn)
-            })
-        {
-            self.inner.plugin_host.check_steer_target(&agent)?;
-        }
-        Ok(())
-    }
-
-    fn hydrate_retained_launch(&self, request: &mut SubmitCommand) -> Result<bool> {
-        let store = self.inner.store.readers().snapshot()?;
-        install_retained_profile(&store, request)
-    }
-
-    async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
-        let store = self.inner.store.readers().snapshot()?;
-        Self::hydrate_detach_generation_from_store(&store, request)
-    }
-
-    fn hydrate_detach_generation_from_store(
-        store: &eliot_store::Store,
-        request: &mut SubmitCommand,
-    ) -> Result<()> {
-        if let Some(command) = store.get_command(&request.id)? {
-            if command.verb != "detach" {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "mutation id is already bound to another command",
-                ));
-            }
-            if request.expected_generation.is_none() {
-                request.expected_generation = command.expected_generation;
-            }
-            return Ok(());
-        }
-        if request.expected_generation.is_none() {
-            let target = request
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new(ErrorCode::Invalid, "detach requires an Agent target"))?;
-            let agent = store.get_agent(target)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {target} was not found"))
-            })?;
-            request.expected_generation = Some(agent.generation);
-        }
-        Ok(())
-    }
-
-    /// Whether a top-level launch gets its own prepared worktree without any
-    /// flag: Owner launches in a registered project whose `workspace` setting
-    /// is not `shared` (the default for registered projects). Child preparation
-    /// is handled separately; chats never mint a worktree.
-    async fn auto_worktree_for_top_level(
-        &self,
-        principal: &Principal,
-        request: &SubmitCommand,
-    ) -> Result<bool> {
-        if !matches!(principal, Principal::Owner) {
-            return Ok(false);
-        }
-        if request.args.get("parent").is_some() {
-            return Ok(false);
-        }
-        if request.args.get("chat") == Some(&Value::Bool(true)) {
-            return Ok(false);
-        }
-        let Some(project) = request
-            .args
-            .get("registered_project")
-            .and_then(Value::as_str)
-        else {
-            return Ok(false);
-        };
-        if self
-            .inner
-            .store
-            .read(|store| store.get_project_registration("owner", project))?
-            .is_some_and(|row| row.shared_workspace)
-        {
-            return Ok(false);
-        }
-        // Auto preparation needs the exact repository root as its source: a
-        // subdirectory launch keeps its shared workspace instead of failing
-        // the freeze.
-        let workspace = required_text(&request.args, "workspace")?;
-        let identity = crate::workspace_git::WorkspaceGit::new()?
-            .repository_identity(workspace)
-            .await;
-        Ok(identity.is_ok_and(|(root, _)| root == workspace))
-    }
-
     pub(super) async fn resolve_launch_project(
         &self,
         principal: &Principal,
@@ -1219,86 +572,59 @@ impl Router {
         parent_workspace: Option<&str>,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<Option<WorkspacePreparationInput>> {
-        if matches!(principal, Principal::Agent { .. })
-            && request.args.get("base").is_some()
-            && request.args.get("worktree").is_none()
-        {
-            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
-        }
-        let retained_profile = self
-            .freeze_launch_profile(principal, request, routing)
+        self.freeze_launch_profile(principal, request, routing)
             .await?;
-        if retained_profile {
-            self.freeze_project_command_guards(request).await?;
-            return retained_preparation(&request.args);
-        }
         let launch = LaunchCommandArgs::read(&request.args)?;
-        self.freeze_launch_workspace(
-            principal,
-            request,
-            launch,
-            resolve_project,
-            parent_workspace,
-            routing,
-        )
-        .await
-    }
-
-    async fn freeze_launch_workspace(
-        &self,
-        principal: &Principal,
-        request: &mut SubmitCommand,
-        launch: LaunchCommandArgs,
-        resolve_project: bool,
-        parent_workspace: Option<&str>,
-        routing: routing::LaunchRouting<'_>,
-    ) -> Result<Option<WorkspacePreparationInput>> {
-        // A switch that requests neither a workspace nor a branch keeps its
-        // source checkout: reuse was selected before preparation, so no
-        // worktree is minted even under the automatic policy.
-        if routing.switch_source.is_some() && routing.switch_reuse_source_checkout {
-            self.freeze_project_command_guards(request).await?;
-            return Ok(None);
-        }
-        let mut registered_checkout = None;
-        if resolve_project {
-            let workspace = std::path::Path::new(LaunchCommandArgs::required_text(
-                launch.workspace.as_deref(),
-                "workspace",
-            )?);
-            let registration = self.resolve_launch_project(principal, workspace).await?;
-            if let Some(project) = registration {
+        let workspace = required_text(&request.args, "workspace")?.to_owned();
+        let registration = if resolve_project {
+            let project = self
+                .resolve_launch_project(principal, std::path::Path::new(&workspace))
+                .await?;
+            if let Some(project) = &project {
                 request.args["registered_project"] = json!(project.id);
-                registered_checkout = Some(project.checkout);
             }
-        } else if let Some(project) = launch
+            project
+        } else if let Some(id) = launch
             .registered_project
             .as_deref()
-            .filter(|project| !project.trim().is_empty())
+            .filter(|id| !id.is_empty())
         {
-            let store = self.inner.store.readers().snapshot()?;
-            registered_checkout = store
-                .get_project_registration("owner", project)?
-                .map(|registration| registration.checkout);
+            Some(
+                self.inner
+                    .store
+                    .read(|s| s.get_project_registration("owner", id))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "registered project is unavailable")
+                    })?,
+            )
+        } else {
+            None
+        };
+        self.freeze_project_command_guards(request, registration.as_ref())?;
+        if routing.switch_source.is_some() && routing.switch_reuse_source_checkout {
+            return Ok(None);
         }
-        self.freeze_project_command_guards(request).await?;
-        // A requested branch name always wins, but even an explicit branch
-        // lands in the standard directory. A bare `--worktree` (an empty
-        // value), a top-level launch in a `worktree`-mode project, or a fresh
-        // writer child generates the standard branch instead. The retained
-        // parent checkout is the child's base source, never its destination.
         let requested = launch
             .worktree
             .as_deref()
             .filter(|branch| !branch.is_empty());
-        // Admission retains the actual preparation, not a synthesized
-        // caller argument. Old and new same-ID retries use retained input.
         let child_worktree = routing.switch_source.is_none() && launch.parent.is_some();
-        if !child_worktree
-            && launch.worktree.is_none()
-            && request.args.get("auto_worktree").is_none()
-            && !self.auto_worktree_for_top_level(principal, request).await?
-        {
+        let explicit = child_worktree
+            || launch.worktree.is_some()
+            || request.args.get("auto_worktree").is_some();
+        // Subdirectory launches stay shared, even for an automatic worktree project.
+        let automatic = !explicit
+            && matches!(principal, Principal::Owner)
+            && launch.parent.is_none()
+            && launch.chat != Some(true)
+            && registration
+                .as_ref()
+                .is_some_and(|project| !project.shared_workspace)
+            && crate::workspace_git::WorkspaceGit::new()?
+                .repository_identity(&workspace)
+                .await
+                .is_ok_and(|(root, _)| root == workspace);
+        if !explicit && !automatic {
             let shares_parent =
                 parent_workspace.is_some() && parent_workspace == launch.workspace.as_deref();
             if !shares_parent
@@ -1317,17 +643,9 @@ impl Router {
             return Ok(None);
         }
         let (project_slug, task_slug) = generated_naming(&self.inner.data_root, request).await?;
-        self.reject_secret_command_args(request)?;
-        let snapshot = request
-            .args
-            .get("profile_snapshot")
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "launch profile was not frozen"))?;
-        let base = launch.base.as_deref();
-        // When launching or switching from a retained linked worktree of a
-        // registered project, resolve the base commit from that worktree while
-        // freezing the new worktree against the project's registered checkout.
-        let requested_workspace =
-            LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?;
+        let snapshot = &request.args["profile_snapshot"];
+        let mut registered_checkout = registration.map(|project| project.checkout);
+        let requested_workspace = workspace.as_str();
         let base_workspace = if child_worktree {
             parent_workspace.ok_or_else(|| {
                 Error::new(
@@ -1367,7 +685,7 @@ impl Router {
                     .unwrap_or_default(),
                 freeze_repo,
                 requested,
-                base,
+                launch.base.as_deref(),
                 base_repo,
                 child_worktree,
                 &project_slug,
@@ -1391,13 +709,7 @@ impl Router {
                 ));
             }
         }
-        let metadata = serde_json::to_value(&input)
-            .map_err(|_| Error::new(ErrorCode::Internal, "workspace input could not be encoded"))?;
-        request
-            .args
-            .as_object_mut()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?
-            .insert("workspace_preparation".to_owned(), metadata);
+        request.args["workspace_preparation"] = json!(input);
         Ok(Some(input))
     }
 
@@ -1414,96 +726,46 @@ impl Router {
         {
             return Ok(());
         }
-        // Routed Codex profiles keep their own rule: the Responses route
-        // requires an explicit model id, enforced by the plugin at launch.
-        if snapshot.get("route_binding").is_some_and(Value::is_object) {
-            return Ok(());
-        }
-        let omitted = snapshot
-            .get("model")
-            .and_then(Value::as_str)
-            .is_none_or(|model| model.trim().is_empty());
-        if !omitted {
-            return Ok(());
-        }
-        if snapshot
-            .get("daemon_model")
-            .and_then(Value::as_str)
-            .is_some_and(|model| !model.trim().is_empty())
+        if !snapshot["route_binding"].is_object()
+            && ["model", "daemon_model"]
+                .iter()
+                .all(|key| snapshot[*key].as_str().is_none_or(|s| s.trim().is_empty()))
+            && let Ok(response) = self
+                .launch_catalogue(harness, snapshot.clone(), cache_label, deadline)
+                .await
+            && let Some(model) = catalog::launch_model_default(harness, &response)?
         {
-            return Ok(());
-        }
-        // Ad-hoc launches share the catalogue's executable/version/route
-        // key and its `adhoc` label.
-        let response = match self
-            .launch_catalogue(harness, snapshot.clone(), cache_label, deadline)
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => return Ok(()),
-        };
-        if let Some(model) = catalog::launch_model_default(harness, &response)? {
             snapshot["daemon_model"] = Value::String(model);
         }
         Ok(())
     }
 
-    pub(super) async fn freeze_project_command_guards(
+    pub(super) fn freeze_project_command_guards(
         &self,
         request: &mut SubmitCommand,
+        project: Option<&ProjectRegistrationView>,
     ) -> Result<()> {
-        if request
-            .args
-            .get("profile_snapshot")
-            .and_then(|snapshot| snapshot.get(crate::command_guard::SNAPSHOT_FIELD))
+        use crate::command_guard::SNAPSHOT_FIELD;
+        if request.args["profile_snapshot"]
+            .get(SNAPSHOT_FIELD)
             .is_some()
         {
             return Ok(());
         }
-        let project_id = request
-            .args
-            .get("registered_project")
-            .and_then(Value::as_str)
-            .filter(|project| !project.trim().is_empty())
-            .map(str::to_owned);
-        let guards = if let Some(project_id) = project_id {
+        let guards = if let Some(project) = project {
+            project.command_guards.clone()
+        } else if let Some(parent) = request.args["parent"].as_str() {
             self.inner
                 .store
-                .read(|store| store.get_project_registration("owner", &project_id))?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "registered project is unavailable")
-                })?
-                .command_guards
-        } else if let Some(parent_id) = request.args.get("parent").and_then(Value::as_str) {
-            let store = self.inner.store.readers().snapshot()?;
-            let parent = store
-                .get_agent(parent_id)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch parent was not found"))?;
-            parent
-                .profile_snapshot
-                .get(crate::command_guard::SNAPSHOT_FIELD)
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new()))
+                .read(|s| s.get_agent(parent))?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch parent was not found"))?
+                .profile_snapshot[SNAPSHOT_FIELD]
+                .clone()
         } else {
-            request
-                .args
-                .get("profile_snapshot")
-                .and_then(|snapshot| snapshot.get(crate::command_guard::SNAPSHOT_FIELD))
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new()))
+            return Ok(());
         };
-        let snapshot = request
-            .args
-            .get_mut("profile_snapshot")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "launch profile snapshot is not an object",
-                )
-            })?;
         if guards.as_array().is_some_and(|guards| !guards.is_empty()) {
-            snapshot.insert(crate::command_guard::SNAPSHOT_FIELD.to_owned(), guards);
+            request.args["profile_snapshot"][SNAPSHOT_FIELD] = guards;
         }
         Ok(())
     }
@@ -1513,30 +775,12 @@ impl Router {
         principal: &Principal,
         request: &mut SubmitCommand,
         routing: routing::LaunchRouting<'_>,
-    ) -> Result<bool> {
-        if self.hydrate_retained_launch(request)? {
-            return Ok(true);
-        }
-
+    ) -> Result<()> {
         let launch = LaunchCommandArgs::read(&request.args)?;
-        check_named_launch_selectors(&request.args, &launch, principal)?;
-
-        // Ad-hoc Owner launch: freeze a profile-equivalent snapshot from
-        // built-in per-harness defaults plus flags. Agent principals keep
-        // the profile and child_profiles rules; they cannot ad-hoc launch.
-        if request.args.get("harness").is_some() {
-            if !matches!(principal, Principal::Owner) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "ad-hoc launch requires the Owner principal",
-                ));
-            }
-            let harness = launch.harness.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "launch harness must be a non-empty string",
-                )
-            })?;
+        // Ad-hoc Owner launch: freeze a profile-equivalent snapshot from built-in
+        // per-harness defaults plus flags. Agents follow the profile rules.
+        if let Some(harness) = &launch.harness {
+            require_owner(principal)?;
             let harness = crate::adhoc::validate_adhoc_harness(harness)?;
             let profile_name = crate::adhoc::adhoc_profile_name(&harness);
             let launch = switch::carry_launch_selection(
@@ -1545,55 +789,24 @@ impl Router {
                 &harness,
                 &profile_name,
             )?;
-            let model = launch.model;
-            let effort = launch.effort;
-            let explicit_model = model.is_some();
-            let explicit_effort = effort.is_some();
-            for (field, parsed, message) in [
-                (
-                    "auth",
-                    &launch.auth,
-                    "launch auth must be an integration selector string",
-                ),
-                (
-                    "cmd",
-                    &launch.cmd,
-                    "launch cmd must be an executable path string",
-                ),
-                (
-                    "access",
-                    &launch.access,
-                    "launch access must be ask, auto or full",
-                ),
-            ] {
-                if parsed.is_none() && request.args.get(field).is_some() {
-                    return Err(Error::new(ErrorCode::Invalid, message));
-                }
-            }
-            let auth = launch.auth;
-            let access = launch.access;
-            let explicit_cmd = launch.cmd;
-            // An explicit `--cmd` pins the native executable (e.g. a Muse
-            // binary version the launcher no longer marks current);
-            // otherwise the installed executable is discovered on the
-            // blocking pool. Shape is validated with the frozen snapshot
-            // below.
+            let explicit_model = launch.model.is_some();
+            let explicit_effort = launch.effort.is_some();
             let candidate = crate::adhoc::resolve_profile_command(
                 &profile_name,
                 &harness,
-                explicit_cmd.as_deref(),
+                launch.cmd.as_deref(),
             )
             .await?;
-            let cmd = Some(candidate.cmd);
             let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
+            let discovery_harness = harness.clone();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
-                    &harness,
-                    model.as_deref(),
-                    effort.as_deref(),
-                    cmd,
-                    crate::adhoc::AdhocAuth::Resolve(auth.as_deref()),
-                    access.as_deref(),
+                    &discovery_harness,
+                    launch.model.as_deref(),
+                    launch.effort.as_deref(),
+                    Some(candidate.cmd),
+                    crate::adhoc::AdhocAuth::Resolve(launch.auth.as_deref()),
+                    launch.access.as_deref(),
                 )
             })
             .await??;
@@ -1606,32 +819,13 @@ impl Router {
                 snapshot["effort_source"] = json!("launch");
             }
             let mut snapshot = self.capture_launch_inputs(snapshot)?;
-            let harness = snapshot
-                .get("harness")
-                .and_then(Value::as_str)
-                .filter(|harness| !harness.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
-                })?
-                .to_owned();
-            let profile_name = crate::adhoc::adhoc_profile_name(&harness);
-            // Keep the requested harness/model/effort/cmd/auth/access beside
-            // the frozen snapshot: same-ID retries bind the exact requested
-            // payload (a changed model is id_conflict), while the frozen
-            // snapshot stays the replay-stable source for dispatch.
-            if let Some(args) = request.args.as_object_mut() {
-                args.insert("profile".to_owned(), Value::String(profile_name.clone()));
-            }
+            request.args["profile"] = Value::String(profile_name);
             // The catalogue caches ad-hoc reads under `adhoc`, never
             // `adhoc-<harness>`: the freeze shares that key.
             self.resolve_launch_default(&harness, "adhoc", &mut snapshot, deadline)
                 .await?;
-            install_frozen_profile(request, &harness, snapshot, true)?;
-            {
-                let store = self.inner.store.readers().snapshot()?;
-                hierarchy::check_agent_launch_authority(&store, principal, request)?;
-            }
-            return Ok(false);
+            install_frozen_profile(request, &harness, snapshot)?;
+            return Ok(());
         }
 
         if request.args.get("profile").is_none() {
@@ -1661,135 +855,63 @@ impl Router {
                 self.resolve_launch_selection(&harness, &name, &mut snapshot, &launch, deadline)
                     .await?;
             }
-            install_frozen_profile(request, &harness, snapshot, true)?;
-            let store = self.inner.store.readers().snapshot()?;
-            hierarchy::check_agent_launch_authority(&store, principal, request)?;
-            return Ok(false);
+            install_frozen_profile(request, &harness, snapshot)?;
+            return Ok(());
         }
 
-        // Agent-principal child launches default to the parent profile and
-        // reuse the parent's frozen snapshot verbatim (including the
-        // dispatch-derived `native_store_binding` the parent gained at its
-        // own dispatch, which a fresh resolve would lack). A named profile
-        // that differs from the parent's must be in the parent snapshot's
-        // captured `child_profiles`; the captured list governs, so a later
-        // config edit cannot widen an already-running manager. The allowed
-        // child profile resolves now, before any native effect, and must use
-        // its own harness policy. Same-harness children retain the existing
-        // credential and model-only confinement; cross-harness children use
-        // the Owner-approved profile's bindings. Each child reserves a slot
-        // on the Account selected by its own route.
-        let agent_child_snapshot = if matches!(principal, Principal::Agent { .. })
-            && request.args.get("parent").is_some()
-        {
-            let parent_id = launch.parent.as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::Invalid, "launch parent must be an Agent id")
-            })?;
-            let parent = {
-                let store = self.inner.store.readers().snapshot()?;
-                store.get_agent(parent_id)?.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        format!("Agent {parent_id} was not found"),
-                    )
-                })?
-            };
-            if !parent.profile_snapshot.is_object() {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "retained parent profile snapshot is malformed",
-                ));
+        // A child keeps its parent's frozen credentials even if the named
+        // profile changed since the parent started.
+        let name = required_text(&request.args, "profile")?.to_owned();
+        let parent = match principal {
+            Principal::Agent { id, .. } => {
+                Some(self.inner.store.read(|s| s.get_agent(id))?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "launch parent was not found")
+                })?)
             }
-            let requested = launch.profile.as_deref();
-            if requested.is_some_and(|name| name != parent.profile) {
-                let name = requested
-                    .ok_or_else(|| Error::new(ErrorCode::Internal, "launch profile vanished"))?;
-                let allowed = parent
-                    .profile_snapshot
-                    .get("child_profiles")
-                    .and_then(Value::as_array)
-                    .is_some_and(|allowed| {
-                        allowed.iter().any(|entry| entry.as_str() == Some(name))
-                    });
-                if !allowed {
+            _ => None,
+        };
+        let reused = parent.as_ref().is_some_and(|parent| parent.profile == name);
+        let mut snapshot = if let Some(parent) = &parent {
+            if reused {
+                let mut saved = parent.profile_snapshot.clone();
+                if launch.has_selection() {
+                    LaunchCommandArgs::restore_saved_selectors(&mut saved);
+                }
+                saved
+            } else {
+                if !parent.profile_snapshot["child_profiles"]
+                    .as_array()
+                    .is_some_and(|profiles| profiles.iter().any(|p| p == &name))
+                {
                     return Err(Error::new(
                         ErrorCode::NotAllowed,
-                        format!(
-                            "Agent children of {parent_id} may only use the parent profile or its frozen child_profiles"
-                        ),
+                        "launch profile is not in the parent's child_profiles",
                     ));
                 }
-                let mut snapshot = self.resolved_launch_snapshot(name)?;
-                let harness = snapshot
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .filter(|harness| !harness.trim().is_empty())
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
-                    })?
-                    .to_owned();
-                hierarchy::inherit_child_launch_bindings(&mut snapshot, &parent);
-                let command_bound = harness == parent.harness;
-                if command_bound {
-                    crate::adhoc::inherit_profile_command(
-                        &mut snapshot,
-                        &parent.profile_snapshot,
-                        &harness,
-                    )?;
-                }
-                Some((name.to_owned(), snapshot, harness, command_bound, false))
-            } else {
-                let mut snapshot = parent.profile_snapshot.clone();
-                if launch.has_selection() {
-                    LaunchCommandArgs::restore_saved_selectors(&mut snapshot);
-                }
-                Some((parent.profile, snapshot, parent.harness, true, true))
+                let mut saved = self.resolved_launch_snapshot(&name)?;
+                hierarchy::inherit_child_launch_bindings(&mut saved, parent);
+                saved
             }
         } else {
-            None
+            self.resolved_launch_snapshot(&name)?
         };
-        let (name, mut snapshot, harness, command_bound, reused) = match agent_child_snapshot {
-            Some(selected) => selected,
-            None => {
-                let profile_name = launch.profile.as_deref().ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "profile must be a non-empty string")
-                })?;
-                let mut snapshot = self.resolved_launch_snapshot(profile_name)?;
-                let harness = snapshot
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .filter(|harness| !harness.trim().is_empty())
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
-                    })?
-                    .to_owned();
-                let command_bound = if let Some(source) = routing.provider_source {
-                    crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
-                    let authority_matches =
-                        eliot_core::provider_failover_authority_matches(source, &snapshot)?;
-                    if !authority_matches {
-                        return Err(Error::new(
-                            ErrorCode::NotAllowed,
-                            "profile authority differs from the source generation",
-                        ));
-                    }
-                    true
-                } else {
-                    false
-                };
-                (
-                    profile_name.to_owned(),
-                    snapshot,
-                    harness,
-                    command_bound,
-                    false,
-                )
+        let harness = required_text(&snapshot, "harness")?.to_owned();
+        let inherited = parent.as_ref().filter(|parent| parent.harness == harness);
+        let source = inherited
+            .map(|parent| &parent.profile_snapshot)
+            .or(routing.provider_source);
+        if let Some(source) = source
+            && !reused
+        {
+            crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
+            if parent.is_none()
+                && !eliot_core::provider_failover_authority_matches(source, &snapshot)?
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "profile authority differs from the source generation",
+                ));
             }
-        };
-        // The retained wire shape keeps the named profile so Store admission
-        // can bind the child row to the parent's profile without guessing.
-        if let Some(args) = request.args.as_object_mut() {
-            args.insert("profile".to_owned(), Value::String(name.clone()));
         }
         let launch = if routing.switch_source.is_some() {
             switch::carry_launch_selection(&mut request.args, routing, &harness, &name)?
@@ -1798,11 +920,8 @@ impl Router {
         };
         if matches!(principal, Principal::Agent { .. }) {
             launch.check_delegated_selectors(&snapshot)?;
-            install_frozen_profile(request, &harness, snapshot.clone(), true)?;
-            let store = self.inner.store.readers().snapshot()?;
-            hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
-        if command_bound {
+        if source.is_some() {
             let cmd = crate::adhoc::explicit_profile_command(&snapshot, &harness);
             if crate::adhoc::has_ranked_install_candidates(&harness) && cmd.is_none() {
                 return Err(Error::new(
@@ -1853,66 +972,17 @@ impl Router {
         {
             return Err(error);
         }
-        install_frozen_profile(request, &harness, snapshot, true)?;
+        install_frozen_profile(request, &harness, snapshot)?;
         {
             let store = self.inner.store.readers().snapshot()?;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
         self.check_automatic_harness_admission(principal, routing, &harness)
             .await?;
-        Ok(false)
+        Ok(())
     }
 }
 
-fn normalize_attach(request: &SubmitCommand) -> Result<()> {
-    if request.target.is_some() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "attach does not take an Agent target",
-        ));
-    }
-    if request.request_id.is_some() || request.expected_turn_id.is_some() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "observe attach does not take a native request or turn binding",
-        ));
-    }
-    reject_unknown_keys(
-        &request.args,
-        &[
-            "mode",
-            "profile",
-            "harness",
-            "native_scope",
-            "native_ref",
-            "project",
-        ],
-        "attach args",
-    )?;
-    if required_text(&request.args, "mode")? != "observe" {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "attach supports observe mode only",
-        ));
-    }
-    for field in ["profile", "harness", "native_scope", "native_ref"] {
-        let value = required_text(&request.args, field)?;
-        if value.chars().any(char::is_control) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!("attach {field} contains a control character"),
-            ));
-        }
-    }
-    let _ = optional_text(&request.args, "project")?;
-    Ok(())
-}
-
-/// Naming parts for a standard worktree directory: the project's logical
-/// name (display name, else origin, else main checkout folder) and the
-/// prompt text the Store slugs into the worktree path leaf
-/// `<agent>-<task-slug>`.
-/// A daemon-set `auto_worktree` hint (manager launches) wins when present.
 async fn generated_naming(
     data_root: &std::path::Path,
     request: &SubmitCommand,
@@ -1961,164 +1031,90 @@ async fn generated_naming(
 }
 
 pub(super) fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Result<()> {
-    if request.verb != "launch" {
-        return Ok(());
-    }
     reject_launch_derived_keys(&request.args)?;
     goals::launch::validate_launch_inputs(&request.args, matches!(principal, Principal::Owner))?;
     let launch = LaunchCommandArgs::read(&request.args)?;
     check_named_launch_selectors(&request.args, &launch, principal)?;
-    if request.args.get("role").is_some() {
-        let role = launch
-            .role
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch role must be a name"))?;
-        crate::config::validate_routing_role(role)?;
-        if request.args.get("profile").is_some() || request.args.get("harness").is_some() {
+    let args = &mut request.args;
+    if args.get("role").is_some() {
+        crate::config::validate_routing_role(required_text(args, "role")?)?;
+        if args.get("profile").is_some() || args.get("harness").is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "launch role requires an omitted profile and harness",
             ));
         }
     }
-    if request.args.get("worktree").is_some() {
-        let Some(branch) = launch.worktree.as_deref() else {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "worktree must name a new branch",
-            ));
-        };
-        // A bare `--worktree` carries an empty value and means "generate the
-        // standard branch". Any other blank value is rejected.
-        if !branch.is_empty() && branch.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "worktree must name a new branch",
-            ));
-        }
-    } else if request.args.get("base").is_some() {
-        return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
-    }
-    if request.args.get("base").is_some()
+    if args.get("worktree").is_some()
         && launch
-            .base
+            .worktree
             .as_deref()
-            .is_none_or(|base| base.trim().is_empty())
+            .is_none_or(|branch| !branch.is_empty() && branch.trim().is_empty())
     {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "base must be a nonempty local ref",
+        return Err(Error::invalid_field(
+            "args.worktree",
+            "a branch name or an empty string",
         ));
     }
-    let workspace = launch
-        .workspace
-        .as_deref()
-        .filter(|workspace| !workspace.trim().is_empty())
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch requires a workspace path"))?;
-    let workspace = std::fs::canonicalize(workspace).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "launch workspace must be an existing directory",
-        )
-    })?;
-    if !workspace.is_dir() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "launch workspace must be a directory",
-        ));
+    if args.get("base").is_some() {
+        required_text(args, "base")?;
+        if launch.worktree.is_none() {
+            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
+        }
     }
-    let workspace = workspace
-        .to_str()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "workspace path is not valid UTF-8"))?
-        .to_owned();
-    let args = request
-        .args
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
-    // Owner launches without a harness may omit the profile; the freeze step
-    // resolves their single configured routing.default candidate. Agent
-    // children may also omit it to inherit the parent's frozen profile.
-    // Ad-hoc Owner launch names a harness instead of a profile.
-    if args.contains_key("harness") {
-        let Some(name) = launch
-            .harness
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-        else {
+    if args.get("harness").is_some() {
+        if args.get("parent").is_some() || args.get("profile").is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "launch harness must be a non-empty string",
-            ));
-        };
-        crate::adhoc::validate_adhoc_harness(name)?;
-        if args.get("profile").is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "launch profile and harness are mutually exclusive",
+                "ad-hoc launch takes neither profile nor parent",
             ));
         }
-        if args.get("parent").is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "ad-hoc launch cannot have a parent",
-            ));
-        }
-        for (field, value) in [
-            ("model", launch.model.as_deref()),
-            ("effort", launch.effort.as_deref()),
-            ("auth", launch.auth.as_deref()),
-            ("access", launch.access.as_deref()),
-        ] {
-            if args.contains_key(field) && value.is_none_or(|text| text.trim().is_empty()) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("launch {field} must be a non-empty string"),
-                ));
+        required_text(args, "harness")?;
+        for key in ["model", "effort", "auth", "access", "cmd"] {
+            if args.get(key).is_some() {
+                required_text(args, key)?;
             }
         }
         if let Some(access) = launch.access.as_deref() {
             eliot_core::api::harness::AdhocAccess::parse(access)?;
         }
     } else {
-        for field in ["auth", "access"] {
-            if args.get(field).is_some() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("launch {field} requires a harness for ad-hoc launch"),
-                ));
-            }
+        if args.get("auth").is_some() || args.get("access").is_some() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "auth and access require an ad-hoc harness",
+            ));
         }
-        if !args.contains_key("profile")
-            && let Some(field) = eliot_core::PROVIDER_LAUNCH_OVERRIDE_FIELDS
-                .iter()
-                .find(|field| args.contains_key(**field))
+        if args.get("profile").is_some() {
+            required_text(args, "profile")?;
+        } else if let Some(field) = eliot_core::PROVIDER_LAUNCH_OVERRIDE_FIELDS
+            .iter()
+            .find(|field| args.get(**field).is_some())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 format!("launch {field} requires an ad-hoc harness or saved role profile"),
             ));
         }
-        if args.contains_key("profile")
-            && launch
-                .profile
-                .as_deref()
-                .is_none_or(|name| name.trim().is_empty())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "launch profile must be a non-empty string",
-            ));
-        }
     }
-    args.insert("workspace".to_owned(), Value::String(workspace.clone()));
-    args.insert(
-        "project".to_owned(),
-        Value::String(if launch.chat == Some(true) {
-            String::new()
-        } else {
-            workspace
-        }),
-    );
+    let workspace = std::fs::canonicalize(required_text(args, "workspace")?)
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "launch workspace must be an existing directory",
+            )
+        })?;
+    let workspace = workspace
+        .to_str()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "workspace path is not valid UTF-8"))?;
+    args["workspace"] = json!(workspace);
+    args["project"] = json!(if launch.chat == Some(true) {
+        ""
+    } else {
+        workspace
+    });
     Ok(())
 }
 
@@ -2198,43 +1194,6 @@ pub(super) fn check_named_launch_selectors(
     Ok(())
 }
 
-fn normalize_resume(request: &mut SubmitCommand) -> Result<()> {
-    let args = request
-        .args
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume args must be an object"))?;
-    for reserved in [
-        "profile",
-        "harness",
-        "profile_snapshot",
-        "workspace",
-        "project",
-        "source_plan",
-        "target_environment",
-        "resume_from",
-        "native_scope",
-        "native_ref",
-        "prompt",
-        "worktree",
-        "base",
-        "workspace_preparation",
-        "repo_common_dir",
-        "base_oid",
-        "worktree_path",
-        "frozen_setup",
-        "setup",
-        "target_generation",
-    ] {
-        if args.contains_key(reserved) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!("resume field {reserved} is retained by the Agent or Store"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_plugin_command_args(request: &SubmitCommand) -> Result<()> {
     let args = request
         .args
@@ -2251,259 +1210,18 @@ fn validate_plugin_command_args(request: &SubmitCommand) -> Result<()> {
     Ok(())
 }
 
-fn install_retained_attach_profile(
-    store: &eliot_store::Store,
-    request: &mut SubmitCommand,
-) -> Result<bool> {
-    let Some(command) = store.get_command(&request.id)? else {
-        return Ok(false);
-    };
-    if command.verb != "attach" {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "mutation id is already bound to another command",
-        ));
-    }
-    let snapshot = command
-        .args
-        .get("profile_snapshot")
-        .filter(|snapshot| snapshot.is_object())
-        .cloned();
-    let snapshot = match snapshot {
-        Some(snapshot) => snapshot,
-        None => command
-            .target
-            .as_deref()
-            .map(|target| store.get_agent(target))
-            .transpose()?
-            .flatten()
-            .map(|agent| agent.profile_snapshot)
-            .filter(Value::is_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::BadState,
-                    "retained observe attach has no frozen profile",
-                )
-            })?,
-    };
-    request
-        .args
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "attach args must be an object"))?
-        .insert("profile_snapshot".to_owned(), snapshot);
-    Ok(true)
-}
-
 pub(super) fn install_frozen_profile(
     request: &mut SubmitCommand,
     harness: &str,
     snapshot: Value,
-    require_snapshot_harness: bool,
 ) -> Result<()> {
-    if !is_supported_harness(harness) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!("unsupported launch harness {harness}"),
-        ));
-    }
-    let Some(snapshot_object) = snapshot.as_object() else {
+    if snapshot["harness"] != harness {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "resolved profile snapshot must be a JSON object",
-        ));
-    };
-    match snapshot_object.get("harness").and_then(Value::as_str) {
-        Some(snapshot_harness) if snapshot_harness != harness => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "resolved profile harness does not match its snapshot",
-            ));
-        }
-        None if require_snapshot_harness => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "resolved profile snapshot must include its harness",
-            ));
-        }
-        _ => {}
-    }
-    validate_pass_env_references(snapshot_object, require_snapshot_harness)?;
-    let args = request
-        .args
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
-    args.insert("harness".to_owned(), Value::String(harness.to_owned()));
-    args.insert("profile_snapshot".to_owned(), snapshot);
-    Ok(())
-}
-
-fn install_retained_profile(
-    store: &eliot_store::Store,
-    request: &mut SubmitCommand,
-) -> Result<bool> {
-    let Some(command) = store.get_command(&request.id)? else {
-        return Ok(false);
-    };
-    if command.verb != "launch" {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "mutation id is bound to another command",
+            "resolved profile harness does not match its snapshot",
         ));
     }
-    let stored = command.args;
-    let workspace = stored.get("workspace").cloned();
-    let agent_child = command.principal.starts_with("agent:") && stored.get("parent").is_some();
-    if request.args.get("chat") == Some(&Value::Bool(true))
-        && request.args.get("workspace").is_none()
-    {
-        if let Some(workspace) = &workspace {
-            request.args["workspace"] = workspace.clone();
-        }
-        request.args["project"] = json!("");
-    }
-    align_retained_workspace_alias(request, workspace.as_ref());
-    let same_workspace = match (
-        request.args.get("workspace").and_then(Value::as_str),
-        workspace.as_ref().and_then(Value::as_str),
-    ) {
-        (Some(requested), Some(stored)) => same_retained_workspace(requested, stored),
-        (None, Some(_))
-            if agent_child && matches!(request.args.get("workspace"), None | Some(Value::Null)) =>
-        {
-            true
-        }
-        _ => false,
-    };
-    let args = request
-        .args
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
-    args.insert("harness".into(), stored["harness"].clone());
-    args.insert(
-        "profile_snapshot".into(),
-        stored["profile_snapshot"].clone(),
-    );
-    // Keep an explicit profile for the mutation-id conflict check.
-    if !args.contains_key("profile") {
-        args.insert("profile".into(), stored["profile"].clone());
-        if let Some(choice) = stored.get("profile_choice") {
-            args.insert("profile_choice".into(), choice.clone());
-        }
-    }
-    if let Some(preparation) = stored.get("workspace_preparation") {
-        args.insert("workspace_preparation".into(), preparation.clone());
-    } else {
-        args.remove("workspace_preparation");
-    }
-    // An Agent child's omitted workspace inherits the retained workspace,
-    // without consulting a changed parent or the filesystem on exact replay.
-    // Normalize only the same caller workspace without touching the filesystem.
-    // A changed path/branch/base/text stays in the payload for Store's id_conflict.
-    if same_workspace {
-        if let Some(workspace) = workspace {
-            args.insert("workspace".to_owned(), workspace);
-        }
-        if let Some(project) = stored.get("project") {
-            args.insert("project".to_owned(), project.clone());
-        }
-        if let Some(project) = stored.get("registered_project") {
-            args.insert("registered_project".to_owned(), project.clone());
-        } else {
-            args.remove("registered_project");
-        }
-    }
-    Ok(true)
-}
-
-fn retained_preparation(args: &Value) -> Result<Option<WorkspacePreparationInput>> {
-    args.get("workspace_preparation")
-        .map(|input| {
-            serde_json::from_value(input.clone())
-                .map_err(|_| Error::new(ErrorCode::Internal, "retained workspace input is invalid"))
-        })
-        .transpose()
-}
-
-fn same_retained_workspace(requested: &str, stored: &str) -> bool {
-    if requested.trim().is_empty() || stored.is_empty() {
-        return false;
-    }
-    let (Ok(requested), Ok(stored)) = (std::path::absolute(requested), std::path::absolute(stored))
-    else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        let normalized = |path: &std::path::Path| {
-            let path = path.to_string_lossy().replace('\\', "/");
-            match path.strip_prefix("//?/UNC/") {
-                Some(rest) => format!("//{rest}"),
-                None => path.strip_prefix("//?/").unwrap_or(&path).to_owned(),
-            }
-            .trim_end_matches('/')
-            .to_owned()
-        };
-        normalized(&requested).eq_ignore_ascii_case(&normalized(&stored))
-    }
-    #[cfg(not(windows))]
-    {
-        requested == stored
-    }
-}
-
-// Retained-ID hydration precedes normalize_launch. Resolve only mismatched
-// spellings of an existing workspace; the lexical fast path still works when
-// a previously admitted workspace has since been removed.
-fn align_retained_workspace_alias(request: &mut SubmitCommand, stored: Option<&Value>) {
-    let Some(stored) = stored.and_then(Value::as_str).map(str::to_owned) else {
-        return;
-    };
-    let Some(requested) = request
-        .args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
-        return;
-    };
-    if same_retained_workspace(&requested, &stored) {
-        return;
-    }
-
-    let (Ok(requested_path), Ok(stored_path)) = (
-        std::fs::canonicalize(&requested),
-        std::fs::canonicalize(&stored),
-    ) else {
-        return;
-    };
-    let (Some(requested_path), Some(stored_path)) = (requested_path.to_str(), stored_path.to_str())
-    else {
-        return;
-    };
-    if !same_retained_workspace(requested_path, stored_path) {
-        return;
-    }
-
-    // normalize_launch stores the canonical path. Align an existing alias to
-    // that retained spelling so Store sees the original same-ID payload.
-    if let Some(args) = request.args.as_object_mut() {
-        args.insert("workspace".to_owned(), Value::String(stored));
-    }
-}
-
-fn validate_pass_env_references(
-    snapshot: &serde_json::Map<String, Value>,
-    required: bool,
-) -> Result<()> {
-    let Some(value) = snapshot.get("pass_env") else {
-        if required {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "resolved profile must store pass_env references",
-            ));
-        }
-        return Ok(());
-    };
+    let value = &snapshot["pass_env"];
     let names = value.as_array().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
@@ -2527,27 +1245,9 @@ fn validate_pass_env_references(
             ));
         }
     }
+    request.args["harness"] = json!(harness);
+    request.args["profile_snapshot"] = snapshot;
     Ok(())
-}
-
-fn is_native_control_verb(verb: &str) -> bool {
-    matches!(
-        verb,
-        "send"
-            | "steer"
-            | "inject"
-            | "interrupt"
-            | "abort"
-            | "approve"
-            | "deny"
-            | "answer"
-            | "stop"
-            | "resume"
-            | "configure"
-            | "compact"
-            | "fork"
-            | "background"
-    )
 }
 
 pub(super) fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
@@ -2555,25 +1255,6 @@ pub(super) fn take_task_launch_intake(args: &mut Value, principal: &Principal) -
         .and_then(|args| args.remove("task_intake"))
         .is_some_and(|flag| flag == Value::Bool(true))
         && matches!(principal, Principal::Owner)
-}
-
-pub(super) fn settle_admission_reply(
-    admission_error: Error,
-    replay: Result<Option<Value>>,
-) -> Result<Value> {
-    match replay {
-        Ok(receipt) => receipt.ok_or(admission_error),
-        // A failed read cannot resolve an unconfirmed admission.
-        Err(_)
-            if matches!(
-                admission_error.code,
-                ErrorCode::Unknown | ErrorCode::AdmissionUnknown
-            ) =>
-        {
-            Err(admission_error)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 pub(super) fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

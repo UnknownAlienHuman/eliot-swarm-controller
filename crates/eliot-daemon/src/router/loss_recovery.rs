@@ -18,9 +18,7 @@ impl Router {
             .inner
             .store
             .read(|store| store.process_loss_resume_request(agent, generation, event_seq))?;
-        let PreparedSubmission {
-            request, workspace, ..
-        } = self.prepare_submission(request, &Principal::Owner).await?;
+        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
             let mut store = self.inner.store.admission().await;
             if !store
@@ -29,14 +27,8 @@ impl Router {
             {
                 return Ok(());
             }
-            let preflight =
-                self.preflight_command_submission(store.read()?, "owner", &request, None)?;
-            if preflight.is_some() {
-                return Ok(());
-            }
-            let admission = store.write(|s, now| {
-                s.submit_with_context("owner", request, workspace, Default::default(), now)
-            })?;
+            let admission =
+                self.admit_prepared_submission(&mut store, "owner", prepared, Default::default())?;
             self.publish_locked(&admission.events);
             admission
         };

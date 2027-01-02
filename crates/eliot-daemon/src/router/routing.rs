@@ -776,7 +776,7 @@ impl Router {
         if let Some((principal, request, _)) = child {
             let mut candidate = request.clone();
             candidate.args["profile"] = Value::String(name.to_owned());
-            install_frozen_profile(&mut candidate, &harness, snapshot.clone(), true)?;
+            install_frozen_profile(&mut candidate, &harness, snapshot.clone())?;
             let store = self.inner.store.readers().snapshot()?;
             if hierarchy::check_agent_launch_authority(&store, principal, &candidate).is_err() {
                 return Ok(Err(RouteSkipReason::Unauthorized));

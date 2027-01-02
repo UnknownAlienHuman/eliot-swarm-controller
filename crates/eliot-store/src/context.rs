@@ -114,7 +114,7 @@ impl Store {
                 point: InjectPoint::Soonest,
                 expires_at_ms: None,
             });
-            let accepted = admit_tx(tx, BACKGROUND_WAKE_PRINCIPAL, &request, &[], now, None)?;
+            let accepted = admit_tx(tx, BACKGROUND_WAKE_PRINCIPAL, &request, now, None)?;
             if accepted.data["application_point"] == "next_input" {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -310,7 +310,6 @@ impl Store {
                 tx,
                 &principal,
                 &request,
-                &[],
                 now,
                 Some(FactOrigin {
                     seq: event.seq,
@@ -365,7 +364,6 @@ pub(super) fn admit_tx(
     tx: &Transaction<'_>,
     principal: &str,
     request: &SubmitCommand,
-    payload_digest: &[u8],
     now: i64,
     fact: Option<FactOrigin<'_>>,
 ) -> Result<Event> {
@@ -490,13 +488,7 @@ pub(super) fn admit_tx(
             turn_id,
             args: &resolved,
             outcome: initial_outcome.as_ref(),
-            ..CommandInsert::admitted(
-                principal,
-                request,
-                payload_digest,
-                (agent_num, agent.generation),
-                now,
-            )
+            ..CommandInsert::admitted(principal, request, (agent_num, agent.generation), now)
         },
         data,
     )

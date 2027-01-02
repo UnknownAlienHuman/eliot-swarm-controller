@@ -345,7 +345,7 @@ impl Router {
                     ));
                 }
                 self.freeze_launch_profile(principal, &mut launch, routing::LaunchRouting::default()).await?;
-                self.freeze_project_command_guards(&mut launch).await?;
+                self.freeze_project_command_guards(&mut launch, Some(&registration))?;
                 None
             } else {
                 let logical = match &registration.name {

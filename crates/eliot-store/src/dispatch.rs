@@ -1278,15 +1278,7 @@ impl Store {
                 interrupt_runtime_unavailable: Some(runtime_unavailable),
             });
             let mut events = Vec::new();
-            admission::admit_stop_member(
-                &tx,
-                "owner",
-                &request,
-                &admission::command_payload_digest(&request)?,
-                &agent,
-                now,
-                &mut events,
-            )?;
+            admission::admit_stop_member(&tx, "owner", &request, &agent, now, &mut events)?;
             db!(link_interrupt_fallback_stop(&tx, interrupt_id, &request.id));
             let stop = load_dispatchable_tx(&tx, &request.id)?;
             dispatch_stop_tx(
@@ -1375,7 +1367,7 @@ impl Store {
                 &tx,
                 &stop.command.principal,
                 &request,
-                &admission::command_payload_digest(&request)?,
+                &agent,
                 Some(stop_id),
                 now,
                 &mut events,

@@ -97,8 +97,7 @@ pub(crate) static DESKTOP: OnceLock<DesktopLaunch> = OnceLock::new();
 use agent_reads::FleetObservationCache;
 use auth::{authorize_command, authorize_rpc_method};
 use command_admission::{
-    SubmissionScope, install_frozen_profile, normalize_launch, take_task_launch_intake,
-    task_launch_submit_result,
+    install_frozen_profile, normalize_launch, take_task_launch_intake, task_launch_submit_result,
 };
 use events::EVENT_RESPONSE_ENTRIES_MAX_BYTES;
 use launch_queue::reject_launch_derived_keys;
@@ -107,8 +106,7 @@ use projects::{is_auto_project_id, project_logical_name, workspace_folder_name};
 use recovery::{validate_retained_resume_agent, validate_retained_resume_subject};
 use rpc::{
     DispatchTarget, Principal, RpcParams, RpcReply, contains_known_secret_including_keys,
-    diagnostic_principal, error_from_wire_code, optional_text, principal_name, reject_unknown_keys,
-    require_owner, required_text,
+    diagnostic_principal, error_from_wire_code, principal_name, require_owner, required_text,
 };
 use settlement::{attention_inject_point, command_needs_worker};
 use state::STATUS_BLOCKER_MAX;
@@ -131,7 +129,6 @@ use eliot_core::{
         CommandSubmitResponse, CrashMarker, LaunchCommandArgs, ProjectRegistrationView,
         SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwarmWaitRequest, SwarmWaitResponse,
         WaitEntryResult, WorkerTaskStatus, discovery::method as registered_method,
-        is_supported_harness,
     },
     is_attachment_verb, is_start_verb, is_user_event_verb,
 };
@@ -157,6 +154,5 @@ use crate::store_lock::{
     command_submissions::{
         CommandBatchContext, CommandSubmissionQueue, MODE_DRAIN, MODE_FORCE, MODE_OPEN,
         PendingCommandSubmission, check_binding, check_command_admission_mode,
-        preflight_command_submission,
     },
 };

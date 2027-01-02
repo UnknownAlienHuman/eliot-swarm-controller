@@ -27,7 +27,6 @@ const MAX_SOURCE_PATH_BYTES: usize = 1024;
 const BLOCK_HEADER_BYTES: usize = 256;
 const SECTION_HEADER_BYTES: usize = 160;
 const BLOCK_HEADER: &str = eliot_core::api::TaskDefinition::SOURCE_HEADER;
-const LEGACY_BLOCK_HEADER: &str = "Required sources (delivered by Swarm with path, content digest and completeness; read them here instead of reopening the files):";
 /// Larger files are refused rather than read just to be cut.
 const MAX_SOURCE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -593,19 +592,4 @@ pub(super) fn read_source(
         return Err(SourceReadError::TooLarge(bytes.len() as u64));
     }
     Ok((bytes, relative))
-}
-
-/// Whether `stored` is `text` with a delivered sources block appended, so a
-/// same-ID retry of that request replays the admitted text instead of
-/// re-reading files that may have changed since.
-pub(super) fn is_delivery_of(stored: &str, text: &str) -> bool {
-    let has_header =
-        |block: &str| block.starts_with(BLOCK_HEADER) || block.starts_with(LEGACY_BLOCK_HEADER);
-    if text.trim().is_empty() {
-        return has_header(stored);
-    }
-    stored
-        .strip_prefix(text)
-        .and_then(|rest| rest.strip_prefix("\n\n"))
-        .is_some_and(has_header)
 }

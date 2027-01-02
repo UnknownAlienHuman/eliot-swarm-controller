@@ -243,8 +243,6 @@ impl Router {
             .prepare_submission_with_routing(
                 request,
                 &Principal::Owner,
-                false,
-                super::SubmissionScope::Verify,
                 routing::LaunchRouting {
                     harness_check_candidate: Some(candidate),
                     ..Default::default()

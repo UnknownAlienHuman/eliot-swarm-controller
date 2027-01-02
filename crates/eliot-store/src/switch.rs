@@ -96,13 +96,12 @@ fn queue_switch_tx(
     };
     let mut parent = SubmitCommand::new(&request.id, "switch");
     parent.args = args;
-    let digest = admission::command_payload_digest(&parent)?;
     let event = admit_command(
         tx,
         &CommandInsert {
             method: METHOD,
             outcome: Some(&json!(value)),
-            ..CommandInsert::targetless_admitted("owner", &parent, &digest, now)
+            ..CommandInsert::targetless_admitted("owner", &parent, now)
         },
         json!({"command_id":request.id,"verb":"switch"}),
     )?;

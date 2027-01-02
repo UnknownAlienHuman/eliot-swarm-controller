@@ -10,13 +10,13 @@
 
 **Выход.** Принятый переход с изменениями и намерениями эффектов либо типизированный отказ. Store записывает результат; ядро не вызывает Git, харнесс или сеть.
 
-**Инварианты.** Один логический владелец каждой записи; полномочия из соединения; повтор id с другим смыслом — id_conflict; ephemeral не создаёт Delivery; неизвестный исход нативного эффекта не разрешает слепой повтор.
+**Инварианты.** Один логический владелец каждой записи; полномочия из соединения; один id команды — один эффект; ephemeral не создаёт Delivery; неизвестный исход нативного эффекта не разрешает слепой повтор.
 
 **Зависит от.** Контракты записи — [store.md](store.md), исполнения — [runtime.md](runtime.md). Это связи документации, не зависимости крейта.
 
 **Статус.** Контракт. Прототипные замеры доставки не доказывают отказоустойчивость будущей реализации.
 
-Донор: типы и чистые функции `crates/eliot-core/src/`, семантический digest `crates/eliot-store/src/admission.rs`, ограниченный вывод `crates/eliot-daemon/src/router/turn_preview.rs`.
+Донор: типы и чистые функции `crates/eliot-core/src/`, допуск команд `crates/eliot-store/src/admission.rs`, ограниченный вывод `crates/eliot-daemon/src/router/turn_preview.rs`.
 
 ## Состояние и его владельцы
 
@@ -30,7 +30,7 @@
 | ExecutionScope | discriminated immutable owner identity | runtime supervisor | `AgentGeneration{agent_id,generation}` для обычного чата либо `TaskAttempt{task_id,gen,attempt_id}`; common custody, delivery, journal и capacity path |
 | Runtime authorization | ExecutionScope + acknowledged Task rev | harness supervisor | Task rev может обновиться без смены Attempt owner identity; acknowledged rev advances only after the exact ordinary-input receipt commits; каждый command, delivery и receipt фиксирует собственный frozen rev fence |
 | Runtime | runtime_id | harness supervisor | Один неизменяемый ExecutionScope; local определяется PID и временем старта (на Linux в пределах загрузки), remote — external_ref |
-| Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
+| Envelope | id клиента, ULID | admission Store | Неизменяемое содержимое и principal; kind = message или command |
 | Delivery | envelope, адресат, номер доставки, ExecutionScope, frozen fence | Store по квитанции адресата | Адресат, owner identity и применимая rev фиксируются при первой отправке; sending после сбоя становится unknown; квитанция закрывает только этот эффект и различает native accepted и owner seen |
 | Event | seq | Store | Неизменяемый факт в одной транзакции с переходом; wake не заменяет журнал |
 | Candidate | task, rev, gen, base, tree | task controller | Неизменяемый commit и source; проверки и допуски относятся к этому кандидату |
@@ -111,4 +111,4 @@ Store дедуплицирует события runtime по источнику,
 
 ## Приёмка
 
-Повтор запроса с тем же id даёт один переход; изменённый повтор получает id_conflict; старые rev/gen/attempt_id не меняют бизнес-состояние Task. Поздняя квитанция уже отправленной Delivery закрывает именно её по frozen scope, без нового send. Сбой между COMMIT и ACK не теряет принятую команду. Сбой между нативной отправкой и подтверждением оставляет unknown. Сценарии [1–5, 12, 16–17, 26](scenarios.md); проверка таблиц не заменяет эти прогоны.
+Повтор запроса с тем же id даёт один переход; изменённый запрос Task получает id_conflict; старые rev/gen/attempt_id не меняют бизнес-состояние Task. Поздняя квитанция уже отправленной Delivery закрывает именно её по frozen scope, без нового send. Сбой между COMMIT и ACK не теряет принятую команду. Сбой между нативной отправкой и подтверждением оставляет unknown. Сценарии [1–5, 12, 16–17, 26](scenarios.md); проверка таблиц не заменяет эти прогоны.

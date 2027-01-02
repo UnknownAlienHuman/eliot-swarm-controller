@@ -35,6 +35,24 @@ pub struct LaunchMetadata {
     owner_process: Option<OwnerProcess>,
 }
 
+fn queued_receipt(
+    conn: &Connection,
+    principal: &str,
+    id: &str,
+    method: &str,
+) -> Result<Option<LaunchIntentView>> {
+    match write_binding(conn, id)? {
+        Some((p, m, _, result)) if p == principal && m == method => {
+            decode_typed_json(&result).map(Some)
+        }
+        None if command_binding(conn, id)?.is_none() => Ok(None),
+        _ => Err(Error::new(
+            ErrorCode::IdConflict,
+            "launch ID is already in use",
+        )),
+    }
+}
+
 impl Store {
     pub fn direct_launch_intent(
         &self,
@@ -48,28 +66,6 @@ impl Store {
             }
             _ => Ok(None),
         }
-    }
-
-    pub fn replay_direct_launch(
-        &self,
-        principal: &str,
-        original: &SubmitCommand,
-    ) -> Result<Option<LaunchIntentView>> {
-        self.ensure_committed_reads()?;
-        let Some((owner, method, digest, result)) = write_binding(&self.connection, &original.id)?
-        else {
-            return Ok(None);
-        };
-        if method != DIRECT {
-            return Ok(None);
-        }
-        if principal != owner || admission::command_payload_digest(original)? != digest {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "direct launch id is bound to another request",
-            ));
-        }
-        decode_typed_json(&result).map(Some)
     }
 
     /// Pin the first materialized source snapshot for all later retries.
@@ -94,8 +90,7 @@ impl Store {
         request: &LaunchQueueRequest,
     ) -> Result<Option<LaunchIntentView>> {
         self.ensure_committed_reads()?;
-        let digest = admission::command_payload_digest(&request.command())?;
-        replay_owner_write(&self.connection, principal, &request.id, METHOD, &digest)
+        queued_receipt(&self.connection, principal, &request.id, METHOD)
     }
 
     /// An explicit enqueue keeps its own receipt ID even when a slot is free.
@@ -109,12 +104,10 @@ impl Store {
         context: SubmissionContext<'_>,
         now: i64,
     ) -> Result<(LaunchIntentView, Option<Admission>)> {
-        context.validate(principal)?;
         let policy = self.remote_manager_policy.clone();
         let limits = self.hierarchy_limits;
         self.task_write(|tx| {
-            let digest = admission::command_payload_digest(&original.command())?;
-            if let Some(view) = replay_owner_write(tx, principal, &original.id, METHOD, &digest)? {
+            if let Some(view) = queued_receipt(tx, principal, &original.id, METHOD)? {
                 return Ok((view, None));
             }
             submission.request.id = Ulid::generate().to_string();
@@ -128,8 +121,7 @@ impl Store {
                 principal,
                 submission,
                 preparation,
-                context.remote,
-                context.owner_process,
+                context,
                 now,
             )?;
             let project = admitted_project(tx, &admission)?;
@@ -155,7 +147,7 @@ impl Store {
                 &original.id,
                 principal,
                 METHOD,
-                &digest,
+                &[],
                 &encode_json(&view)?,
                 now,
             )?;
@@ -165,7 +157,7 @@ impl Store {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "The waiting request retains the original digest, caller and Account refusal separately."
+        reason = "The waiting request retains the original request, caller and Account refusal separately."
     )]
     pub fn enqueue_launch(
         &mut self,
@@ -181,9 +173,9 @@ impl Store {
         context.validate(principal)?;
         let policy = self.remote_manager_policy.clone();
         self.task_write(|tx| {
-            let digest = admission::command_payload_digest(original)?;
+            reject_shaped_command_args(&request.args)?;
             let method = if direct { DIRECT } else { METHOD };
-            if let Some(view) = replay_owner_write(tx, principal, &original.id, method, &digest)? {
+            if let Some(view) = queued_receipt(tx, principal, &original.id, method)? {
                 return Ok(view);
             }
             if method == DIRECT {
@@ -236,7 +228,7 @@ impl Store {
                 &original.id,
                 principal,
                 method,
-                &digest,
+                &[],
                 &encode_json(&result)?,
                 now,
             )?;
@@ -404,8 +396,11 @@ impl Store {
                 &intent.principal,
                 submission,
                 preparation,
-                intent.metadata.remote_context.as_ref(),
-                intent.metadata.owner_process.as_ref(),
+                SubmissionContext {
+                    remote: intent.metadata.remote_context.as_ref(),
+                    owner_process: intent.metadata.owner_process.as_ref(),
+                    owner_automation: intent.metadata.owner_automation,
+                },
                 now,
             )?;
             if admitted_project(tx, &admission)? != *project {

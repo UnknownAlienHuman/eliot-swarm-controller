@@ -52,9 +52,10 @@ impl CommandSubmitRequest {
             }
             return Ok(());
         }
-        if self.task_configure_scope()?.is_some() {
+        // Old Task receipts are targetless. New configurations resolve the
+        // Attempt to its Agent and return the ordinary command below.
+        if self.task_configure_scope()?.is_some() && response.agent.is_none() {
             if response.command_id != self.id
-                || response.agent.is_some()
                 || response.generation.is_some()
                 || response.linked_command.is_some()
                 || response

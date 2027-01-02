@@ -1,10 +1,9 @@
 //! Writer operation for a ready FIFO of command admissions.
 use super::StoreLock;
 use crate::{bus::Bus, common::now_ms};
-use eliot_core::{Error, ErrorCode, Result, SubmitCommand, api::OwnerInboxItemRef};
+use eliot_core::{Error, ErrorCode, Result, api::OwnerInboxItemRef};
 use eliot_plugin::sync::LockExt;
 use eliot_store::Admission;
-use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -138,31 +137,6 @@ pub(crate) struct CommandSubmitDelivery {
     pub(crate) outcome: Result<CommandSubmitReceipt>,
 }
 
-/// Run every check that precedes the admission transaction: retained
-/// readback, owner binding, the shutdown gate, and the
-/// answer-target read. Single and grouped admission share it so both
-/// refuse the same submissions before any COMMIT.
-pub(crate) fn preflight_command_submission(
-    store: &eliot_store::Store,
-    principal: &str,
-    request: &SubmitCommand,
-    remote: Option<&eliot_core::RemoteCallContext>,
-    mode: &AtomicU8,
-    owner_decision: Option<&OwnerDecisionBinding>,
-) -> Result<Option<Admission>> {
-    if let Some(admission) = store.replay_command_submission(principal, request, remote)? {
-        return Ok(Some(admission));
-    }
-    if let Some(binding) = owner_decision {
-        binding.check(store)?;
-    }
-    check_command_admission_mode(mode, &request.verb)?;
-    if request.verb == "answer" {
-        validate_answer_request(store, request)?;
-    }
-    Ok(None)
-}
-
 pub(crate) fn check_command_admission_mode(mode: &AtomicU8, verb: &str) -> Result<()> {
     let current = mode.load(Ordering::SeqCst);
     if current == MODE_FORCE {
@@ -180,77 +154,9 @@ pub(crate) fn check_command_admission_mode(mode: &AtomicU8, verb: &str) -> Resul
     Ok(())
 }
 
-fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) -> Result<()> {
-    if store.get_command(&request.id)?.is_some() {
-        // Store enforces the retained principal/payload binding on this retry.
-        return Ok(());
-    }
-    let Some(target) = request.target.as_deref() else {
-        return Ok(());
-    };
-    let agent = match store.get_agent(target) {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return Ok(()),
-        Err(error) if matches!(error.code.as_str(), "invalid" | "not_found") => return Ok(()),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "pending request details are unavailable before answer admission",
-            ));
-        }
-    };
-    if request
-        .expected_generation
-        .is_some_and(|expected| expected != agent.generation)
-    {
-        return Ok(());
-    }
-    let pending = match request.request_id.as_deref() {
-        Some(request_id) => agent
-            .pending
-            .iter()
-            .find(|pending| pending.id == request_id)
-            .cloned(),
-        None if agent.pending.len() == 1 => agent.pending.first().cloned(),
-        None => None,
-    };
-    let Some(pending) = pending else {
-        return Ok(());
-    };
-    if request
-        .expected_turn_id
-        .as_deref()
-        .is_some_and(|turn_id| turn_id != pending.turn_id)
-    {
-        return Ok(());
-    }
-    if contains_secret_question(&pending.details) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "secret native request answers are not supported",
-        ));
-    }
-    Ok(())
-}
-
-fn contains_secret_question(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(contains_secret_question),
-        Value::Object(object) => {
-            object.get("is_secret").and_then(Value::as_bool) == Some(true)
-                || object.get("isSecret").and_then(Value::as_bool) == Some(true)
-                || object.values().any(contains_secret_question)
-        }
-        _ => false,
-    }
-}
-
 impl StoreLock {
-    /// Drain one ready FIFO of command submissions into a single COMMIT.
-    /// Call with the queue flush held; every outcome is delivered to its own
-    /// caller only. Preflight refusals keep their own error, retained retries
-    /// keep their retained admission, and an unconfirmed COMMIT resolves every
-    /// item by its original id through the caller's existing readback.
+    /// Drain the ready FIFO. Only daemon mode and the optional Inbox choice
+    /// belong here; Store admits each command under its own savepoint.
     pub(crate) async fn flush_command_submissions(
         &self,
         queue: &CommandSubmissionQueue,
@@ -264,45 +170,7 @@ impl StoreLock {
         if batch.is_empty() {
             return Vec::new();
         }
-        // Preflight every item on the same snapshot, mirroring the single
-        // admission order: retained readback first, then the shared checks.
-        let mut replies: Vec<Option<Result<CommandSubmitReceipt>>> =
-            Vec::with_capacity(batch.len());
-        let mut admittable = Vec::with_capacity(batch.len());
-        for pending in &batch {
-            let writer_wait = pending
-                .queued_at
-                .map_or(std::time::Duration::ZERO, |queued| {
-                    acquired_at.saturating_duration_since(queued)
-                });
-            match store.read().and_then(|s| {
-                preflight_command_submission(
-                    s,
-                    &pending.item.principal,
-                    pending.item.submission.request(),
-                    pending.item.remote.as_ref(),
-                    &context.mode,
-                    pending.owner_decision.as_ref(),
-                )
-            }) {
-                Ok(Some(admission)) => {
-                    replies.push(Some(Ok(CommandSubmitReceipt {
-                        admission,
-                        commit: None,
-                        writer_wait,
-                    })));
-                    admittable.push(false);
-                }
-                Ok(None) => {
-                    replies.push(None);
-                    admittable.push(true);
-                }
-                Err(error) => {
-                    replies.push(Some(Err(error)));
-                    admittable.push(false);
-                }
-            }
-        }
+        let mut replies = Vec::with_capacity(batch.len());
         let mut group = Vec::new();
         let mut positions = Vec::new();
         let mut senders = Vec::with_capacity(batch.len());
@@ -310,9 +178,21 @@ impl StoreLock {
         for (position, pending) in batch.into_iter().enumerate() {
             queued.push(pending.queued_at);
             senders.push(pending.reply);
-            if admittable[position] {
-                positions.push(position);
-                group.push(pending.item);
+            let allowed = check_command_admission_mode(
+                &context.mode,
+                &pending.item.submission.request().verb,
+            )
+            .and_then(|()| match pending.owner_decision {
+                Some(binding) => binding.check(store.read()?),
+                None => Ok(()),
+            });
+            match allowed {
+                Ok(()) => {
+                    positions.push(position);
+                    group.push(pending.item);
+                    replies.push(None);
+                }
+                Err(error) => replies.push(Some(Err(error))),
             }
         }
         if !group.is_empty() {

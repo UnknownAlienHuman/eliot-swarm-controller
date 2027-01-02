@@ -101,14 +101,6 @@ impl Store {
         context: SubmissionContext<'_>,
         now: i64,
     ) -> Result<Admission> {
-        let SubmissionContext {
-            remote,
-            owner_process,
-            ..
-        } = context;
-        if remote.is_some() || owner_process.is_some() {
-            context.validate(principal)?;
-        }
         self.ensure_writer_healthy()?;
         let submission = request.into();
         let result = (|| {
@@ -123,8 +115,7 @@ impl Store {
                 principal,
                 submission,
                 preparation,
-                remote,
-                owner_process,
+                context,
                 now,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -134,11 +125,8 @@ impl Store {
         result
     }
 
-    /// Admit already-preflighted command submissions under one FULL-WAL commit.
-    /// Each item keeps its own idempotency outcome: a known refusal rolls back
-    /// only its savepoint, while a persistence failure aborts the whole group
-    /// and faults the writer. Nothing is visible before the outer COMMIT; after
-    /// an unconfirmed COMMIT every item is resolved by its original id.
+    /// One commit; each refusal rolls back only that command. A writer
+    /// failure aborts the whole group and leaves no confirmed admissions.
     pub fn submit_command_group(
         &mut self,
         items: Vec<CommandSubmitGroupItem>,
@@ -155,25 +143,7 @@ impl Store {
                 })
                 .collect();
         }
-        let mut validation: Vec<Option<Error>> = Vec::with_capacity(items.len());
-        for item in &items {
-            let context = SubmissionContext {
-                remote: item.remote.as_ref(),
-                owner_process: item.owner_process.as_ref(),
-                owner_automation: item.owner_automation,
-            };
-            validation.push(if item.remote.is_some() || item.owner_process.is_some() {
-                context.validate(&item.principal).err()
-            } else {
-                None
-            });
-        }
-        if validation.iter().all(Option::is_some) {
-            return validation
-                .into_iter()
-                .map(|error| Err(error.expect("a refused grouped submission has an error")))
-                .collect();
-        }
+        let count = items.len();
         let result = (|| {
             self.ensure_writer_healthy()?;
             let tx = self
@@ -181,10 +151,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let mut changes = Vec::new();
-            for (index, item) in items.into_iter().enumerate() {
-                if validation[index].is_some() {
-                    continue;
-                }
+            for item in items {
                 tx.execute_batch("SAVEPOINT command_submit")
                     .map_err(sql_error!())?;
                 let outcome = Self::submit_one_command_tx(
@@ -194,8 +161,11 @@ impl Store {
                     &item.principal,
                     item.submission,
                     item.workspace,
-                    item.remote.as_ref(),
-                    item.owner_process.as_ref(),
+                    SubmissionContext {
+                        remote: item.remote.as_ref(),
+                        owner_process: item.owner_process.as_ref(),
+                        owner_automation: item.owner_automation,
+                    },
                     now,
                 );
                 if let Err(error) = &outcome {
@@ -210,29 +180,13 @@ impl Store {
                 }
                 tx.execute_batch("RELEASE command_submit")
                     .map_err(sql_error!())?;
-                changes.push((index, outcome));
+                changes.push(outcome);
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(changes)
         })();
         self.fault_on_persistence_error(&result);
-        match result {
-            Ok(changes) => {
-                let mut replies: Vec<Option<Result<Admission>>> =
-                    validation.into_iter().map(|error| error.map(Err)).collect();
-                for (index, change) in changes {
-                    replies[index] = Some(change);
-                }
-                replies
-                    .into_iter()
-                    .map(|reply| reply.expect("every grouped submission has an outcome"))
-                    .collect()
-            }
-            Err(error) => validation
-                .into_iter()
-                .map(|refused| Err(refused.unwrap_or_else(|| error.clone())))
-                .collect(),
-        }
+        result.unwrap_or_else(|error| (0..count).map(|_| Err(error.clone())).collect())
     }
 
     /// Run one admission inside the caller's transaction. Single and grouped
@@ -248,10 +202,11 @@ impl Store {
         principal: &str,
         submission: CommandSubmission,
         preparation: Option<WorkspacePreparationInput>,
-        remote: Option<&core::RemoteCallContext>,
-        owner_process: Option<&OwnerProcess>,
+        context: SubmissionContext<'_>,
         now: i64,
     ) -> Result<Admission> {
+        context.validate(principal)?;
+        let remote = context.remote;
         let request = submission.request();
         if remote_managers::is_remote(principal) && request.selector.is_some() {
             return Err(Error::new(
@@ -281,115 +236,18 @@ impl Store {
             if let Some((remote, rowid)) = remote.zip(previous_command_rowid) {
                 annotate_remote_submission(tx, &mut admission, remote, rowid)?;
             }
-            annotate_owner_events(tx, &mut admission.events, owner_process)?;
+            annotate_owner_events(tx, &mut admission.events, context.owner_process)?;
         }
         Ok(admission)
     }
 
-    /// Read a retained command binding without entering the writer path.
-    /// This remains available after a persistence fault because it performs
-    /// no transaction or write. Store write transactions are local to their
-    /// call; this refuses reads if commit/rollback leaves one active.
     pub fn replay_command_submission(
         &self,
         principal: &str,
-        request: &SubmitCommand,
-        remote: Option<&core::RemoteCallContext>,
+        id: &str,
     ) -> Result<Option<Admission>> {
-        require_nonempty(principal, "principal")?;
-        validate_remote_command_context(principal, remote)?;
         self.ensure_committed_reads()?;
-        let payload_digest = admission::command_payload_digest(request)?;
-        if let Some(admission) = admission::replay_command_binding(
-            &self.connection,
-            principal,
-            request,
-            &payload_digest,
-        )? {
-            return Ok(Some(admission));
-        }
-        if write_exists(&self.connection, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mutation id is already used by another write",
-            ));
-        }
-        Ok(None)
-    }
-
-    /// Resolve an idempotent git.integrate retry from caller-selected names
-    /// before reading current branch tips.
-    pub fn replay_git_integrate_submission(
-        &self,
-        principal: &str,
-        request: &SubmitCommand,
-    ) -> Result<Option<Admission>> {
-        require_nonempty(principal, "principal")?;
-        self.ensure_committed_reads()?;
-        request.validate()?;
-        validate_ulid(&request.id)?;
-        if request.verb != "git.integrate"
-            || request.selector.is_some()
-            || request.target.is_some()
-            || request.expected_generation.is_some()
-            || request.expected_turn_id.is_some()
-            || request.request_id.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Git integration replay lookup requires the exact targetless command shape",
-            ));
-        }
-        let definition =
-            serde_json::from_value::<core::api::GitIntegrateDefinitionArgs>(request.args.clone())
-                .map_err(|_| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "git.integrate definition args are malformed",
-                )
-            })?;
-        let semantic_args = definition.binding_args()?;
-        if encode_json(request)?.len() > MAX_FRAME_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "command request exceeds 1 MiB",
-            ));
-        }
-        let payload_digest = self.git_replay_digest(request, semantic_args)?;
-        if let Some(admission) = admission::replay_command_binding(
-            &self.connection,
-            principal,
-            request,
-            &payload_digest,
-        )? {
-            if admission.command.verb != "git.integrate" || admission.command.target.is_some() {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "retained Git integration binding has another command shape",
-                ));
-            }
-            return Ok(Some(admission));
-        }
-        if write_exists(&self.connection, &request.id)? {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "command id is already bound to another write",
-            ));
-        }
-        Ok(None)
-    }
-
-    // Older bindings included the normalized timeout in the digest. Rebuild
-    // only that component from the retained row, leaving all caller-selected
-    // names and the principal subject to the ordinary replay comparison.
-    fn git_replay_digest(&self, request: &SubmitCommand, mut args: Value) -> Result<Vec<u8>> {
-        if let Some(command) = load_command(&self.connection, &request.id)?
-            && command.verb == request.verb
-            && let Some(ms) = command.args.get("timeout_ms").and_then(Value::as_i64)
-        {
-            args["timeout"] = Value::String(format!("{ms}ms"));
-        }
-        canonical::digest(&admission::command_semantic_payload(request, args)?)
+        admission::replay_command_binding(&self.connection, principal, id)
     }
 
     fn submit_restart_resume_inner(
@@ -435,7 +293,7 @@ pub struct OwnerProcess {
     pub image_path: Option<String>,
 }
 
-/// One already-preflighted command submission queued for grouped admission,
+/// One prepared command submission queued for grouped admission,
 /// with owned provenance so it can wait for the writer across awaits.
 /// Grouped items retain their independent idempotency outcome.
 pub struct CommandSubmitGroupItem {
@@ -455,30 +313,15 @@ pub struct SubmissionContext<'a> {
     pub owner_automation: bool,
 }
 
-/// A durable envelope with any local event already decoded at preflight.
-/// Keeping both private binds the validation to the original digest input.
 pub struct CommandSubmission {
     pub(crate) request: SubmitCommand,
     // Only Store's conversion of a retained direct launch can reuse a write ID.
     pub(crate) reserved_launch: bool,
-    pub(crate) event: Option<core::api::UserEventCommand>,
     pub(crate) launch_owner_rules: Option<OwnerRulesSnapshot>,
     pub(crate) disk_available: Option<u64>,
 }
 
 impl CommandSubmission {
-    pub fn user_event(request: SubmitCommand) -> Result<Self> {
-        let event = core::api::UserEventCommand::decode(&request.verb, request.args.clone())?;
-        event.validate_admission()?;
-        Ok(Self {
-            request,
-            reserved_launch: false,
-            event: Some(event),
-            launch_owner_rules: None,
-            disk_available: None,
-        })
-    }
-
     pub fn with_launch_inputs(
         mut self,
         snapshot: Option<OwnerRulesSnapshot>,
@@ -503,7 +346,6 @@ impl From<SubmitCommand> for CommandSubmission {
         Self {
             request,
             reserved_launch: false,
-            event: None,
             launch_owner_rules: None,
             disk_available: None,
         }

@@ -620,14 +620,13 @@ pub(super) fn handoff_tx(
         successor_gate: "released".into(),
     };
     let outcome = json!(value);
-    let digest = admission::command_payload_digest(&parent)?;
     events.push(admit_command(
         tx,
         &CommandInsert {
             method: METHOD,
             state: CommandState::Applied,
             outcome: Some(&outcome),
-            ..CommandInsert::targetless_admitted(principal, &parent, &digest, now)
+            ..CommandInsert::targetless_admitted(principal, &parent, now)
         },
         json!({"command_id":request.id,"verb":"handoff"}),
     )?);
@@ -673,16 +672,7 @@ pub(super) fn handoff_tx(
             (original.principal.as_str(), json!({"text": text}))
         };
         child.args = args;
-        let child_digest = admission::command_payload_digest(&child)?;
-        admission::admit_send_member(
-            tx,
-            child_principal,
-            &child,
-            &child_digest,
-            &to,
-            now,
-            &mut events,
-        )?;
+        admission::admit_send_member(tx, child_principal, &child, &to, now, &mut events)?;
         link_handoff_child(tx, &request.id, ordinal as i64, id).map_err(sql_error!())?;
     }
     events.extend(super::restart_queue::retire_deferred(

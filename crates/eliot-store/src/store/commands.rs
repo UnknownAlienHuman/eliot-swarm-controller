@@ -256,7 +256,6 @@ pub(crate) struct CommandInsert<'a> {
     pub(crate) id: &'a str,
     pub(crate) principal: &'a str,
     pub(crate) method: &'a str,
-    pub(crate) payload_digest: &'a [u8],
     pub(crate) target: Option<i64>,
     pub(crate) selector: Option<&'a str>,
     pub(crate) expected_generation: Option<i64>,
@@ -279,45 +278,27 @@ impl<'a> CommandInsert<'a> {
     pub(crate) fn admitted(
         principal: &'a str,
         request: &'a SubmitCommand,
-        payload_digest: &'a [u8],
         target: (i64, i64),
         now: i64,
     ) -> Self {
         Self {
-            id: &request.id,
-            principal,
-            method: COMMAND_METHOD,
-            payload_digest,
             target: Some(target.0),
-            selector: None,
             expected_generation: request.expected_generation,
             generation: Some(target.1),
             expected_turn_id: request.expected_turn_id.as_deref(),
-            parent_command: None,
-            link_kind: None,
-            ordinal: None,
-            turn_id: None,
-            request_id: None,
-            verb: &request.verb,
-            args: &request.args,
-            state: CommandState::Accepted,
-            outcome: None,
-            created_at: now,
-            updated_at: now,
+            ..Self::targetless_admitted(principal, request, now)
         }
     }
 
     pub(crate) fn targetless_admitted(
         principal: &'a str,
         request: &'a SubmitCommand,
-        payload_digest: &'a [u8],
         now: i64,
     ) -> Self {
         Self {
             id: &request.id,
             principal,
             method: COMMAND_METHOD,
-            payload_digest,
             target: None,
             selector: None,
             expected_generation: None,
@@ -604,19 +585,12 @@ pub(crate) fn admit_linked_send(
             "args": request.args,
         }),
     )?;
-    let digest = canonical::digest(&json!({
-        "target": agent_id,
-        "verb": "send",
-        "args": request.args,
-        "expected_generation": generation,
-        "expected_turn_id": Value::Null,
-    }))?;
     let command = CommandInsert {
         parent_command: Some(parent),
         link_kind: Some("send"),
         ordinal: Some(0),
         state: CommandState::Queued,
-        ..CommandInsert::admitted(principal, &request, &digest, (agent, generation), now)
+        ..CommandInsert::admitted(principal, &request, (agent, generation), now)
     };
     let event = admit_command(
         tx,
@@ -678,7 +652,7 @@ pub(crate) fn insert_command(
             command.id,
             command.principal,
             command.method,
-            command.payload_digest,
+            &[] as &[u8], // Legacy NOT NULL column; command identity is principal + ID.
             command.target,
             command.expected_generation,
             command.generation,
