@@ -463,15 +463,13 @@ impl Router {
                     break;
                 }
             };
-            let (run, outcome) = if let Some(run) = run.as_deref().filter(|r| r.running) {
-                let Some(outcome) = self.recover_frozen_check(run).await? else {
-                    return Ok(PublicationProgress::CheckReady);
-                };
-                (run, outcome)
-            } else {
-                let id = step.id.clone();
-                self.read_snapshot(move |store| store.verify_integration_rebuild(&id))
-                    .await?;
+            if let Some(run) = run.as_deref()
+                && let Some(job) = &run.job
+            {
+                self.recover_frozen_check(&run.id, job).await?;
+                return Ok(PublicationProgress::CheckReady);
+            }
+            let (run, outcome) = {
                 match run {
                     Some(run) => {
                         let Some(outcome) = self
@@ -489,13 +487,6 @@ impl Router {
                             )
                             .await?
                         else {
-                            // Admission may have found an already rejected
-                            // input. Settle it without waiting for a process wake.
-                            let next = self.inner.store.read(|s| s.integration_check_work(step))?;
-                            if matches!(next, TaskCheckStep::Rejected(_)) {
-                                work = next;
-                                continue;
-                            }
                             return Ok(PublicationProgress::Idle);
                         };
                         (&*run, outcome)
@@ -576,7 +567,7 @@ impl Router {
             match &work {
                 TaskCheckStep::Empty if passed => {}
                 TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => {}
-                TaskCheckStep::Run(next) if passed && !next.running => {
+                TaskCheckStep::Run(next) if passed && next.job.is_none() => {
                     return Ok(PublicationProgress::CheckReady);
                 }
                 _ => break,

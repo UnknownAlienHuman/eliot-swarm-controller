@@ -18,10 +18,9 @@ impl Store {
                 &step.candidate.author,
                 &probe.scope,
                 &probe.requirements,
-                i64::MAX,
                 now,
             )?;
-            if progress.terminal(now) {
+            if progress.state == ExternalCiState::Failed {
                 return settle_ci_verdict(tx, &step, &progress, now)
                     .map(TaskExternalCiWork::Settled);
             }
@@ -69,7 +68,7 @@ impl Store {
                 EXTERNAL_CI_POLL_MS,
                 now,
             )?;
-            if progress.terminal(now) {
+            if progress.state == ExternalCiState::Failed {
                 return Ok((None, settle_ci_verdict(tx, &step, &progress, now)?));
             }
             if progress.state == ExternalCiState::Passed {
@@ -645,7 +644,7 @@ fn settle_ci_verdict(
         .train
         .as_ref()
         .is_some_and(|t| t.members.len() > 1);
-    crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, &step.id, now, false)?;
+    crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, &step.id, now)?;
     // CI identifies the outgoing tip, never an individual member of a stack.
     // Close its runs before releasing either half back to the FIFO.
     if combined {

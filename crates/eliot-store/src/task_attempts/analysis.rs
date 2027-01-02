@@ -1206,11 +1206,16 @@ fn analysis_resume_on(
         .as_deref()
         .or(verdict.request.evidence.as_deref())
         .unwrap_or_default();
+    let mut text = format!("Continue the Task using the analyst's findings:\n\n{note}");
+    if let Some(work) = rework_instructions_on(tx, &scope)? {
+        text.push_str("\n\n");
+        text.push_str(&work);
+    }
     let continuation = task_check_continuation_on(
         tx,
         &analyst.task,
         format!("analysis-resume-{}", verdict.request.id),
-        format!("Continue the Task using the analyst's findings:\n\n{note}"),
+        text,
     )?;
     Ok(Some((attempt, continuation)))
 }

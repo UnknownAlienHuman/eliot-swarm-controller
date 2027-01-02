@@ -258,6 +258,34 @@ pub(super) fn settle_integration_tx(
     // Unexpected revalidates the same approval at normal admission.
     if matches!(outcome, Conflict | Red | Rejected) {
         let mut gate_events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
+        if outcome == Red {
+            for run in &step.rebuild_checks {
+                if let Some(prior) = crate::check_runs::prior_matching_check_failure_on(tx, run)? {
+                    let scope = &step.candidate.author;
+                    set_integration_task_result_tx(tx, task, None)?;
+                    let finding = crate::task_attempts::rework_instructions_on(tx, scope)?;
+                    let event = insert_task_event(
+                        tx,
+                        now,
+                        "task.step_rejected",
+                        task,
+                        json!({"task_id":task,"step_id":id,"check_run_id":run,"prior_check_run_id":prior,"detail":finding}),
+                    )?;
+                    let transition = reduce_task_execution(
+                        &state,
+                        &TaskExecutionEvent::IntegrationChecksRepeated,
+                    )?;
+                    apply_task_execution_state_tx(tx, &transition.state, now)?;
+                    supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+                    set_publication_result_tx(tx, task, 0, None, now)?;
+                    gate_events.extend(crate::task_attempts::enter_task_analysis_tx(
+                        tx, scope, &event, now,
+                    )?);
+                    gate_events.push(event);
+                    return Ok(gate_events);
+                }
+            }
+        }
         gate_events.extend(reject_for_rework_tx(
             tx,
             &state,

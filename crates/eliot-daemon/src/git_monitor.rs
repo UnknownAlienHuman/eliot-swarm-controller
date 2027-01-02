@@ -1711,19 +1711,8 @@ fn hash_dirty_entry(hasher: &mut Sha256, entry: &GitPathStatus) {
     }
 }
 
-fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String {
-    let mut hasher = Sha256::new();
-    hash_digest_part(&mut hasher, head.unwrap_or("").as_bytes());
-    hash_digest_part(&mut hasher, dirty_digest.as_bytes());
-    hex_digest(hasher.finalize().as_slice())
-}
-
 /// The generated Task card, with Windows case folding, as the done
 /// cleanliness check and Task WIP capture exclude it.
 pub(crate) fn is_task_card(path: &[u8]) -> bool {
     path == b".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(b".swarm/task.md")
-}
-
-pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {
-    work_fingerprint_from_parts(Some(tree), &hex_digest(&Sha256::digest([])))
 }

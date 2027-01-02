@@ -26,11 +26,6 @@ pub(crate) const PENDING_TASK_DONE: &str = "
 
 pub(crate) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
 
-// Result selection and its custody deadline must agree on the prior writer.
-pub(crate) const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
-    AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
-        OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
-
 // Older stores can retain multiple submissions above done_seq. A deferred
 // newest submission fences its predecessors, never a newer submission.
 pub(crate) const TASK_DONE_DUE: &str = "CASE WHEN json_extract(t.counters,'$.done_wait.seq')>=e.seq
@@ -120,6 +115,40 @@ impl Store {
     pub fn task_definition(&self, task_id: &str) -> Result<(TaskSummary, TaskDefinition)> {
         self.ensure_committed_reads()?;
         task_definition_on(&self.connection, task_id)
+    }
+
+    pub fn task_checks(
+        &self,
+        task: &str,
+        secrets: &core::SecretPolicy,
+    ) -> Result<Vec<core::api::TaskCheckView>> {
+        self.ensure_committed_reads()?;
+        let mut statement=db!(self.connection.prepare_cached(
+            "SELECT id,check_id,coalesce(json_extract(ci_receipt,'$.subject.outgoing_oid'),subject_key),
+                    status,exit_code,tests_passed,'task-check-output/'||job_id,coalesce(reason,findings),
+                    json_extract(ci_receipt,'$.observation.state'),
+                    coalesce(json_extract(ci_receipt,'$.observation.link'),
+                       'https://'||json_extract(ci_receipt,'$.subject.github_repository')||'/commit/'||
+                       json_extract(ci_receipt,'$.subject.outgoing_oid'))
+             FROM check_runs WHERE task_id=?1 ORDER BY rowid DESC LIMIT ?2"
+        ));
+        let rows = db!(statement.query_map(params![task, MAX_TASK_STEPS], |row| Ok(
+            core::api::TaskCheckView {
+                id: row.get(0)?,
+                check_id: row.get(1)?,
+                subject_key: row.get(2)?,
+                status: row.get(3)?,
+                exit_code: row.get(4)?,
+                tests_passed: row.get(5)?,
+                output: row.get(6)?,
+                detail: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|s| secrets.redact_bounded(&s, 4096)),
+                ci_state: row.get(8)?,
+                ci_link: row.get(9)?,
+            }
+        )));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     /// What happened on a Task, the newest [`MAX_TASK_STEPS`], oldest first.

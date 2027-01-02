@@ -1130,6 +1130,7 @@ impl Router {
                         && !policy.contains_native_secret(&definition.goal))
                     .then(|| definition.goal.clone()),
                     steps: store.task_steps(&request.task_id, &policy)?,
+                    checks: store.task_checks(&request.task_id, &policy)?,
                 })
             } else {
                 None
@@ -1210,8 +1211,8 @@ impl Router {
                 store.read()?.task_check_work(task_id)?,
             )
         };
-        if let Some(run) = superseded {
-            self.recover_frozen_check(&run).await?;
+        if let Some((id, job)) = superseded {
+            self.recover_frozen_check(&id, &job).await?;
         } else if let Some(submission) = submission {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
@@ -1332,7 +1333,6 @@ impl Router {
             } else {
                 workspace.base
             },
-            detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
             tree: workspace.tree,
             commit: workspace.commit,
             verification_rejection,
@@ -1342,17 +1342,14 @@ impl Router {
     async fn drive_task_check(
         &self,
         task_id: &str,
-        mut work: TaskCheckWork,
+        work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let completed = match &mut work.step {
-            TaskCheckStep::Run(run) if run.running => {
-                let Some(outcome) = self.recover_frozen_check(run).await? else {
-                    return Ok(());
-                };
-                Some((&*run, outcome))
-            }
+        let completed = match &work.step {
             TaskCheckStep::Run(run) => {
+                if let Some(job) = &run.job {
+                    return self.recover_frozen_check(&run.id, job).await;
+                }
                 let (scope, base, tree, commit) = match &work.result {
                     TaskResult::Change {
                         scope,
@@ -1380,7 +1377,7 @@ impl Router {
                     .read(|snapshot| snapshot.task_result_workspace(scope))?;
                 let Some(outcome) = self
                     .execute_frozen_check(
-                        CheckPhase::Initial(task_id),
+                        CheckPhase::Initial,
                         run,
                         FrozenCheckInput {
                             checkout: &input.worktree_path,
@@ -1395,7 +1392,7 @@ impl Router {
                 else {
                     return Ok(());
                 };
-                Some((&*run, outcome))
+                Some((run, outcome))
             }
             _ => None,
         };

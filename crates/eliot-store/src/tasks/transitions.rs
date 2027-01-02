@@ -79,7 +79,6 @@ pub(crate) fn task_wait_owner_on(
 ) -> Result<Option<String>> {
     let sql = match kind {
         "task-cleanup" | "task-custody" => "SELECT task_id FROM task_attempts WHERE attempt_id=?1",
-        "task-check" => "SELECT task_id FROM check_runs WHERE id=?1",
         _ => return Ok(Some(key.to_owned())),
     };
     conn.query_row(sql, [key], |row| row.get(0))
@@ -87,7 +86,7 @@ pub(crate) fn task_wait_owner_on(
         .map_err(sql_error!())
 }
 
-/// Store the current wait independently of delivery. Cleanup, CheckRuns and
+/// Store the current wait independently of delivery. Cleanup and
 /// custody can outlive the current Attempt and must not replace its wait.
 pub(crate) fn sync_task_notice_tx(
     tx: &Transaction<'_>,

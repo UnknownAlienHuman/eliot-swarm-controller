@@ -416,7 +416,7 @@ pub(crate) fn failed_check(
     step: Option<&str>,
 ) -> Result<Option<String>> {
     Ok(db!(conn.query_row(
-        "SELECT r.id,r.check_id,r.exit_code,r.findings,json_extract(r.local_receipt,'$.job_id'),
+        "SELECT r.id,r.check_id,r.exit_code,r.findings,r.job_id,
                 json_extract(r.command,'$.argv')
          FROM check_runs c JOIN check_runs r ON r.task_id=c.task_id AND r.rev=c.rev
            AND r.check_id=c.check_id AND r.status='failed'

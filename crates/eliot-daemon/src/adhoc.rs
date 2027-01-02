@@ -1009,7 +1009,7 @@ fn native_capture(
     cwd: Option<&Path>,
     deadline: Instant,
 ) -> core::Result<Option<crate::scripts::process::ProcessCapture>> {
-    use crate::scripts::process::{ProcessFailure, ProcessOutcome, run_owned_process};
+    use crate::scripts::process::{ProcessFailure, ProcessOutcome, run_check_process};
     if !Path::new(program).is_absolute() || !is_native_executable(Path::new(program)) {
         return Ok(None);
     }
@@ -1043,12 +1043,13 @@ fn native_capture(
                         command.current_dir(cwd);
                     }
                     let (_cancel, cancellation) = tokio::sync::watch::channel(false);
-                    match run_owned_process(
+                    match run_check_process(
                         command,
                         Vec::new(),
-                        budget,
                         Arc::new(core::SecretPolicy::default()),
                         cancellation,
+                        None,
+                        Some(budget),
                     )
                     .await
                     {

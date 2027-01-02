@@ -258,7 +258,7 @@ pub(crate) fn task_owner_wait_on(
         {
             let step = match (reason, retry.kind) {
                 ("infra", InfraRetryKind::Checking) => {
-                    "Swarm will retry outstanding checks on the frozen result after custody closes."
+                    "Swarm will retry the remaining checks on the same commit."
                 }
                 ("infra", InfraRetryKind::Integration) => {
                     "Publication was not sent. Swarm will recheck custody and the Candidate before fresh admission."

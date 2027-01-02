@@ -484,7 +484,7 @@ fn task_check_references(
     r#gen: i64,
 ) -> Result<Vec<Value>> {
     let mut statement = db!(conn.prepare(
-        "SELECT id,attempt_id,subject_key,check_id,status,output_digest
+        "SELECT id,attempt_id,subject_key,check_id,status,job_id
          FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 ORDER BY id"
     ));
     let rows = db!(statement.query_map(params![task_id, rev, r#gen], |row| {
@@ -494,7 +494,7 @@ fn task_check_references(
             "subject_key": row.get::<_, String>(2)?,
             "check_id": row.get::<_, String>(3)?,
             "status": row.get::<_, String>(4)?,
-            "output_digest": row.get::<_, Option<String>>(5)?,
+            "job_id": row.get::<_, Option<String>>(5)?,
         }))
     }));
     rows.collect::<rusqlite::Result<Vec<_>>>()

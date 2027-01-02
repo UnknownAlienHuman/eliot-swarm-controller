@@ -37,7 +37,7 @@ pub(crate) async fn task_pr_repository(
 /// Read the configured external CI evidence for one immutable outgoing OID.
 ///
 /// The forge response is deliberately reduced to the Store's observation
-/// shape.  No remote URL, raw response, or unrecognised provider literal is
+/// shape.  No signed URL, raw response, or unrecognised provider literal is
 /// retained.  A malformed or incomplete probe is unreadable for every
 /// requirement of that kind; an empty, complete result is missing.
 pub(crate) async fn read_task_external_ci(
@@ -97,7 +97,7 @@ pub(crate) async fn read_task_external_ci(
     requirements
         .iter()
         .map(|(key, check)| {
-            let observation = match check.kind {
+            let mut observation = match check.kind {
                 CheckRun => check_runs
                     .as_deref()
                     .and_then(|rows| observe_check_run(rows, oid, check)),
@@ -106,6 +106,7 @@ pub(crate) async fn read_task_external_ci(
                     .and_then(|rows| observe_commit_status(rows, check)),
             }
             .unwrap_or_else(ExternalCiObservation::unreadable);
+            observation.link = observation.link.filter(|url| !policy.contains_text(url));
             (key.clone(), observation)
         })
         .collect()
@@ -318,7 +319,9 @@ fn observe_check_run(
         }
         _ => return None,
     };
-    Some(ci_observation(state, Some(id), producer, Some(result)))
+    let mut observed = ci_observation(state, Some(id), producer, Some(result));
+    observed.link = ci_link(&row["html_url"]);
+    Some(observed)
 }
 
 fn observe_commit_status(
@@ -349,9 +352,19 @@ fn observe_commit_status(
             code @ ("failure" | "error") => (Failed, code),
             _ => return None,
         };
-        return Some(ci_observation(state, Some(id), producer, Some(result)));
+        let mut observed = ci_observation(state, Some(id), producer, Some(result));
+        observed.link = ci_link(&row["target_url"]);
+        return Some(observed);
     }
     Some(ci_observation(Missing, None, None, None))
+}
+
+fn ci_link(value: &Value) -> Option<String> {
+    let mut url = reqwest::Url::parse(value.as_str()?).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
+        .then(|| url.into())
 }
 
 fn native_ci_id(value: Option<&Value>) -> Option<u64> {
@@ -369,6 +382,7 @@ fn ci_observation(
         native_id,
         producer_id,
         result: result.map(str::to_owned),
+        link: None,
     }
 }
 

@@ -17,7 +17,7 @@ impl PublicationGit {
         text: Option<&TaskPublicationText>,
         policy: Arc<SecretPolicy>,
     ) -> Result<()> {
-        let mut env = LocalProcessEnvironment::capture().map_err(|_| scanner_error())?;
+        let mut config = None;
         let rules = self
             .require_success(&[
                 "ls-tree",
@@ -37,13 +37,13 @@ impl PublicationGit {
                 .require_success(&["cat-file", "blob", &format!("{main}:{path}")])
                 .await
                 .map_err(|_| scanner_error())?;
-            env.set(
-                "BETTERLEAKS_CONFIG_TOML",
-                String::from_utf8(blob).map_err(|_| scanner_error())?,
-            );
+            config = Some(String::from_utf8(blob).map_err(|_| scanner_error())?);
         }
         let scan = async |source: &str, input: Vec<u8>| {
-            let mut command = env.command("betterleaks");
+            let mut command = local_process_command("betterleaks").map_err(|_| scanner_error())?;
+            if let Some(config) = &config {
+                command.env("BETTERLEAKS_CONFIG_TOML", config);
+            }
             command.current_dir(common_dir).arg(source).args([
                 "--silent",
                 "--jsonl",

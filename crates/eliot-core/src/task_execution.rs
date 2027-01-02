@@ -628,6 +628,7 @@ pub enum TaskExecutionEvent {
     PublicationBlocked {
         reason: String,
     },
+    IntegrationChecksRepeated,
     IntegrationChecksRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
@@ -1031,7 +1032,7 @@ lifecycle_rules! {
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
-        CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
+        CHECK_RED_ANALYSIS: [Checking,Integrating] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         INFRA_READY: [Held] "infra_fixed" ["infra_ready"] => Some(TaskStatus::Ready);
         INFRA_CHECKING: [Held] "infra_fixed" ["infra_checking"] => Some(TaskStatus::Checking);
@@ -1189,6 +1190,9 @@ pub fn reduce_task_execution(
         }
         TaskExecutionEvent::IntegrationStarted => {
             INTEGRATION_START.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::IntegrationChecksRepeated => {
+            CHECK_RED_ANALYSIS.apply_task(&mut state)?
         }
         TaskExecutionEvent::MergeGateRejected { resume }
         | TaskExecutionEvent::IntegrationChecksRejected { resume } => {

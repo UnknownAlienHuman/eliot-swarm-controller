@@ -253,6 +253,7 @@ impl Train {
                 conn,
                 &scope,
                 stack.workflow_rev,
+                &stack.commit,
                 ids
             )?);
         }

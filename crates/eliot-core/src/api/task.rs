@@ -1978,6 +1978,22 @@ pub struct TaskDetailState {
     /// What happened on the Task for a person, the oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<TaskCheckView>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskCheckView {
+    pub id: String,
+    pub check_id: String,
+    pub subject_key: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub tests_passed: Option<i64>,
+    pub output: Option<String>,
+    pub detail: Option<String>,
+    pub ci_state: Option<String>,
+    pub ci_link: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]

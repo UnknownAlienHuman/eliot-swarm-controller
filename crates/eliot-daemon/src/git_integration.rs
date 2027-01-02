@@ -272,7 +272,7 @@ fn process_cannot_have_effect(outcome: &crate::scripts::process::ProcessOutcome)
     )
 }
 
-fn process_quiescent(outcome: &crate::scripts::process::ProcessOutcome) -> bool {
+pub(crate) fn process_quiescent(outcome: &crate::scripts::process::ProcessOutcome) -> bool {
     use crate::scripts::process::{ProcessFailure, ProcessOutcome};
     match outcome {
         ProcessOutcome::Completed(_)

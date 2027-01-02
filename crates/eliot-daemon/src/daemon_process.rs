@@ -48,16 +48,6 @@ pub(crate) async fn wait_family_empty(
     }
 }
 
-/// One stall report for a supervised process: quiet time with no CPU/IO or
-/// output growth. The process keeps running; the caller reports once.
-pub(crate) struct CheckStallEvidence {
-    pub(crate) quiet_ms: u64,
-    pub(crate) cpu_time_ns: u64,
-    pub(crate) read_bytes: u64,
-    pub(crate) written_bytes: u64,
-    pub(crate) output_bytes: u64,
-}
-
 /// Count bytes at read time, before truncation or redaction, without retaining content.
 pub(crate) struct ProgressReader<R>(pub(crate) R, pub(crate) Option<Arc<AtomicU64>>);
 
@@ -82,7 +72,7 @@ pub(crate) async fn watch_progress(
     observer: Option<CustodyObserver>,
     pid: Option<u32>,
     output: Option<Arc<AtomicU64>>,
-    tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
+    check: Option<(&crate::store_lock::StoreHandle, &eliot_store::TaskCheckRun)>,
 ) {
     use eliot_plugin::process_activity::{
         ProcessActivitySnapshot, StallDetector, StallObservation,
@@ -124,16 +114,13 @@ pub(crate) async fn watch_progress(
             continue;
         };
         let quiet_ms = detector.observed_quiet_duration(now).as_millis() as u64;
-        // Keep the sender alive until supervision ends. A closed receiver
-        // would wake the check's select loop continuously after the notice.
-        if let Some(tx) = &tx {
-            let _ = tx.try_send(CheckStallEvidence {
-                quiet_ms,
-                cpu_time_ns,
-                read_bytes,
-                written_bytes,
-                output_bytes,
-            });
+        if let Some((store, run)) = check {
+            let message = format!(
+                "Check {} had no CPU/IO or output growth for {} seconds (cpu {cpu_time_ns} ns, read {read_bytes} B, written {written_bytes} B, output {output_bytes} B). The process keeps running.",
+                run.check_id,
+                quiet_ms / 1000
+            );
+            let _ = store.write(|s, now| s.record_task_check_stall(&run.id, message, now));
         } else {
             crate::logging::record_process_stall(&[
                 ("pid", u64::from(pid.unwrap_or_default())),

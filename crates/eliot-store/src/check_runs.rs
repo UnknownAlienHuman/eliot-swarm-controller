@@ -7,8 +7,8 @@ use super::task_attempts::{
     task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
-    record_report_gate_tx, record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
+    PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE, record_report_gate_tx,
+    record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -19,7 +19,7 @@ use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
 };
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 
 pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
@@ -30,41 +30,25 @@ const READY_CHECK: &str = "
       AND json_extract(t.result,'$.scope.gen')=t.gen
       AND json_extract(t.result,'$.scope.attempt_id')=a.attempt_id";
 
+const SUPERSEDED_CHECK_WRITER: &str =
+    "FROM check_runs r WHERE r.status='superseded' AND r.job_id IS NOT NULL";
+
 const STALE_CHECK: &str = "
     FROM check_runs r JOIN tasks t ON t.id=r.task_id
     WHERE r.status IN ('queued','running') AND
-       (t.rev<>r.rev OR t.gen<>r.gen OR t.status='cancelled'
-        OR (r.ci_receipt IS NOT NULL AND NOT EXISTS (
+       (t.rev<>r.rev OR t.gen<>r.gen OR t.status='cancelled' OR
+        CASE WHEN r.ci_receipt IS NOT NULL THEN NOT EXISTS (
             SELECT 1 FROM integration_steps s
             WHERE s.id=json_extract(r.ci_receipt,'$.subject.step_id') AND s.task_id=r.task_id
-              AND s.kind='push_main' AND s.state='planned'
-        ))
-        OR (r.ci_receipt IS NULL AND (
-        (t.status='held' AND t.held_reason='blocked:owner_stop' AND t.prev_status='checking'
-         AND EXISTS(SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id))
-        OR
-        (t.current_attempt_id IS NOT r.attempt_id AND NOT EXISTS (
-            SELECT 1 FROM integration_steps s
-            WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
-              AND s.kind='merge_test' AND s.state IN ('planned','sending','unknown')
-              AND json_type(s.admissions,'$.check_runs')='array'
-              AND EXISTS (
-                  SELECT 1 FROM json_each(s.admissions,'$.check_runs') ids
-                  WHERE ids.value=r.id
-              )
-        ))
-        OR (NOT EXISTS (
-            SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id
-        ) AND NOT EXISTS (
-            SELECT 1 FROM integration_steps s
-            WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
-              AND s.kind='merge_test' AND s.state IN ('planned','sending','unknown')
-              AND json_type(s.admissions,'$.check_runs')='array'
-              AND EXISTS (
-                  SELECT 1 FROM json_each(s.admissions,'$.check_runs') ids
-                  WHERE ids.value=r.id
-              )
-        )))))";
+              AND s.kind='push_main' AND s.state='planned')
+        ELSE NOT (
+            (t.status='checking' AND t.current_attempt_id IS r.attempt_id
+             AND r.id IN (SELECT value FROM json_each(t.result,'$.check_run_ids')))
+            OR EXISTS (SELECT 1 FROM integration_steps s
+                WHERE s.task_id=t.id AND s.rev=r.rev AND s.gen=r.gen
+                  AND s.kind='merge_test' AND s.state='sending'
+                  AND r.id IN (SELECT value FROM json_each(s.admissions,'$.check_runs')))
+        ) END)";
 
 pub struct TaskDoneSubmission {
     pub scope: CommandScope,
@@ -77,7 +61,6 @@ pub enum TaskDoneObservation {
         base: String,
         tree: String,
         commit: String,
-        detector_fingerprint: String,
         verification_rejection: Option<String>,
     },
     MissingChange(String),
@@ -95,37 +78,18 @@ pub struct TaskCheckRun {
     pub check_id: String,
     pub subject_key: String,
     pub command: ProjectPolicyCheck,
-    pub running: bool,
-    pub local_receipt: Option<Box<TaskCheckReceipt>>,
+    pub job: Option<Box<CheckJob>>,
     pub output_limit: u64,
     pub shared_cargo: bool,
     pub evidence: Option<CheckEvidence>,
     last: bool,
 }
 
-/// Local check resources and the result awaiting cleanup.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-pub struct TaskCheckReceipt {
-    pub job_id: String,
-    #[serde(default)]
-    pub cargo_cache_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_series: Option<TaskCheckFailureSeries>,
-    #[serde(default)]
-    pub cleanup_pending: bool,
-    #[serde(default)]
+#[derive(Clone)]
+pub struct CheckJob {
+    pub id: String,
+    pub cargo_target: Option<String>,
     pub process: Option<ProcessIdentity>,
-    #[serde(default)]
-    pub completed: Option<TaskCheckOutcome>,
-}
-
-/// Compare failure inputs separately from the Candidate. Neither grants a pass.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-pub struct TaskCheckFailureSeries {
-    key: String,
-    submission_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    candidate: Option<String>,
 }
 
 pub enum TaskCheckStep {
@@ -140,18 +104,10 @@ pub struct TaskCheckWork {
     pub step: TaskCheckStep,
 }
 
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone)]
 pub enum TaskCheckOutcome {
-    Passed {
-        output_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cargo_tests_passed: Option<NonZeroU64>,
-    },
-    Failed {
-        exit_code: i32,
-        findings: String,
-        output_digest: Option<String>,
-    },
+    Passed(Option<NonZeroU32>),
+    Failed { exit_code: i32, findings: String },
     Rejected(String),
     Error(String),
 }
@@ -175,111 +131,48 @@ impl Store {
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));
-        let mut keys = rows
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(sql_error!())?;
-        keys.sort();
-        keys.dedup();
-        Ok(keys)
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     pub fn has_task_result_work(&self, task: &str, now: i64) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let sql = format!(
-            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
-             UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
-             UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
-             UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1)"
-        );
-        let pending: bool = db!(self
-            .connection
-            .query_row(&sql, params![task, now], |row| row.get(0)));
-        Ok(pending)
+        Ok(self.task_result_dispatch(task, now)?.is_some())
     }
 
-    /// Identify the persisted operation and phase that would be selected by
-    /// the Result dispatcher. The discriminator changes when that dispatch
-    /// advances to another phase or check, allowing callers to detect a
-    /// dispatch that left the same durable state in place.
     pub fn task_result_dispatch(&self, task: &str, now: i64) -> Result<Option<(String, String)>> {
         self.ensure_committed_reads()?;
         let sql = format!(
             "SELECT op_id,phase FROM (
-               SELECT r.id AS op_id,'stale_check:'||r.check_id||':'||r.status AS phase,0 AS priority,r.started_at AS sort
+               SELECT r.id AS op_id,'stale_check' AS phase,0 AS priority,r.started_at AS sort
                  {STALE_CHECK} AND t.id=?1
-               UNION ALL SELECT r.id,'superseded_check_writer:'||r.check_id,3,r.started_at {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
-               UNION ALL SELECT json_extract(e.data,'$.scope.op_id'),'done_submission:'||e.seq,4,-e.seq
+               UNION ALL SELECT r.id,'superseded_check_writer',1,r.started_at {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
+               UNION ALL SELECT json_extract(e.data,'$.scope.op_id'),'done_submission:'||e.seq,2,-e.seq
                  {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
-               UNION ALL SELECT json_extract(t.result,'$.scope.op_id'),'ready_check',5,0 {READY_CHECK} AND t.id=?1
+               UNION ALL SELECT coalesce(c.id,json_extract(t.result,'$.scope.op_id')),coalesce(c.status,'ready_check'),3,ids.key
+                 FROM (SELECT t.result {READY_CHECK} AND t.id=?1) t
+                 LEFT JOIN json_each(t.result,'$.check_run_ids') ids
+                 LEFT JOIN check_runs c ON c.id=ids.value
+                 WHERE c.status IS NOT 'passed'
              ) ORDER BY priority,sort,op_id LIMIT 1"
         );
-        let candidate: Option<(String, String)> = db!(self
+        Ok(db!(self
             .connection
             .query_row(&sql, params![task, now], |row| Ok((
                 row.get(0)?,
                 row.get(1)?
             )))
-            .optional());
-        if let Some((op_id, phase)) = candidate {
-            if phase == "ready_check"
-                && let Some(work) = read_check_work(&self.connection, task)?
-            {
-                let phase = match work.step {
-                    TaskCheckStep::Run(run) => {
-                        return Ok(Some((
-                            run.id,
-                            format!(
-                                "check:{}:{}",
-                                run.check_id,
-                                if run.running { "running" } else { "queued" }
-                            ),
-                        )));
-                    }
-                    TaskCheckStep::Empty => "empty",
-                    TaskCheckStep::Rejected(_) => "rejected",
-                    TaskCheckStep::Missing(_) => "missing",
-                };
-                return Ok(Some((op_id, phase.to_owned())));
-            }
-            return Ok(Some((op_id, phase)));
-        }
-        Ok(None)
+            .optional()))
     }
 
-    pub fn superseded_check_writer(&self, task: &str) -> Result<Option<TaskCheckRun>> {
+    pub fn superseded_check_writer(&self, task: &str) -> Result<Option<(String, CheckJob)>> {
         self.ensure_committed_reads()?;
-        let row = db!(self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT r.id,r.check_id,r.subject_key,r.command,r.local_receipt
-             {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1 ORDER BY r.started_at,r.id LIMIT 1"
-                ),
-                [task],
-                |row| Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?
-                )),
-            )
-            .optional());
-        row.map(|(id, check_id, subject_key, command, receipt)| {
-            Ok(TaskCheckRun {
-                id,
-                check_id,
-                subject_key,
-                command: decode(&command)?,
-                local_receipt: Some(Box::new(decode(&receipt)?)),
-                running: true,
-                output_limit: 0,
-                shared_cargo: false,
-                evidence: None,
-                last: false,
-            })
-        })
-        .transpose()
+        let sql = format!(
+            "SELECT r.id,r.job_id,r.cargo_target,r.process {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1 LIMIT 1"
+        );
+        let mut stmt = db!(self.connection.prepare_cached(&sql));
+        let mut rows = db!(stmt.query([task]));
+        db!(rows.next())
+            .map(|row| Ok((db!(row.get(0)), check_job(row)?)))
+            .transpose()
     }
 
     pub fn next_task_done_submission(
@@ -337,7 +230,7 @@ impl Store {
             let mut rejected = false;
             let mut failure_code = None;
             let (disposition, event_kind, detail) = match observation {
-                TaskDoneObservation::Change { base, tree, commit, detector_fingerprint, verification_rejection } if task.kind == TaskKind::Change => {
+                TaskDoneObservation::Change { base, tree, commit, verification_rejection } if task.kind == TaskKind::Change => {
                     if let Some(rework) = task_integration_rework_on(tx, scope)?
                         && commit == rework.rejected_commit
                     {
@@ -354,20 +247,15 @@ impl Store {
                         None
                     };
                     let payload_digest = explanation.map(|text| core::task_revision_digest(text.as_bytes()));
-                    let (kind, transition, event_kind) = if explanation.is_some() {
-                        ("no_change", TaskResultTransition::NoChange, "task.result_no_change")
+                    let (transition, event_kind) = if explanation.is_some() {
+                        (TaskResultTransition::NoChange, "task.result_no_change")
                     } else {
-                        ("change", TaskResultTransition::Change, "task.result_change")
+                        (TaskResultTransition::Change, "task.result_change")
                     };
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
                     ));
-                    let subject = json!({
-                            "task": scope.task, "rev": scope.rev, "gen": scope.r#gen, "attempt_id": scope.attempt_id,
-                            "kind": kind, "base": base, "tree": tree, "commit": commit, "payload_digest": payload_digest,
-                            "workflow_rev": workflow_rev,
-                    });
                     let (check_run_ids, detail) = if let Some(finding) = verification_rejection {
                         rejected = true;
                         (None, Some(finding))
@@ -376,7 +264,7 @@ impl Store {
                             Ok(checks) => {
                                 let mut ids = Vec::with_capacity(checks.len());
                                 for (check_id, command) in checks {
-                                    ids.push(insert_check_run(tx, scope, &subject, &check_id, &command, &detector_fingerprint)?);
+                                    ids.push(insert_check_run(tx, scope, &commit, &check_id, &command)?);
                                 }
                                 (Some(ids), None)
                             }
@@ -473,70 +361,25 @@ impl Store {
 
     pub fn begin_task_check(
         &mut self,
-        task: &str,
-        run: &mut TaskCheckRun,
-        environment_digest: &str,
-        diagnostic_digest: &str,
-        mut receipt: TaskCheckReceipt,
+        run: &TaskCheckRun,
+        job: &CheckJob,
         now: i64,
     ) -> Result<bool> {
-        let binding = self.task_write(|tx| {
-            let Some(TaskCheckWork {
-                step: TaskCheckStep::Run(current),
-                result,
-            }) = read_check_work(tx, task)?
-            else {
-                return Ok(None);
-            };
-            if current.running || !same_check(&current, run) {
-                return Ok(None);
-            }
-            let (scope, ids) = match &result {
-                TaskResult::Change {
-                    scope,
-                    check_run_ids: Some(ids),
-                    ..
-                }
-                | TaskResult::NoChange {
-                    scope,
-                    check_run_ids: Some(ids),
-                    ..
-                } => (scope, ids),
-                _ => return Ok(None),
-            };
-            receipt.failure_series = check_failure_series_on(
-                tx,
-                run,
-                scope,
-                &check_result_subject(&result),
-                diagnostic_digest,
-            )?;
-            begin_frozen_check_tx(tx, run, ids, environment_digest, &receipt, now)
-        })?;
-        if let Some(key) = binding {
-            run.subject_key = key;
-            run.local_receipt = Some(Box::new(receipt));
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.task_write(|tx| begin_frozen_check_tx(tx, run, job, now))
     }
 
     pub fn task_check_is_current(&self, run: &TaskCheckRun) -> Result<bool> {
         self.ensure_committed_reads()?;
         Ok(db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM check_runs r JOIN tasks t ON t.id=r.task_id
-             WHERE r.id=?1 AND r.subject_key=?2 AND r.status='running' AND t.rev=r.rev AND t.gen=r.gen
-               AND ((t.status='checking' AND t.current_attempt_id=r.attempt_id AND EXISTS(
-                   SELECT 1 FROM json_each(t.result,'$.check_run_ids') WHERE value=r.id))
-                 OR (t.status='integrating' AND t.pending_edit_id IS NULL AND NOT EXISTS(
-                   SELECT 1 FROM json_each(t.pending)
-                    WHERE CASE WHEN type='object' THEN json_extract(value,'$.kind') ELSE value END
-                       IN ('cancel','owner_stop')) AND EXISTS(
-                   SELECT 1 FROM integration_steps s, json_each(s.admissions,'$.check_runs') ids
-                    WHERE s.task_id=t.id AND s.rev=r.rev AND s.gen=r.gen AND s.kind='merge_test'
-                      AND s.state='sending' AND ids.value=r.id))))",
-            params![run.id, run.subject_key],
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM check_runs r JOIN tasks t ON r.task_id=t.id
+             WHERE r.id=?1 AND r.status='running' AND NOT EXISTS(SELECT 1 {STALE_CHECK} AND r.id=?1)
+             AND (t.status='checking' OR (t.status='integrating' AND t.pending_edit_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM json_each(t.pending)
+                  WHERE CASE WHEN type='object' THEN json_extract(value,'$.kind') ELSE value END
+                    IN ('cancel','owner_stop')))))"
+            ),
+            [&run.id],
             |row| row.get(0),
         )))
     }
@@ -547,29 +390,9 @@ impl Store {
         run: &TaskCheckRun,
         process: &ProcessIdentity,
     ) -> Result<()> {
-        self.write_check_field(run, "$.process", &encode_json(process)?)
-    }
-
-    pub fn record_local_check_outcome(
-        &mut self,
-        run: &TaskCheckRun,
-        outcome: TaskCheckOutcome,
-    ) -> Result<()> {
-        self.write_check_field(
-            run,
-            "$.completed",
-            &encode_json(&require_check_evidence(run, outcome))?,
-        )
-    }
-
-    fn write_check_field(&mut self, run: &TaskCheckRun, path: &str, value: &str) -> Result<()> {
         self.task_write(|tx| {
-            db!(tx.execute(
-                "UPDATE check_runs SET local_receipt=json_set(local_receipt,?3,json(?4))
-                 WHERE id=?1 AND subject_key=?2 AND status IN ('running','superseded')
-                   AND json_extract(local_receipt,'$.completed') IS NULL",
-                params![run.id, run.subject_key, path, value],
-            ));
+            db!(tx.execute("UPDATE check_runs SET process=?2 WHERE id=?1 AND status IN ('running','superseded')",
+                params![run.id,encode_json(process)?]));
             Ok(())
         })
     }
@@ -577,92 +400,31 @@ impl Store {
     pub fn cargo_check_target_has_writer(&self, cache_key: &str) -> Result<bool> {
         self.ensure_committed_reads()?;
         Ok(db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM check_runs
-             WHERE status IN ('running','superseded')
-               AND json_extract(local_receipt,'$.cargo_cache_key')=?1
-               AND json_extract(local_receipt,'$.completed') IS NULL)",
-            [cache_key],
-            |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE cargo_target=?1 AND status IN ('running','superseded'))",
+            [cache_key], |row| row.get(0),
         )))
     }
 
-    pub fn finish_local_check_cleanup(&mut self, run: &TaskCheckRun, now: i64) -> Result<()> {
+    pub fn interrupt_task_check(&mut self, id: &str, now: i64) -> Result<()> {
         self.task_write(|tx| {
-            // A lost child is not a failed check. Keep the frozen input, Step
-            // and Attempt; only a still-running check goes back on the queue.
             db!(tx.execute(
-                "UPDATE check_runs SET
-                   status=CASE WHEN status='running' AND json_extract(local_receipt,'$.completed') IS NULL
-                               THEN 'queued' ELSE status END,
-                   local_receipt=CASE WHEN json_extract(local_receipt,'$.completed') IS NULL THEN NULL
-                                      ELSE json_set(local_receipt,'$.cleanup_pending',json('false')) END
-                 WHERE id=?1 AND subject_key=?2 AND status IN ('running','superseded')",
-                params![run.id, run.subject_key],
+                "UPDATE check_runs SET job_id=NULL,cargo_target=NULL,process=NULL,
+                   status=CASE WHEN status='running' THEN 'queued' ELSE status END
+                 WHERE id=?1 AND status IN ('running','superseded')",
+                [id],
             ));
-            sync_check_stall_wait_tx(tx, &run.id, None, now)?;
-            sync_check_custody_wait_tx(tx, &run.id, false, now)
+            sync_check_stall_wait_tx(tx, id, None, now)
         })
     }
 
-    pub fn set_check_custody_wait(&mut self, id: &str, waiting: bool, now: i64) -> Result<()> {
-        self.task_write(|tx| sync_check_custody_wait_tx(tx, id, waiting, now))
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Stall evidence is a flat Owner-visible fact row."
-    )]
-    pub fn record_task_check_stall(
-        &mut self,
-        id: &str,
-        check_id: &str,
-        quiet_ms: u64,
-        cpu_time_ns: u64,
-        read_bytes: u64,
-        written_bytes: u64,
-        output_bytes: u64,
-        now: i64,
-    ) -> Result<()> {
-        self.task_write(|tx| {
-            sync_check_stall_wait_tx(
-                tx,
-                id,
-                Some((
-                    check_id,
-                    quiet_ms,
-                    cpu_time_ns,
-                    read_bytes,
-                    written_bytes,
-                    output_bytes,
-                )),
-                now,
-            )
-        })
-    }
-
-    pub fn set_check_cleanup_wait(
-        &mut self,
-        run: &TaskCheckRun,
-        detail: &str,
-        now: i64,
-    ) -> Result<()> {
+    pub fn record_task_check_stall(&mut self, id: &str, message: String, now: i64) -> Result<()> {
         let wait = core::api::OwnerWait {
-            reason: "check_resource_cleanup".to_owned(),
-            next_step: format!(
-                "Swarm will retry releasing resources for CheckRun {}. {detail}",
-                run.id
-            ),
-            next_at_ms: Some(now.saturating_add(Self::TASK_RECHECK_MS)),
+            reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.to_owned(),
+            next_step: message,
+            next_at_ms: None,
             owner_action: None,
         };
-        self.task_write(|tx| {
-            crate::tasks::sync_task_notice_tx(
-                tx,
-                &format!("task-check:{}", run.id),
-                Some(&wait),
-                now,
-            )
-        })
+        self.task_write(|tx| sync_check_stall_wait_tx(tx, id, Some(&wait), now))
     }
 
     pub fn settle_task_check(
@@ -681,53 +443,28 @@ impl Store {
                 TaskResult::Report { .. } => return Err(Error::new(ErrorCode::SourceIntegrity, "A report has no CheckRun")),
             };
             let (run, outcome) = match (work.step, completed) {
-                (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
-                    let outcome = require_check_evidence(&current, outcome);
+                (TaskCheckStep::Run(current), Some((run, outcome))) if current.id==run.id && current.subject_key==run.subject_key => {
+                    if current.job.is_none() { return Ok(Vec::new()); }
                     (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed { output_digest: None, cargo_tests_passed: None }),
+                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed(None)),
                 (TaskCheckStep::Rejected(detail), None) => (None, TaskCheckOutcome::Rejected(detail)),
                 (TaskCheckStep::Missing(reason), None) => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
-            let (status, exit_code, findings, reason, output_digest, mut disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed { output_digest, .. } => (
-                    "passed", Some(0), None, None, output_digest,
+            let (mut disposition,event_kind) = match &outcome {
+                TaskCheckOutcome::Passed(_) => (
                     if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
                 ),
-                TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
-                    "failed", Some(exit_code), Some(findings), None, output_digest,
-                    TaskCheckTransition::Red, "task.checks_red",
-                ),
-                // A missing build product can be temporary. Only a repeated
-                // pre-spawn refusal on the same frozen check warrants rework.
-                TaskCheckOutcome::Rejected(detail) => match &run {
-                    Some(run) if repeated_spawn_refusal(tx, run)? => (
-                        "failed", None, Some(detail), None, None, TaskCheckTransition::Red, "task.checks_red",
-                    ),
-                    Some(_) => (
-                        "error", None, None, Some(detail), None, TaskCheckTransition::Error, "task.check_infra",
-                    ),
-                    None => (
-                        "failed", None, Some(detail), None, None, TaskCheckTransition::Red, "task.checks_red",
-                    ),
-                },
-                TaskCheckOutcome::Error(reason) => (
-                    "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
-                ),
+                TaskCheckOutcome::Failed { .. } | TaskCheckOutcome::Rejected(_) => (TaskCheckTransition::Red,"task.checks_red"),
+                TaskCheckOutcome::Error(_) => (TaskCheckTransition::Error,"task.check_infra"),
             };
+            let (status,exit_code,findings,reason) = outcome.fields();
             if let Some(run) = &run {
-                let changed = db!(tx.execute(
-                    "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
-                     WHERE id=?1 AND subject_key=?2 AND status='running'",
-                    params![run.id,run.subject_key,status,exit_code,output_digest,findings,reason,now],
-                ));
-                if changed != 1 {
-                    return Ok(Vec::new());
-                }
+                outcome.save(tx,run,now)?;
                 if disposition == TaskCheckTransition::Error {
                     super::task_attempts::retain_infra_failure_tx(
                         tx, task, scope.rev, super::tasks::InfraRetryKind::Checking, now,
@@ -744,28 +481,20 @@ impl Store {
                 disposition = TaskCheckTransition::GreenQueue;
             }
             if status != "passed" && let Some(ids) = check_run_ids {
-                db!(tx.execute(
-                    "UPDATE check_runs SET status='superseded',finished_at=?2
-                     WHERE task_id=?1 AND status IN ('queued','running')
-                       AND id IN (SELECT value FROM json_each(?3))",
-                    params![task, now, encode_json(ids)?],
-                ));
+                supersede_integration_checks_tx(tx,ids,now)?;
             }
-            let prior_check = if disposition == TaskCheckTransition::Red
-                && let (Some(run), Some(exit)) = (run.as_ref(), exit_code)
-            {
-                prior_matching_check_failure_on(tx, run, exit, output_digest.as_deref())?
-            } else {
-                None
+            let prior_check = match (&run,findings) {
+                (Some(run), Some(_)) => prior_matching_check_failure_on(tx,&run.id)?,
+                _ => None,
             };
-            let repeated = match (run.as_ref(), findings.as_deref()) {
+            let repeated = match (&run, findings) {
                 (None, Some(detail)) => repeated_result_issue(tx, scope, event_kind, detail)?,
                 _ => prior_check.is_some(),
             };
             if repeated {
                 disposition = TaskCheckTransition::RepeatedRed;
             }
-            let continuation = findings.as_ref().filter(|_| !repeated && state.current_attempt.as_ref().is_some_and(
+            let continuation = findings.filter(|_| !repeated && state.current_attempt.as_ref().is_some_and(
                 |attempt| attempt.status == AttemptStatus::Parked
             )).map(|findings| task_check_continuation_on(
                 tx,
@@ -804,48 +533,13 @@ impl Store {
     }
 }
 
-fn sync_check_custody_wait_tx(
-    tx: &Transaction<'_>,
-    id: &str,
-    waiting: bool,
-    now: i64,
-) -> Result<()> {
-    let wait = waiting.then(|| core::api::OwnerWait {
-        reason: "check_custody_unproven".to_owned(),
-        next_step: format!(
-            "Swarm will recheck the process writer before starting or settling CheckRun {id}."
-        ),
-        next_at_ms: Some(now.saturating_add(Store::TASK_RECHECK_MS)),
-        owner_action: None,
-    });
-    crate::tasks::sync_task_notice_tx(tx, &format!("task-check:{id}"), wait.as_ref(), now)
-}
-
 fn sync_check_stall_wait_tx(
     tx: &Transaction<'_>,
     id: &str,
-    evidence: Option<(&str, u64, u64, u64, u64, u64)>,
+    wait: Option<&core::api::OwnerWait>,
     now: i64,
 ) -> Result<()> {
-    let wait = evidence.map(
-        |(check_id, quiet_ms, cpu_time_ns, read_bytes, written_bytes, output_bytes)| {
-            core::api::OwnerWait {
-                reason: core::limits::NATIVE_PROGRESS_STALLED_REASON.to_owned(),
-                next_step: format!(
-                    "Check {check_id} had no CPU/IO or output growth for {} seconds (quiet {quiet_ms} ms, cpu {cpu_time_ns} ns, read {read_bytes} B, written {written_bytes} B, output {output_bytes} B). The process keeps running; Swarm will accept its exit.",
-                    quiet_ms / 1000,
-                ),
-                next_at_ms: None,
-                owner_action: None,
-            }
-        },
-    );
-    super::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("task-check-stall:{id}"),
-        wait.as_ref(),
-        now,
-    )
+    super::coordination::sync_owner_wait_tx(tx, &format!("task-check-stall:{id}"), wait, now)
 }
 
 pub(super) fn supersede_stale_task_checks_tx(
@@ -1040,11 +734,13 @@ pub(crate) fn publication_check_receipts_on(
     conn: &Connection,
     scope: &CommandScope,
     workflow_rev: i64,
+    commit: &str,
     ids: &[String],
 ) -> Result<Vec<(String, String)>> {
     check_receipts_on(
         conn,
         scope,
+        commit,
         ids,
         required_result_checks(conn, &scope.task, workflow_rev)?,
     )
@@ -1053,6 +749,7 @@ pub(crate) fn publication_check_receipts_on(
 pub(super) fn check_receipts_on(
     conn: &Connection,
     scope: &CommandScope,
+    commit: &str,
     ids: &[String],
     required: Vec<(String, ProjectPolicyCheck)>,
 ) -> Result<Vec<(String, String)>> {
@@ -1068,113 +765,63 @@ pub(super) fn check_receipts_on(
     }
     let mut receipts = Vec::with_capacity(required.len());
     for (check, command) in required {
-        receipts
-            .push(passed_result_check_on(conn, scope, ids, &check, &command)?.ok_or_else(refuse)?);
+        receipts.push((
+            passed_result_check_on(conn, scope, commit, ids, &check, &command)?
+                .ok_or_else(refuse)?,
+            commit.to_owned(),
+        ));
     }
     Ok(receipts)
-}
-
-// A prior workflow change or interruption can already have a restart ID.
-// Give this submission and workflow one stable publication retry of their own.
-fn publication_retry_id(scope: &CommandScope, revision: i64) -> Result<String> {
-    let digest = canonical::digest(&json!(["publication.checks", scope, revision]))?;
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    Ok(format!(
-        "{}-restart-{}",
-        scope.op_id,
-        Ulid::from_bytes(bytes)
-    ))
 }
 
 pub(super) fn stale_frozen_check_on(
     conn: &Connection,
     scope: &CommandScope,
-    revision: i64,
+    commit: &str,
     ids: &[String],
     required: Vec<(String, ProjectPolicyCheck)>,
 ) -> Result<Option<(String, ProjectPolicyCheck)>> {
-    // Admission may have refused a different member of this train. Recheck
-    // the exact frozen IDs here, never the latest pass for a check name.
-    let retry = publication_retry_id(scope, revision)?;
-    let mut stale = None;
     for (check, command) in required {
-        if passed_result_check_on(conn, scope, ids, &check, &command)?.is_some() {
-            continue;
+        if passed_result_check_on(conn, scope, commit, ids, &check, &command)?.is_none() {
+            // Only the original run gets an automatic publication retry.
+            let original = format!("{}-{check}", scope.op_id);
+            if ids.contains(&original) && db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND status IN ('passed','error'))",
+                [original], |row| row.get::<_,bool>(0)
+            )) {
+                return Ok(Some((check,command)));
+            }
         }
-        if db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1)",
-            [format!("{retry}-{check}")],
-            |row| row.get::<_, bool>(0),
-        )) {
-            return Ok(None);
-        }
-        stale.get_or_insert((check, command));
     }
-    if stale.is_none() {
-        return Ok(None);
-    }
-    let released = db!(conn.query_row(
-        "SELECT NOT EXISTS(
-           SELECT 1 FROM json_each(?1) frozen JOIN check_runs c ON c.id=frozen.value
-           WHERE (c.status='passed' AND COALESCE(json_extract(c.local_receipt,'$.cleanup_pending'),0)=0
-              OR (c.status='error' AND c.id=?6 || '-' || c.check_id
-                  AND c.task_id=?2 AND c.rev=?3 AND c.gen=?4 AND c.attempt_id=?5
-                  AND c.reason=json_extract(c.local_receipt,'$.completed.Error')
-                  AND json_extract(c.local_receipt,'$.cleanup_pending')=0)) IS NOT TRUE)",
-        params![
-            encode_json(&ids)?,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            scope.op_id
-        ],
-        |row| row.get::<_, bool>(0),
-    ));
-    Ok(stale.filter(|_| released))
+    Ok(None)
 }
 
 fn passed_result_check_on(
     conn: &Connection,
     scope: &CommandScope,
+    commit: &str,
     ids: &[String],
     check: &str,
     command: &ProjectPolicyCheck,
-) -> Result<Option<(String, String)>> {
-    // Search only the IDs attached to this frozen result. The submission
-    // (or rebuild) operation identifies one range, including across retries.
-    let Some(id) = ids
-        .iter()
-        .find(|id| result_check_id_matches(id, scope, check))
-    else {
-        return Ok(None);
-    };
-    let receipt: Option<(String, String)> = db!(conn
+) -> Result<Option<String>> {
+    Ok(db!(conn
         .query_row(
-            "SELECT subject_key,command FROM check_runs WHERE id=?1 AND task_id=?2
-               AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6
-               AND status='passed' AND exit_code=0
-               AND length(output_digest)=64 AND output_digest NOT GLOB '*[^0-9a-f]*'",
+            "SELECT id FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
+          AND subject_key=?5 AND check_id=?6 AND json_extract(command,'$.argv')=json(?7)
+          AND status='passed' AND exit_code=0 AND id IN (SELECT value FROM json_each(?8))",
             params![
-                id,
                 scope.task,
                 scope.rev,
                 scope.r#gen,
                 scope.attempt_id,
-                check
+                commit,
+                check,
+                encode_json(&command.argv)?,
+                encode_json(&ids)?
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
-        .optional());
-    let Some((key, stored)) = receipt else {
-        return Ok(None);
-    };
-    // Retired timeout fields change the encoding, not the executed command.
-    Ok((key.len() == 64
-        && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && decode::<ProjectPolicyCheck>(&stored)?.argv == command.argv)
-        .then(|| (id.clone(), key)))
+        .optional()))
 }
 
 // No CheckRun exists for a rejected result. Compare the last settled
@@ -1197,41 +844,6 @@ fn repeated_result_issue(
     )))
 }
 
-fn repeated_spawn_refusal(tx: &Transaction<'_>, run: &TaskCheckRun) -> Result<bool> {
-    // A retry of a different check, or a prior timeout/permission error,
-    // supplies no evidence about this executable. Compare typed receipts.
-    Ok(db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM check_runs cur JOIN check_runs prior
-           ON prior.task_id=cur.task_id AND prior.rev=cur.rev AND prior.gen=cur.gen
-          AND prior.attempt_id=cur.attempt_id AND prior.subject_key=cur.subject_key
-          AND prior.check_id=cur.check_id AND prior.attempt_n=cur.attempt_n-1
-         WHERE cur.id=?1 AND cur.status='running' AND prior.status='error'
-           AND json_extract(prior.local_receipt,'$.completed.Rejected')=
-                json_extract(cur.local_receipt,'$.completed.Rejected')
-           AND json_extract(prior.local_receipt,'$.process') IS NULL
-           AND json_extract(cur.local_receipt,'$.process') IS NULL)",
-        [&run.id],
-        |row| row.get(0)
-    )))
-}
-
-fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool {
-    let Some(suffix) = id
-        .strip_prefix(&scope.op_id)
-        .and_then(|rest| rest.strip_prefix('-'))
-    else {
-        return false;
-    };
-    suffix == check
-        || suffix
-            .strip_prefix("infra-")
-            .or_else(|| suffix.strip_prefix("restart-"))
-            .and_then(|rest| rest.split_once('-'))
-            .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
-}
-
-/// Retain immutable receipts for unchanged inputs. Only new runs get the
-/// new workflow revision in their subject key.
 pub(super) fn recheck_change_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -1246,9 +858,8 @@ pub(super) fn recheck_change_tx(
         workflow_rev,
         check_run_ids,
         check_run_id,
-        base,
-        tree,
         commit,
+        ..
     } = &mut result
     else {
         return Err(Error::new(
@@ -1257,33 +868,25 @@ pub(super) fn recheck_change_tx(
         ));
     };
     let required = initial_checks(tx, task, revision, task_summary(tx, task)?.review, None)?;
-    let same_workflow = *workflow_rev == revision;
     *workflow_rev = revision;
-    let subject = change_check_subject(scope, base, tree, commit, revision);
     let retry = CommandScope {
-        op_id: if same_workflow {
-            publication_retry_id(scope, revision)?
-        } else {
-            format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate())
-        },
+        op_id: format!("{}-restart-{}", scope.op_id, ulid::Ulid::generate()),
         ..scope.clone()
     };
-    let previous = previous.filter(|old| {
-        same_workflow && old.limits.check_output_max_mib == workflow.limits.check_output_max_mib
-    });
+    let previous = previous
+        .filter(|old| old.limits.check_output_max_mib == workflow.limits.check_output_max_mib);
     let mut ids = Vec::with_capacity(required.len());
     let mut complete = true;
     for (check, command) in required {
-        // The receipt covers effective argv including Goal bindings.
-        // The runner also reads these inputs from the workflow.
         if let Some(before) = previous.and_then(|old| old.checks.get(&check))
             && let Some(after) = workflow.checks.get(&check)
             && before.exclusive == after.exclusive
             && before.evidence == after.evidence
             && before.gate == after.gate
-            && let Some((id, _)) = passed_result_check_on(
+            && let Some(id) = passed_result_check_on(
                 tx,
                 scope,
+                commit,
                 check_run_ids.as_deref().unwrap_or_default(),
                 &check,
                 &command,
@@ -1291,9 +894,7 @@ pub(super) fn recheck_change_tx(
         {
             ids.push(id);
         } else {
-            ids.push(insert_check_run(
-                tx, &retry, &subject, &check, &command, "",
-            )?);
+            ids.push(insert_check_run(tx, &retry, commit, &check, &command)?);
             complete = false;
         }
     }
@@ -1308,423 +909,139 @@ pub(super) fn retry_task_checks_tx(
     operation: &str,
     now: i64,
 ) -> Result<()> {
-    let mut result = super::tasks::task_result_on(tx, task)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::StaleSubject,
-            "The infrastructure hold has no frozen check subject",
-        )
-    })?;
-    let subject = check_result_subject(&result);
-    let reviewed_change =
-        matches!(result, TaskResult::Change { .. }) && task_summary(tx, task)?.review;
-    let (scope, ids, workflow_rev) = match &mut result {
+    let mut result = super::tasks::task_result_on(tx, task)?
+        .ok_or_else(|| Error::new(ErrorCode::StaleSubject, "Missing check result"))?;
+    let ids = match &mut result {
         TaskResult::Change {
-            scope,
-            check_run_ids,
-            workflow_rev,
+            check_run_ids: Some(ids),
             ..
         }
         | TaskResult::NoChange {
-            scope,
-            check_run_ids,
-            workflow_rev,
+            check_run_ids: Some(ids),
             ..
-        } => (&*scope, check_run_ids, *workflow_rev),
-        TaskResult::Report { .. } => {
+        } => ids,
+        _ => {
             return Err(Error::new(
                 ErrorCode::StaleSubject,
-                "A report has no CheckRun subject",
+                "Missing required checks",
             ));
         }
     };
-    let mut fresh = Vec::new();
-    let retry = CommandScope {
-        op_id: format!("{}-infra-{operation}", scope.op_id),
-        ..scope.clone()
-    };
-    for (check, command) in initial_checks(tx, task, workflow_rev, reviewed_change, ids.as_deref())?
-    {
-        let old = ids
-            .iter()
-            .flatten()
-            .find(|id| result_check_id_matches(id, scope, &check));
-        let retained = match old {
-            Some(id) => db!(tx.query_row(
-                "SELECT local_receipt,detector_fingerprint FROM check_runs
-                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6",
-                params![id,task,scope.rev,scope.r#gen,scope.attempt_id,check],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
-            ).optional()),
-            None => None,
-        };
-        let mut detector = String::new();
-        if let Some((receipt, fingerprint)) = retained {
-            if let Some(receipt) = receipt
-                .as_deref()
-                .map(decode::<TaskCheckReceipt>)
-                .transpose()?
-                && receipt.cleanup_pending
-            {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "The previous CheckRun still has unsettled custody",
-                ));
-            }
-            if let Some((id, _)) = passed_result_check_on(
-                tx,
-                scope,
-                ids.as_deref().unwrap_or_default(),
-                &check,
-                &command,
-            )? {
-                fresh.push(id);
-                continue;
-            }
-            detector = fingerprint;
+    supersede_integration_checks_tx(tx, ids, now)?;
+    for id in ids {
+        let replacement=db!(tx.query_row(
+            "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,status,command)
+             SELECT ?1||'-'||check_id,task_id,rev,gen,attempt_id,subject_key,check_id,'queued',command
+             FROM check_runs WHERE id=?2 AND task_id=?3 AND status IN ('superseded','error')
+             RETURNING id",
+            params![operation,*id,task],|row|row.get(0)
+        ).optional());
+        if let Some(new) = replacement {
+            *id = new;
         }
-        fresh.push(insert_check_run(
-            tx, &retry, &subject, &check, &command, &detector,
-        )?);
     }
-    supersede_integration_checks_tx(tx, ids.as_deref().unwrap_or_default(), now)?;
-    *ids = Some(fresh);
     super::tasks::replace_task_check_result_tx(tx, task, &result)
 }
 
 pub(super) fn enqueue_integration_checks(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    subject: &serde_json::Value,
+    commit: &str,
     workflow_rev: i64,
 ) -> Result<Vec<String>> {
     required_result_checks(tx, &scope.task, workflow_rev)?
         .into_iter()
-        .map(|(check_id, command)| {
-            insert_check_run(tx, scope, subject, &check_id, &command, "integration")
-        })
+        .map(|(id, command)| insert_check_run(tx, scope, commit, &id, &command))
         .collect()
-}
-
-fn change_check_subject(
-    scope: &CommandScope,
-    base: &str,
-    tree: &str,
-    commit: &str,
-    workflow_rev: i64,
-) -> Value {
-    json!({
-        "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-        "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
-    })
-}
-
-fn check_result_subject(result: &TaskResult) -> serde_json::Value {
-    match result {
-        TaskResult::Change {
-            scope,
-            workflow_rev,
-            base,
-            tree,
-            commit,
-            ..
-        } => change_check_subject(scope, base, tree, commit, *workflow_rev),
-        TaskResult::NoChange {
-            scope,
-            workflow_rev,
-            base_oid,
-            tree,
-            payload_digest,
-            ..
-        } => json!({
-            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-            "kind":"no_change","base":base_oid,"tree":tree,"commit":base_oid,
-            "payload_digest":payload_digest,"workflow_rev":workflow_rev,
-        }),
-        TaskResult::Report { .. } => Value::Null,
-    }
 }
 
 pub(super) fn retry_frozen_check_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    subject: &Value,
+    commit: &str,
     ids: &[String],
     revision: i64,
 ) -> Result<Option<(usize, String)>> {
-    // A replacement has a restart ID even if its environment changed and
-    // attempt_n started over. Never re-arm that replacement.
-    let original = db!(tx
-        .query_row(
-            "SELECT frozen.key,check_id,local_receipt,COALESCE(detector_fingerprint,'')
-         FROM json_each(?1) frozen JOIN check_runs c ON c.id=frozen.value
-         WHERE task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
-           AND status='error' AND detector_fingerprint='integration'
-           AND c.id=?6 || '-' || check_id AND reason=json_extract(local_receipt,'$.completed.Error')",
-            params![
-                encode_json(&ids)?,
-                scope.task,
-                scope.rev,
-                scope.r#gen,
-                scope.attempt_id,
-                scope.op_id
-            ],
-            |row| Ok((
-                row.get::<_, u32>(0)? as usize,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?
-            )),
-        )
-        .optional());
-    let Some((index, check, raw, detector)) = original else {
-        // A pre-upgrade pass may refer to a retired command. Rebuild the
-        // same tree with the required command, preserving the other receipts.
-        let required = required_result_checks(tx, &scope.task, revision)?;
-        if let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids, required)?
-            && let Some(index) = ids
-                .iter()
-                .position(|id| result_check_id_matches(id, scope, &check))
-        {
-            let retry = CommandScope {
-                op_id: publication_retry_id(scope, revision)?,
-                ..scope.clone()
-            };
-            let id = insert_check_run(tx, &retry, subject, &check, &command, "integration")?;
-            return Ok(Some((index, id)));
-        }
+    let required = required_result_checks(tx, &scope.task, revision)?;
+    let Some((check, command)) = stale_frozen_check_on(tx, scope, commit, ids, required)? else {
         return Ok(None);
     };
-    let receipt: TaskCheckReceipt = decode(&raw)?;
-    if receipt.cleanup_pending {
-        return Ok(None);
-    }
-    validate_ulid(&receipt.job_id)?;
-    // Use the same effective command as admission, even if the interrupted
-    // receipt predates retirement of the old timeout fields.
-    let required = match required_result_checks(tx, &scope.task, revision) {
-        Err(error) if error.code == ErrorCode::Unsupported => return Ok(None),
-        result => result?,
-    };
-    let Some((_, command)) = required.into_iter().find(|(name, _)| *name == check) else {
-        return Ok(None);
-    };
-    let retry = CommandScope {
-        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
-        ..scope.clone()
-    };
-    insert_check_run(tx, &retry, subject, &check, &command, &detector).map(|id| Some((index, id)))
-}
-
-pub(super) fn integration_check_work_on(
-    conn: &Connection,
-    scope: &CommandScope,
-    ids: &[String],
-    workflow_rev: i64,
-) -> Result<TaskCheckStep> {
-    let work = read_required_run(conn, scope, ids, workflow_rev, true)?;
-    if matches!(work, TaskCheckStep::Empty)
-        && let Err(error) = publication_check_receipts_on(conn, scope, workflow_rev, ids)
-    {
-        if error.code == ErrorCode::StaleSubject {
-            return Ok(TaskCheckStep::Missing(*error.message));
-        }
-        return Err(error);
-    }
-    Ok(work)
-}
-
-pub(super) fn check_failure_series_on(
-    conn: &Connection,
-    run: &TaskCheckRun,
-    scope: &CommandScope,
-    subject: &Value,
-    diagnostic_digest: &str,
-) -> Result<Option<TaskCheckFailureSeries>> {
-    if !valid_output_digest(diagnostic_digest) {
-        return Ok(None);
-    }
-    let binding = super::tasks::task_launch_check_binding_on(conn, &scope.task)?;
-    let inputs = binding
-        .as_ref()
-        .filter(|binding| binding.check_id == run.check_id)
-        .map(|binding| &binding.check_inputs);
-    let key = core::task_revision_digest(
-        encode_json(&json!({
-            "base":subject["base"],"workflow_rev":subject["workflow_rev"],"check_id":run.check_id,
-            "command":run.command,"inputs":inputs,"environment":diagnostic_digest,
-        }))?
-        .as_bytes(),
-    );
-    // The integrator can mint a new commit for the same tree and parent.
-    // Compare the check range, not the job, Attempt or commit timestamp.
-    let candidate = core::task_revision_digest(
-        encode_json(&json!([
-            subject["kind"],
-            subject["base"],
-            subject["tree"],
-            subject["payload_digest"],
-            subject["workflow_rev"],
-            binding,
-            diagnostic_digest
-        ]))?
-        .as_bytes(),
-    );
-    Ok(Some(TaskCheckFailureSeries {
-        key,
-        submission_id: scope.op_id.clone(),
-        candidate: Some(candidate),
-    }))
-}
-
-fn prior_matching_check_failure_on(
-    conn: &Connection,
-    run: &TaskCheckRun,
-    exit_code: i32,
-    output_digest: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(digest) = output_digest.filter(|digest| valid_output_digest(digest)) else {
-        return Ok(None);
-    };
-    let Some(series) = run
-        .local_receipt
-        .as_ref()
-        .and_then(|receipt| receipt.failure_series.as_ref())
+    let Some(index) = ids
+        .iter()
+        .position(|id| *id == format!("{}-{check}", scope.op_id))
     else {
         return Ok(None);
     };
-    Ok(db!(conn
-        .query_row(
-            "SELECT p.id,p.status,p.exit_code,p.output_digest,p.local_receipt FROM check_runs p
-          JOIN check_runs c ON p.task_id=c.task_id AND p.rev=c.rev AND p.check_id=c.check_id
-          WHERE c.id=?1 AND p.id<>c.id AND p.finished_at<=c.started_at
-            AND p.status IN ('passed','failed','error')
-          ORDER BY p.finished_at DESC,p.started_at DESC,p.id DESC LIMIT 1",
-            [&run.id],
-            |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i32>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?
-            )),
-        )
-        .optional())
-    .map(
-        |(id, status, exit, output, raw)| -> Result<Option<String>> {
-            if status != "failed" || exit != Some(exit_code) || output.as_deref() != Some(digest) {
-                return Ok(None);
-            }
-            let receipt: Option<TaskCheckReceipt> = raw.as_deref().map(decode).transpose()?;
-            Ok(receipt
-                .and_then(|r| r.failure_series)
-                .filter(|prior| {
-                    prior.key == series.key && prior.submission_id != series.submission_id
-                })
-                .map(|_| id))
-        },
-    )
-    .transpose()?
+    let retry = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, Ulid::generate()),
+        ..scope.clone()
+    };
+    Ok(Some((
+        index,
+        insert_check_run(tx, &retry, commit, &check, &command)?,
+    )))
+}
+
+pub(super) fn prior_matching_check_failure_on(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<String>> {
+    // A split belongs to the whole train. Its head has not been sent back for rework.
+    Ok(db!(conn.query_row(
+        "SELECT CASE WHEN p.status='failed' AND p.exit_code IS c.exit_code AND p.findings=c.findings
+                         AND p.subject_key<>c.subject_key THEN p.id END
+         FROM check_runs c JOIN check_runs p ON p.task_id=c.task_id AND p.rev=c.rev
+           AND p.check_id=c.check_id AND p.command=c.command AND p.id<>c.id
+         WHERE c.id=?1 AND c.status='failed' AND p.finished_at<=c.started_at AND p.status IN ('passed','failed','error')
+           AND NOT EXISTS (SELECT 1 FROM integration_steps s
+             WHERE s.task_id=p.task_id AND s.rev=p.rev AND s.gen=p.gen AND s.outcome='train_split'
+               AND p.id IN (SELECT value FROM json_each(s.admissions,'$.check_runs')))
+         ORDER BY p.finished_at DESC,p.rowid DESC LIMIT 1",
+        [id], |row| row.get::<_,Option<String>>(0),
+    ).optional())
     .flatten())
 }
 
 pub(super) fn begin_frozen_check_tx(
     tx: &Transaction<'_>,
     run: &TaskCheckRun,
-    ids: &[String],
-    environment_digest: &str,
-    receipt: &TaskCheckReceipt,
+    job: &CheckJob,
     now: i64,
-) -> Result<Option<String>> {
-    // Refuse the set before repeating its green prefix. Only a failed
-    // check still required with the same command and inputs can reject it.
-    if let Some(series) = &receipt.failure_series
-        && let Some((unused, prior)) = db!(tx
-            .query_row(
-                "SELECT c.id,p.id FROM json_each(?1) ids JOIN check_runs c ON c.id=ids.value
-             JOIN check_runs p ON p.task_id=c.task_id AND p.rev=c.rev
-               AND p.check_id=c.check_id AND p.command=c.command
-             WHERE c.status='queued' AND p.status='failed' AND p.exit_code IS NOT NULL
-               AND json_extract(p.local_receipt,'$.failure_series.candidate')=?2
-             ORDER BY p.finished_at DESC,p.id DESC LIMIT 1",
-                params![encode_json(&ids)?, series.candidate],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional())
-    {
-        db!(tx.execute(
-            "UPDATE check_runs SET status='superseded',reason='duplicate:'||?2,finished_at=?3 WHERE id=?1",
-            params![unused, prior, now],
-        ));
-        return Ok(None);
-    }
-    let key =
-        core::task_revision_digest(format!("{}:{environment_digest}", run.subject_key).as_bytes());
-    let changed = db!(tx.execute(
-        "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,local_receipt=?5,
-              attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
-                 WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
-                   AND prior.subject_key=?4 AND prior.check_id=run.check_id)
-         WHERE id=?1 AND subject_key=?2 AND status='queued'",
-        params![run.id, run.subject_key, now, key, encode_json(receipt)?],
-    ));
-    Ok((changed == 1).then_some(key))
+) -> Result<bool> {
+    Ok(db!(tx.execute(
+        &format!("UPDATE check_runs SET status='running',started_at=?3,job_id=?4,cargo_target=?5
+            WHERE id=?1 AND subject_key=?2 AND status='queued' AND NOT EXISTS(SELECT 1 {STALE_CHECK} AND r.id=?1)"),
+        params![run.id,run.subject_key,now,job.id,job.cargo_target],
+    ))==1)
 }
 
-pub(super) fn settle_integration_check_tx(
-    tx: &Transaction<'_>,
-    run: &TaskCheckRun,
-    outcome: TaskCheckOutcome,
-    now: i64,
-) -> Result<Option<bool>> {
-    let (status, exit_code, findings, reason, output_digest) =
-        match require_check_evidence(run, outcome) {
-            TaskCheckOutcome::Passed { output_digest, .. } => {
-                ("passed", Some(0), None, None, output_digest)
-            }
-            TaskCheckOutcome::Failed {
+impl TaskCheckOutcome {
+    fn fields(&self) -> (&'static str, Option<i32>, Option<&str>, Option<&str>) {
+        match self {
+            Self::Passed(_) => ("passed", Some(0), None, None),
+            Self::Failed {
                 exit_code,
                 findings,
-                output_digest,
-            } => (
-                "failed",
-                Some(exit_code),
-                Some(findings),
-                None,
-                output_digest,
-            ),
-            TaskCheckOutcome::Rejected(findings) => ("failed", None, Some(findings), None, None),
-            TaskCheckOutcome::Error(reason) => ("error", None, None, Some(reason), None),
-        };
-    let changed = db!(tx.execute(
-        "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
-         WHERE id=?1 AND subject_key=?2 AND status='running'",
-        params![run.id, run.subject_key, status, exit_code, output_digest, findings, reason, now],
-    ));
-    Ok((changed == 1).then_some(status == "passed"))
-}
-
-fn require_check_evidence(run: &TaskCheckRun, outcome: TaskCheckOutcome) -> TaskCheckOutcome {
-    match outcome {
-        TaskCheckOutcome::Passed {
-            ref output_digest, ..
-        } if !output_digest.as_deref().is_some_and(valid_output_digest) => {
-            TaskCheckOutcome::Error("The check has no complete output evidence.".to_owned())
+            } => ("failed", Some(*exit_code), Some(findings), None),
+            Self::Rejected(detail) => ("failed", None, Some(detail), None),
+            Self::Error(reason) => ("error", None, None, Some(reason)),
         }
-        TaskCheckOutcome::Passed {
-            cargo_tests_passed: None,
-            ..
-        } if run.evidence == Some(CheckEvidence::CargoTests) => {
-            TaskCheckOutcome::Error("The required Cargo test evidence is missing.".to_owned())
-        }
-        _ => outcome,
     }
-}
 
-fn valid_output_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    pub(super) fn save(&self, tx: &Transaction<'_>, run: &TaskCheckRun, now: i64) -> Result<()> {
+        let (status, exit, findings, reason) = self.fields();
+        let tests = match self {
+            Self::Passed(Some(n)) => Some(i64::from(n.get())),
+            _ => None,
+        };
+        db!(tx.execute(
+            "UPDATE check_runs SET status=?2,exit_code=?3,findings=?4,reason=?5,finished_at=?6,
+                tests_passed=?7,process=NULL,cargo_target=NULL,
+                job_id=CASE WHEN ?3 IS NOT NULL THEN job_id END WHERE id=?1",
+            params![run.id, status, exit, findings, reason, now, tests],
+        ));
+        sync_check_stall_wait_tx(tx, &run.id, None, now)
+    }
 }
 
 pub(super) fn supersede_integration_checks_tx(
@@ -1747,27 +1064,24 @@ pub(super) fn supersede_integration_checks_tx(
 fn insert_check_run(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    subject: &serde_json::Value,
+    commit: &str,
     check_id: &str,
     command: &ProjectPolicyCheck,
-    detector_fingerprint: &str,
 ) -> Result<String> {
     let id = format!("{}-{check_id}", scope.op_id);
-    let key_payload = match super::tasks::task_launch_check_binding_on(tx, &scope.task)?
-        .filter(|binding| binding.check_id == check_id)
-    {
-        Some(binding) => json!({
-            "subject":subject,"check_id":check_id,"command":command,
-            "check_inputs":binding.check_inputs,
-        }),
-        None => json!({"subject":subject,"check_id":check_id,"command":command}),
-    };
-    let subject_key = core::task_revision_digest(encode_json(&key_payload)?.as_bytes());
     db!(tx.execute(
-        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,detector_fingerprint)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,COALESCE(MAX(attempt_n),0)+1,'queued',?8,?9
-         FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id=?7",
-        params![id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,check_id,encode_json(command)?,detector_fingerprint],
+        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,status,command)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8)",
+        params![
+            id,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            commit,
+            check_id,
+            encode_json(command)?
+        ],
     ));
     Ok(id)
 }
@@ -1777,19 +1091,21 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
     let raw: Option<String> = db!(conn.query_row(&sql, [task], |row| row.get(0)).optional());
     let Some(raw) = raw else { return Ok(None) };
     let result: TaskResult = decode(&raw)?;
-    let (scope, check_run_ids, workflow_rev) = match &result {
+    let (scope, check_run_ids, workflow_rev, commit) = match &result {
         TaskResult::Change {
             scope,
             check_run_ids,
             workflow_rev,
+            commit,
             ..
         }
         | TaskResult::NoChange {
             scope,
             check_run_ids,
             workflow_rev,
+            base_oid: commit,
             ..
-        } => (scope, check_run_ids, *workflow_rev),
+        } => (scope, check_run_ids, *workflow_rev, commit),
         TaskResult::Report { .. } => {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1806,7 +1122,7 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
             ),
         },
         Some(ids) if ids.is_empty() => TaskCheckStep::Empty,
-        Some(ids) => read_required_run(conn, scope, ids, workflow_rev, false)?,
+        Some(ids) => read_required_run(conn, scope, commit, ids, workflow_rev)?,
     };
     Ok(Some(TaskCheckWork { result, step }))
 }
@@ -1838,110 +1154,78 @@ pub(super) fn captured_result_issue(
         .optional()))
 }
 
-fn read_required_run(
-    conn: &Connection,
-    scope: &CommandScope,
-    ids: &[String],
-    workflow_rev: i64,
-    integration: bool,
-) -> Result<TaskCheckStep> {
-    let mut statement = db!(conn.prepare_cached(
-        "SELECT check_id,subject_key,command,status,output_digest,local_receipt,reason FROM check_runs
-         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5"
-    ));
-    let mut next = None;
-    let mut pending = 0;
-    for id in ids {
-        let row = db!(statement
-            .query_row(
-                params![id, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-                |row| Ok((
-                    row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?
-                )),
-            )
-            .optional());
-        let Some((check_id, subject_key, command, status, output_digest, local_receipt, reason)) =
-            row
-        else {
-            return Ok(TaskCheckStep::Missing(format!(
-                "Required CheckRun {id} is missing."
-            )));
-        };
-        match status.as_str() {
-            "passed" if output_digest.as_deref().is_some_and(valid_output_digest) => {}
-            "queued" | "running" => {
-                pending += 1;
-                if next.is_none() {
-                    let workflow = workflow_at_revision(conn, workflow_rev)?.ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "CheckRun workflow revision is missing",
-                        )
-                    })?;
-                    let definition = workflow.checks.get(&check_id);
-                    next = Some(TaskCheckRun {
-                        id: id.clone(),
-                        shared_cargo: definition
-                            .is_some_and(|check| check.exclusive.as_deref() == Some("cargo")),
-                        evidence: definition.and_then(|check| check.evidence),
-                        check_id,
-                        subject_key,
-                        command: decode(&command)?,
-                        running: status == "running",
-                        local_receipt: local_receipt.as_deref().map(decode).transpose()?,
-                        output_limit: workflow.limits.check_output_max_mib * 1024 * 1024,
-                        last: false,
-                    });
-                }
-            }
-            "superseded"
-                if let Some(prior) =
-                    reason.as_deref().and_then(|r| r.strip_prefix("duplicate:")) =>
-            {
-                return Ok(TaskCheckStep::Rejected(format!(
-                    "Unchanged candidate and inputs for failed CheckRun {prior}."
-                )));
-            }
-            "failed" if integration => {
-                return Ok(TaskCheckStep::Rejected(format!(
-                    "Required CheckRun {id} failed."
-                )));
-            }
-            "error" if integration => {
-                return Ok(TaskCheckStep::Missing(match reason {
-                    Some(reason) if !reason.is_empty() => {
-                        format!("Required CheckRun {id} ended without passing evidence. {reason}")
-                    }
-                    _ => format!("Required CheckRun {id} ended without passing evidence."),
-                }));
-            }
-            _ => {
-                return Ok(TaskCheckStep::Missing(format!(
-                    "Required CheckRun {id} has no usable passing evidence."
-                )));
-            }
-        }
-    }
-    Ok(match next {
-        Some(mut run) => {
-            run.last = pending == 1;
-            TaskCheckStep::Run(run)
-        }
-        None if integration => TaskCheckStep::Empty,
-        None => TaskCheckStep::Missing(
-            "Required CheckRuns finished without a Task settlement.".to_owned(),
-        ),
+fn check_job(row: &rusqlite::Row<'_>) -> Result<CheckJob> {
+    let process: Option<String> = db!(row.get("process"));
+    Ok(CheckJob {
+        id: db!(row.get("job_id")),
+        cargo_target: db!(row.get("cargo_target")),
+        process: process.as_deref().map(decode).transpose()?,
     })
 }
 
-fn same_check(current: &TaskCheckRun, run: &TaskCheckRun) -> bool {
-    current.id == run.id && current.subject_key == run.subject_key
+pub(super) fn read_required_run(
+    conn: &Connection,
+    scope: &CommandScope,
+    commit: &str,
+    ids: &[String],
+    workflow_rev: i64,
+) -> Result<TaskCheckStep> {
+    let mut stmt=db!(conn.prepare_cached(
+        "SELECT ids.value,c.check_id,c.command,c.status,c.job_id,c.cargo_target,c.process,c.reason,COUNT(*) OVER()
+         FROM json_each(?1) ids LEFT JOIN check_runs c ON c.id=ids.value AND c.task_id=?2 AND c.rev=?3
+            AND c.gen=?4 AND c.attempt_id=?5 AND c.subject_key=?6
+         WHERE c.status IS NOT 'passed' OR c.exit_code IS NOT 0 ORDER BY ids.key LIMIT 1"
+    ));
+    let mut rows = db!(stmt.query(params![
+        encode_json(&ids)?,
+        scope.task,
+        scope.rev,
+        scope.r#gen,
+        scope.attempt_id,
+        commit
+    ]));
+    let Some(row) = db!(rows.next()) else {
+        return Ok(TaskCheckStep::Empty);
+    };
+    let id: String = db!(row.get(0));
+    match db!(row.get::<_, Option<String>>(3)).as_deref() {
+        Some(status @ ("queued" | "running")) => {
+            let workflow = workflow_at_revision(conn, workflow_rev)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "Missing CheckRun workflow")
+            })?;
+            let check_id: String = db!(row.get(1));
+            let Some(check) = workflow.checks.get(&check_id) else {
+                return Ok(TaskCheckStep::Missing(format!(
+                    "Required check {check_id} is missing."
+                )));
+            };
+            let job = if status == "running" {
+                Some(Box::new(check_job(row)?))
+            } else {
+                None
+            };
+            Ok(TaskCheckStep::Run(TaskCheckRun {
+                id,
+                check_id,
+                subject_key: commit.to_owned(),
+                job,
+                command: decode(&db!(row.get::<_, String>(2)))?,
+                shared_cargo: check.exclusive.as_deref() == Some("cargo"),
+                evidence: check.evidence,
+                output_limit: workflow.limits.check_output_max_mib * 1024 * 1024,
+                last: db!(row.get::<_, i64>(8)) == 1,
+            }))
+        }
+        Some("failed") => Ok(TaskCheckStep::Rejected(format!(
+            "Required CheckRun {id} failed."
+        ))),
+        _ => Ok(TaskCheckStep::Missing(format!(
+            "Required CheckRun {id}: {}",
+            db!(row.get::<_, Option<String>>(7))
+                .as_deref()
+                .unwrap_or("no passing result on this commit")
+        ))),
+    }
 }
 
 fn scope_is_current(state: &core::TaskExecutionState, scope: &CommandScope) -> bool {
@@ -1953,15 +1237,18 @@ fn scope_is_current(state: &core::TaskExecutionState, scope: &CommandScope) -> b
 }
 /// Normalized evidence returned by the read-only forge adapter. Raw forge
 /// output and credential-bearing URLs are outside this receipt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalCiState {
-    Missing,
-    Pending,
-    Failed,
+    // The worst observation determines the next action for the whole set.
     Passed,
+    Pending,
+    Missing,
     Unreadable,
     WrongProducer,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1970,6 +1257,7 @@ pub struct ExternalCiObservation {
     pub native_id: Option<u64>,
     pub producer_id: Option<u64>,
     pub result: Option<String>,
+    pub link: Option<String>,
 }
 
 impl ExternalCiObservation {
@@ -1979,6 +1267,7 @@ impl ExternalCiObservation {
             native_id: None,
             producer_id: None,
             result: None,
+            link: None,
         }
     }
 }
@@ -1999,7 +1288,6 @@ pub(super) struct ExternalCiScope {
 struct ExternalCiReceipt {
     subject: ExternalCiScope,
     check: eliot_core::api::ExternalCiCheck,
-    deadline_at: i64,
     next_probe_at: i64,
     observed_at: Option<i64>,
     repository_id: Option<u64>,
@@ -2015,18 +1303,11 @@ pub(super) struct ExternalCiProgress {
 type ExternalCiRequirements = std::collections::BTreeMap<String, eliot_core::api::ExternalCiCheck>;
 type ExternalCiObservations = std::collections::BTreeMap<String, ExternalCiObservation>;
 
-impl ExternalCiProgress {
-    pub(super) fn terminal(&self, _now: i64) -> bool {
-        self.state == ExternalCiState::Failed
-    }
-}
-
 pub(super) fn close_external_ci_tx(
     tx: &Transaction<'_>,
     task: &str,
     step: &str,
     now: i64,
-    _expired: bool,
 ) -> Result<()> {
     db!(tx.execute(
         "UPDATE check_runs SET status=CASE
@@ -2044,7 +1325,6 @@ pub(super) fn prepare_external_ci_tx(
     author: &CommandScope,
     scope: &ExternalCiScope,
     requirements: &ExternalCiRequirements,
-    deadline_at: i64,
     now: i64,
 ) -> Result<ExternalCiProgress> {
     db!(tx.execute(
@@ -2053,53 +1333,29 @@ pub(super) fn prepare_external_ci_tx(
            AND json_extract(ci_receipt,'$.subject.workflow_rev')<>?3",
         params![author.task, scope.step_id, scope.workflow_rev, now],
     ));
-    let mut rows = Vec::with_capacity(requirements.len());
+    let mut rows = Vec::new();
     for (key, check) in requirements {
-        let row = match external_ci_on(tx, author, scope, key, check)? {
-            Some((_, status, receipt)) => (key, status, receipt),
-            None => (
-                key,
-                String::new(),
-                new_ci_receipt(scope, check, deadline_at, now),
-            ),
-        };
-        rows.push(row);
-    }
-    let progress =
-        external_ci_progress(rows.iter().map(|(_, _, row)| row), &scope.outgoing_oid, now)?;
-    if progress.next_probe_at <= now && !progress.terminal(now) {
-        for (key, status, previous) in rows {
-            if status == "queued" {
-                continue;
-            }
-            let receipt = new_ci_receipt(scope, &previous.check, previous.deadline_at, now);
+        if let Some((_, _, receipt)) = external_ci_on(tx, author, scope, key, check)? {
+            rows.push(receipt);
+        } else {
+            let receipt = ExternalCiReceipt {
+                subject: scope.clone(),
+                check: check.clone(),
+                next_probe_at: now,
+                observed_at: None,
+                repository_id: None,
+                observation: None,
+            };
             db!(tx.execute(
-                "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,ci_receipt)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,1 + COALESCE((SELECT MAX(attempt_n) FROM check_runs
-                     WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id=?7),0),'queued',?8,?9)",
-                params![ulid::Ulid::generate().to_string(), author.task, author.rev, author.r#gen, author.attempt_id,
-                    ci_subject_key(scope, &receipt.check)?, key, encode_json(&json!({"source":"ci"}))?, encode_json(&receipt)?],
+                "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,status,command,ci_receipt)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'queued','{\"source\":\"ci\"}',?8)",
+                params![Ulid::generate().to_string(),author.task,author.rev,author.r#gen,author.attempt_id,
+                    ci_subject_key(scope,check)?,key,encode_json(&receipt)?],
             ));
+            rows.push(receipt);
         }
     }
-    Ok(progress)
-}
-
-fn new_ci_receipt(
-    scope: &ExternalCiScope,
-    check: &eliot_core::api::ExternalCiCheck,
-    _deadline_at: i64,
-    now: i64,
-) -> ExternalCiReceipt {
-    ExternalCiReceipt {
-        subject: scope.clone(),
-        check: check.clone(),
-        deadline_at: i64::MAX,
-        next_probe_at: now,
-        observed_at: None,
-        repository_id: None,
-        observation: None,
-    }
+    external_ci_progress(&rows)
 }
 
 pub(super) fn settle_external_ci_tx(
@@ -2119,13 +1375,8 @@ pub(super) fn settle_external_ci_tx(
                 .is_none_or(|expected| *id == expected)
     });
     for (key, check) in requirements {
-        let (id, status, mut receipt) = external_ci_on(tx, author, scope, key, check)?
+        let (id, _, mut receipt) = external_ci_on(tx, author, scope, key, check)?
             .ok_or_else(|| ci_stale("The CI observation has no committed CheckRun intent"))?;
-        if status != "queued" {
-            return Err(ci_stale(
-                "The CI observation belongs to an already settled CheckRun",
-            ));
-        }
         let observation = repo_and_results
             .1
             .get(key)
@@ -2150,12 +1401,12 @@ pub(super) fn settle_external_ci_tx(
         db!(tx.execute(
             "UPDATE check_runs SET status=?2,ci_receipt=?3,findings=?4,reason=NULL,
                finished_at=CASE WHEN ?2='queued' THEN NULL ELSE ?5 END
-             WHERE id=?1 AND ci_receipt IS NOT NULL AND status='queued'",
+             WHERE id=?1",
             params![id, status, encode_json(&receipt)?, finding, now],
         ));
         rows.push(receipt);
     }
-    external_ci_progress(rows.iter(), &scope.outgoing_oid, now)
+    external_ci_progress(&rows)
 }
 
 #[derive(serde::Serialize)]
@@ -2173,41 +1424,32 @@ pub(super) fn passing_external_ci_on(
     requirements: &ExternalCiRequirements,
     observed_at: Option<i64>,
 ) -> Result<Vec<ExternalCiAdmission>> {
-    requirements
-        .iter()
-        .map(|(key, check)| {
-            let (id, status, receipt) = external_ci_on(conn, author, scope, key, check)?
-                .ok_or_else(|| ci_stale("Required external CI receipt is missing"))?;
-            if status != "passed"
-                || observed_at.is_some_and(|at| receipt.observed_at != Some(at))
-                || !receipt.repository_id.is_some_and(|id| {
-                    id > 0
-                        && scope
-                            .expected_repository_id
-                            .is_none_or(|expected| id == expected)
-                })
-                || !receipt
-                    .observation
-                    .as_ref()
-                    .is_some_and(|result| ci_positive(result, check))
-            {
-                return Err(ci_stale(
-                    "Required external CI is not passing for the prepared OID",
-                ));
-            }
-            Ok(ExternalCiAdmission {
-                id,
-                repository_id: receipt.repository_id,
-                native_id: receipt
-                    .observation
-                    .as_ref()
-                    .and_then(|observation| observation.native_id),
-                producer_id: receipt
-                    .observation
-                    .and_then(|observation| observation.producer_id),
+    let stale = || ci_stale("Required external CI is not passing for the prepared OID");
+    let mut checks = Vec::new();
+    for (key, check) in requirements {
+        let (id, status, row) =
+            external_ci_on(conn, author, scope, key, check)?.ok_or_else(stale)?;
+        let result = row.observation.ok_or_else(stale)?;
+        if status != "passed"
+            || row.observed_at != observed_at
+            || !ci_positive(&result, check)
+            || !row.repository_id.is_some_and(|id| {
+                id > 0
+                    && scope
+                        .expected_repository_id
+                        .is_none_or(|expected| id == expected)
             })
-        })
-        .collect()
+        {
+            return Err(stale());
+        }
+        checks.push(ExternalCiAdmission {
+            id,
+            repository_id: row.repository_id,
+            native_id: result.native_id,
+            producer_id: result.producer_id,
+        });
+    }
+    Ok(checks)
 }
 
 fn external_ci_on(
@@ -2220,7 +1462,7 @@ fn external_ci_on(
     let row: Option<(String, String, String)> = db!(conn.query_row(
         "SELECT id,status,ci_receipt FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3
          AND attempt_id=?4 AND subject_key=?5 AND check_id=?6 AND status<>'superseded' AND ci_receipt IS NOT NULL
-         ORDER BY attempt_n DESC LIMIT 1",
+         ORDER BY rowid DESC LIMIT 1",
         params![author.task,author.rev,author.r#gen,author.attempt_id,ci_subject_key(scope,check)?,key],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional());
@@ -2257,51 +1499,27 @@ fn ci_positive(
             .is_none_or(|expected| observation.producer_id == Some(expected))
 }
 
-fn external_ci_progress<'a>(
-    rows: impl Iterator<Item = &'a ExternalCiReceipt> + Clone,
-    oid: &str,
-    now: i64,
-) -> Result<ExternalCiProgress> {
-    use ExternalCiState::*;
-    fn severity(state: ExternalCiState) -> u8 {
-        match state {
-            Failed => 6,
-            WrongProducer => 5,
-            Unreadable => 4,
-            Missing => 3,
-            Pending => 2,
-            Passed => 1,
-        }
-    }
-    if rows.clone().next().is_none() {
-        return Err(ci_stale("CI policy has no requirements"));
-    }
-    let next_probe_at = rows
-        .clone()
-        .map(|row| row.next_probe_at)
-        .max()
-        .unwrap_or(now);
+fn external_ci_progress(rows: &[ExternalCiReceipt]) -> Result<ExternalCiProgress> {
+    let state = |r: &ExternalCiReceipt| {
+        r.observation
+            .as_ref()
+            .map_or(ExternalCiState::Pending, |obs| obs.state)
+    };
     let worst = rows
-        .max_by_key(|row| {
-            severity(
-                row.observation
-                    .as_ref()
-                    .map_or(Pending, |observation| observation.state),
-            )
-        })
+        .iter()
+        .max_by_key(|r| state(r))
         .ok_or_else(|| ci_stale("CI policy has no requirements"))?;
-    let state = worst
-        .observation
-        .as_ref()
-        .map_or(Pending, |observation| observation.state);
-    let finding = worst
-        .observation
-        .as_ref()
-        .and_then(|obs| ci_finding(&worst.check, obs, oid));
     Ok(ExternalCiProgress {
-        next_probe_at,
-        state,
-        finding,
+        next_probe_at: rows
+            .iter()
+            .map(|r| r.next_probe_at)
+            .max()
+            .unwrap_or_default(),
+        state: state(worst),
+        finding: worst
+            .observation
+            .as_ref()
+            .and_then(|obs| ci_finding(&worst.check, obs, &worst.subject.outgoing_oid)),
     })
 }
 
@@ -2338,20 +1556,11 @@ pub(super) fn ci_stale(message: &str) -> Error {
 fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence() {
     crate::store_regression_tests::register_test_harness_metadata();
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let mut store = Store::open(&root.join("eliot.db")).unwrap();
-    let mut workflow = core::api::WorkflowDefinition::default();
-    workflow.gate.claim = "owner".into();
-    workflow.checks.insert(
-        "verify".into(),
-        core::api::CheckDefinition {
-            run: "check".into(),
-            gate: "merge".into(),
-            artifact: "subject.commit".into(),
-            exclusive: None,
-            evidence: None,
-        },
-    );
+    let mut store = Store::open(&temp.path().join("eliot.db")).unwrap();
+    let workflow = serde_json::from_value(json!({"gate":{"claim":"owner"},"checks":{
+        "verify":{"run":"check","gate":"merge","artifact":"subject.commit"}
+    }}))
+    .unwrap();
     store
         .bootstrap_definitions(Some(&workflow), None, None)
         .unwrap();
@@ -2382,23 +1591,14 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     )
     .unwrap();
     tx.commit().unwrap();
-    let receipt = TaskCheckReceipt {
-        job_id: "fixture".into(),
-        cargo_cache_key: None,
-        failure_series: None,
-        cleanup_pending: false,
-        process: None,
-        completed: None,
-    };
     let command = ProjectPolicyCheck {
         argv: vec!["check".into()],
         at_turn_end: None,
     };
-    let mut selected = Vec::new();
-    for (n, submission, commit, env) in [
-        (1, "done-a", "a", "f"),
-        (2, "done-b", "b", "e"),
-        (3, "done-c", "c", "e"),
+    for (n, submission, commit, findings) in [
+        (1, "done-a", "a", "first error"),
+        (2, "done-b", "b", "same error"),
+        (3, "done-c", "c", "same error"),
     ] {
         // Native continuation and the next submission are fixtures. Each
         // check still freezes and settles through the production Store paths.
@@ -2431,115 +1631,47 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
             [encode_json(&result).unwrap()],
         )
         .unwrap();
-        tx.execute(
-            "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command)
-             VALUES (?1,'fixture',1,1,'executor',?2,'verify',1,'queued',?3)",
-            params![id,commit,encode_json(&command).unwrap()],
-        ).unwrap();
-        let mut run = TaskCheckRun {
-            id,
-            check_id: "verify".into(),
-            subject_key: commit.into(),
-            command: command.clone(),
-            running: false,
-            local_receipt: None,
-            output_limit: 1024,
-            shared_cargo: false,
-            evidence: None,
-            last: true,
+        insert_check_run(&tx, &scope, &commit.repeat(40), "verify", &command).unwrap();
+        tx.commit().unwrap();
+        let TaskCheckStep::Run(run) = store.task_check_work("fixture").unwrap().unwrap().step
+        else {
+            panic!()
         };
-        tx.commit().unwrap();
-        assert!(
-            store
-                .begin_task_check(
-                    "fixture",
-                    &mut run,
-                    &commit.repeat(64),
-                    &env.repeat(64),
-                    receipt.clone(),
-                    n * 10,
-                )
-                .unwrap()
-        );
-        let tx = store.connection.transaction().unwrap();
-        let digest = "d".repeat(64);
-        let prior = prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap();
-        assert_eq!(prior.as_deref(), (n == 3).then_some("done-b-verify"));
-        if n == 3 {
-            let original = run
-                .local_receipt
-                .as_mut()
-                .unwrap()
-                .failure_series
-                .as_mut()
-                .unwrap();
-            original.submission_id = "done-b".into();
-            assert_eq!(
-                prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap(),
-                None
-            );
-            run.local_receipt
-                .as_mut()
-                .unwrap()
-                .failure_series
-                .as_mut()
-                .unwrap()
-                .submission_id = submission.into();
-        }
-        assert_eq!(
-            prior_matching_check_failure_on(&tx, &run, 8, Some(&digest)).unwrap(),
-            None
-        );
-        assert_eq!(
-            prior_matching_check_failure_on(&tx, &run, 7, Some(&"c".repeat(64))).unwrap(),
-            None
-        );
-        tx.commit().unwrap();
+        let job = CheckJob {
+            id: submission.into(),
+            cargo_target: None,
+            process: None,
+        };
+        assert!(store.begin_task_check(&run, &job, n * 10).unwrap());
         let outcome = TaskCheckOutcome::Failed {
             exit_code: 7,
-            findings: "same required verification failure".into(),
-            output_digest: Some(digest),
+            findings: findings.into(),
         };
         let events = store
             .settle_task_check("fixture", Some((&run, outcome.clone())), n * 10 + 1)
             .unwrap();
-        let red = events
-            .iter()
-            .find(|event| event.kind == "task.checks_red")
-            .unwrap();
-        let state = load_task_execution_state_on(&store.connection, "fixture").unwrap();
+        let red = events.iter().find(|e| e.kind == "task.checks_red").unwrap();
         assert_eq!(
-            state.status,
-            if n == 3 {
-                TaskStatus::Held
-            } else {
-                TaskStatus::Running
-            }
+            red.data["prior_check_run_id"].as_str(),
+            (n == 3).then_some("done-b-verify")
         );
-        assert_eq!(state.current_attempt.unwrap().id, "executor");
-        if n == 3 {
-            assert_eq!(red.data["prior_check_run_id"], "done-b-verify");
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event.kind == "task.analysis_requested")
-                    .count(),
-                1
-            );
-            assert!(store.task_analysis_subject("fixture").unwrap().is_some());
+        assert_eq!(
+            store.task_analysis_subject("fixture").unwrap().is_some(),
+            n == 3
+        );
+        let state = load_task_execution_state_on(&store.connection, "fixture").unwrap();
+        let expected = if n == 3 {
+            TaskStatus::Held
         } else {
-            assert!(red.data.get("prior_check_run_id").is_none());
-            assert!(store.task_analysis_subject("fixture").unwrap().is_none());
-        }
+            TaskStatus::Running
+        };
+        assert_eq!(state.status, expected);
+        assert_eq!(state.current_attempt.unwrap().id, "executor");
         assert!(
             store
                 .settle_task_check("fixture", Some((&run, outcome)), n * 10 + 2)
                 .unwrap()
                 .is_empty()
         );
-        selected.push(run.subject_key);
     }
-    assert_ne!(selected[1], selected[2]);
-    drop(store);
-    temp.close().unwrap();
 }

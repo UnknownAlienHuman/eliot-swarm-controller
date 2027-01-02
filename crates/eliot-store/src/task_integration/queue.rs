@@ -535,6 +535,7 @@ fn result_evidence_on(
     let checks = crate::check_runs::check_receipts_on(
         conn,
         &candidate.author,
+        &candidate.commit,
         &candidate.check_runs,
         candidate.source_checks(conn, review_required)?,
     )?;
@@ -637,6 +638,7 @@ impl PublicationWake {
                     conn,
                     scope,
                     candidate.workflow_rev,
+                    &candidate.commit,
                     ids,
                 ) {
                     Ok(receipts) => Ok(receipts.iter().any(|(run, _)| run == id)),

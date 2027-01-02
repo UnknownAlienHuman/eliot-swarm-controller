@@ -19,11 +19,11 @@ pub(crate) use merge_gate::task_gate_on;
 use merge_gate::{MERGE_HOLD, supersede_gate_tx};
 
 use super::check_runs::{
-    ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
-    TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
-    enqueue_integration_checks, integration_check_work_on, passing_external_ci_on,
-    prepare_external_ci_tx, publication_check_receipts_on, retry_frozen_check_tx,
-    settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
+    CheckJob, ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState,
+    TaskCheckOutcome, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
+    enqueue_integration_checks, passing_external_ci_on, prepare_external_ci_tx,
+    publication_check_receipts_on, read_required_run, retry_frozen_check_tx, settle_external_ci_tx,
+    supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
@@ -388,7 +388,7 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
         return Err(stale("An authorized push requires publication readback"));
     }
     if step.phase == IntegrationPhase::PushPlanned {
-        crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, id, now, false)?;
+        crate::check_runs::close_external_ci_tx(tx, &step.candidate.author.task, id, now)?;
     }
     if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
         return Ok(events);
@@ -628,6 +628,7 @@ impl Store {
                 tx,
                 &step.candidate.author,
                 step.candidate.workflow_rev,
+                &step.candidate.commit,
                 &step.candidate.check_runs,
             )?;
             advance(
@@ -685,8 +686,7 @@ impl Store {
             verify_admission(tx, &head, &transport)?;
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
-            let subject = rebuild_check_subject(&scope, &rebuild, workflow_rev);
-            let check_runs = enqueue_integration_checks(tx, &scope, &subject, workflow_rev)?;
+            let check_runs = enqueue_integration_checks(tx, &scope, &rebuild.commit, workflow_rev)?;
             let admission = RebuildAdmission { rebuild, check_runs, carried_review: None };
             db!(tx.execute(
                 "UPDATE integration_steps SET admissions=?2,new_oid=?3,observed_oid=?4,updated_at=?5,input=?6 WHERE id=?1",
@@ -694,15 +694,6 @@ impl Store {
             ));
             Ok(vec![integration_event(tx, &scope.task, id, "task.integration_rebuild_prepared", now)?])
         })
-    }
-
-    /// The Step already owns the repository.
-    /// Check admission and completion still validate under the writer.
-    pub fn verify_integration_rebuild(&self, id: &str) -> Result<()> {
-        let step = self.integration_step(id)?;
-        require_rebuild(&step)?;
-        verify_admission(&self.connection, &step.candidate, &step.transport)?;
-        Ok(())
     }
 
     pub fn integration_check_work(&self, step: &TaskIntegrationStep) -> Result<TaskCheckStep> {
@@ -714,28 +705,16 @@ impl Store {
         &mut self,
         id: &str,
         run: &TaskCheckRun,
-        environment_digest: &str,
-        diagnostic_digest: &str,
-        receipt: &mut TaskCheckReceipt,
+        job: &CheckJob,
         now: i64,
-    ) -> Result<Option<String>> {
+    ) -> Result<bool> {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            let rebuild = require_rebuild(&step)?;
             if integration_control_pending(tx, &step.candidate.author.task)? {
-                return Ok(None);
+                return Ok(false);
             }
             verify_admission(tx, &step.candidate, &step.transport)?;
-            let current = step.check_work(tx)?;
-            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
-                return Ok(None);
-            }
-            let scope = rebuild_scope(&step);
-            let subject = rebuild_check_subject(&scope, rebuild, step.candidate.workflow_rev);
-            receipt.failure_series = crate::check_runs::check_failure_series_on(
-                tx, run, &scope, &subject, diagnostic_digest,
-            )?;
-            begin_frozen_check_tx(tx, run, &step.rebuild_checks, environment_digest, receipt, now)
+            begin_frozen_check_tx(tx, run, job, now)
         })
     }
 
@@ -751,35 +730,21 @@ impl Store {
             let TaskCheckStep::Run(current) = step.check_work(tx)? else {
                 return Ok((Vec::new(), false));
             };
-            if current.id != run.id || current.subject_key != run.subject_key || !current.running {
+            if current.id != run.id
+                || current.subject_key != run.subject_key
+                || current.job.is_none()
+            {
                 return Ok((Vec::new(), false));
             }
-            // The caller's Passed is not enough: the retained outcome must
-            // match the original job and its resource cleanup must be settled.
-            let released_pass = current.local_receipt.as_deref()
-                .zip(run.local_receipt.as_deref())
-                .is_some_and(|(current, original)| {
-                    current.job_id == original.job_id
-                        && !current.cleanup_pending
-                        && matches!(
-                            (current.completed.as_ref(), &outcome),
-                            (Some(TaskCheckOutcome::Passed { output_digest: Some(saved), cargo_tests_passed: saved_count }),
-                             TaskCheckOutcome::Passed { output_digest: Some(observed), cargo_tests_passed: observed_count })
-                                if saved == observed && saved_count == observed_count
-                        )
-                });
-            let Some(passed) = settle_integration_check_tx(tx, run, outcome, now)? else {
-                return Ok((Vec::new(), false));
-            };
+            outcome.save(tx, run, now)?;
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok((events, false));
             }
-            if !passed {
+            if !matches!(outcome, TaskCheckOutcome::Passed(_)) {
                 let retry = retry_rebuild_check(tx, &mut step, now)?;
                 return Ok((retry.into_iter().collect(), false));
             }
-            let continue_checks = released_pass
-                && !step.origin_wait_expired
+            let continue_checks = !step.origin_wait_expired
                 && !step.access_unknown
                 && !integration_control_pending(tx, &step.candidate.author.task)?;
             Ok((Vec::new(), continue_checks))
@@ -795,7 +760,7 @@ impl Store {
             let step = read_step(tx, id)?;
             let rebuild = require_rebuild(&step)?;
             let scope = rebuild_scope(&step);
-            let checked = publication_check_receipts_on(tx, &scope, step.candidate.workflow_rev, &step.rebuild_checks)?;
+            let checked = publication_check_receipts_on(tx, &scope, step.candidate.workflow_rev, &rebuild.commit, &step.rebuild_checks)?;
             if integration_control_pending(tx, &scope.task)? {
                 advance(tx, StepFrom::LocalSending, "done", "outcome='rebased',updated_at=?2", params![id, now])?;
                 return Ok((finish_cancelled_preparation(tx, &step, now)?,None));
@@ -1037,7 +1002,7 @@ fn discard_changed_train_tx(
         return Ok(None);
     }
     if step.rebuild.is_some()
-        && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.running)
+        && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.job.is_some())
     {
         return Ok(None);
     }
@@ -1152,7 +1117,7 @@ fn cancel_preparation_tx(
     // a control wins the Task transition after a crash or before the next tick.
     let checked = if step.rebuild.is_some() && !step.rebuild_checks.is_empty() {
         match step.check_work(tx)? {
-            TaskCheckStep::Run(run) if run.running => return Ok(None),
+            TaskCheckStep::Run(run) if run.job.is_some() => return Ok(None),
             TaskCheckStep::Empty => true,
             _ => false,
         }
@@ -1197,10 +1162,11 @@ fn finish_cancelled_preparation(
 
 impl TaskIntegrationStep {
     fn check_work(&self, conn: &Connection) -> Result<TaskCheckStep> {
-        require_rebuild(self)?;
-        integration_check_work_on(
+        let rebuild = require_rebuild(self)?;
+        read_required_run(
             conn,
             &rebuild_scope(self),
+            &rebuild.commit,
             &self.rebuild_checks,
             self.candidate.workflow_rev,
         )
@@ -1221,18 +1187,6 @@ fn rebuild_scope(step: &TaskIntegrationStep) -> CommandScope {
     }
 }
 
-fn rebuild_check_subject(
-    scope: &CommandScope,
-    rebuild: &IntegrationRebuildInput,
-    workflow_rev: i64,
-) -> Value {
-    json!({
-        "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-        "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
-        "payload_digest":null,"workflow_rev":workflow_rev,
-    })
-}
-
 fn retry_rebuild_check(
     tx: &Transaction<'_>,
     step: &mut TaskIntegrationStep,
@@ -1240,11 +1194,10 @@ fn retry_rebuild_check(
 ) -> Result<Option<Event>> {
     let rebuild = require_rebuild(step)?;
     let scope = rebuild_scope(step);
-    let subject = rebuild_check_subject(&scope, rebuild, step.candidate.workflow_rev);
     let Some((index, retry)) = retry_frozen_check_tx(
         tx,
         &scope,
-        &subject,
+        &rebuild.commit,
         &step.rebuild_checks,
         step.candidate.workflow_rev,
     )?

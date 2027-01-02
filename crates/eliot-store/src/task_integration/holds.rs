@@ -166,7 +166,7 @@ fn can_recheck_source(tx: &Transaction<'_>, source: &TaskPublicationCandidate) -
     Ok(crate::check_runs::stale_frozen_check_on(
         tx,
         &source.author,
-        source.workflow_rev,
+        &source.commit,
         &source.check_runs,
         source.source_checks(tx, task_summary(tx, &source.author.task)?.review)?,
     )?
@@ -258,7 +258,7 @@ pub(super) fn block_unreadable_tx(
             "outcome='integration_preflight',observed_oid=NULL,updated_at=?2",
             params![id, now],
         )?;
-        crate::check_runs::close_external_ci_tx(tx, task, id, now, false)?;
+        crate::check_runs::close_external_ci_tx(tx, task, id, now)?;
         if integration_control_pending(tx, task)? {
             return Ok(
                 settle_deferred_integration_controls_tx(tx, task, false, now)?
@@ -329,19 +329,13 @@ pub(super) fn hold_publication_tx(
         return Err(stale("Publication verdict has a stale Task subject"));
     }
     if step.phase == IntegrationPhase::PushPlanned {
-        crate::check_runs::close_external_ci_tx(
-            tx,
-            task,
-            &step.id,
-            now,
-            reason == "integration_ci_deadline",
-        )?;
+        crate::check_runs::close_external_ci_tx(tx, task, &step.id, now)?;
     }
     if let Some(events) = cancel_preparation_tx(tx, step, now)? {
         return Ok(events);
     }
     if step.rebuild.is_some()
-        && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.running)
+        && matches!(step.check_work(tx)?, TaskCheckStep::Run(run) if run.job.is_some())
     {
         // Wait for the check process to stop.
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;

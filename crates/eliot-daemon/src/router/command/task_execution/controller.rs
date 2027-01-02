@@ -644,7 +644,8 @@ impl Router {
                         let (id, result) = joined(worker);
                         let (task, dispatch) = dispatches.remove(&id).expect("registered dispatch");
                         let result = match result {
-                            Err(error) if matches!(dispatch, TaskDispatch::Cleanup(_)) && error.code==ErrorCode::Busy => {
+                            Err(error) if matches!(dispatch, TaskDispatch::Cleanup(_) | TaskDispatch::Result(..))
+                                && error.code == ErrorCode::Busy => {
                                 resource_retry.insert(format!("cleanup:{task}"),Instant::now()+RESOURCE_SCOPED_RETRY);
                                 Ok(false)
                             }
@@ -692,17 +693,7 @@ impl Router {
                 policy.redact_bounded(&error.message, 1024)
             )
         });
-        // The previous daemon cannot deliver an exit event. An inconclusive
-        // custody read has its own Store deadline. Suppression would strand
-        // that exact run until an unrelated Task event.
-        if matches!(&dispatch, TaskDispatch::Result(_, phase)
-            if phase.starts_with("check:") || phase.starts_with("superseded_check_writer:"))
-            && matches!(&result, Err(error) if error.code == ErrorCode::CustodyUnproven)
-        {
-            return Ok(());
-        }
-        // Observation already fenced this submission in Store. The worker's
-        // refresh arms its deadline.
+        // The submission deadline or resource retry will wake this Task.
         if matches!(dispatch, TaskDispatch::Result(..)) && matches!(result, Ok(false)) {
             return Ok(());
         }
