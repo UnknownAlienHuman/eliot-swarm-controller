@@ -8,6 +8,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# Last v1 schema without serde_json/preserve_order (Store digests rely on sorted keys).
+agent-client-protocol-schema = { version = "=0.13.6", features = ["unstable_elicitation"] }
 eliot-core.workspace = true
 # Reuse the workspace's existing MIT OR Apache-2.0 SemVer parser.
 semver = "1.0.28"

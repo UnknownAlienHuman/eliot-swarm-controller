@@ -1,21 +1,5 @@
-//! Vendor command-hook helper and private authenticated IPC for ACP vendors
-//! whose CLI runs Eliot on `PreInvocation` and `Stop` (Google Antigravity).
-//!
-//! Antigravity (AGY 1.5.2) supports lifecycle hooks declared in `hooks.json`.
-//! During `PreInvocation`, AGY invokes the configured command hook over stdio,
-//! passing camelCase JSON (`conversationId`, `invocationNum`, `initialNumSteps`)
-//! and expecting `injectSteps` entries with a nested `systemMessage` payload.
-//!
-//! This module provides:
-//! 1. Typed wire representations for Antigravity hook I/O (`HookInput`, `HookOutput`).
-//! 2. Bounded private authenticated IPC between the command hook helper and the
-//!    owning plugin session.
-//! 3. `HookServer`: Session-owned private listener that yields `HookCallback` on
-//!    `accept()`. The session consumes `HookCallback::respond()` after validating
-//!    session/conversation binding and emitting before-model events.
-//! 4. `run_helper`: Command-hook helper invoked by the hidden CLI, which captures
-//!    immutable process origin metadata, queries the owning plugin over private IPC,
-//!    writes native stdout JSON, and reports the response-write result back to the plugin.
+//! Command-hook helper and private IPC for ACP vendors whose CLI runs Eliot on
+//! `PreInvocation` and `Stop` (Google Antigravity).
 
 use eliot_core::ErrorCode;
 use std::{ffi::OsString, sync::Arc, time::Duration};
@@ -25,7 +9,7 @@ use crate::{
     native_transport::{ProcessBirthIdentity, current_process_birth_identity},
 };
 use eliot_core::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -72,16 +56,10 @@ pub fn hooks_json(group_name: &str, command: &str) -> serde_json::Value {
     })
 }
 
-/// Exact serialized byte overhead of the `IpcQueryResponse` wrapper and framing newline
-/// around the constituent `HookOutput` payload:
-/// `{"accepted":true,"output":...}\n` (26 bytes prefix + 1 byte closing brace + 1 byte newline).
+/// Serialized `IpcQueryResponse` wrapper and newline around one `HookOutput`.
 pub const IPC_WRAPPER_OVERHEAD_BYTES: usize = br#"{"accepted":true,"output":}"#.len() + 1;
 
-/// Maximum allowable line length for framed hook IPC messages.
-///
-/// Derived compositionally from the two shared constituent payload bounds
-/// (`crate::MAX_FRAME_BYTES` for claimed context and steer output)
-/// plus the exact fixed `IpcQueryResponse` JSON wrapper and framing newline.
+/// Maximum framed line for the combined context and steer response.
 pub const MAX_HOOK_FRAME_BYTES: usize = 2 * MAX_FRAME_BYTES + IPC_WRAPPER_OVERHEAD_BYTES;
 
 /// Timeout for helper IPC query operations.
@@ -130,9 +108,7 @@ pub struct HookOutput {
 
 impl HookOutput {
     pub fn empty() -> Self {
-        Self {
-            inject_steps: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn with_system_message(message: impl Into<String>) -> Self {
@@ -257,19 +233,8 @@ impl HookServer {
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = BufReader::new(read_half);
 
-            let query_line = match timeout(
-                IPC_TIMEOUT,
-                read_bounded_line(&mut reader, MAX_HOOK_FRAME_BYTES),
-            )
-            .await
-            {
-                Ok(Ok(line)) => line,
-                _ => continue,
-            };
-
-            let query: IpcQuery = match serde_json::from_str(&query_line) {
-                Ok(q) => q,
-                Err(_) => continue,
+            let Ok(query) = read_json_line::<_, IpcQuery>(&mut reader).await else {
+                continue;
             };
 
             if query.token != *self.token {
@@ -277,22 +242,14 @@ impl HookServer {
                     accepted: false,
                     output: HookOutput::empty(),
                 };
-                if let Ok(mut resp_bytes) = serde_json::to_vec(&resp) {
-                    resp_bytes.push(b'\n');
-                    let _ = timeout(IPC_TIMEOUT, async {
-                        write_half.write_all(&resp_bytes).await?;
-                        write_half.flush().await?;
-                        Ok::<(), std::io::Error>(())
-                    })
-                    .await;
-                }
+                let _ = write_json_line(&mut write_half, &resp).await;
                 continue;
             }
 
             return Ok(HookCallback {
                 input: query.input,
                 origin: query.origin,
-                parts: Some((reader, write_half)),
+                parts: (reader, write_half),
                 token: Arc::clone(&self.token),
             });
         }
@@ -303,7 +260,7 @@ impl HookServer {
 pub struct HookCallback {
     pub input: HookInput,
     pub origin: HelperOrigin,
-    parts: Option<(BufReader<OwnedReadHalf>, OwnedWriteHalf)>,
+    parts: (BufReader<OwnedReadHalf>, OwnedWriteHalf),
     token: Arc<String>,
 }
 
@@ -318,65 +275,15 @@ impl HookCallback {
         &self.origin
     }
 
-    /// Send the hook response output to the helper and await confirmed stdout write acknowledgment.
-    ///
-    /// Success guarantees that the helper successfully wrote and flushed the output JSON
-    /// to AGY's stdout. An absent, negative, or broken acknowledgment returns an error.
-    pub async fn respond(mut self, output: HookOutput) -> Result<()> {
-        let (mut reader, mut write_half) = self
-            .parts
-            .take()
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "HookCallback already responded"))?;
-
+    /// Send the hook response and require the helper's confirmed stdout write.
+    pub async fn respond(self, output: HookOutput) -> Result<()> {
+        let (mut reader, mut write_half) = self.parts;
         let resp = IpcQueryResponse {
             accepted: true,
             output,
         };
-
-        let mut resp_bytes = serde_json::to_vec(&resp)
-            .map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
-        resp_bytes.push(b'\n');
-
-        timeout(IPC_TIMEOUT, async {
-            write_half.write_all(&resp_bytes).await?;
-            write_half.flush().await?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Timeout,
-                "Timed out sending query response over IPC",
-            )
-        })?
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::IpcWrite,
-                format!("Failed to send query response: {e}"),
-            )
-        })?;
-
-        let report_line = timeout(
-            IPC_TIMEOUT,
-            read_bounded_line(&mut reader, MAX_HOOK_FRAME_BYTES),
-        )
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Timeout,
-                "Timed out waiting for helper stdout write confirmation",
-            )
-        })?
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::IpcRead,
-                format!("Failed to read write report: {e}"),
-            )
-        })?;
-
-        let report: IpcWriteReport = serde_json::from_str(&report_line).map_err(|e| {
-            Error::new(ErrorCode::IpcDecode, format!("Malformed write report: {e}"))
-        })?;
+        write_json_line(&mut write_half, &resp).await?;
+        let report: IpcWriteReport = read_json_line(&mut reader).await?;
 
         if report.token != *self.token {
             return Err(Error::new(
@@ -386,38 +293,14 @@ impl HookCallback {
         }
 
         if !report.success {
-            let err_msg = report
-                .error
-                .unwrap_or_else(|| "Helper reported stdout write failure".to_string());
-            return Err(Error::new(ErrorCode::WriteFailed, err_msg));
+            return Err(Error::new(
+                ErrorCode::WriteFailed,
+                report
+                    .error
+                    .unwrap_or_else(|| "Helper reported stdout write failure".to_string()),
+            ));
         }
-
-        let ack = IpcWriteAck { acknowledged: true };
-        let mut ack_bytes = serde_json::to_vec(&ack)
-            .map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
-        ack_bytes.push(b'\n');
-
-        timeout(IPC_TIMEOUT, async {
-            write_half.write_all(&ack_bytes).await?;
-            write_half.flush().await?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Timeout, "Timed out sending write ack over IPC"))?
-        .map_err(|e| {
-            Error::new(
-                ErrorCode::IpcWrite,
-                format!("Failed to send write ack: {e}"),
-            )
-        })?;
-
         Ok(())
-    }
-}
-
-impl Drop for HookCallback {
-    fn drop(&mut self) {
-        drop(self.parts.take());
     }
 }
 
@@ -441,20 +324,14 @@ pub async fn run_helper() -> Result<()> {
     })?;
 
     let mut stdin = tokio::io::stdin();
-    let input = match timeout(IPC_TIMEOUT, read_hook_input(&mut stdin)).await {
-        Ok(Ok(input)) => input,
-        _ => {
-            let _ = write_stdout_json(&HookOutput::empty()).await;
-            return Ok(());
-        }
+    let Ok(Ok(input)) = timeout(IPC_TIMEOUT, read_hook_input(&mut stdin)).await else {
+        best_effort_empty().await;
+        return Ok(());
     };
 
-    let stream = match timeout(IPC_TIMEOUT, TcpStream::connect(&endpoint)).await {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            let _ = write_stdout_json(&HookOutput::empty()).await;
-            return Ok(());
-        }
+    let Ok(Ok(stream)) = timeout(IPC_TIMEOUT, TcpStream::connect(&endpoint)).await else {
+        best_effort_empty().await;
+        return Ok(());
     };
 
     let (read_half, mut write_half) = stream.into_split();
@@ -466,39 +343,14 @@ pub async fn run_helper() -> Result<()> {
         origin,
     };
 
-    let mut query_bytes =
-        serde_json::to_vec(&query).map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
-    query_bytes.push(b'\n');
-
-    let query_write_res = timeout(IPC_TIMEOUT, async {
-        write_half.write_all(&query_bytes).await?;
-        write_half.flush().await?;
-        Ok::<(), std::io::Error>(())
-    })
-    .await;
-
-    if query_write_res.is_err() || query_write_res.unwrap().is_err() {
-        let _ = write_stdout_json(&HookOutput::empty()).await;
+    if write_json_line(&mut write_half, &query).await.is_err() {
+        best_effort_empty().await;
         return Ok(());
     }
 
-    let query_resp: IpcQueryResponse = match timeout(
-        IPC_TIMEOUT,
-        read_bounded_line(&mut reader, MAX_HOOK_FRAME_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(line)) => match serde_json::from_str(&line) {
-            Ok(resp) => resp,
-            Err(_) => {
-                let _ = write_stdout_json(&HookOutput::empty()).await;
-                return Ok(());
-            }
-        },
-        _ => {
-            let _ = write_stdout_json(&HookOutput::empty()).await;
-            return Ok(());
-        }
+    let Ok(query_resp) = read_json_line::<_, IpcQueryResponse>(&mut reader).await else {
+        best_effort_empty().await;
+        return Ok(());
     };
 
     let output = if query_resp.accepted {
@@ -518,51 +370,70 @@ pub async fn run_helper() -> Result<()> {
         success,
         error,
     };
-    if let Ok(mut report_bytes) = serde_json::to_vec(&report) {
-        report_bytes.push(b'\n');
-        let _ = timeout(IPC_TIMEOUT, async {
-            write_half.write_all(&report_bytes).await?;
-            write_half.flush().await?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await;
-
-        let _ = timeout(
-            IPC_TIMEOUT,
-            read_bounded_line(&mut reader, MAX_HOOK_FRAME_BYTES),
-        )
-        .await;
-    }
+    let _ = write_json_line(&mut write_half, &report).await;
 
     write_res
 }
 
-/// Read a single framed line with an enforced hard maximum byte cap on allocations.
-async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<String> {
-    let mut line = String::new();
-    let mut take = reader.take(max_bytes as u64);
-    let bytes_read = take.read_line(&mut line).await.map_err(|e| {
+async fn write_json_line<W: AsyncWriteExt + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<()> {
+    let mut bytes =
+        serde_json::to_vec(value).map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
+    bytes.push(b'\n');
+    timeout(IPC_TIMEOUT, async {
+        writer.write_all(&bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Timeout, "Timed out writing hook IPC message"))?
+    .map_err(|e| {
         Error::new(
-            ErrorCode::IpcRead,
-            format!("Failed to read framed line: {e}"),
+            ErrorCode::IpcWrite,
+            format!("Failed to write hook IPC message: {e}"),
         )
-    })?;
-    if bytes_read == 0 {
-        return Err(Error::new(
-            ErrorCode::IpcEof,
-            "IPC stream closed unexpectedly",
-        ));
-    }
-    if !line.ends_with('\n') {
-        return Err(Error::new(
-            ErrorCode::IpcFrameOversized,
-            "Framed line exceeded maximum byte limit or was not terminated with a newline",
-        ));
-    }
-    Ok(line)
+    })
+}
+
+async fn read_json_line<R: AsyncBufReadExt + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<T> {
+    let line = timeout(IPC_TIMEOUT, async {
+        let mut line = String::new();
+        let mut take = reader.take(MAX_HOOK_FRAME_BYTES as u64);
+        let bytes_read = take.read_line(&mut line).await.map_err(|e| {
+            Error::new(
+                ErrorCode::IpcRead,
+                format!("Failed to read framed line: {e}"),
+            )
+        })?;
+        if bytes_read == 0 {
+            return Err(Error::new(
+                ErrorCode::IpcEof,
+                "IPC stream closed unexpectedly",
+            ));
+        }
+        if !line.ends_with('\n') {
+            return Err(Error::new(
+                ErrorCode::IpcFrameOversized,
+                "Framed line exceeded maximum byte limit or was not terminated with a newline",
+            ));
+        }
+        Ok(line)
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Timeout, "Timed out reading hook IPC message"))??;
+    serde_json::from_str(&line).map_err(|e| {
+        Error::new(
+            ErrorCode::IpcDecode,
+            format!("Invalid hook IPC message: {e}"),
+        )
+    })
+}
+
+async fn best_effort_empty() {
+    let _ = write_stdout_json(&HookOutput::empty()).await;
 }
 
 async fn read_hook_input<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<HookInput> {

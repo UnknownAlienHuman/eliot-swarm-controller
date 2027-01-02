@@ -257,20 +257,6 @@ fn native_scope(
     ))
 }
 
-fn advertised_current(session: &SessionResult, id: &str) -> Option<(String, Vec<String>)> {
-    let option = session
-        .config_options
-        .as_ref()?
-        .iter()
-        .find(|option| option.id == id)?;
-    let values = option
-        .option_values()
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect();
-    Some((option.current_value_str()?.to_owned(), values))
-}
-
 impl AcpPlan for Plan {
     fn launch(&self) -> &NativeLaunch {
         &self.launch
@@ -288,67 +274,29 @@ impl AcpPlan for Plan {
         self.resume.as_deref()
     }
 
-    fn mcp_server_entry(&self) -> Result<Value> {
-        self.swarm_mcp.entry()
+    fn mcp(&self) -> Option<&SwarmMcp> {
+        Some(&self.swarm_mcp)
     }
 
     /// Prove the exact session and the model selector. The effort selector
     /// is optional: a model without reasoning control advertises none.
     fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
-        if session.session_id.trim().is_empty()
-            || self
-                .resume
-                .as_ref()
-                .is_some_and(|expected| expected != &session.session_id)
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Qwen Code ACP session did not prove the requested session",
-            ));
-        }
-        let options = session.config_options.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Qwen Code ACP session advertised no config options",
-            )
-        })?;
-        let protocol = &self.settings.protocol;
-        for (id, category) in [
-            (&protocol.model_option, &protocol.model_category),
-            (&protocol.effort_option, &protocol.effort_category),
-        ] {
-            if let Some(option) = options.iter().find(|option| &option.id == id)
-                && (option.category.as_deref() != Some(category.as_str())
-                    || option.kind != protocol.select_kind)
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Qwen Code ACP selector did not match its advertised category",
-                ));
-            }
-        }
-        let (current_model, models) =
-            advertised_current(session, &self.settings.protocol.model_option).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "Qwen Code ACP session did not prove its model selector",
-                )
+        let p = &self.settings.protocol;
+        let model = session
+            .selector(&p.model_option, &p.model_category, &p.select_kind)?
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Qwen Code did not advertise its model")
             })?;
         let model = if self.effective_base.is_empty() {
-            if !models.contains(&current_model) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Qwen Code native default model is not advertised",
-                ));
-            }
-            current_model
+            model.advertised_default()?
         } else {
             self.effective_base.clone()
         };
-        let thought_level = self.effective_level.clone().or_else(|| {
-            advertised_current(session, &self.settings.protocol.effort_option)
-                .map(|(current, _)| current)
-        });
+        let effort = session.selector(&p.effort_option, &p.effort_category, &p.select_kind)?;
+        let thought_level = self
+            .effective_level
+            .as_deref()
+            .or_else(|| effort?.current_value_str());
         Ok(json!({
             "protocol_version": init.protocol_version,
             "native_version": init.agent_info.as_ref().and_then(|info| info.get("version")),
@@ -402,70 +350,13 @@ pub(crate) fn resolve_configure_target(
     current_base: &str,
     current_level: Option<&str>,
 ) -> Result<ConfigureTarget> {
-    let settings = crate::settings::load()?;
-    let args = args.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "Qwen Code configure args must be a JSON object",
-        )
-    })?;
-    for key in args.keys() {
-        if !matches!(key.as_str(), "model" | "effort") {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("configure does not support {key}"),
-            ));
-        }
-    }
-    let base = match args.get("model") {
-        None | Some(Value::Null) => current_base.to_owned(),
-        Some(Value::String(model)) if !model.trim().is_empty() => model.clone(),
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Qwen Code configure requires a non-empty model",
-            ));
-        }
-    };
-    let level = match args.get("effort") {
-        None | Some(Value::Null) => current_level.map(str::to_owned),
-        Some(Value::String(effort))
-            if settings
-                .dictionaries
-                .efforts
-                .iter()
-                .any(|known| known == effort) =>
-        {
-            Some(effort.clone())
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!(
-                    "Qwen Code configure effort {}",
-                    must_be(&settings.dictionaries.efforts)
-                ),
-            ));
-        }
-    };
-    if args.get("model").is_none_or(Value::is_null) && args.get("effort").is_none_or(Value::is_null)
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Qwen Code configure requires model and/or effort",
-        ));
-    }
-    if base.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Qwen Code configure requires a non-empty model",
-        ));
-    }
-    Ok(ConfigureTarget {
-        effective_model: base.clone(),
-        base,
-        level,
-    })
+    ConfigureTarget::resolve(
+        args,
+        current_base,
+        current_level,
+        &crate::settings::load()?.dictionaries.efforts,
+        None,
+    )
 }
 
 /// Named profile settings for Qwen Code.

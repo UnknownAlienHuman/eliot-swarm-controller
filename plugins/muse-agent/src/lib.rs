@@ -212,8 +212,8 @@ impl AcpPlan for Plan {
     fn resume(&self) -> Option<&str> {
         self.resume.as_deref()
     }
-    fn mcp_server_entry(&self) -> Result<Value> {
-        self.mcp.entry()
+    fn mcp(&self) -> Option<&SwarmMcp> {
+        Some(&self.mcp)
     }
     fn config_writes(&self) -> Vec<(String, String)> {
         vec![]

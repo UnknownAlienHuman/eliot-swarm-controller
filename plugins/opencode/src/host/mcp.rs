@@ -56,35 +56,30 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    pub fn issue(entry: &mut Value) -> Result<Self> {
+    pub fn issue(entry: &mut eliot_plugin::acp::mcp::SwarmMcp) -> Result<Self> {
         let settings = crate::settings::load()?;
         let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).map_err(|_| unavailable())?;
         socket.set_nonblocking(true).map_err(|_| unavailable())?;
         let socket = UdpSocket::from_std(socket).map_err(|_| unavailable())?;
         let port = socket.local_addr().map_err(|_| unavailable())?.port();
         let nonce = ulid::Ulid::generate().to_string();
-        let credential = entry["env"]
-            .as_array()
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    item["name"].as_str().is_some_and(|name| {
-                        settings
-                            .env
-                            .mcp_credential_names
-                            .iter()
-                            .any(|known| known == name)
-                    })
-                })
+        let credential = entry
+            .environment
+            .iter()
+            .find(|(key, _)| {
+                settings
+                    .env
+                    .mcp_credential_names
+                    .iter()
+                    .any(|name| key == name.as_str())
             })
-            .and_then(|item| item["value"].as_str())
+            .and_then(|(_, value)| value.to_str())
             .ok_or_else(unavailable)?;
         let expected = eliot_plugin::acp::mcp::bridge_receipt(&nonce, credential)?;
-        entry["env"]
-            .as_array_mut()
-            .ok_or_else(unavailable)?
-            .push(serde_json::json!({
-                "name":settings.env.mcp_challenge,"value":format!("{port}:{nonce}")
-            }));
+        entry.environment.push((
+            settings.env.mcp_challenge.into(),
+            format!("{port}:{nonce}").into(),
+        ));
         Ok(Self { socket, expected })
     }
 

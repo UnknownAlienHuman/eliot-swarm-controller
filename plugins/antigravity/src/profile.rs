@@ -289,101 +289,28 @@ impl AcpPlan for Plan {
     /// the session object itself echoes neither, so cwd is proven by the
     /// launch, not by a response field.
     fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
-        if session.session_id.trim().is_empty()
-            || self
-                .resume
-                .as_ref()
-                .is_some_and(|expected| expected != &session.session_id)
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Antigravity ACP session did not prove the requested conversation",
-            ));
-        }
-        let options = session.config_options.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Antigravity ACP session advertised no config options",
-            )
-        })?;
-        for (required, category) in [
-            (
-                self.settings.launch.model_option.as_str(),
-                self.settings.launch.model_option.as_str(),
-            ),
-            (
-                self.settings.launch.thought_level_option.as_str(),
-                self.settings.launch.thought_level_option.as_str(),
-            ),
-        ] {
-            let Some(option) = options.iter().find(|option| option.id == required) else {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Antigravity ACP session did not prove the requested model selectors",
-                ));
-            };
-            if option.category.as_deref() != Some(category)
-                || option.kind != self.settings.launch.selector_kind
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Antigravity ACP model selector did not match its advertised category",
-                ));
-            }
-        }
-        // The reported effective selectors are the realignment target
-        // (overlay or frozen); `requested_model` stays the frozen profile
-        // id so the original request is never rewritten.
-        let (base_model, thought_level) = if self.effective_base.is_empty() {
-            // ACP session-open currentValue is the native default. Require a
-            // nonblank, advertised selector instead of choosing a catalogue entry.
-            let current = |id: &str| -> Result<String> {
-                let option = options
-                    .iter()
-                    .find(|option| option.id == id)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "Antigravity native default selector is missing",
-                        )
-                    })?;
-                let value = option
-                    .current_value_str()
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "Antigravity native default selector is empty",
-                        )
-                    })?;
-                if !option
-                    .option_values()
-                    .iter()
-                    .any(|(advertised, _)| advertised == value)
-                {
-                    return Err(Error::new(
+        let launch = &self.settings.launch;
+        let selector = |id: &str| {
+            session
+                .selector(id, id, &launch.selector_kind)?
+                .ok_or_else(|| {
+                    Error::new(
                         ErrorCode::Unknown,
-                        "Antigravity native default selector is not advertised",
-                    ));
-                }
-                Ok(value.to_owned())
-            };
-            (
-                current(&self.settings.launch.model_option)?,
-                match self.effective_level.clone() {
-                    Some(level) => Some(level),
-                    None => Some(current(&self.settings.launch.thought_level_option)?),
-                },
-            )
-        } else {
-            (self.effective_base.clone(), self.effective_level.clone())
+                        format!("Antigravity did not advertise {id}"),
+                    )
+                })
         };
-        // ACP exposes no MCP inventory on any checked surface (the
-        // `session/new` / `session/load` results and `session/update`
-        // stream carry no server list), so the effective server set stays
-        // unknown (null, unverified) at readiness instead of echoing the
-        // requested entry. Proof that the Agent can reach swarm is
-        // behavioral: its tool calls through the session.
+        let model = selector(&launch.model_option)?;
+        let effort = selector(&launch.thought_level_option)?;
+        let mut thought_level = self.effective_level.clone();
+        let base_model = if self.effective_base.is_empty() {
+            if thought_level.is_none() {
+                thought_level = Some(effort.advertised_default()?);
+            }
+            model.advertised_default()?
+        } else {
+            self.effective_base.clone()
+        };
         Ok(json!({
             "protocol_version": init.protocol_version,
             "model": base_model,
@@ -434,8 +361,8 @@ impl AcpPlan for Plan {
 
     /// The exact ACP `McpServer` stdio entry for this generation's
     /// `session/new` / `session/load` call.
-    fn mcp_server_entry(&self) -> Result<Value> {
-        self.swarm_mcp.entry()
+    fn mcp(&self) -> Option<&eliot_plugin::acp::mcp::SwarmMcp> {
+        Some(&self.swarm_mcp)
     }
 
     fn mode(&self) -> Option<&str> {
@@ -566,81 +493,13 @@ pub(crate) fn resolve_configure_target(
     current_base: &str,
     current_level: Option<&str>,
 ) -> Result<ConfigureTarget> {
-    let args = args.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "Antigravity configure args must be a JSON object",
-        )
-    })?;
-    for key in args.keys() {
-        if !matches!(key.as_str(), "model" | "effort") {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("configure does not support {key}"),
-            ));
-        }
-    }
-    let requested_model = match args.get("model") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(model)) if !model.trim().is_empty() => Some(model.clone()),
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity configure requires a non-empty model",
-            ));
-        }
-    };
-    let efforts = crate::settings::load_or_defaults().dictionaries.efforts;
-    let requested_effort = match args.get("effort") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(effort)) if efforts.iter().any(|known| known == effort) => {
-            Some(effort.clone())
-        }
-        Some(Value::String(_)) => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!(
-                    "Antigravity configure effort {}",
-                    crate::profile_config::must_be(&efforts)
-                ),
-            ));
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity configure effort must be a string",
-            ));
-        }
-    };
-    if requested_model.is_none() && requested_effort.is_none() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Antigravity configure requires model and/or effort",
-        ));
-    }
-    let (base, suffix_level) = match requested_model.as_deref() {
-        Some(model) => translate_model(model),
-        None => (current_base.to_owned(), None),
-    };
-    if base.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Antigravity configure requires a non-empty model",
-        ));
-    }
-    let level = requested_effort
-        .clone()
-        .or(suffix_level)
-        .or_else(|| current_level.map(ToOwned::to_owned));
-    let effective_model = match level.as_deref() {
-        Some(level) => format!("{base}-{level}"),
-        None => base.clone(),
-    };
-    Ok(ConfigureTarget {
-        base,
-        level,
-        effective_model,
-    })
+    ConfigureTarget::resolve(
+        args,
+        current_base,
+        current_level,
+        &crate::settings::load_or_defaults().dictionaries.efforts,
+        Some(translate_model),
+    )
 }
 
 /// Translate a requested CLI model id into the ACP session vocabulary.

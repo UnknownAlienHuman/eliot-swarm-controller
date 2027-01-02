@@ -3,70 +3,39 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use eliot_core::{Error, ErrorCode, Result, TaskAttemptStartParams};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::native_cli::{
-    WORKER_SWARM_MCP_SERVER_NAME, require_agent_mcp_root, worker_swarm_mcp_args,
+    WORKER_SWARM_MCP_SERVER_NAME, unique_environment_value, worker_swarm_mcp_args,
 };
 
-/// Agent-scoped swarm MCP server offered to one ACP session through
-/// the ACP `session/new` / `session/load` `mcpServers` entries (official ACP
-/// v1 schema `schema/v1/schema.json`: stdio entries carry name, command,
-/// args and env, all required, and every Agent MUST support stdio).
-/// The command is the current Eliot executable with the Agent-bound data
-/// root; `--require-agent` enforces the scoped Agent identity and never
-/// falls back to Owner auth. The ACP stdio entry carries that identity in its
-/// per-session `env` list, so shell tools do not inherit it.
+use agent_client_protocol_schema::{EnvVariable, McpServer, McpServerStdio};
+
 pub struct SwarmMcp {
-    name: String,
-    command: PathBuf,
     data_dir: PathBuf,
-    environment: Vec<(OsString, OsString)>,
+    pub environment: Vec<(OsString, OsString)>,
     task_attempt: bool,
 }
 
 impl SwarmMcp {
-    pub fn require(
-        environment: &[(OsString, OsString)],
-        agent_id: &str,
-        generation: i64,
+    pub fn for_agent(
+        params: &crate::AgentStartParams,
+        env: &mut crate::session::TargetEnvironment,
     ) -> Result<Self> {
-        let data_dir = require_agent_mcp_root(
-            environment,
-            agent_id,
-            generation,
-            &format!(
-                "{} MCP requires the matching inherited Agent generation identity",
-                super::vendor::label()
-            ),
-            &format!(
-                "{} MCP requires the Agent-bound Eliot data root",
-                super::vendor::label()
-            ),
+        let agent = crate::session::agent_mcp_environment(
+            params.mcp_environment.as_ref(),
+            &params.agent_id,
+            params.generation,
+            super::vendor::label(),
         )?;
-        let command = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!(
-                    "could not locate the current Eliot executable for {} MCP",
-                    super::vendor::label()
-                ),
-            )
-        })?;
-        if !command.is_absolute() || !command.is_file() {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                format!(
-                    "the current Eliot executable for {} MCP is unavailable",
-                    super::vendor::label()
-                ),
-            ));
-        }
+        env.secrets.extend(agent.secrets);
+        // agent_mcp_environment already verified this identity and data root.
+        let data_dir = unique_environment_value(&agent.variables, "ELIOT_HOME")
+            .expect("verified MCP home")
+            .into();
         Ok(Self {
-            name: WORKER_SWARM_MCP_SERVER_NAME.to_owned(),
-            command,
             data_dir,
-            environment: environment.to_vec(),
+            environment: agent.variables,
             task_attempt: false,
         })
     }
@@ -82,18 +51,7 @@ impl SwarmMcp {
                 ),
             ));
         }
-        let command = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!(
-                    "could not locate Eliot for {} Task MCP",
-                    super::vendor::label()
-                ),
-            )
-        })?;
         Ok(Self {
-            name: WORKER_SWARM_MCP_SERVER_NAME.to_owned(),
-            command,
             data_dir,
             environment: [
                 ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
@@ -109,42 +67,27 @@ impl SwarmMcp {
         })
     }
 
-    /// A harness which also supports scoped CLI calls must give the shell
-    /// the same Attempt identity, never a fallback to the local Owner.
-    pub fn environment(&self) -> &[(OsString, OsString)] {
-        &self.environment
-    }
-
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
 
     /// The exact ACP `McpServer` stdio entry for `session/new` / `session/load`.
-    pub fn entry(&self) -> Result<Value> {
-        let command = self.command.to_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!(
-                    "{} MCP executable path is not UTF-8",
-                    super::vendor::label()
-                ),
-            )
-        })?;
-        let data_dir = self.data_dir.to_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("{} MCP data-root path is not UTF-8", super::vendor::label()),
-            )
-        })?;
-        Ok(json!({
-            "name": self.name,
-            "command": command,
-            "args": worker_swarm_mcp_args(data_dir, self.task_attempt),
-            "env": self.environment.iter().map(|(name, value)| json!({
-                "name": name.to_string_lossy(),
-                "value": value.to_string_lossy(),
-            })).collect::<Vec<_>>(),
-        }))
+    pub fn entry(&self) -> Result<McpServer> {
+        let command = std::env::current_exe()
+            .map_err(|_| Error::new(ErrorCode::PlatformIo, "Cannot locate Swarm MCP executable"))?;
+        let root = self
+            .data_dir
+            .to_str()
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "MCP data root is not UTF-8"))?;
+        let env = self
+            .environment
+            .iter()
+            .map(|(name, value)| EnvVariable::new(name.to_string_lossy(), value.to_string_lossy()))
+            .collect();
+        let entry = McpServerStdio::new(WORKER_SWARM_MCP_SERVER_NAME, command)
+            .args(worker_swarm_mcp_args(root, self.task_attempt).into())
+            .env(env);
+        Ok(McpServer::Stdio(entry))
     }
 }
 

@@ -28,41 +28,45 @@ use super::{
     hooks::HookServer,
     session::{DispatchOutcome, Session, unknown_steer},
     task,
-    vendor::{AcpVendor, OwnedNativeConfig, PlanInput, vendor},
+    vendor::{AcpPlan, AcpVendor, OwnedNativeConfig, PlanInput, vendor},
 };
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 // Preparation, native setup and admission share one start envelope.
 const START_ENVELOPE: Duration = Duration::from_secs(75);
+const BASE_VERBS: &[&str] = &[
+    "launch",
+    "resume",
+    "send",
+    "configure",
+    "interrupt",
+    "approve",
+    "deny",
+    "answer",
+    "stop",
+];
+const STEER_VERBS: &[&str] = &[
+    "launch",
+    "resume",
+    "send",
+    "configure",
+    "steer",
+    "interrupt",
+    "approve",
+    "deny",
+    "answer",
+    "stop",
+];
+
+use super::vendor::error;
 
 fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
     let verbs: &[&str] = if let Some(ext) = super::vendor::extensions() {
         ext.verbs
     } else if vendor().hooks.is_some() || super::vendor::settings().steer_mechanism.is_some() {
-        &[
-            "launch",
-            "resume",
-            "send",
-            "configure",
-            "steer",
-            "interrupt",
-            "approve",
-            "deny",
-            "answer",
-            "stop",
-        ]
+        STEER_VERBS
     } else {
-        &[
-            "launch",
-            "resume",
-            "send",
-            "configure",
-            "interrupt",
-            "approve",
-            "deny",
-            "answer",
-            "stop",
-        ]
+        BASE_VERBS
     };
     PluginManifest::per_agent(
         vendor().harness,
@@ -100,6 +104,32 @@ struct DeferredCompletion {
     generation: i64,
     verb: AgentCommandVerb,
     outcome: Result<Value>,
+}
+
+enum Reply {
+    Accepted,
+    Retired,
+    Closed,
+}
+
+impl Reply {
+    fn closed(self) -> bool {
+        matches!(self, Self::Closed)
+    }
+}
+
+async fn reply(plugin: &Plugin, client: &PeerClient, id: Value, outcome: Result<Value>) -> Reply {
+    if client
+        .respond(id, outcome, Instant::now() + TIMEOUT)
+        .await
+        .is_ok()
+    {
+        Reply::Accepted
+    } else if plugin.binding.is_some() && client.is_retired() {
+        Reply::Retired
+    } else {
+        Reply::Closed
+    }
 }
 
 /// Serve one ACP harness plugin over stdio.
@@ -172,15 +202,7 @@ async fn run_loop(
                 let evidence = if outage.is_ok() {
                     tokio::time::timeout_at(until, plugin.record_daemon_loss())
                         .await
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorCode::Unknown,
-                                format!(
-                                    "{} daemon-loss evidence timed out",
-                                    super::vendor::label()
-                                ),
-                            )
-                        })
+                        .map_err(|_| error(ErrorCode::Unknown, "daemon-loss evidence timed out"))
                         .and_then(|result| result)
                 } else {
                     Ok(())
@@ -189,20 +211,14 @@ async fn run_loop(
                     tokio::time::timeout_at(until, session.terminate(true))
                         .await
                         .map_err(|_| {
-                            Error::new(
-                                ErrorCode::Unknown,
-                                format!("{} daemon-loss cleanup timed out", super::vendor::label()),
-                            )
+                            error(ErrorCode::Unknown, "daemon-loss cleanup timed out")
                         })??;
                 }
                 outage?;
                 evidence?;
-                return Err(Error::new(
+                return Err(error(
                     ErrorCode::TransportClosed,
-                    format!(
-                        "{} Runtime daemon-loss deadline elapsed",
-                        super::vendor::label()
-                    ),
+                    "Runtime daemon-loss deadline elapsed",
                 ));
             }
             Next::NativeExit => {
@@ -226,20 +242,17 @@ async fn run_loop(
                     {
                         crate::SnapshotDispatch::Ready(result) => result,
                         crate::SnapshotDispatch::Preempted(next) => {
-                            let result = client
-                                .respond(
-                                    request.id,
-                                    Err(Error::new(
-                                        ErrorCode::Busy,
-                                        format!(
-                                            "{} snapshot was preempted by a host request",
-                                            super::vendor::label()
-                                        ),
-                                    )),
-                                    Instant::now() + TIMEOUT,
-                                )
-                                .await;
-                            if result.is_err() && !(plugin.binding.is_some() && client.is_retired())
+                            if reply(
+                                plugin,
+                                &client,
+                                request.id,
+                                Err(error(
+                                    ErrorCode::Busy,
+                                    "snapshot was preempted by a host request",
+                                )),
+                            )
+                            .await
+                            .closed()
                             {
                                 transport_closed = true;
                                 break;
@@ -255,24 +268,7 @@ async fn run_loop(
                 } else {
                     plugin.dispatch(&request, &client).await
                 };
-                match dispatch {
-                    Ok(DispatchOutcome::Immediate(result)) => {
-                        if client
-                            .respond(request.id, Ok(result), Instant::now() + TIMEOUT)
-                            .await
-                            .is_err()
-                        {
-                            if plugin.binding.is_some() && client.is_retired() {
-                                continue;
-                            }
-                            transport_closed = true;
-                            break;
-                        }
-                        if stopping {
-                            shutdown_requested = true;
-                            retirement = Some(Ok(()));
-                        }
-                    }
+                let outcome = match dispatch {
                     Ok(DispatchOutcome::Deferred(deferred)) => {
                         let request_id = request.id;
                         let sender = deferred_tx.clone();
@@ -302,42 +298,37 @@ async fn run_loop(
                                 })
                                 .await;
                         });
+                        continue;
                     }
-                    Err(error) => {
-                        if client
-                            .respond(request.id, Err(error), Instant::now() + TIMEOUT)
-                            .await
-                            .is_err()
-                        {
-                            if plugin.binding.is_some() && client.is_retired() {
-                                continue;
-                            }
-                            transport_closed = true;
-                            break;
-                        }
-                        if stopping {
-                            shutdown_requested = true;
-                        }
+                    Ok(DispatchOutcome::Immediate(value)) => Ok(value),
+                    Err(e) => Err(e),
+                };
+                let success = outcome.is_ok();
+                match reply(plugin, &client, request.id, outcome).await {
+                    Reply::Retired => continue,
+                    Reply::Closed => {
+                        transport_closed = true;
+                        break;
                     }
+                    Reply::Accepted if stopping => {
+                        shutdown_requested = true;
+                        retirement = success.then_some(Ok(()));
+                    }
+                    _ => (),
                 }
             }
             Next::Request(None) => break,
             Next::Deferred(Some(completion)) => {
-                deferred_count = deferred_count.saturating_sub(1);
+                deferred_count -= 1;
                 let outcome = plugin.settle_control(
                     completion.generation,
                     completion.verb,
                     completion.outcome,
                 );
-                if completion
-                    .peer
-                    .respond(completion.request_id, outcome, Instant::now() + TIMEOUT)
+                if reply(plugin, &completion.peer, completion.request_id, outcome)
                     .await
-                    .is_err()
+                    .closed()
                 {
-                    if plugin.binding.is_some() && completion.peer.is_retired() {
-                        continue;
-                    }
                     transport_closed = true;
                     break;
                 }
@@ -402,17 +393,14 @@ impl Plugin {
                 Some(read) => read(request.params.clone())
                     .await
                     .map(DispatchOutcome::Immediate),
-                None => Err(Error::new(
+                None => Err(error(
                     ErrorCode::Unsupported,
-                    format!("{} exposes no native quota readback", vendor().label),
+                    "exposes no native quota readback",
                 )),
             },
-            "profile.store" => Err(Error::new(
+            "profile.store" => Err(error(
                 ErrorCode::Unsupported,
-                format!(
-                    "{} exposes no verified metadata-only native-store readback",
-                    super::vendor::label()
-                ),
+                "exposes no verified metadata-only native-store readback",
             )),
             method @ ("native.archive" | "native.session_presence" | "model.list") => {
                 let value = if let Some(ext) = super::vendor::extensions() {
@@ -437,7 +425,7 @@ impl Plugin {
                 let params: crate::protocol::AgentModelsParams =
                     decode(&request.params, "Invalid session catalogue binding")?;
                 let models = self
-                    .bound(&params.agent_id, params.generation)?
+                    .bound(&params.agent_id, params.generation, None)?
                     .catalogue()
                     .await?;
                 Ok(DispatchOutcome::Immediate(json!(
@@ -474,47 +462,41 @@ impl Plugin {
                     &request.params,
                     &format!("Invalid {} command", super::vendor::label()),
                 )?;
-                validate_identity(
+                self.bound(
                     &params.agent_id,
                     params.generation,
-                    &params.command_id,
-                    super::vendor::label(),
-                )?;
-                self.bound(&params.agent_id, params.generation)?
-                    .command(params)
-                    .await
+                    Some(&params.command_id),
+                )?
+                .command(params)
+                .await
             }
             "agent.snapshot" => {
                 let params: AgentSnapshotParams = decode(
                     &request.params,
                     &format!("Invalid {} snapshot", super::vendor::label()),
                 )?;
-                validate_identity(
+                self.bound(
                     &params.agent_id,
                     params.generation,
-                    &params.command_id,
-                    super::vendor::label(),
-                )?;
-                self.bound(&params.agent_id, params.generation)?
-                    .snapshot(params)
-                    .await
-                    .map(DispatchOutcome::Immediate)
+                    Some(&params.command_id),
+                )?
+                .snapshot(params)
+                .await
+                .map(DispatchOutcome::Immediate)
             }
             "agent.stop" => {
                 let params: AgentStopParams = decode(
                     &request.params,
                     &format!("Invalid {} stop", super::vendor::label()),
                 )?;
-                validate_identity(
+                self.bound(
                     &params.agent_id,
                     params.generation,
-                    &params.command_id,
-                    super::vendor::label(),
-                )?;
-                self.bound(&params.agent_id, params.generation)?
-                    .stop(params)
-                    .await
-                    .map(DispatchOutcome::Immediate)
+                    Some(&params.command_id),
+                )?
+                .stop(params)
+                .await
+                .map(DispatchOutcome::Immediate)
             }
             "shutdown" => {
                 let settlement = if let Some(task) = &mut self.task {
@@ -527,12 +509,9 @@ impl Plugin {
                         || scope.attempt_id != task.scope.attempt_id
                         || scope.rev != task.scope.rev
                     {
-                        return Err(Error::new(
+                        return Err(error(
                             ErrorCode::ScopeMismatch,
-                            format!(
-                                "{} Task shutdown names another Attempt",
-                                super::vendor::label()
-                            ),
+                            "Task shutdown names another Attempt",
                         ));
                     }
                     let stop_result = task.session.task_stop(&scope.op_id).await;
@@ -546,10 +525,7 @@ impl Plugin {
                 settlement?;
                 Ok(DispatchOutcome::Immediate(json!({"state": "shutdown"})))
             }
-            _ => Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("{} method is unconnected", super::vendor::label()),
-            )),
+            _ => Err(error(ErrorCode::Unsupported, "method is unconnected")),
         }
     }
 
@@ -561,12 +537,7 @@ impl Plugin {
     ) -> Result<Value> {
         self.session
             .as_mut()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} session is no longer retained", super::vendor::label()),
-                )
-            })?
+            .ok_or_else(|| error(ErrorCode::Unknown, "session is no longer retained"))?
             .settle_control(generation, verb, outcome)
     }
 
@@ -613,16 +584,22 @@ impl Plugin {
         (vendor().native_delete)(params, initialized.credential.clone()).await
     }
 
-    fn bound(&mut self, agent: &str, generation: i64) -> Result<&mut Session> {
+    fn bound(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        command: Option<&str>,
+    ) -> Result<&mut Session> {
+        if let Some(command) = command {
+            validate_identity(agent, generation, command, super::vendor::label())?;
+        }
         self.initialized
             .as_ref()
             .ok_or_else(|| not_initialized(super::vendor::label()))?;
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                format!("{} session is not retained", super::vendor::label()),
-            )
-        })?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| error(ErrorCode::NotFound, "session is not retained"))?;
         validate_binding(
             &session.agent,
             session.generation,
@@ -640,12 +617,9 @@ impl Plugin {
         )?;
         let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::Invalid,
-                format!(
-                    "{} requires a private instance directory and credential",
-                    super::vendor::label()
-                ),
+                "requires a private instance directory and credential",
             ));
         }
         if let Some(config_file) = &params.config_file {
@@ -654,12 +628,9 @@ impl Plugin {
         super::vendor::load_settings()?;
         let instance_dir = PathBuf::from(&params.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::Invalid,
-                format!(
-                    "{} requires an existing absolute private instance directory",
-                    super::vendor::label()
-                ),
+                "requires an existing absolute private instance directory",
             ));
         }
         if let Some(existing) = &self.initialized {
@@ -668,12 +639,9 @@ impl Plugin {
                 || existing.store_root != params.store_root
                 || existing.credential != params.credential
             {
-                return Err(Error::new(
+                return Err(error(
                     ErrorCode::BadState,
-                    format!(
-                        "{} already belongs to another instance",
-                        super::vendor::label()
-                    ),
+                    "already belongs to another instance",
                 ));
             }
         } else {
@@ -693,12 +661,9 @@ impl Plugin {
             &format!("invalid {} Runtime start readback", super::vendor::label()),
         )?;
         if self.binding.as_ref() != Some(&offered) {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Runtime readback differs from its original start binding",
-                    super::vendor::label()
-                ),
+                "Runtime readback differs from its original start binding",
             ));
         }
         let Some(initialized) = &self.initialized else {
@@ -748,7 +713,7 @@ impl Plugin {
         if vendor().hooks.is_some() {
             super::hooks::hook_helper_path()?;
         }
-        plan.mcp_server_entry()?;
+        plan.mcp().map(|m| m.entry()).transpose()?;
         let program = Path::new(&plan.launch().program);
         if !crate::install::is_native_executable(program) {
             return Err(Error::new(
@@ -775,8 +740,6 @@ impl Plugin {
             .ok_or_else(|| not_initialized(super::vendor::label()))?;
         let credential = initialized.credential.clone();
         let instance_dir = PathBuf::from(&initialized.instance_dir);
-        // The daemon sends agent.start exactly once per freshly spawned
-        // plugin process: a bound or settled plugin never starts again.
         crate::session::ensure_fresh_start(
             self.session.is_some() || self.start.is_some(),
             vendor().label,
@@ -788,12 +751,9 @@ impl Plugin {
         let runtime_binding = if let Some(binding) = &self.binding {
             let offered = Binding::from(&params);
             if binding != &offered {
-                return Err(Error::new(
+                return Err(error(
                     ErrorCode::ScopeMismatch,
-                    format!(
-                        "{} Agent start differs from its Runtime binding",
-                        super::vendor::label()
-                    ),
+                    "Agent start differs from its Runtime binding",
                 ));
             }
             let journal = Journal::open(
@@ -803,21 +763,15 @@ impl Plugin {
             )
             .await?
             .ok_or_else(|| {
-                Error::new(
+                error(
                     ErrorCode::SourceIntegrity,
-                    format!(
-                        "{} Agent Runtime journal is missing",
-                        super::vendor::label()
-                    ),
+                    "Agent Runtime journal is missing",
                 )
             })?;
             let daemon = self.daemon.clone().ok_or_else(|| {
-                Error::new(
+                error(
                     ErrorCode::TransportClosed,
-                    format!(
-                        "{} Runtime attachment monitor is missing",
-                        super::vendor::label()
-                    ),
+                    "Runtime attachment monitor is missing",
                 )
             })?;
             Some((journal, daemon))
@@ -827,105 +781,55 @@ impl Plugin {
         if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
             sender.send_replace(limits);
         }
-        let hooks = match &vendor().hooks {
-            Some(hook_vendor) => {
-                let server = HookServer::bind().await?;
-                // The bundled skill stages from the daemon-owned copy resolved
-                // through the scoped integration environment; a missing copy
-                // fails the start rather than starting an Agent without it.
-                let data_dir = params
-                    .mcp_environment
-                    .as_ref()
-                    .and_then(serde_json::Value::as_object)
-                    .and_then(|environment| environment.get("ELIOT_HOME"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(std::path::PathBuf::from)
-                    .filter(|path| path.is_absolute() && path.is_dir())
-                    .ok_or_else(|| {
-                        eliot_core::Error::new(
-                            ErrorCode::NotAllowed,
-                            format!(
-                                "{} skill staging requires the Agent-bound Eliot data root",
-                                vendor().label
-                            ),
-                        )
-                    })?;
-                let config = (hook_vendor.stage)(&instance_dir, &workspace_path, &data_dir)
-                    .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-                Some((config, server))
-            }
-            None => None,
+        let hooks = if vendor().hooks.is_some() {
+            let data_dir = hook_data_root(&params)?;
+            stage_hooks(&instance_dir, &workspace_path, &data_dir).await?
+        } else {
+            None
         };
-        let mut plan = (vendor().plan)(PlanInput {
-            store_root: initialized.store_root.as_deref().map(Path::new),
-            params: &params,
-            credential: &credential,
-            hook_token: hooks.as_ref().map(|(_, server)| server.token()),
-            root: hook_root(hooks.as_ref(), &instance_dir),
-            task: None,
-        })?;
-        plan.prepare(deadline)
-            .await
-            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        let mcp_config = plan
-            .install_native_config(&instance_dir)
-            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        let (plan, mcp_config) = prepare_launch(
+            initialized,
+            &instance_dir,
+            &params,
+            &credential,
+            hooks.as_ref(),
+            None,
+            deadline,
+        )
+        .await?;
         // Latch before creating a native conversation: this generation
         // never starts a second process on retry.
         self.start = Some(());
-        match Session::spawn(&params, plan.as_ref(), peer, &credential, hooks, mcp_config).await {
-            Ok(session) => {
-                self.session = Some(session);
-                let session = self.session.as_mut().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        format!("{} session disappeared", super::vendor::label()),
-                    )
-                })?;
-                if let Some((journal, daemon)) = runtime_binding {
-                    session.bind_agent_journal(journal, daemon).await;
-                }
-                let result = session
-                    .start(
-                        plan.as_ref(),
-                        peer,
-                        &credential,
-                        params.owner_rules.as_deref(),
-                        deadline,
-                    )
-                    .await;
-                match result {
-                    Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
-                        if session.terminate(true).await.is_ok() {
-                            let error = crate::session::classify_start_failure(
-                                error,
-                                super::vendor::vendor().harness,
-                                "session",
-                            );
-                            let value = crate::session::failed_start_value(&params, error);
-                            Ok(value)
-                        } else {
-                            Err(Error::new(
-                                ErrorCode::Unknown,
-                                format!(
-                                    "{} start failed and owned cleanup is unconfirmed",
-                                    super::vendor::label()
-                                ),
-                            ))
-                        }
-                    }
-                    Err(_) if session.terminate(true).await.is_err() => Err(Error::new(
-                        ErrorCode::Unknown,
-                        format!(
-                            "{} start failed and owned cleanup is unconfirmed",
-                            super::vendor::label()
-                        ),
-                    )),
-                    other => other,
-                }
-            }
-            Err(error) => Err(error),
+        let session = self.session.insert(
+            Session::spawn(&params, plan.as_ref(), peer, &credential, hooks, mcp_config).await?,
+        );
+        if let Some((journal, daemon)) = runtime_binding {
+            session.bind_agent_journal(journal, daemon).await;
         }
+        let result = session
+            .start(
+                plan.as_ref(),
+                peer,
+                &credential,
+                params.owner_rules.as_deref(),
+                deadline,
+            )
+            .await;
+        let Err(start_error) = result else {
+            return result;
+        };
+        session.terminate(true).await.map_err(|_| {
+            error(
+                ErrorCode::Unknown,
+                "start failed and owned cleanup is unconfirmed",
+            )
+        })?;
+        if start_error.code == ErrorCode::NativeModelUnavailable {
+            let classified =
+                crate::session::classify_start_failure(start_error, vendor().harness, "session");
+            return Ok(crate::session::failed_start_value(&params, classified));
+        }
+        Err(start_error)
     }
 
     async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
@@ -937,12 +841,9 @@ impl Plugin {
         params.validate()?;
         let binding = Binding::from(&params.scope);
         if self.binding.as_ref() != Some(&binding) {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task start differs from its Runtime binding",
-                    super::vendor::label()
-                ),
+                "Task start differs from its Runtime binding",
             ));
         }
         if let Some(sender) = &self.deadlines {
@@ -957,12 +858,9 @@ impl Plugin {
             return task.start_receipt().await;
         }
         if self.session.is_some() || self.start.is_some() {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::BadState,
-                format!(
-                    "{} plugin already received an Agent start",
-                    super::vendor::label()
-                ),
+                "plugin already received an Agent start",
             ));
         }
         let initialized = self
@@ -977,47 +875,29 @@ impl Plugin {
             || !workspace_path.is_absolute()
             || !workspace_path.is_dir()
         {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task workspace or data root is unavailable",
-                    super::vendor::label()
-                ),
+                "Task workspace or data root is unavailable",
             ));
         }
-        let hooks = match &vendor().hooks {
-            Some(hook_vendor) => {
-                let server = HookServer::bind().await?;
-                let config = (hook_vendor.stage)(&instance_dir, &workspace_path, &data_dir)
-                    .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-                Some((config, server))
-            }
-            None => None,
-        };
+        let hooks = stage_hooks(&instance_dir, &workspace_path, &data_dir).await?;
         let mut agent_params =
             crate::session::task_launch_params(&params, &params.scope.attempt_id);
         agent_params.mcp_environment = Some(json!({"ELIOT_HOME": params.task_data_root}));
-        let mut plan = (vendor().plan)(PlanInput {
-            store_root: initialized.store_root.as_deref().map(Path::new),
-            params: &agent_params,
-            credential: &initialized.credential,
-            hook_token: hooks.as_ref().map(|(_, server)| server.token()),
-            root: hook_root(hooks.as_ref(), &instance_dir),
-            task: Some(&params),
-        })?;
-        plan.prepare(deadline)
-            .await
-            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        let mcp_config = plan
-            .install_native_config(&instance_dir)
-            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        let (plan, mcp_config) = prepare_launch(
+            initialized,
+            &instance_dir,
+            &agent_params,
+            &initialized.credential,
+            hooks.as_ref(),
+            Some(&params),
+            deadline,
+        )
+        .await?;
         let daemon = self.daemon.clone().ok_or_else(|| {
-            Error::new(
+            error(
                 ErrorCode::TransportClosed,
-                format!(
-                    "{} Task Runtime attachment monitor is missing",
-                    super::vendor::label()
-                ),
+                "Task Runtime attachment monitor is missing",
             )
         })?;
         let (source, publisher) = task::TaskSource::open(
@@ -1069,40 +949,7 @@ impl Plugin {
                 deadline,
             )
             .await?;
-        let native_scope = result
-            .get("native_scope")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    format!(
-                        "{} Task start did not prove its native scope",
-                        super::vendor::label()
-                    ),
-                )
-            })?
-            .to_owned();
-        let native_ref = result
-            .get("native_ref")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    format!(
-                        "{} Task start did not prove its native session",
-                        super::vendor::label()
-                    ),
-                )
-            })?
-            .to_owned();
-        let native = TaskNativeSession {
-            native_scope,
-            native_ref,
-        };
-        native.validate()?;
-        task.native = Some(native);
+        task.native = Some(task_native(&result)?);
         task.start_receipt().await
     }
 
@@ -1111,12 +958,9 @@ impl Plugin {
             return if method.ends_with("readback") {
                 Ok(Value::Null)
             } else {
-                Err(Error::new(
+                Err(error(
                     ErrorCode::BadState,
-                    format!(
-                        "{} Task has no retained native session",
-                        super::vendor::label()
-                    ),
+                    "Task has no retained native session",
                 ))
             };
         };
@@ -1131,12 +975,92 @@ impl Plugin {
             "task.initial_send" => task.send(raw).await,
             "task.initial_readback" => task.initial_readback(raw).await,
             "task.turn_control" => task.control(raw).await,
-            _ => Err(Error::new(
+            _ => Err(error(
                 ErrorCode::Unsupported,
-                format!("{} Task operation is unsupported", super::vendor::label()),
+                "Task operation is unsupported",
             )),
         }
     }
+}
+
+fn not_dispatched(error: Error) -> Error {
+    error.with_code(ErrorCode::NativeNotDispatched)
+}
+
+async fn stage_hooks(
+    instance_dir: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+) -> Result<Option<(Box<dyn OwnedNativeConfig>, HookServer)>> {
+    let Some(hook_vendor) = &vendor().hooks else {
+        return Ok(None);
+    };
+    let server = HookServer::bind().await?;
+    let config = (hook_vendor.stage)(instance_dir, workspace, data_dir).map_err(not_dispatched)?;
+    Ok(Some((config, server)))
+}
+
+fn hook_data_root(params: &AgentStartParams) -> Result<PathBuf> {
+    params
+        .mcp_environment
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|environment| environment.get("ELIOT_HOME"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .ok_or_else(|| {
+            error(
+                ErrorCode::NotAllowed,
+                "skill staging requires the Agent-bound Eliot data root",
+            )
+        })
+}
+
+async fn prepare_launch(
+    initialized: &InitializeParams,
+    instance_dir: &Path,
+    params: &AgentStartParams,
+    credential: &str,
+    hooks: Option<&(Box<dyn OwnedNativeConfig>, HookServer)>,
+    task: Option<&TaskAttemptStartParams>,
+    deadline: Instant,
+) -> Result<(Box<dyn AcpPlan>, Option<Box<dyn OwnedNativeConfig>>)> {
+    let mut plan = (vendor().plan)(PlanInput {
+        store_root: initialized.store_root.as_deref().map(Path::new),
+        params,
+        credential,
+        hook_token: hooks.map(|(_, server)| server.token()),
+        root: hook_root(hooks, instance_dir),
+        task,
+    })?;
+    plan.prepare(deadline).await.map_err(not_dispatched)?;
+    let mcp_config = plan
+        .install_native_config(instance_dir)
+        .map_err(not_dispatched)?;
+    Ok((plan, mcp_config))
+}
+
+fn task_native(result: &Value) -> Result<TaskNativeSession> {
+    let field = |key: &str, description: &str| -> Result<String> {
+        result
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::NativeReadback,
+                    format!("Task start did not prove its {description}"),
+                )
+            })
+    };
+    let native = TaskNativeSession {
+        native_scope: field("native_scope", "native scope")?,
+        native_ref: field("native_ref", "native session")?,
+    };
+    native.validate()?;
+    Ok(native)
 }
 
 /// The staged hook-discovery root, else the private instance directory.
@@ -1163,12 +1087,9 @@ fn runtime_journal_root(params: &InitializeParams) -> Result<&Path> {
         .map(Path::new)
         .filter(|path| path.is_absolute() && path.is_dir())
         .ok_or_else(|| {
-            Error::new(
+            error(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} Runtime store root is unavailable",
-                    super::vendor::label()
-                ),
+                "Runtime store root is unavailable",
             )
         })
 }

@@ -14,9 +14,9 @@ use eliot_plugin::{
     },
     native_transport::NativeLaunch,
     session::{
-        agent_mcp_environment, agent_resume_subject, ensure_no_start_input, frozen_start_profile,
-        frozen_start_program, frozen_start_workspace, optional_profile_text, split_provider_model,
-        target_environment, validate_source_plan,
+        agent_resume_subject, ensure_no_start_input, frozen_start_profile, frozen_start_program,
+        frozen_start_workspace, optional_profile_text, split_provider_model, target_environment,
+        validate_source_plan,
     },
     skill,
 };
@@ -40,7 +40,7 @@ struct Plan {
     config: Value,
     rules: Option<String>,
     swarm_root: PathBuf,
-    mcp: Value,
+    mcp: Option<SwarmMcp>,
     proof: Option<mcp::Proof>,
     mcp_policy: McpPolicy,
     task: bool,
@@ -181,21 +181,14 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
                 .to_ascii_uppercase()
                 .starts_with("ELIOT_")
         });
-        env.variables.extend_from_slice(bridge.environment());
+        env.variables.extend_from_slice(&bridge.environment);
         env.variables
             .push(("ELIOT_HOME".into(), t.task_data_root.clone().into()));
-        bridge.entry()?
+        Some(bridge)
     } else if audit {
-        Value::Null
+        None
     } else {
-        let bridge = agent_mcp_environment(
-            params.mcp_environment.as_ref(),
-            &params.agent_id,
-            params.generation,
-            LABEL,
-        )?;
-        env.secrets.extend(bridge.secrets);
-        SwarmMcp::require(&bridge.variables, &params.agent_id, params.generation)?.entry()?
+        Some(SwarmMcp::for_agent(params, &mut env)?)
     };
     let config = provider_config(model.as_deref(), provider.as_ref());
     let e = &settings.env;
@@ -320,7 +313,11 @@ impl AcpPlan for Plan {
                     fs::write(target.join(file), text).map_err(io)?;
                 }
                 if self.task || self.mcp_policy == McpPolicy::Minimal {
-                    self.proof = Some(mcp::Proof::issue(&mut self.mcp)?);
+                    self.proof = Some(mcp::Proof::issue(
+                        self.mcp
+                            .as_mut()
+                            .ok_or_else(|| invalid("Missing Swarm MCP server"))?,
+                    )?);
                 }
             }
             let context = ReaderContext {
@@ -388,8 +385,8 @@ impl AcpPlan for Plan {
     fn resume(&self) -> Option<&str> {
         self.resume.as_deref()
     }
-    fn mcp_server_entry(&self) -> Result<Value> {
-        Ok(self.mcp.clone())
+    fn mcp(&self) -> Option<&SwarmMcp> {
+        self.mcp.as_ref()
     }
     fn verify_mcp(&self, until: Instant) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {

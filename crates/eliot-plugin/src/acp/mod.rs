@@ -26,8 +26,7 @@ pub(crate) mod native {
     };
 }
 
-use eliot_core::{Error, ErrorCode, Result, SecretPolicy, StderrSnapshot};
-use serde::Serialize;
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 
@@ -35,13 +34,14 @@ use crate::{
     StderrView, harness_diagnostic,
     native_transport::{
         NativeLabels, NativeRpcError, NativeWriter, OutboundNotification, OutboundRequest,
-        OutboundResponse, OutboundResult, PendingCalls, PendingGuard, encode_frame,
+        OutboundResponse, OutboundResult, PendingCalls, encode_frame,
     },
 };
 
 /// ACP client for common JSON-RPC calls on a shared native transport.
 #[derive(Clone)]
-pub struct Client {
+pub(crate) struct Client {
+    fenced: frames::Fences,
     writer: NativeWriter,
     pending: PendingCalls,
     stderr: StderrView,
@@ -50,36 +50,14 @@ pub struct Client {
 }
 
 /// A request registered for response correlation before native I/O starts.
-pub struct PreparedRequest {
+pub(crate) struct PreparedRequest {
     pub id: String,
     pub method: String,
     pub encoded: String,
 }
 
 impl Client {
-    pub fn new(
-        writer: NativeWriter,
-        pending: PendingCalls,
-        stderr: StderrView,
-        policy: SecretPolicy,
-        labels: NativeLabels,
-    ) -> Self {
-        Self {
-            writer,
-            pending,
-            stderr,
-            policy,
-            labels,
-        }
-    }
-
     pub fn prepare_request(&self, method: &str, params: Value) -> Result<PreparedRequest> {
-        if method.trim().is_empty() || !params.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "ACP call requires a method and object params",
-            ));
-        }
         let id = self.pending.mint_id()?;
         let encoded = encode_frame(
             self.labels.server,
@@ -97,13 +75,6 @@ impl Client {
         })
     }
 
-    pub fn register_response(&self, request: &PreparedRequest) -> PendingGuard {
-        let (guard, _receiver) =
-            self.pending
-                .insert(request.id.clone(), &request.method, request.encoded.len());
-        guard
-    }
-
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         let PreparedRequest {
             id,
@@ -111,10 +82,8 @@ impl Client {
             encoded,
         } = self.prepare_request(method, params)?;
         let (_call_guard, response_rx) = self.pending.insert(id, &method, encoded.len());
-        self.writer
-            .send(encoded, deadline)
+        self.send(encoded, deadline)
             .await
-            .map_err(|error| self.diagnostic_error(error))
             .map_err(|error| dispatch_error(&method, error))?;
         timeout_at(deadline, response_rx)
             .await
@@ -138,12 +107,6 @@ impl Client {
         params: Option<Value>,
         deadline: Instant,
     ) -> Result<()> {
-        if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "ACP notification has invalid method or params",
-            ));
-        }
         let encoded = encode_frame(
             self.labels.server,
             &OutboundNotification {
@@ -156,12 +119,6 @@ impl Client {
     }
 
     pub async fn respond(&self, id: Value, result: Value, deadline: Instant) -> Result<()> {
-        if !result.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "ACP response result must be an object",
-            ));
-        }
         let encoded = encode_frame(
             self.labels.server,
             &OutboundResult {
@@ -173,7 +130,7 @@ impl Client {
         self.send(encoded, deadline).await
     }
 
-    pub async fn reject(
+    pub async fn reject_unsupported_request(
         &self,
         id: Value,
         method: &str,
@@ -196,12 +153,8 @@ impl Client {
         self.send(encoded, deadline).await
     }
 
-    pub fn stderr_snapshot(&self) -> StderrSnapshot {
-        self.stderr.snapshot()
-    }
-
     pub fn diagnostic_error(&self, error: Error) -> Error {
-        harness_diagnostic(error, &self.policy, Some(self.stderr_snapshot()))
+        harness_diagnostic(error, &self.policy, Some(self.stderr.snapshot()))
     }
 
     pub async fn send(&self, encoded: String, deadline: Instant) -> Result<()> {
@@ -217,23 +170,6 @@ impl Client {
             .await
             .map_err(|error| self.diagnostic_error(error))
     }
-}
-
-/// ACP v1 initialize request fields shared by negotiated adapters.
-#[derive(Serialize)]
-pub struct InitializeParams<'a> {
-    #[serde(rename = "protocolVersion")]
-    pub protocol_version: u64,
-    #[serde(rename = "clientCapabilities")]
-    pub client_capabilities: Value,
-    #[serde(rename = "clientInfo")]
-    pub client_info: ClientInfo<'a>,
-}
-
-#[derive(Serialize)]
-pub struct ClientInfo<'a> {
-    pub name: &'a str,
-    pub version: &'a str,
 }
 
 /// ACP initialize result. Authentication methods are intentionally omitted.
@@ -339,39 +275,31 @@ pub struct SessionResult {
     pub config_options: Option<Vec<ConfigOption>>,
 }
 
-/// Common fields for an ACP `session/new` request.
-#[derive(Serialize)]
-pub struct SessionNewParams {
-    pub cwd: Value,
-    #[serde(rename = "mcpServers")]
-    pub mcp_servers: Vec<Value>,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
+impl SessionResult {
+    pub fn selector(&self, id: &str, category: &str, kind: &str) -> Result<Option<&ConfigOption>> {
+        let option = self.config_options.iter().flatten().find(|o| o.id == id);
+        if option.is_some_and(|o| o.category.as_deref() != Some(category) || o.kind != kind) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!("Wrong ACP selector type for {id}"),
+            ));
+        }
+        Ok(option)
+    }
 }
 
-/// Common fields for an ACP `session/load` request.
-#[derive(Serialize)]
-pub struct SessionLoadParams {
-    pub cwd: Value,
-    #[serde(rename = "mcpServers")]
-    pub mcp_servers: Vec<Value>,
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
-
-/// ACP session/resume request fields. The response does not replay history;
-/// callers bind the exact retained session id from this request.
-#[derive(Serialize)]
-pub struct SessionResumeParams {
-    pub cwd: Value,
-    #[serde(rename = "mcpServers")]
-    pub mcp_servers: Vec<Value>,
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
+impl ConfigOption {
+    pub fn advertised_default(&self) -> Result<String> {
+        self.current_value_str()
+            .filter(|id| !id.trim().is_empty() && self.option_values().iter().any(|(v, _)| v == id))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!("No advertised default for ACP {}", self.id),
+                )
+            })
+    }
 }
 
 /// ACP `session/load` omits sessionId. The caller retains its correlated id.
@@ -388,7 +316,7 @@ pub struct LoadSessionResult {
 /// A standalone image data URI in the input becomes an ACP image block.
 /// Never interpret a path or fetch a URL on behalf of the sender.
 pub(crate) fn prompt_params(session_id: &str, text: &str, images: bool) -> Value {
-    use serde_json::json;
+    use agent_client_protocol_schema::{ContentBlock, ImageContent, PromptRequest};
     let mut prompt = Vec::new();
     let mut start = 0;
     if images && text.contains("data:image/") {
@@ -405,17 +333,17 @@ pub(crate) fn prompt_params(session_id: &str, text: &str, images: bool) -> Value
                 && !data.contains(char::is_whitespace)
             {
                 if start < offset {
-                    prompt.push(json!({"type":"text","text":&text[start..offset]}));
+                    prompt.push(text[start..offset].into());
                 }
-                prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+                prompt.push(ContentBlock::Image(ImageContent::new(data, mime)));
                 start = end;
             }
         }
     }
     if start < text.len() || prompt.is_empty() {
-        prompt.push(json!({"type":"text","text":&text[start..]}));
+        prompt.push(text[start..].into());
     }
-    json!({"sessionId":session_id,"prompt":prompt})
+    serde_json::json!(PromptRequest::new(session_id.to_owned(), prompt))
 }
 
 fn dispatch_error(method: &str, error: Error) -> Error {
@@ -427,11 +355,6 @@ fn dispatch_error(method: &str, error: Error) -> Error {
             format!("ACP {method} dispatch outcome is unknown"),
         )
     }
-}
-
-/// Encode one ACP value using the same bounded native framing as its writer.
-pub fn encode<T: Serialize>(server: &'static str, message: &T) -> Result<String> {
-    encode_frame(server, message)
 }
 
 #[cfg(test)]

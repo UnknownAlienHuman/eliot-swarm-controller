@@ -6,7 +6,7 @@ use eliot_plugin::{
         InitializeResult,
         vendor::{
             AcpPlan, AcpSettings, AcpVendor, BoxFuture, Checkpoints, ConfigureTarget, FutureExt,
-            HookVendor, PlanInput, RuntimeQuota,
+            HookStop, HookVendor, PlanInput, RuntimeQuota,
         },
     },
     native_transport::{NativeLabels, NativeLaunch},
@@ -39,7 +39,25 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     hooks: Some(HookVendor {
         checkpoints,
         stage: crate::hook_config::stage,
-        stop_outcome,
+        stop: |input, policy| {
+            let reason = input
+                .termination_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("unknown");
+            let native_status = policy.redact_bounded(reason, 64);
+            let error = input
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| json!({"message":policy.redact_bounded(s,2048),"truncated":s.len()>2048}));
+            HookStop {
+                outcome: stop_outcome(&native_status, error.is_some()),
+                native_status,
+                error,
+            }
+        },
     }),
     settings: driver_settings,
 };
@@ -135,27 +153,13 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
     }
     let protocol = crate::settings::load_or_defaults().protocol;
     let reason = reason.to_ascii_uppercase();
-    if protocol
-        .stop_success_reasons
-        .iter()
-        .any(|known| known == &reason)
-    {
+    if protocol.stop_success_reasons.contains(&reason) {
         TurnOutcome::Success
-    } else if protocol
-        .stop_interrupted_reasons
-        .iter()
-        .any(|known| known == &reason)
-    {
-        TurnOutcome::Interrupted
-    } else if protocol
-        .stop_failure_reasons
-        .iter()
-        .any(|known| known == &reason)
+    } else if !protocol.stop_interrupted_reasons.contains(&reason)
+        && protocol.stop_failure_reasons.contains(&reason)
     {
         TurnOutcome::Failure
     } else {
-        // A custom hook or injected response may end execution without
-        // establishing whether the work completed.
         TurnOutcome::Interrupted
     }
 }

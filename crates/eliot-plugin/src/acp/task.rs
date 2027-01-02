@@ -6,23 +6,32 @@ use crate::{
         journal::{self, Journal},
         task_source::{self, TaskPublisher},
     },
+    session::decode,
 };
 use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{
-    CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskNativeSession,
+    CommandScope, ErrorCode, NativeEvent, Result, SecretPolicy, TaskAttemptInitialSendParams,
+    TaskNativeSession,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 use tokio::{sync::watch, task::JoinHandle};
+
+use super::vendor::error;
+
+struct TaskScopes {
+    rev: i64,
+    inputs: HashMap<String, CommandScope>,
+    turns: HashMap<String, CommandScope>,
+}
 
 #[derive(Clone)]
 pub(crate) struct TaskSource {
     scope: CommandScope,
-    input_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
-    turn_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
-    current_rev: Arc<Mutex<i64>>,
+    scopes: Arc<Mutex<TaskScopes>>,
     publisher: TaskPublisher,
     secrets: SecretPolicy,
 }
@@ -40,9 +49,9 @@ impl TaskSource {
         let journal = Journal::open(binding.path(root)?, binding, false)
             .await?
             .ok_or_else(|| {
-                Error::new(
+                error(
                     ErrorCode::SourceIntegrity,
-                    format!("{} Task Runtime journal is missing", super::vendor::label()),
+                    "Task Runtime journal is missing",
                 )
             })?;
         let (source_publisher, publisher) = TaskPublisher::start(
@@ -53,11 +62,14 @@ impl TaskSource {
             super::host::TIMEOUT,
             super::vendor::label(),
         );
+        let rev = scope.rev;
         let source = Self {
-            current_rev: Arc::new(Mutex::new(scope.rev)),
+            scopes: Arc::new(Mutex::new(TaskScopes {
+                rev,
+                inputs: HashMap::new(),
+                turns: HashMap::new(),
+            })),
             scope,
-            input_scopes: Arc::new(Mutex::new(HashMap::new())),
-            turn_scopes: Arc::new(Mutex::new(HashMap::new())),
             publisher: source_publisher,
             secrets: SecretPolicy::new([credential, task_credential]),
         };
@@ -93,109 +105,63 @@ impl TaskSource {
         command: Option<&str>,
         turn: Option<&str>,
     ) -> Result<CommandScope> {
-        if let Some(command) = command
-            && let Some(scope) = self
-                .input_scopes
-                .lock()
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        format!("{} Task input scope is unavailable", super::vendor::label()),
-                    )
-                })?
-                .get(command)
-                .cloned()
-        {
-            return Ok(scope);
+        if command.is_none() && turn.is_none() {
+            return Ok(self.scope.clone());
         }
-        if let Some(turn) = turn
-            && let Some(scope) = self
-                .turn_scopes
-                .lock()
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        format!("{} Task turn scope is unavailable", super::vendor::label()),
-                    )
-                })?
-                .get(turn)
-                .cloned()
-        {
-            return Ok(scope);
-        }
-        if command.is_some() || turn.is_some() {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                format!(
-                    "{} Task event has no exact input scope binding",
-                    super::vendor::label()
-                ),
-            ));
-        }
-        Ok(self.scope.clone())
+        let scopes = self.lock()?;
+        command
+            .and_then(|command| scopes.inputs.get(command))
+            .or_else(|| turn.and_then(|turn| scopes.turns.get(turn)))
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::SourceIntegrity,
+                    "Task event has no exact input scope binding",
+                )
+            })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, TaskScopes>> {
+        self.scopes
+            .lock()
+            .map_err(|_| error(ErrorCode::SourceIntegrity, "Task scope is unavailable"))
+    }
+
+    fn current_rev(&self) -> Result<i64> {
+        Ok(self.lock()?.rev)
+    }
+
+    fn same_attempt(&self, scope: &CommandScope) -> bool {
+        scope.task == self.scope.task
+            && scope.r#gen == self.scope.r#gen
+            && scope.attempt_id == self.scope.attempt_id
     }
 
     fn register_input(&self, operation_id: &str, scope: &CommandScope) -> Result<()> {
         scope.validate()?;
-        if scope.task != self.scope.task
-            || scope.r#gen != self.scope.r#gen
-            || scope.attempt_id != self.scope.attempt_id
-        {
-            return Err(Error::new(
+        if !self.same_attempt(scope) {
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task input does not name this Attempt",
-                    super::vendor::label()
-                ),
+                "Task input does not name this Attempt",
             ));
         }
-        self.input_scopes
-            .lock()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!("{} Task input scope is unavailable", super::vendor::label()),
-                )
-            })?
+        self.lock()?
+            .inputs
             .insert(operation_id.to_owned(), scope.clone());
         Ok(())
     }
 
     fn confirm_turn(&self, scope: &CommandScope, operation_id: &str, turn_id: &str) -> Result<()> {
-        let mut revision = self.current_rev.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                format!("{} Task revision is unavailable", super::vendor::label()),
-            )
-        })?;
-        if scope.rev < *revision {
-            return Err(Error::new(
+        let mut scopes = self.lock()?;
+        if scope.rev < scopes.rev {
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task input revision is older than the acknowledged revision",
-                    super::vendor::label()
-                ),
+                "Task input revision is older than the acknowledged revision",
             ));
         }
-        self.turn_scopes
-            .lock()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!("{} Task turn scope is unavailable", super::vendor::label()),
-                )
-            })?
-            .insert(turn_id.to_owned(), scope.clone());
-        self.input_scopes
-            .lock()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!("{} Task input scope is unavailable", super::vendor::label()),
-                )
-            })?
-            .insert(operation_id.to_owned(), scope.clone());
-        *revision = scope.rev;
+        scopes.turns.insert(turn_id.to_owned(), scope.clone());
+        scopes.inputs.insert(operation_id.to_owned(), scope.clone());
+        scopes.rev = scope.rev;
         Ok(())
     }
 
@@ -205,23 +171,14 @@ impl TaskSource {
         turn_id: &str,
     ) -> Result<()> {
         let scope = self
-            .input_scopes
-            .lock()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    format!("{} Task input scope is unavailable", super::vendor::label()),
-                )
-            })?
+            .lock()?
+            .inputs
             .get(&corrections.operation_id)
             .cloned()
             .ok_or_else(|| {
-                Error::new(
+                error(
                     ErrorCode::SourceIntegrity,
-                    format!(
-                        "{} correction scope was not registered",
-                        super::vendor::label()
-                    ),
+                    "correction scope was not registered",
                 )
             })?;
         self.publisher
@@ -263,97 +220,64 @@ impl Drop for TaskRuntime {
 
 impl TaskRuntime {
     pub(crate) fn readback(&self, scope: &CommandScope) -> Result<Value> {
-        if scope == &self.scope {
-            self.native
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .map(|value| value.unwrap_or(Value::Null))
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        format!(
-                            "{} Task session readback could not be encoded",
-                            super::vendor::label()
-                        ),
-                    )
-                })
-        } else {
-            Ok(Value::Null)
+        if scope != &self.scope {
+            return Ok(Value::Null);
         }
+        serde_json::to_value(&self.native).map_err(|_| {
+            error(
+                ErrorCode::Internal,
+                "Task session readback could not be encoded",
+            )
+        })
     }
 
     pub(crate) async fn start_receipt(&self) -> Result<Value> {
         self.source.require_settled().await?;
         if self.native.is_none() {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::Unknown,
-                format!(
-                    "{} Task session start outcome is unknown",
-                    super::vendor::label()
-                ),
+                "Task session start outcome is unknown",
             ));
         }
         self.readback(&self.scope)
     }
 
     pub(crate) async fn send(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskAttemptInitialSendParams =
-            serde_json::from_value(raw.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    format!("invalid {} Task input", super::vendor::label()),
-                )
-            })?;
+        let params: TaskAttemptInitialSendParams = decode(
+            raw,
+            &format!("invalid {} Task input", super::vendor::label()),
+        )?;
         params.validate()?;
-        let current_rev = *self.source.current_rev.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                format!("{} Task scope is unavailable", super::vendor::label()),
-            )
-        })?;
-        if params.scope.task != self.scope.task
-            || params.scope.r#gen != self.scope.r#gen
-            || params.scope.attempt_id != self.scope.attempt_id
+        let current_rev = self.source.current_rev()?;
+        if !self.source.same_attempt(&params.scope)
             || (params.scope.rev > current_rev && params.corrections.is_none())
         {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task input differs from its current Attempt revision",
-                    super::vendor::label()
-                ),
+                "Task input differs from its current Attempt revision",
             ));
         }
         if params.config.effort_override.is_some() {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::Unsupported,
-                format!(
-                    "{} Task detector steer is unsupported",
-                    super::vendor::label()
-                ),
+                "Task detector steer is unsupported",
             ));
         }
         let digest = journal::digest(raw)?;
         let operation_id = params
             .next_turn_op_id
             .as_deref()
-            .or_else(|| {
-                params
-                    .corrections
-                    .as_ref()
-                    .map(|input| input.operation_id.as_str())
-            })
+            .or(params
+                .corrections
+                .as_ref()
+                .map(|input| input.operation_id.as_str()))
             .unwrap_or(&params.scope.op_id)
             .to_owned();
         if let Some(previous) = self.initial_send.get(&operation_id) {
             if previous.digest != digest || previous.scope != params.scope {
-                return Err(Error::new(
+                return Err(error(
                     ErrorCode::IdConflict,
-                    format!(
-                        "{} Task input ID was reused with different content",
-                        super::vendor::label()
-                    ),
+                    "Task input ID was reused with different content",
                 ));
             }
             let turn_id = match &previous.turn_id {
@@ -362,25 +286,14 @@ impl TaskRuntime {
                     .session
                     .task_read_turn(&operation_id)
                     .await
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            format!(
-                                "{} Task input outcome is unresolved",
-                                super::vendor::label()
-                            ),
-                        )
-                    })?,
+                    .ok_or_else(|| error(ErrorCode::Unknown, "Task input outcome is unresolved"))?,
             };
             return self.confirm_input(&operation_id, turn_id).await;
         }
         if params.scope.rev < current_rev {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::StaleRevision,
-                format!(
-                    "{} Task input revision is older than the acknowledged revision",
-                    super::vendor::label()
-                ),
+                "Task input revision is older than the acknowledged revision",
             ));
         }
         self.source
@@ -388,18 +301,15 @@ impl TaskRuntime {
             .await
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         if !self.session.task_is_idle().await {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::NativeNotDispatched,
-                format!("{} Task session is not proven idle", super::vendor::label()),
+                "Task session is not proven idle",
             ));
         }
         if params.previous_turn_id.as_deref() != self.current_turn.as_deref() {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::NativeNotDispatched,
-                format!(
-                    "{} Task input does not follow the exact retained turn boundary",
-                    super::vendor::label()
-                ),
+                "Task input does not follow the exact retained turn boundary",
             ));
         }
         self.initial_send.insert(
@@ -429,12 +339,9 @@ impl TaskRuntime {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
-                Error::new(
+                error(
                     ErrorCode::NativeReadback,
-                    format!(
-                        "{} Task input omitted its turn identity",
-                        super::vendor::label()
-                    ),
+                    "Task input omitted its turn identity",
                 )
             })?
             .to_owned();
@@ -457,31 +364,19 @@ impl TaskRuntime {
     }
 
     pub(crate) async fn control(&mut self, raw: &Value) -> Result<Value> {
-        let command: TaskTurnCommand = serde_json::from_value(raw.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("invalid {} Task turn control", super::vendor::label()),
-            )
-        })?;
+        let command: TaskTurnCommand = decode(
+            raw,
+            &format!("invalid {} Task turn control", super::vendor::label()),
+        )?;
         command.validate()?;
-        let current_rev = *self.source.current_rev.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                format!("{} Task revision is unavailable", super::vendor::label()),
-            )
-        })?;
-        if command.scope.task != self.scope.task
-            || command.scope.r#gen != self.scope.r#gen
-            || command.scope.attempt_id != self.scope.attempt_id
+        let current_rev = self.source.current_rev()?;
+        if !self.source.same_attempt(&command.scope)
             || command.scope.rev != current_rev
             || command.runtime_id != self.scope.op_id
         {
-            return Err(Error::new(
+            return Err(error(
                 ErrorCode::ScopeMismatch,
-                format!(
-                    "{} Task control names another Runtime",
-                    super::vendor::label()
-                ),
+                "Task control names another Runtime",
             ));
         }
         let state = match command.action {
@@ -538,12 +433,10 @@ impl TaskRuntime {
             op_id: String,
             previous_turn_id: String,
         }
-        let request: Request = serde_json::from_value(raw.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("invalid {} Task input readback", super::vendor::label()),
-            )
-        })?;
+        let request: Request = decode(
+            raw,
+            &format!("invalid {} Task input readback", super::vendor::label()),
+        )?;
         if request.scope != self.scope || request.op_id != self.scope.op_id {
             return Ok(Value::Null);
         }

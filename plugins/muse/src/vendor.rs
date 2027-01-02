@@ -210,7 +210,7 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
             settings.launch.shell_identity_disabled_value.clone().into(),
         ));
         if profile.get("pass_agent_identity_to_shell") != Some(&Value::Bool(false)) {
-            env.variables.extend_from_slice(mcp.environment());
+            env.variables.extend_from_slice(&mcp.environment);
             env.variables.push((
                 settings.launch.eliot_home_env.clone().into(),
                 task.task_data_root.clone().into(),
@@ -385,8 +385,8 @@ impl AcpPlan for Plan {
     fn mode(&self) -> Option<&str> {
         self.approval.as_deref()
     }
-    fn mcp_server_entry(&self) -> Result<Value> {
-        self.mcp.entry()
+    fn mcp(&self) -> Option<&SwarmMcp> {
+        Some(&self.mcp)
     }
     fn install_native_config(
         &self,

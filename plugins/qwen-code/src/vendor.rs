@@ -70,7 +70,8 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
                 "Qwen Code cli-entry.js beside the pinned runtime is unavailable",
             )
         })?;
-        let profile = eliot_plugin::acp::env::reader_environment(&snapshot)?.variables;
+        let env = eliot_plugin::acp::env::reader_environment(&snapshot)?;
+        let profile = env.variables;
         let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
             a.to_string_lossy()
                 .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -81,23 +82,24 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
             .collect();
         environment.extend(profile);
         let mut probe_args = vec![entry.into_os_string()];
-        probe_args.extend(
-            settings
-                .models
-                .args
-                .iter()
-                .map(|arg| std::ffi::OsString::from(arg.as_str())),
-        );
-        let replies = eliot_plugin::acp::probe::exchange(
-            program.as_os_str(),
-            &probe_args,
-            &environment,
-            &std::env::temp_dir(),
-            &[(settings.models.method.as_str(), json!({}))],
-            "Qwen Code",
+        probe_args.extend(settings.models.args.iter().map(std::ffi::OsString::from));
+        let launch = eliot_plugin::native_transport::NativeLaunch {
+            program: program.into_os_string(),
+            args: probe_args,
+            environment,
+            cwd: std::env::temp_dir(),
+        };
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (mut reader, _) = eliot_plugin::acp::probe::connect(
+            launch,
+            eliot_core::SecretPolicy::new(env.secrets),
+            until,
         )
         .await?;
-        let providers = replies.first().cloned().unwrap_or(Value::Null);
+        let providers = reader
+            .call(&settings.models.method, json!({}), until)
+            .await?;
+        let _ = reader.close(until).await;
         let mut models = Vec::new();
         for provider in providers["providers"].as_array().into_iter().flatten() {
             for model in provider["models"].as_array().into_iter().flatten() {

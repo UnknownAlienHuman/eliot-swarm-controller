@@ -61,7 +61,7 @@ pub trait AcpPlan: Send + Sync {
         None
     }
     /// The exact ACP `McpServer` stdio entry for session setup.
-    fn mcp_server_entry(&self) -> Result<Value>;
+    fn mcp(&self) -> Option<&super::mcp::SwarmMcp>;
     /// A required bridge can finish connecting after the native session reply.
     fn verify_mcp(&self, _until: tokio::time::Instant) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
@@ -136,14 +136,7 @@ impl PlanInput<'_> {
             env.secrets.push(task.task_credential.clone());
             SwarmMcp::for_task(task)?
         } else {
-            let agent = session::agent_mcp_environment(
-                params.mcp_environment.as_ref(),
-                &params.agent_id,
-                params.generation,
-                label(),
-            )?;
-            env.secrets.extend(agent.secrets);
-            SwarmMcp::require(&agent.variables, &params.agent_id, params.generation)?
+            SwarmMcp::for_agent(params, &mut env)?
         };
         env.secrets.push(self.credential.to_owned());
         env.secrets.extend(self.hook_token.map(str::to_owned));
@@ -184,6 +177,69 @@ pub struct ConfigureTarget {
     pub effective_model: String,
 }
 
+type SplitModel = fn(&str) -> (String, Option<String>);
+
+impl ConfigureTarget {
+    pub fn resolve(
+        args: &Value,
+        current: &str,
+        effort: Option<&str>,
+        levels: &[String],
+        split: Option<SplitModel>,
+    ) -> Result<Self> {
+        let invalid = || {
+            Error::new(
+                ErrorCode::Invalid,
+                "Configure requires a model or supported effort",
+            )
+        };
+        let fields = args.as_object().ok_or_else(invalid)?;
+        if let Some(key) = fields
+            .keys()
+            .find(|k| !matches!(k.as_str(), "model" | "effort"))
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("configure does not support {key}"),
+            ));
+        }
+        let field = |name: &str| {
+            fields
+                .get(name)
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().ok_or_else(invalid))
+                .transpose()
+        };
+        let model = field("model")?;
+        let requested = field("effort")?;
+        if model.is_none() && requested.is_none()
+            || requested.is_some_and(|v| !levels.iter().any(|l| l == v))
+        {
+            return Err(invalid());
+        }
+        let (base, suffix) = match (model, split) {
+            (Some(id), Some(split)) => split(id),
+            _ => (model.unwrap_or(current).to_owned(), None),
+        };
+        if base.trim().is_empty() {
+            return Err(invalid());
+        }
+        let level = requested
+            .or(suffix.as_deref())
+            .or(effort)
+            .map(str::to_owned);
+        let effective_model = match (&level, split) {
+            (Some(level), Some(_)) => format!("{base}-{level}"),
+            _ => base.clone(),
+        };
+        Ok(Self {
+            base,
+            level,
+            effective_model,
+        })
+    }
+}
+
 /// Confirms a text quota warning against structured native evidence.
 pub trait RuntimeQuota: Send + Sync {
     fn confirm_exhaustion<'a>(
@@ -194,6 +250,13 @@ pub trait RuntimeQuota: Send + Sync {
 
 /// Reads newly completed checkpoint steps in this run's transcript.
 pub type Checkpoints = Box<dyn FnMut() -> Vec<u64> + Send + Sync>;
+
+#[derive(Debug)]
+pub struct HookStop {
+    pub outcome: TurnOutcome,
+    pub native_status: String,
+    pub error: Option<Value>,
+}
 
 /// Vendor command hooks: the native CLI runs the Eliot helper on its
 /// `PreInvocation` and `Stop` events, and the helper queries the plugin over
@@ -207,7 +270,7 @@ pub struct HookVendor {
         data_dir: &Path,
     ) -> Result<Box<dyn OwnedNativeConfig>>,
     /// Map a native `Stop` reason to a turn outcome.
-    pub stop_outcome: fn(reason: &str, has_error: bool) -> TurnOutcome,
+    pub stop: fn(&super::hooks::HookInput, &SecretPolicy) -> HookStop,
 }
 
 /// Native vocabulary the shared ACP driver reads from the plugin settings.
@@ -340,6 +403,10 @@ pub fn settings() -> &'static AcpSettings {
     SETTINGS
         .get()
         .expect("ACP vendor settings are loaded at initialize")
+}
+
+pub(crate) fn error(code: ErrorCode, message: impl std::fmt::Display) -> Error {
+    Error::new(code, format!("{} {message}", label()))
 }
 
 /// The vendor's display name.

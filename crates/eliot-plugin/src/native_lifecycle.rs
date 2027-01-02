@@ -49,67 +49,6 @@ pub fn run_plugin_entry<F: Future>(entry: F) -> Result<F::Output> {
     result
 }
 
-/// Fence an observed native Stop to its exact turn and ordered readback.
-/// Runtime retirement still requires owned process exit and stream drain.
-pub struct OrderedStop<T> {
-    observed: Option<(String, T)>,
-    barrier: Option<String>,
-}
-
-impl<T> Default for OrderedStop<T> {
-    fn default() -> Self {
-        Self {
-            observed: None,
-            barrier: None,
-        }
-    }
-}
-
-impl<T> OrderedStop<T> {
-    pub fn is_observed(&self) -> bool {
-        self.observed.is_some()
-    }
-
-    pub fn is_waiting(&self) -> bool {
-        self.is_observed() && self.barrier.is_some()
-    }
-
-    pub fn observe(&mut self, barrier: String, target: String, fact: T) {
-        self.observed = Some((target, fact));
-        self.barrier = Some(barrier);
-    }
-
-    pub fn settle(
-        &mut self,
-        harness: &str,
-        request_id: &str,
-        barrier: Result<()>,
-        active: Option<&str>,
-    ) -> Result<(String, T)> {
-        if self.barrier.as_deref() != Some(request_id) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                format!("{harness} Stop barrier did not match its exact request"),
-            ));
-        }
-        self.barrier = None;
-        barrier.map_err(|error| error.with_code(ErrorCode::Unknown))?;
-        let (target, fact) = self.observed.take().ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                format!("{harness} Stop fact disappeared"),
-            )
-        })?;
-        if active != Some(target.as_str()) {
-            return Err(Error::new(
-                ErrorCode::StaleTurn,
-                format!("{harness} Stop does not match the active native turn"),
-            ));
-        }
-        Ok((target, fact))
-    }
-}
-
 pub fn input_closed(harness: &str) -> Error {
     Error::new(
         ErrorCode::TransportClosed,

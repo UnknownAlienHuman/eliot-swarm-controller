@@ -1,13 +1,14 @@
+use agent_client_protocol_schema::{
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ElicitationCapabilities,
+    ElicitationFormCapabilities, Implementation, InitializeRequest, LoadSessionRequest, McpServer,
+    NewSessionRequest, ProtocolVersion, ResumeSessionRequest, SetSessionConfigOptionRequest,
+};
 use eliot_core::ErrorCode;
 use std::{sync::Arc, time::Duration};
 
 use crate::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     MAX_FRAME_BYTES, MAX_TEXT_BYTES, PeerClient,
-    acp::{
-        ClientInfo, InitializeParams as AcpInitialize, SessionLoadParams, SessionNewParams,
-        SessionResumeParams,
-    },
     event_actor::wait_for_status,
     native_transport::process_birth_boundary,
     session::{
@@ -24,38 +25,35 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use super::vendor::settings;
 use super::{
     events::{self, Shared},
     hooks::{self, HookOutput, HookServer},
     host::TIMEOUT,
     native::{
         AcpChannel, AcpProcess, ConfigOption, FencedKind, InitializeResult, LoadSessionResult,
-        PreparedFencedCall, SessionResult, SetConfigOptionResult, StreamState, prompt_params,
+        SessionResult, SetConfigOptionResult, StreamState, prompt_params,
     },
-    vendor::{AcpPlan, CANCEL_TURN_REFUSAL, OwnedNativeConfig, vendor},
+    vendor::{AcpPlan, CANCEL_TURN_REFUSAL, OwnedNativeConfig, extensions, site, vendor},
 };
 
-/// Best-effort deadline for the graceful `session/close` on terminate.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Bound for one send's native write plus first-association wait. The daemon
-/// settles `plugin_rpc_timeout` at 30 s, so the plugin must settle first
-/// with its own cause instead of racing to a joint timeout that reports
-/// an empty diagnostic snapshot.
 const SEND_TIMEOUT: Duration = Duration::from_secs(25);
-/// Leave room for the daemon to settle the response within its 10 s bound.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn labeled(message: impl Into<String>) -> String {
+    format!("{} {}", vendor().label, message.into())
+}
+
+use super::vendor::error as fail;
 
 pub(crate) async fn await_newer_hook_tick(opened_at: u64, until: Instant) -> Result<()> {
     while process_birth_boundary()? <= opened_at {
         let now = Instant::now();
         if now >= until {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Timeout,
-                format!(
-                    "{} could not establish a new hook birth tick",
-                    super::vendor::label()
-                ),
+                "could not establish a new hook birth tick",
             ));
         }
         crate::retry::wait_until(Some((now + Duration::from_millis(2)).min(until))).await;
@@ -65,12 +63,9 @@ pub(crate) async fn await_newer_hook_tick(opened_at: u64, until: Instant) -> Res
 
 fn admit_cancel(state: &events::State, turn_id: &str, owner_control: bool) -> Result<()> {
     if !owner_control && (state.source_unknown || state.batch_unknown) {
-        return Err(Error::new(
+        return Err(fail(
             ErrorCode::Unknown,
-            format!(
-                "{} cannot confirm the cancel target while source or batch evidence is unresolved",
-                super::vendor::label()
-            ),
+            "cannot confirm the cancel target while source or batch evidence is unresolved",
         ));
     }
     if state
@@ -94,16 +89,13 @@ async fn wait_for_association(
         Ok(Ok(Err(error))) if error.code == ErrorCode::NativeRejected => Ok(json!({
             "state": "rejected",
             "code": error.code,
-            "message": format!("{} rejected the prompt before admission", super::vendor::label()),
+            "message": labeled("rejected the prompt before admission"),
             "where": error.failure_where,
             "origin": "harness",
         })),
-        _ => Err(Error::new(
+        _ => Err(fail(
             ErrorCode::Unknown,
-            format!(
-                "{} input association is unconfirmed; input will not be resent",
-                super::vendor::label()
-            ),
+            "input association is unconfirmed; input will not be resent",
         )),
     }
 }
@@ -111,7 +103,7 @@ async fn wait_for_association(
 fn send_preparation_error(error: Error) -> Error {
     error
         .with_code(ErrorCode::NativeNotDispatched)
-        .with_where(super::vendor::site("send.prepare"))
+        .with_where(site("send.prepare"))
 }
 
 pub(crate) struct DeferredControl {
@@ -127,12 +119,10 @@ pub(crate) enum DispatchOutcome {
     Deferred(DeferredControl),
 }
 
-/// Advertised values for one config option id from a session open
-/// (`session/new` or `session/load`) result. Surprises decode as no
-/// values, so a required write rejects instead of guessing.
-fn advertised_option_values(options: Option<&[ConfigOption]>, id: &str) -> Vec<String> {
+fn advertised_option_values(options: &[ConfigOption], id: &str) -> Vec<String> {
     options
-        .and_then(|options| options.iter().find(|option| option.id == id))
+        .iter()
+        .find(|option| option.id == id)
         .map(|option| {
             option
                 .option_values()
@@ -156,7 +146,6 @@ enum Readiness {
     Unavailable,
     Ready,
     Stopped,
-    /// The original start was acknowledged, but a later control write is unresolved.
     ControlUnknown,
 }
 
@@ -177,38 +166,23 @@ pub(crate) struct Session {
     readiness: Readiness,
     steer_inflight: Option<i64>,
     stop: Option<String>,
-    /// Advertised `model` option values from the latest session open
-    /// (`session/new` or `session/load` result), refreshed on resume.
-    /// Required writes must name one of these; anything else rejects
-    /// before any native write.
     advertised_models: Vec<String>,
     model_scope: Option<Vec<String>>,
     steering: bool,
     image_prompts: bool,
-    /// Advertised `thought_level` option values, refreshed like the models.
     advertised_levels: Vec<String>,
-    /// Tracked native selectors: the base model id and thought level this
-    /// session runs. Initialized from the effective start target (frozen
-    /// profile or inherited overlay) and advanced only by verified
-    /// configures, so an effort-only configure keeps the current base.
     current_base: String,
     current_level: Option<String>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // A cancelled shutdown can drop the session at any await point.
-        release_exited_config(
-            self.native.transport.process_exit_observed(),
-            &mut self.hook_config,
-            &mut self.mcp_config,
-        );
-        // The native process may still read files it was not seen to leave.
+        let exited = self.native.transport.process_exit_observed();
         for config in [self.hook_config.take(), self.mcp_config.take()]
             .into_iter()
             .flatten()
         {
-            config.release(false);
+            config.release(exited);
         }
     }
 }
@@ -229,14 +203,12 @@ impl Session {
     }
 
     async fn refresh_advertised_options(&mut self, options: &[ConfigOption]) {
-        if let Some(ext) = super::vendor::extensions() {
+        if let Some(ext) = extensions() {
             self.state.lock().await.catalogue = (ext.catalogue)(options);
         }
-        self.advertised_models = advertised_option_values(Some(options), "model");
-        self.advertised_levels = advertised_option_values(
-            Some(options),
-            super::vendor::settings().effort_option.as_str(),
-        );
+        self.advertised_models = advertised_option_values(options, "model");
+        self.advertised_levels =
+            advertised_option_values(options, settings().effort_option.as_str());
     }
 
     fn ready_for_dispatch(&self) -> bool {
@@ -289,21 +261,15 @@ impl Session {
                         .iter()
                         .any(|reserved| name == std::ffi::OsStr::new(reserved))
                 }) {
-                    return Err(Error::new(
+                    return Err(fail(
                         ErrorCode::Invalid,
-                        format!(
-                            "{} hook environment names are reserved for this generation",
-                            vendor().label
-                        ),
+                        "hook environment names are reserved for this generation",
                     ));
                 }
                 if hook_config.root() != plan.hook_discovery() {
-                    return Err(Error::new(
+                    return Err(fail(
                         ErrorCode::Invalid,
-                        format!(
-                            "{} hook discovery root changed after staging",
-                            vendor().label
-                        ),
+                        "hook discovery root changed after staging",
                     ));
                 }
                 let helper = hooks::hook_helper_path()?;
@@ -331,9 +297,6 @@ impl Session {
         );
         state.bind_runtime_quota(plan.launch());
         let state = Arc::new(Mutex::new(state));
-        // Tracked selectors start at the effective start target (frozen
-        // profile or inherited overlay); the advertised sets fill in once
-        // the session opens and refresh on every resume.
         let (effective_base, effective_level) = plan.effective_target();
         Ok(Self {
             agent: params.agent_id.clone(),
@@ -378,18 +341,13 @@ impl Session {
                 &self.agent,
                 self.generation,
                 self.native.pid(),
-                super::vendor::label(),
+                vendor().label,
                 "ACP",
                 "conversation",
                 TIMEOUT.min(start_deadline.saturating_duration_since(Instant::now())),
             )
             .await?;
         }
-        // The continuous ordered event processor must own the frame
-        // channel before any fenced dispatch: the load reply (and its
-        // preceding history) is consumed here, in wire order. For a
-        // fresh session the conversation id binds after creation; for
-        // resume it binds before load dispatch below.
         let frames = self.native.take_frames()?;
         let hooks = self.hooks.take();
         self.event_task = Ok(Some(events::spawn(
@@ -400,148 +358,91 @@ impl Session {
             hooks,
         )));
         let deadline = (Instant::now() + TIMEOUT).min(start_deadline);
-        let capabilities = json!({
-            "fs": {"readTextFile": false, "writeTextFile": false},
-            "terminal": false,
-            "auth": {"terminal": false},
-            "elicitation": {"form":{}},
-        });
+        let capabilities = ClientCapabilities::new().elicitation(Some(
+            ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+        ));
         let init_value = self
             .client
             .call(
                 "initialize",
-                json!(AcpInitialize {
-                    protocol_version: 1,
-                    client_capabilities: capabilities,
-                    client_info: ClientInfo {
-                        name: vendor().client_name,
-                        version: env!("CARGO_PKG_VERSION")
-                    },
-                }),
+                json!(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(capabilities)
+                        .client_info(Implementation::new(
+                            vendor().client_name,
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                ),
                 deadline,
             )
             .await?;
         self.steering = init_value.pointer("/_meta/steering/supported") == Some(&Value::Bool(true));
         let init: InitializeResult = serde_json::from_value(init_value).map_err(|_| {
-            Error::new(
+            fail(
                 ErrorCode::Unknown,
-                format!(
-                    "{} ACP initialize response did not match its envelope",
-                    super::vendor::label()
-                ),
+                "ACP initialize response did not match its envelope",
             )
         })?;
         if init.protocol_version != 1 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("{} did not negotiate ACP v1", super::vendor::label()),
-            ));
+            return Err(fail(ErrorCode::Unsupported, "did not negotiate ACP v1"));
         }
         self.image_prompts = init.agent_capabilities["promptCapabilities"]["image"] == true;
         let owner_rules_meta = (vendor().owner_rules_meta)(&init, owner_rules)?;
         if (task || plan.resume().is_some()) && !init.supports_load() && !init.supports_resume() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Unsupported,
-                format!(
-                    "{} ACP agent does not advertise session load or resume",
-                    super::vendor::label()
-                ),
+                "ACP agent does not advertise session load or resume",
             ));
         }
-        let mcp_servers = match plan.mcp_server_entry()? {
-            Value::Null => Vec::new(),
-            entry => vec![entry],
-        };
+        let mcp_servers: Vec<McpServer> = plan
+            .mcp()
+            .map(|mcp| mcp.entry())
+            .transpose()?
+            .into_iter()
+            .collect();
+        let meta = owner_rules_meta
+            .map(|value| {
+                serde_json::from_value::<serde_json::Map<String, Value>>(value)
+                    .map_err(|_| fail(ErrorCode::Invalid, "owner rules metadata is not an object"))
+            })
+            .transpose()?;
         let session = if let Some(resume) = plan.resume() {
-            // The load reply is fenced in wire order behind the history
-            // replay it precedes: the event task discards validated
-            // matching-session history until that reply is consumed, and
-            // only then publishes the outcome here. Never gate on the
-            // bare RPC return, which can overtake queued history.
             let resume_method = if init.supports_resume() {
                 "session/resume"
             } else {
                 "session/load"
             };
             let resume_params = if init.supports_resume() {
-                json!(SessionResumeParams {
-                    cwd: json!(plan.launch().cwd),
-                    mcp_servers,
-                    session_id: resume.to_owned(),
-                    meta: owner_rules_meta.clone(),
-                })
+                json!(
+                    ResumeSessionRequest::new(resume.to_owned(), plan.launch().cwd.clone())
+                        .mcp_servers(mcp_servers)
+                        .meta(meta.clone())
+                )
             } else {
-                json!(SessionLoadParams {
-                    cwd: json!(plan.launch().cwd),
-                    mcp_servers,
-                    session_id: resume.to_owned(),
-                    meta: owner_rules_meta.clone(),
-                })
+                json!(
+                    LoadSessionRequest::new(resume.to_owned(), plan.launch().cwd.clone())
+                        .mcp_servers(mcp_servers)
+                        .meta(meta.clone())
+                )
             };
-            let prepared: PreparedFencedCall =
+            let (reply, rx) = oneshot::channel();
+            let (write, _guard) =
                 self.client
                     .prepare_fenced(resume_method, resume_params, FencedKind::Load)?;
-            let request_id = prepared.request_id().to_owned();
-            let mut load_rx = {
+            {
                 let mut state = self.state.lock().await;
-                state.arm_load(request_id.clone(), resume).await?
-            };
-            let dispatched = self.client.dispatch_fenced(prepared, deadline).await;
-            let registration = match dispatched {
-                Ok((dispatched_id, registration)) if dispatched_id == request_id => registration,
-                Ok((_, registration)) => {
-                    drop(registration);
-                    self.state.lock().await.abort_load(&request_id);
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        format!(
-                            "{} load registration changed request identity",
-                            super::vendor::label()
-                        ),
-                    ));
-                }
-                Err(error) => {
-                    self.state.lock().await.abort_load(&request_id);
-                    return Err(error);
-                }
-            };
-            self.state
-                .lock()
-                .await
-                .attach_load_guard(&request_id, registration);
-            let load_wait = timeout_at(deadline, load_rx.changed()).await.map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} ACP load reply deadline elapsed", super::vendor::label()),
-                )
-            });
-            if let Err(error) = load_wait {
-                self.state.lock().await.abort_load(&request_id);
-                return Err(error);
+                state.bind_conversation(resume).await?;
+                state.loading = Some(reply);
             }
-            // The dispatcher publishes an outcome only for the armed request
-            // id, so a settled wait carries this request's outcome; a sender
-            // dropped without publishing leaves None, the one unknown case.
-            let loaded = load_rx
-                .borrow()
-                .clone()
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!("{} ACP load outcome is unknown", super::vendor::label()),
-                    )
-                })?
-                .1;
-            let loaded = loaded?;
-            // Both load and resume bind the requested id by this correlated
-            // call. If an Agent echoes one, it must be the exact retained id.
+            self.client.dispatch_fenced_write(write, deadline).await?;
+            let loaded = timeout_at(deadline, rx)
+                .await
+                .map_err(|_| fail(ErrorCode::Unknown, "ACP load reply deadline elapsed"))?
+                .map_err(|_| fail(ErrorCode::Unknown, "ACP load outcome is unknown"))??;
             let loaded: LoadSessionResult = serde_json::from_value(loaded).map_err(|_| {
-                Error::new(
+                fail(
                     ErrorCode::Unknown,
-                    format!(
-                        "{} ACP session restore response did not match its envelope",
-                        super::vendor::label()
-                    ),
+                    "ACP session restore response did not match its envelope",
                 )
             })?;
             if loaded
@@ -549,12 +450,9 @@ impl Session {
                 .as_deref()
                 .is_some_and(|session_id| session_id != resume)
             {
-                return Err(Error::new(
+                return Err(fail(
                     ErrorCode::SourceIntegrity,
-                    format!(
-                        "{} ACP session restore returned a different conversation",
-                        super::vendor::label()
-                    ),
+                    "ACP session restore returned a different conversation",
                 ));
             }
             SessionResult {
@@ -563,29 +461,22 @@ impl Session {
                 config_options: loaded.config_options,
             }
         } else {
-            // The Agent-scoped swarm MCP server rides the documented ACP
-            // session-setup surface, per run and per Agent: no owner-global
-            // config is touched, and the Agent authenticates with its own
-            // inherited identity, never the owner token.
             let created = self
                 .client
                 .call(
                     "session/new",
-                    json!(SessionNewParams {
-                        cwd: json!(plan.launch().cwd),
-                        mcp_servers,
-                        meta: owner_rules_meta,
-                    }),
+                    json!(
+                        NewSessionRequest::new(plan.launch().cwd.clone())
+                            .mcp_servers(mcp_servers)
+                            .meta(meta)
+                    ),
                     deadline,
                 )
                 .await?;
             serde_json::from_value(created).map_err(|_| {
-                Error::new(
+                fail(
                     ErrorCode::Unknown,
-                    format!(
-                        "{} ACP session response did not match its envelope",
-                        super::vendor::label()
-                    ),
+                    "ACP session response did not match its envelope",
                 )
             })?
         };
@@ -599,22 +490,13 @@ impl Session {
             .get("model")
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "{} effective model was not read back",
-                        super::vendor::label()
-                    ),
-                )
-            })?
+            .ok_or_else(|| fail(ErrorCode::Unknown, "effective model was not read back"))?
             .to_owned();
         self.current_level = effective
             .get("thought_level")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let effort_option = super::vendor::settings().effort_option.as_str();
-        // Keep the advertised values as metadata for the observed selectors.
+        let effort_option = settings().effort_option.as_str();
         self.refresh_advertised_options(session.config_options.as_deref().unwrap_or_default())
             .await;
         let config_writes = plan.config_writes();
@@ -622,45 +504,27 @@ impl Session {
             .iter()
             .any(|(key, value)| key == "model" && !self.advertised_models.contains(value));
         self.conversation = session.session_id.clone();
-        {
-            let mut state = self.state.lock().await;
-            state.bind_conversation(&self.conversation).await?;
-        }
-        // The native model selector changes the advertised thought levels.
-        // Validate each level against the config options echoed after that
-        // model write, never against only the session-open snapshot.
+        self.state
+            .lock()
+            .await
+            .bind_conversation(&self.conversation)
+            .await?;
         for (config_id, value) in config_writes {
-            if config_id == effort_option {
-                let model_is_advertised = self
-                    .advertised_models
-                    .iter()
-                    .any(|id| id == &self.current_base);
-                if (model_is_advertised
-                    || super::vendor::settings()
-                        .always_checked_efforts
-                        .contains(&value))
-                    && !self.advertised_levels.iter().any(|id| id == &value)
-                {
-                    return Err(Error::new(
-                        ErrorCode::ProfileError,
-                        format!(
-                            "{} thought level is not advertised by the selected ACP model",
-                            super::vendor::label()
-                        ),
-                    ));
-                }
+            if config_id == effort_option
+                && self.unsupported_effort(&self.current_base, Some(&value))
+            {
+                return Err(fail(
+                    ErrorCode::ProfileError,
+                    "thought level is not advertised by the selected ACP model",
+                ));
             }
             let options = self
                 .write_config_option(&config_id, &value, deadline)
                 .await?;
             self.refresh_advertised_options(&options).await;
             if config_id == "model" {
-                self.current_base = current_option_value(&options, "model").ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!("{} model was not read back", super::vendor::label()),
-                    )
-                })?;
+                self.current_base = current_option_value(&options, "model")
+                    .ok_or_else(|| fail(ErrorCode::Unknown, "model was not read back"))?;
             }
             if config_id == effort_option || config_id == "model" {
                 self.current_level = current_option_value(&options, effort_option);
@@ -672,46 +536,22 @@ impl Session {
                 effective["thought_level"] = json!(current);
             }
         }
-        // A requested session mode must be one the server actually
-        // advertised for this session. The mode is written through the
-        // config option below, so the config option is the advertisement
-        // that counts; use its echoed value as the native readback.
         if let Some(mode) = plan.mode() {
             let advertised = session
-                .config_options
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|option| {
-                    option.id == "mode"
-                        && option.category.as_deref() == Some("mode")
-                        && option.kind == "select"
-                        && option.option_values().iter().any(|(id, _)| id == mode)
-                });
+                .selector("mode", "mode", "select")?
+                .is_some_and(|o| o.option_values().iter().any(|(id, _)| id == mode));
             if !advertised {
-                return Err(Error::new(
+                return Err(fail(
                     ErrorCode::Unsupported,
-                    format!(
-                        "{} requested session mode is not advertised by the ACP session",
-                        super::vendor::label()
-                    ),
+                    "requested session mode is not advertised by the ACP session",
                 ));
             }
             let options = self.write_config_option("mode", mode, deadline).await?;
-            let current_mode = current_option_value(&options, "mode");
-            if current_mode.as_deref() != Some(mode) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} session mode was not read back", super::vendor::label()),
-                ));
-            }
-            if let Some(object) = effective.as_object_mut() {
-                object.insert("mode".to_owned(), json!(current_mode));
-            }
+            effective["mode"] = json!(current_option_value(&options, "mode"));
         }
         effective["model_verified"] = Value::Bool(true);
         let mut effective = with_model_catalogue_diagnostic(effective, catalogue_omits_model);
-        if super::vendor::extensions().is_some() {
+        if extensions().is_some() {
             effective["effort"] = json!(self.current_level);
             effective["effort_verified"] = json!(true);
         }
@@ -722,13 +562,7 @@ impl Session {
             );
         }
         if *self.stream.borrow() != StreamState::Open {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "{} ACP stream is already incomplete",
-                    super::vendor::label()
-                ),
-            ));
+            return Err(fail(ErrorCode::Unknown, "ACP stream is already incomplete"));
         }
         {
             let mut state = self.state.lock().await;
@@ -775,12 +609,9 @@ impl Session {
 
     pub(crate) async fn task_send(&mut self, op_id: &str, text: &str) -> Result<Value> {
         if self.state.lock().await.contains_secret(text) {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SecretInPayload,
-                format!(
-                    "{} Task input contains a Runtime credential",
-                    super::vendor::label()
-                ),
+                "Task input contains a Runtime credential",
             ));
         }
         self.send_text(op_id, text, &[]).await
@@ -810,13 +641,7 @@ impl Session {
             let outcome = self.task_interrupt(op_id, &turn).await;
             if !self.task_is_idle().await {
                 return Err(outcome.err().unwrap_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!(
-                            "{} Task turn has no terminal receipt",
-                            super::vendor::label()
-                        ),
-                    )
+                    fail(ErrorCode::Unknown, "Task turn has no terminal receipt")
                 }));
             }
         }
@@ -833,11 +658,11 @@ impl Session {
                 self.reply_request(params).await
             }
             AgentCommandVerb::Compact
-                if super::vendor::extensions().is_some()
+                if extensions().is_some()
                     && params.turn_id.is_none()
                     && params.request_id.is_none() =>
             {
-                let command = super::vendor::settings()
+                let command = settings()
                     .compact_command
                     .as_deref()
                     .ok_or_else(|| Error::new(ErrorCode::Unsupported, "No ACP compact command"))?;
@@ -858,30 +683,23 @@ impl Session {
                     receiver,
                 }));
             }
-            _ => Err(Error::new(
+            _ => Err(fail(
                 ErrorCode::Unsupported,
-                format!("{} does not support this command", super::vendor::label()),
+                "does not support this command",
             )),
         };
         result.map(DispatchOutcome::Immediate)
     }
 
-    /// Answer one open native permission ask with the explicit
-    /// owner/manager decision. Replays the retained outcome for the exact
-    /// command id; a reused command id bound to a different reply is a
-    /// source-integrity error, never a second native write.
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
         let turn_id = params
             .turn_id
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
-                Error::new(
+                fail(
                     ErrorCode::NativeNotDispatched,
-                    format!(
-                        "{} request reply needs its captured turn id",
-                        super::vendor::label()
-                    ),
+                    "request reply needs its captured turn id",
                 )
             })?;
         let request_id = params
@@ -889,27 +707,19 @@ impl Session {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
-                Error::new(
+                fail(
                     ErrorCode::NativeNotDispatched,
-                    format!(
-                        "{} request reply needs its captured request id",
-                        super::vendor::label()
-                    ),
+                    "request reply needs its captured request id",
                 )
             })?;
-        // The event task owns no transport client: the native decision
-        // travels on this call, serialized behind queued frames. A dead
-        // native process latches unknown without attempting a write.
         if self.native.transport.process_exit_observed() {
             let mut state = self.state.lock().await;
             state.retain_unknown_reply(request_id, &params.command_id);
-            return Ok(crate::session::unknown_control(&format!(
-                "{} request reply destination is unavailable; it will not be repeated",
-                super::vendor::label()
+            return Ok(crate::session::unknown_control(&labeled(
+                "request reply destination is unavailable; it will not be repeated",
             )));
         }
-        let native = self.client.clone();
-        let result = match self
+        Ok(self
             .state
             .lock()
             .await
@@ -919,22 +729,14 @@ impl Session {
                 turn_id,
                 params.verb.as_str(),
                 &params.args,
-                &native,
+                &self.client,
             )
             .await
-        {
-            Ok(result) => result,
-            Err(_) => crate::session::unknown_control(&format!(
-                "{} request reply outcome is unknown",
-                super::vendor::label()
-            )),
-        };
-        Ok(result)
+            .unwrap_or_else(|_| {
+                crate::session::unknown_control("ACP request reply outcome is unknown")
+            }))
     }
 
-    /// One verified `session/set_config_option` write: the echoed option
-    /// set must carry the written value back. A missing or mismatched echo
-    /// is unknown: the write may have applied.
     async fn write_config_option(
         &self,
         config_id: &str,
@@ -945,17 +747,18 @@ impl Session {
             .client
             .call(
                 "session/set_config_option",
-                json!({"sessionId": self.conversation, "configId": config_id, "value": value}),
+                json!(SetSessionConfigOptionRequest::new(
+                    self.conversation.clone(),
+                    config_id.to_owned(),
+                    value.to_owned()
+                )),
                 deadline,
             )
             .await?;
         let echoed: SetConfigOptionResult = serde_json::from_value(echoed).map_err(|_| {
-            Error::new(
+            fail(
                 ErrorCode::Unknown,
-                format!(
-                    "{} ACP set_config_option response did not match its envelope",
-                    super::vendor::label()
-                ),
+                "ACP set_config_option response did not match its envelope",
             )
         })?;
         let verified = echoed
@@ -965,27 +768,21 @@ impl Session {
             .and_then(|option| option.current_value_str())
             .is_some_and(|current| current == value);
         if !verified {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Unknown,
-                format!(
-                    "{} ACP config write was not echoed by the server",
-                    super::vendor::label()
-                ),
+                "ACP config write was not echoed by the server",
             ));
         }
         Ok(echoed.config_options)
     }
 
-    /// Restore and read back the original model/effort cohort after a
-    /// configure write fails. The session is frozen by the caller if this
-    /// cannot prove both original selectors.
     async fn restore_config_cohort(&mut self, model: &str, effort: Option<&str>) -> bool {
         let deadline = Instant::now() + TIMEOUT;
         let Ok(mut options) = self.write_config_option("model", model, deadline).await else {
             return false;
         };
         self.refresh_advertised_options(&options).await;
-        let effort_option = super::vendor::settings().effort_option.as_str();
+        let effort_option = settings().effort_option.as_str();
         if let Some(effort) = effort
             && current_option_value(&options, effort_option).as_deref() != Some(effort)
         {
@@ -1012,44 +809,31 @@ impl Session {
         restored
     }
 
-    /// Native `configure`: switch the live session's `model` and
-    /// `thought_level` selectors through `session/set_config_option` and
-    /// prove each write with its echoed current value. A missing model
-    /// option is advisory. Anything ambiguous after a write is unknown, and nothing
-    /// is stored by this layer (the Router stores the overlay only after
-    /// this proof). Always writes the resolved selectors, so a retried
-    /// configure after an uncertain outcome is idempotent.
+    fn unsupported_effort(&self, model: &String, level: Option<&String>) -> bool {
+        level.is_some_and(|level| {
+            (self.advertised_models.contains(model)
+                || settings().always_checked_efforts.contains(level))
+                && !self.advertised_levels.contains(level)
+        })
+    }
+
     pub async fn configure(&mut self, params: AgentCommandParams) -> Result<Value> {
         if params.turn_id.is_some() || params.request_id.is_some() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Invalid,
-                format!(
-                    "{} configure targets the session, without a turn or request target",
-                    super::vendor::label()
-                ),
+                "configure targets the session, without a turn or request target",
             ));
         }
         if self.native.transport.process_exit_observed() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Unknown,
-                format!(
-                    "{} process exited; the configuration was not dispatched",
-                    super::vendor::label()
-                ),
+                "process exited; the configuration was not dispatched",
             ));
         }
         if !self.ready_for_dispatch() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} session readiness is unresolved", super::vendor::label()),
-            ));
+            return Err(fail(ErrorCode::Unknown, "session readiness is unresolved"));
         }
-        // Pre-write validation failures reject with proof of no effect
-        // (the resolver is pure and nothing has been written yet), so the
-        // settings lane stays free. Only an ambiguous outcome at or after
-        // the first write is unknown.
-        let effort_option = super::vendor::settings().effort_option.as_str();
-        let always_checked = &super::vendor::settings().always_checked_efforts;
+        let effort_option = settings().effort_option.as_str();
         let target = match (vendor().resolve_configure_target)(
             &params.args,
             &self.current_base,
@@ -1073,179 +857,71 @@ impl Session {
                 json!({"state":"rejected","reason":"Model is outside the frozen provider catalogue"}),
             );
         }
-        let old_base = self.current_base.clone();
-        let old_level = self.current_level.clone();
-        let catalogue_omits_model = !self.advertised_models.iter().any(|id| id == &target.base);
-        let target_model_advertised = !catalogue_omits_model;
-        if target.base == old_base
-            && target.level.as_deref().is_some_and(|level| {
-                (target_model_advertised
-                    || always_checked.iter().any(|known| known.as_str() == level))
-                    && !self.advertised_levels.iter().any(|id| id == level)
-            })
+        let catalogue_omits_model = !self.advertised_models.contains(&target.base);
+        if target.base == self.current_base
+            && self.unsupported_effort(&target.base, target.level.as_ref())
         {
-            return Ok(json!({
-                "state": "rejected",
-                "reason": format!("{} thought level is not advertised by the ACP session", super::vendor::label()),
-            }));
+            return Ok(
+                json!({"state":"rejected","reason":labeled("thought level is not advertised by the ACP session")}),
+            );
         }
         let deadline = Instant::now() + TIMEOUT;
-        let model_options = match self
-            .write_config_option("model", &target.base, deadline)
-            .await
-        {
-            Ok(options) => options,
-            Err(error) if error.code == ErrorCode::NativeRejected => {
-                return Ok(with_model_catalogue_diagnostic(
-                    json!({
-                        "state": "rejected",
-                        "reason": error.message,
-                        "origin": FailureOrigin::Harness,
-                        "origin_evidence": "ACP model setter returned a native error",
-                        "where": super::vendor::site("configure.set_model"),
-                    }),
-                    catalogue_omits_model,
+        let mut setting = "model";
+        let write = async {
+            let options = self
+                .write_config_option("model", &target.base, deadline)
+                .await?;
+            self.refresh_advertised_options(&options).await;
+            let Some(level) = &target.level else {
+                return Ok(options);
+            };
+            setting = "thought_level";
+            if self.unsupported_effort(&target.base, Some(level)) {
+                return Err(fail(
+                    ErrorCode::Invalid,
+                    "thought level is not advertised for the selected ACP model",
                 ));
             }
-            Err(_)
-                if self
-                    .restore_config_cohort(&old_base, old_level.as_deref())
-                    .await =>
-            {
-                return Ok(json!({
-                    "state": "rejected",
-                    "reason": format!("{} model write was not verified; the prior model and effort were restored", super::vendor::label()),
-                    "model_verified": false,
-                    "effort_verified": false,
-                }));
-            }
-            Err(_) => {
-                self.readiness = Readiness::ControlUnknown;
-                return Err(Error::new(
+            let options = self
+                .write_config_option(effort_option, level, deadline)
+                .await?;
+            self.refresh_advertised_options(&options).await;
+            if current_option_value(&options, "model").as_ref() != Some(&target.base) {
+                return Err(fail(
                     ErrorCode::Unknown,
-                    format!(
-                        "{} configure could not verify restoration after its model write",
-                        super::vendor::label()
-                    ),
+                    "model changed while setting effort",
                 ));
+            }
+            Ok(options)
+        }
+        .await;
+        let model_options = match write {
+            Ok(options) => options,
+            Err(error) => {
+                let rejected = error.code == ErrorCode::NativeRejected;
+                let mut data = json!({"state":"rejected","reason":error.message});
+                if rejected {
+                    data["origin"] = json!(FailureOrigin::Harness);
+                    data["origin_evidence"] =
+                        json!(format!("ACP {setting} setter returned a native error"));
+                    data["where"] = json!(site(&format!("configure.set_{setting}")));
+                }
+                if !rejected || setting != "model" {
+                    let base = self.current_base.clone();
+                    let level = self.current_level.clone();
+                    if !self.restore_config_cohort(&base, level.as_deref()).await {
+                        self.readiness = Readiness::ControlUnknown;
+                        return Err(fail(
+                            ErrorCode::Unknown,
+                            "configure could not verify restoration of model and effort",
+                        ));
+                    }
+                    data["model_verified"] = json!(false);
+                    data["effort_verified"] = json!(false);
+                }
+                return Ok(with_model_catalogue_diagnostic(data, catalogue_omits_model));
             }
         };
-        self.refresh_advertised_options(&model_options).await;
-        if current_option_value(&model_options, "model").as_deref() != Some(target.base.as_str()) {
-            if self
-                .restore_config_cohort(&old_base, old_level.as_deref())
-                .await
-            {
-                return Ok(json!({
-                    "state": "rejected",
-                    "reason": format!("{} model write did not match its requested selector; the prior model and effort were restored", super::vendor::label()),
-                    "model_verified": false,
-                    "effort_verified": false,
-                }));
-            }
-            self.readiness = Readiness::ControlUnknown;
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "{} configure could not verify restoration after its model readback",
-                    super::vendor::label()
-                ),
-            ));
-        }
-        if target.level.as_deref().is_some_and(|level| {
-            (always_checked.iter().any(|known| known.as_str() == level)
-                || self.advertised_models.iter().any(|id| id == &target.base))
-                && !self.advertised_levels.iter().any(|id| id == level)
-        }) {
-            if self
-                .restore_config_cohort(&old_base, old_level.as_deref())
-                .await
-            {
-                return Ok(with_model_catalogue_diagnostic(
-                    json!({
-                        "state": "rejected",
-                        "reason": format!("{} thought level is not advertised for the selected ACP model; the prior model and effort were restored", super::vendor::label()),
-                        "model_verified": false,
-                        "effort_verified": false,
-                    }),
-                    catalogue_omits_model,
-                ));
-            }
-            self.readiness = Readiness::ControlUnknown;
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "{} configure could not verify restoration after thought-level preflight",
-                    super::vendor::label()
-                ),
-            ));
-        }
-        if let Some(level) = target.level.as_deref() {
-            let options = match self
-                .write_config_option(effort_option, level, deadline)
-                .await
-            {
-                Ok(options) => options,
-                Err(error)
-                    if self
-                        .restore_config_cohort(&old_base, old_level.as_deref())
-                        .await =>
-                {
-                    return Ok(with_model_catalogue_diagnostic(
-                        json!({
-                            "state": "rejected",
-                            "reason": error.message,
-                            "origin": (error.code == ErrorCode::NativeRejected)
-                                .then_some(FailureOrigin::Harness),
-                            "origin_evidence": (error.code == ErrorCode::NativeRejected)
-                                .then_some("ACP thought level setter returned a native error"),
-                            "where": (error.code == ErrorCode::NativeRejected)
-                                .then_some(super::vendor::site("configure.set_thought_level")),
-                            "model_verified": false,
-                            "effort_verified": false,
-                        }),
-                        catalogue_omits_model,
-                    ));
-                }
-                Err(_) => {
-                    self.readiness = Readiness::ControlUnknown;
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        format!(
-                            "{} configure could not verify restoration after its thought-level write",
-                            super::vendor::label()
-                        ),
-                    ));
-                }
-            };
-            self.refresh_advertised_options(&options).await;
-            if current_option_value(&options, "model").as_deref() != Some(target.base.as_str())
-                || current_option_value(&options, effort_option).as_deref() != Some(level)
-            {
-                if self
-                    .restore_config_cohort(&old_base, old_level.as_deref())
-                    .await
-                {
-                    return Ok(with_model_catalogue_diagnostic(
-                        json!({
-                            "state": "rejected",
-                            "reason": format!("{} did not read back the requested model and effort together; the prior model and effort were restored", super::vendor::label()),
-                            "model_verified": false,
-                            "effort_verified": false,
-                        }),
-                        catalogue_omits_model,
-                    ));
-                }
-                self.readiness = Readiness::ControlUnknown;
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "{} configure could not verify restoration after cohort readback",
-                        super::vendor::label()
-                    ),
-                ));
-            }
-        }
         self.current_base = target.base;
         self.current_level = if target.level.is_some() {
             target.level.clone()
@@ -1283,20 +959,14 @@ impl Session {
             || params.request_id.is_some()
             || params.args.as_object().is_none_or(|args| args.len() != 1)
         {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Invalid,
-                format!(
-                    "{} send accepts only args.text, without a turn or request target",
-                    super::vendor::label()
-                ),
+                "send accepts only args.text, without a turn or request target",
             ));
         }
-        let text = params.input_text().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("{} send requires args.text", super::vendor::label()),
-            )
-        })?;
+        let text = params
+            .input_text()
+            .ok_or_else(|| fail(ErrorCode::Invalid, "send requires args.text"))?;
         self.send_text(&params.command_id, text, &params.context)
             .await
     }
@@ -1323,50 +993,40 @@ impl Session {
         deadline: Instant,
     ) -> Result<(String, oneshot::Receiver<Result<Value>>)> {
         if text.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::FrameTooLarge,
-                format!("{} input exceeds the text bound", super::vendor::label()),
+                "input exceeds the text bound",
             ));
         }
         if op_id == self.start_command && !self.state.lock().await.is_task()
             || self.stop.as_deref() == Some(op_id)
         {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} command id belongs to another operation",
-                    super::vendor::label()
-                ),
+                "command id belongs to another operation",
             ));
         }
         if self.native.transport.process_exit_observed() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::NativeNotDispatched,
-                format!(
-                    "{} process exited; new input was not dispatched",
-                    super::vendor::label()
-                ),
+                "process exited; new input was not dispatched",
             )
-            .with_where(super::vendor::site("send.prepare")));
+            .with_where(site("send.prepare")));
         }
         if !self.ready_for_dispatch() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::NativeNotDispatched,
-                format!("{} session readiness is unresolved", super::vendor::label()),
+                "session readiness is unresolved",
             )
-            .with_where(super::vendor::site("send.prepare")));
+            .with_where(site("send.prepare")));
         }
-        let manual_compaction_requested = super::vendor::settings()
+        let manual_compaction_requested = settings()
             .compact_command
             .as_deref()
             .is_some_and(|command| text.split_whitespace().next() == Some(command));
-        let combined = with_claimed_context(text, context, super::vendor::label())
-            .map_err(send_preparation_error)?;
-        let turn = format!(
-            "{}-{}",
-            super::vendor::vendor().id_prefix,
-            ulid::Ulid::generate()
-        );
+        let combined =
+            with_claimed_context(text, context, vendor().label).map_err(send_preparation_error)?;
+        let turn = format!("{}-{}", vendor().id_prefix, ulid::Ulid::generate());
         let prepared = self
             .client
             .prepare_fenced(
@@ -1375,18 +1035,16 @@ impl Session {
                 FencedKind::Prompt,
             )
             .map_err(send_preparation_error)?;
-        let (write, registration) = prepared.split();
+        let (write, registration) = prepared;
         let association = {
             let mut state = timeout_at(deadline, self.state.lock()).await.map_err(|_| {
-                Error::new(
+                fail(
                     ErrorCode::NativeNotDispatched,
-                    format!("{} input preparation timed out", super::vendor::label()),
+                    "input preparation timed out",
                 )
-                .with_where(super::vendor::site("send.prepare"))
+                .with_where(site("send.prepare"))
             })?;
             let opened_at = process_birth_boundary().map_err(send_preparation_error)?;
-            // A newly launched native hook helper must be strictly newer even
-            // when the OS exposes process births in coarse clock ticks.
             if vendor().hooks.is_some() {
                 await_newer_hook_tick(
                     opened_at,
@@ -1402,55 +1060,38 @@ impl Session {
                 wait_for_compaction,
                 opened_at,
             )?;
-            // Transfer the fence before I/O. A slow event commit must not
-            // hold the send RPC open or drop a still-live native call.
             state.arm_fenced(registration, &turn);
             association
         };
-        let unknown = Err(Error::new(
+        let unknown = Err(fail(
             ErrorCode::Unknown,
-            format!(
-                "{} input may have applied and will not be resent",
-                super::vendor::label()
-            ),
+            "input may have applied and will not be resent",
         ));
-        // Native write acceptance is transport delivery only. The event
-        // owner acknowledges after committing correlated native evidence.
         let dispatched = self.client.dispatch_fenced_write(write, deadline).await;
         match dispatched {
             Ok(_) => Ok((turn, association)),
             Err(error) if native_no_write(error.code.as_str()) => {
                 match timeout_at(deadline, self.state.lock()).await {
                     Ok(mut state) => match state.withdraw_unwritten(op_id) {
-                        Ok(()) => Err(error.with_where(super::vendor::site("send.dispatch"))),
+                        Ok(()) => Err(error.with_where(site("send.dispatch"))),
                         Err(_) => unknown,
                     },
                     _ => unknown,
                 }
             }
-            // Retain the pending input and its fence: dispatch may have
-            // happened, and neither this error nor the wait permits replay.
             Err(_) => unknown,
         }
     }
 
     async fn begin_steer(&mut self, params: AgentCommandParams) -> Result<DispatchOutcome> {
-        if vendor().hooks.is_none()
-            && !(self.steering && super::vendor::settings().steer_mechanism.is_some())
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("{} does not support steer", vendor().label),
-            ));
+        if vendor().hooks.is_none() && !(self.steering && settings().steer_mechanism.is_some()) {
+            return Err(fail(ErrorCode::Unsupported, "does not support steer"));
         }
         if params.request_id.is_some() || params.args.as_object().is_none_or(|args| args.len() != 1)
         {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Invalid,
-                format!(
-                    "{} steer accepts only args.text and an exact turn",
-                    super::vendor::label()
-                ),
+                "steer accepts only args.text and an exact turn",
             ));
         }
         let turn_id = params
@@ -1458,77 +1099,53 @@ impl Session {
             .as_deref()
             .filter(|turn| !turn.trim().is_empty())
             .ok_or_else(|| {
-                Error::new(
+                fail(
                     ErrorCode::NativeNotDispatched,
-                    format!("{} steer requires a captured turn", super::vendor::label()),
+                    "steer requires a captured turn",
                 )
             })?;
-        let text = params.input_text().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                format!("{} steer requires args.text", super::vendor::label()),
-            )
-        })?;
+        let text = params
+            .input_text()
+            .ok_or_else(|| fail(ErrorCode::Invalid, "steer requires args.text"))?;
         if text.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::FrameTooLarge,
-                format!("{} steer exceeds the text bound", super::vendor::label()),
+                "steer exceeds the text bound",
             ));
         }
         if text.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                format!("{} steer text is empty", super::vendor::label()),
-            ));
+            return Err(fail(ErrorCode::Invalid, "steer text is empty"));
         }
         if self.state.lock().await.contains_secret(text) {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SecretInPayload,
-                format!(
-                    "{} steer contains a known credential",
-                    super::vendor::label()
-                ),
+                "steer contains a known credential",
             ));
         }
         if params.command_id == self.start_command || self.stop.as_ref() == Some(&params.command_id)
         {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} command id belongs to another operation",
-                    super::vendor::label()
-                ),
+                "command id belongs to another operation",
             ));
         }
         if !self.ready_for_dispatch() || self.native.transport.process_exit_observed() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Unknown,
-                format!(
-                    "{} steer session readiness is unresolved",
-                    super::vendor::label()
-                ),
+                "steer session readiness is unresolved",
             ));
         }
         if self.steer_inflight.is_some() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Busy,
-                format!(
-                    "{} already has a steer awaiting its native receipt",
-                    super::vendor::label()
-                ),
+                "already has a steer awaiting its native receipt",
             ));
         }
-
         if vendor().hooks.is_none() {
-            let steer_method = super::vendor::settings()
+            let steer_method = settings()
                 .steer_mechanism
                 .as_deref()
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unsupported,
-                        format!("{} does not support steer", vendor().label),
-                    )
-                })?;
+                .ok_or_else(|| fail(ErrorCode::Unsupported, "does not support steer"))?;
             {
                 let state = self.state.lock().await;
                 if state.source_unknown
@@ -1543,13 +1160,13 @@ impl Session {
             }
             let (reply, rx) = oneshot::channel();
             let deadline = Instant::now() + TIMEOUT;
-            let request = self.client.prepare_fenced(
+            let (request, _guard) = self.client.prepare_fenced(
                 steer_method,
                 prompt_params(&self.conversation, text, self.image_prompts),
                 FencedKind::Steer(turn_id.into(), reply),
             )?;
-            let outcome = match self.client.dispatch_fenced(request, deadline).await {
-                Ok((_, _guard)) => timeout_at(deadline, rx)
+            let outcome = match self.client.dispatch_fenced_write(request, deadline).await {
+                Ok(()) => timeout_at(deadline, rx)
                     .await
                     .ok()
                     .and_then(|received| received.ok())
@@ -1561,8 +1178,6 @@ impl Session {
                 Some(true) => "applied",
                 Some(false) => "rejected",
                 None => {
-                    // OpenCode can leave an input queued if the turn ended during
-                    // admission. Never send another prompt into this process.
                     self.readiness = Readiness::ControlUnknown;
                     return Ok(DispatchOutcome::Immediate(json!({
                         "state":"unknown","turn_id":turn_id,"command_id":params.command_id,
@@ -1578,12 +1193,9 @@ impl Session {
         if serde_json::to_vec(&output).map_or(true, |bytes| {
             bytes.len().saturating_add(1) > MAX_FRAME_BYTES
         }) {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::FrameTooLarge,
-                format!(
-                    "{} steer does not fit one PreInvocation response",
-                    super::vendor::label()
-                ),
+                "steer does not fit one PreInvocation response",
             ));
         }
         let receiver = self.state.lock().await.arm_steer(
@@ -1608,44 +1220,31 @@ impl Session {
         outcome: Result<Value>,
     ) -> Result<Value> {
         if generation != self.generation {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} deferred control receipt crossed generations",
-                    super::vendor::label()
-                ),
+                "deferred control receipt crossed generations",
             ));
         }
         if verb == AgentCommandVerb::Compact {
             return outcome;
         }
         if self.steer_inflight.is_none() {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!("{} steer receipt is not live", super::vendor::label()),
+                "steer receipt is not live",
             ));
         }
         self.steer_inflight = None;
         outcome
     }
 
-    /// Interrupt the exact current Eliot turn via the ACP `session/cancel`
-    /// notification. The notification proves dispatch only; this command
-    /// then waits (bounded) for the prompt task's actual settlement of
-    /// this exact turn, and only `cancelled` proves the interrupt.
-    /// Generation/session/turn races (e.g. the turn already ended) surface
-    /// through that settlement and snapshots, never through this command's
-    /// ack.
     pub async fn interrupt(&mut self, params: AgentCommandParams) -> Result<Value> {
         if params.request_id.is_some()
             || !params.args.as_object().is_none_or(|args| args.is_empty())
         {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::Invalid,
-                format!(
-                    "{} interrupt accepts no request target or args",
-                    super::vendor::label()
-                ),
+                "interrupt accepts no request target or args",
             ));
         }
         self.interrupt_turn(
@@ -1666,15 +1265,15 @@ impl Session {
         let bound_turn = bound_turn.filter(|id| !id.is_empty());
         let (turn_id, mut settlement) = {
             let state = timeout_at(until, self.state.lock()).await.map_err(|_| {
-                Error::new(
+                fail(
                     ErrorCode::NativeNotDispatched,
-                    format!("{} interrupt preparation timed out", super::vendor::label()),
+                    "interrupt preparation timed out",
                 )
             })?;
             if state.stopped || self.native.transport.process_exit_observed() {
-                return Err(Error::new(
+                return Err(fail(
                     ErrorCode::NativeNotDispatched,
-                    format!("{} native session is closed", super::vendor::label()),
+                    "native session is closed",
                 ));
             }
             let Some(turn_id) = bound_turn else {
@@ -1691,39 +1290,19 @@ impl Session {
             (turn_id, state.subscribe_settlement())
         };
         if op_id == self.start_command || self.stop.as_deref() == Some(op_id) {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} command id belongs to another operation",
-                    super::vendor::label()
-                ),
+                "command id belongs to another operation",
             ));
         }
-        // Re-check the exact turn under the same lock discipline as send:
-        // a turn that ended since the first check was never interrupted.
         let dispatched = timeout_at(
             until,
             self.cancel_turn(op_id, turn_id, owner_control, until),
         )
         .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                format!("{} interrupt dispatch timed out", super::vendor::label()),
-            )
-        })?;
+        .map_err(|_| fail(ErrorCode::Unknown, "interrupt dispatch timed out"))?;
         match dispatched {
             Ok(()) => {
-                // Per the ACP cancellation contract, answer every pending
-                // permission ask of this exact turn with `cancelled`
-                // before waiting: the native cannot reach its cancelled
-                // terminal while an ask is still open. Best-effort per
-                // ask; the terminal below still decides the interrupt.
-                // The notification write proves dispatch only, never
-                // cancellation. Wait (bounded and lock-free)
-                // for the prompt task's actual settlement of this exact
-                // turn: only `cancelled` proves the interrupt; natural
-                // completion, failure, or no settlement stay unknown.
                 let cancelled = wait_for_status(&mut settlement, until, |current| {
                     current.as_ref().and_then(|(settled_turn, cancelled)| {
                         (settled_turn == turn_id).then_some(*cancelled)
@@ -1731,8 +1310,6 @@ impl Session {
                 })
                 .await;
                 if cancelled.is_none() {
-                    // Retain the original cancellation even if the Store is
-                    // slow. The event owner may still receive the late reply.
                     let settle_until = until + Duration::from_secs(1);
                     let _ = timeout_at(settle_until, async {
                         let mut state = self.state.lock().await;
@@ -1742,21 +1319,17 @@ impl Session {
                     })
                     .await;
                 }
-                let mut outcome = interrupt_settlement_outcome(
-                    super::vendor::label(),
-                    op_id,
-                    turn_id,
-                    cancelled,
-                )?;
+                let mut outcome =
+                    interrupt_settlement_outcome(vendor().label, op_id, turn_id, cancelled)?;
                 if owner_control {
                     outcome["interrupt_confirmed"] = json!(cancelled == Some(true));
                 }
                 Ok(outcome)
             }
             Err(error) if error.code == ErrorCode::NativeNotDispatched => Err(error),
-            Err(error) if native_no_write(error.code.as_str()) => Ok(
-                json!({"state": "rejected", "reason": format!("{} interrupt was not dispatched", super::vendor::label())}),
-            ),
+            Err(error) if native_no_write(error.code.as_str()) => {
+                Ok(json!({"state": "rejected", "reason": labeled("interrupt was not dispatched")}))
+            }
             Err(error) => Err(self
                 .client
                 .diagnostic_error(error.with_code(ErrorCode::Unknown))),
@@ -1772,12 +1345,11 @@ impl Session {
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         admit_cancel(&state, turn_id, owner_control)?;
-        // Hold the event lock across write and latch so late asks observe intent.
         let dispatched = self
             .client
             .notify(
                 "session/cancel",
-                Some(json!({"sessionId": self.conversation})),
+                Some(json!(CancelNotification::new(self.conversation.clone()))),
                 until,
             )
             .await;
@@ -1799,22 +1371,13 @@ impl Session {
             .live_turn_for_command(&params.command_id)
             .or_else(|| state.latest_terminal_turn_for_command(&params.command_id));
         if !session_selector && !stop && live_turn.is_none() {
-            return unknown_snapshot(
-                &params,
-                &format!("{} command identity is not live", super::vendor::label()),
-            );
+            return unknown_snapshot(&params, &labeled("command identity is not live"));
         }
         let turn = params.turn_id.as_deref().or(live_turn);
         if let (Some(requested), Some(bound)) = (params.turn_id.as_deref(), live_turn)
             && requested != bound
         {
-            return unknown_snapshot(
-                &params,
-                &format!(
-                    "{} snapshot turn binding is not live",
-                    super::vendor::label()
-                ),
-            );
+            return unknown_snapshot(&params, &labeled("snapshot turn binding is not live"));
         }
         let last = state
             .last_turn
@@ -1835,17 +1398,8 @@ impl Session {
         } else {
             state.active_turn()
         };
-        let mut last_turn = serde_json::to_value(last).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                format!(
-                    "{} turn snapshot could not be encoded",
-                    super::vendor::label()
-                ),
-            )
-        })?;
-        // The universal status vocabulary names ACP `cancelled` `interrupted`;
-        // `native_status` keeps the raw `stopReason`.
+        let mut last_turn = serde_json::to_value(last)
+            .map_err(|_| fail(ErrorCode::Internal, "turn snapshot could not be encoded"))?;
         if last_turn["status"] == "cancelled" {
             last_turn["status"] = json!("interrupted");
         }
@@ -1873,9 +1427,6 @@ impl Session {
                     "status": "running", "terminal": false});
             }
             Some(TurnEvidence::NativeTerminal | TurnEvidence::Terminal) => {
-                // The exact reply ended the turn, even when a later write of
-                // its projection failed: the session waits for input, or its
-                // process has since ended.
                 status = if state.stopped || process_exited {
                     "terminal"
                 } else {
@@ -1891,16 +1442,22 @@ impl Session {
             }
             None => {}
         }
-        Ok(
-            json!({"agent_id": self.agent, "generation": self.generation, "command_id": params.command_id,
+        let snapshot = json!({"agent_id": self.agent, "generation": self.generation, "command_id": params.command_id,
             "state": status, "native_scope": self.scope, "native_ref": state.conversation,
             "active_turn": active_turn, "last_turn": last_turn,
             "source_unknown": state.source_unknown, "batch_unknown": state.batch_unknown,
             "process_exited": process_exited,
             "result_known": result_known, "usage": Value::Null,
             "turn_evidence": evidence.map(TurnEvidence::label),
-            "diagnostics": self.client.diagnostic_error(Error::new(ErrorCode::Unknown, "")).diagnostics}),
-        )
+            "diagnostics": self.client.diagnostic_error(Error::new(ErrorCode::Unknown, "")).diagnostics});
+        if result_known {
+            // Gap recovery must not settle a turn ahead of its queued messages.
+            // If publication failed, the snapshot is still the terminal evidence.
+            let published = state.sink.publication_barrier();
+            drop(state);
+            let _ = published.await;
+        }
+        Ok(snapshot)
     }
 
     pub async fn stop(&mut self, params: AgentStopParams) -> Result<Value> {
@@ -1909,19 +1466,16 @@ impl Session {
 
     async fn stop_operation(&mut self, command_id: String) -> Result<Value> {
         if command_id == self.start_command {
-            return Err(Error::new(
+            return Err(fail(
                 ErrorCode::SourceIntegrity,
-                format!(
-                    "{} command id belongs to another operation",
-                    super::vendor::label()
-                ),
+                "command id belongs to another operation",
             ));
         }
         if !begin_stop(
             &mut self.stop,
             self.readiness == Readiness::Stopped,
             &command_id,
-            super::vendor::label(),
+            vendor().label,
         )? {
             {
                 let mut state = self.state.lock().await;
@@ -1941,8 +1495,6 @@ impl Session {
         crate::native_lifecycle::wait_for_native_exit(Some(&mut self.native.transport)).await;
     }
 
-    /// Native EOF already settles fenced prompt/load and hook waiters. Drain
-    /// that task before retiring; `ended` is reserved for actual native End.
     pub async fn retire_native_exit(&mut self) -> Result<()> {
         release_exited_config(
             self.native.transport.process_exit_observed(),
@@ -1986,7 +1538,7 @@ impl Session {
                     .client
                     .call(
                         "session/close",
-                        json!({"sessionId": self.conversation}),
+                        json!(CloseSessionRequest::new(self.conversation.clone())),
                         Instant::now() + CLOSE_TIMEOUT,
                     )
                     .await;
@@ -1994,7 +1546,6 @@ impl Session {
             Ok(())
         };
         let native = async {
-            // Only forced cleanup may kill. Agent and Task stop wait for ACP EOF.
             let exit = if force {
                 self.native.transport.terminate(true, deadline).await
             } else {
@@ -2003,20 +1554,16 @@ impl Session {
             let observed = self.native.transport.process_exit_observed();
             release_exited_config(observed, &mut self.hook_config, &mut self.mcp_config);
             let output = if force {
-                // NativeChild::terminate includes output drain in its result.
                 Ok(())
             } else if observed {
                 self.native.drain_output(deadline).await
             } else {
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("{} exit is unconfirmed", super::vendor::label()),
-                ))
+                Err(fail(ErrorCode::Unknown, "exit is unconfirmed"))
             };
             (exit, output)
         };
         stop_owned_session(
-            super::vendor::label(),
+            vendor().label,
             Some((deadline, deadline)),
             begin,
             native,
@@ -2024,7 +1571,6 @@ impl Session {
         )
         .await
         .map_err(|error| self.client.diagnostic_error(error))?;
-        // Never emit session.ended on an unconfirmed process exit or drain.
         if ready {
             self.state.lock().await.ended().await?;
         }
@@ -2034,31 +1580,21 @@ impl Session {
 }
 
 async fn drain_events(task: &mut Result<Option<JoinHandle<()>>>) -> Result<()> {
-    // Timeout leaves the same reader available. A failed join must also
-    // survive later cleanup, which cannot poll a consumed handle again.
     if let Ok(Some(reader)) = task {
-        *task = reader.await.map(|()| None).map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                format!("{} native event task failed", super::vendor::label()),
-            )
-        });
+        *task = reader
+            .await
+            .map(|()| None)
+            .map_err(|_| fail(ErrorCode::Unknown, "native event task failed"));
     }
     task.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
-/// What the ACP stream and process waiter proved about the exact turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnEvidence {
-    /// The fenced `session/prompt` awaits its reply on a healthy stream.
     Running,
-    /// The exact turn's `session/prompt` reply settled it.
     Terminal,
-    /// The exact native `Stop` hook and ordered `session/list` settled it.
     NativeTerminal,
-    /// A commandless native run remains open on the exact session.
     NativeRunning,
-    /// The process exited and the drained stream held no reply.
     Exited,
 }
 
@@ -2074,10 +1610,6 @@ impl TurnEvidence {
     }
 }
 
-/// Exact-turn facts from the ACP stream itself: ACP has no turn-status read,
-/// so the fenced `session/prompt` call and its retained reply are the native
-/// evidence. `live`: ready, not stopped, no observed exit. `drained_exit`:
-/// the exit was observed and all stdout was consumed.
 pub(crate) fn exact_turn_evidence(
     state: &events::State,
     command_id: &str,
@@ -2106,7 +1638,6 @@ pub(crate) fn exact_turn_evidence(
     if live && state.prompt_outstanding(command_id, turn_id) {
         return Some(TurnEvidence::Running);
     }
-    // No `session/prompt` reply settled the prepared turn before the exit.
     (drained_exit
         && !state.stopped
         && (state.pending_is(command_id, turn_id)
