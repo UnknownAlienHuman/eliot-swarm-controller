@@ -64,13 +64,10 @@ for creation, resume and cleanup.
 worktree observation. Filesystem notifications prompt a Git read; they do
 not identify an edit. Check these fields separately:
 
-- `available`: the sample is usable. Its `ttl_ms` is 306,000 under a quiet,
-  healthy watch and 4,000 otherwise. A failed read or clock regression can
-  make cached data unavailable before it expires.
+- `available`: a sample exists with no reported Git error or clock
+  regression. Check `age_ms` separately for freshness.
 - `complete`: dirty-path coverage. An empty partial list does not mean clean.
 - `base_complete`: coverage of committed paths relative to the workspace base.
-- `history_complete` and `history_gap`: commit coverage since the previous
-  baseline. Missing or rewritten history can leave a gap.
 
 `swarm edits AGENT` (`agent.edits`) reads retained attribution by generation.
 Swarm records a path in `agent_edits` from a validated native `fileChange`
