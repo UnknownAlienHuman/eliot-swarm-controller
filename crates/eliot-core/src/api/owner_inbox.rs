@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(
     JsonSchema, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
@@ -253,128 +253,8 @@ pub struct OwnerDecideResponse {
     pub result: Option<Value>,
 }
 
-/// Maximum number of explicitly reviewed inbox snapshots in one bulk decision.
-pub const MAX_BULK_OWNER_DECISIONS: usize = 100;
-/// Keep a full bounded batch request and its aggregate response below one frame.
-const MAX_BULK_OWNER_DECISION_REFS_BYTES: usize = 16 * 1024;
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OwnerBulkDecideRequest {
-    /// Stable batch identity. The daemon binds it to the exact ordered refs.
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<OwnerInboxItemRef>,
-    /// Exact choices and caller-retained IDs. Mutually exclusive with recommended item refs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub decisions: Vec<OwnerDecideRequest>,
-    /// Resume missing decisions from the binding. The batch ID alone suffices.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub readback: bool,
-}
-
-impl OwnerBulkDecideRequest {
-    pub fn validate(&self) -> Result<()> {
-        crate::ids::validate_mutation_id(&self.id)?;
-        if self.readback && self.items.is_empty() && self.decisions.is_empty() {
-            return Ok(());
-        }
-        if !self.decisions.is_empty() {
-            if !self.items.is_empty() || self.decisions.len() > MAX_BULK_OWNER_DECISIONS {
-                return Err(Error::invalid_field(
-                    "decisions",
-                    "1 to 100 explicit choices without item refs",
-                ));
-            }
-            let mut ids = BTreeSet::new();
-            let mut refs = BTreeSet::new();
-            for decision in &self.decisions {
-                decision.validate()?;
-                if decision.id == self.id || !ids.insert(&decision.id) {
-                    return Err(Error::invalid_field("decisions", "distinct mutation IDs"));
-                }
-                let item = &decision.item;
-                if !refs.insert((item.kind, &item.subject, &item.revision)) {
-                    return Err(Error::invalid_field(
-                        "decisions",
-                        "distinct item references",
-                    ));
-                }
-            }
-            return validate_batch_size(&self.decisions);
-        }
-        if self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "owner decision batch must contain 1 to 100 item refs",
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        for item in &self.items {
-            if !valid_key(&item.subject)
-                || !valid_key(&item.revision)
-                || !seen.insert((item.kind, item.subject.as_str(), item.revision.as_str()))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "owner decision batch contains an invalid or duplicate item ref",
-                ));
-            }
-        }
-        validate_batch_size(&self.items)
-    }
-}
-
-fn validate_batch_size(items: &impl Serialize) -> Result<()> {
-    let refs_bytes = serde_json::to_vec(items).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "owner decision refs could not be encoded",
-        )
-    })?;
-    if refs_bytes.len() > MAX_BULK_OWNER_DECISION_REFS_BYTES {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "owner decision refs exceed the 16 KiB batch bound",
-        ));
-    }
-    Ok(())
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-pub struct OwnerBulkDecisionApplied {
-    pub item: OwnerInboxItemRef,
-    pub mutation_id: String,
-    /// Preserves the admitted/completed state for actions which finish later.
-    pub outcome: String,
-    /// Durable admission whose effect is still pending.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pending: bool,
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-pub struct OwnerBulkDecisionSkipped {
-    pub item: OwnerInboxItemRef,
-    pub mutation_id: String,
-    pub reason: String,
-}
-
-#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
-pub struct OwnerBulkDecisionFailed {
-    pub item: OwnerInboxItemRef,
-    pub mutation_id: String,
-    pub code: String,
-    pub message: String,
-    /// True when the action may have taken effect but has no settled readback.
-    pub uncertain: bool,
-}
-
-#[derive(JsonSchema, Clone, Debug, Default, Deserialize, Serialize)]
-pub struct OwnerBulkDecideResponse {
-    pub applied: Vec<OwnerBulkDecisionApplied>,
-    pub skipped: Vec<OwnerBulkDecisionSkipped>,
-    pub failed: Vec<OwnerBulkDecisionFailed>,
-}
+/// Maximum number of items one `swarm inbox apply` run decides.
+pub const MAX_APPLY_OWNER_DECISIONS: usize = 100;
 
 #[derive(JsonSchema, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SwarmLiveness {

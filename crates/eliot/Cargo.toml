@@ -37,6 +37,7 @@ eliot-plugin-antigravity.workspace = true
 eliot-plugin-qwen-code.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 ulid.workspace = true

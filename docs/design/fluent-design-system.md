@@ -915,7 +915,7 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Projects/Chats, grouping, counts | `chat.organization` и sidebar path | Использовать готовую projection, paging и revision-bound organization changes. |
 | Continue chat in project | Текущий main содержит workflow под активным manager | Не смешивать с placement-only Attach. |
 | Send/Steer/interrupt/resume/stop | Backend и UI | Сохранить точные bindings, показать fallback interruption → Agent stopped. |
-| Owner requests и Inbox | Backend/UI; текущий bulk UI выполняет последовательные решения | Новый общий bulk flow может подключить `owner.decide.bulk`: 1–100 refs, до 16 KiB; per-item result. |
+| Owner requests и Inbox | Backend/UI; окно выполняет последовательные `owner.decide` по одному на пункт | Тот же вызов, что `swarm inbox apply`: решение на пункт, результат по каждому пункту. |
 | Native menus/flyouts | Настоящие WinUI controls + bridge | Сохранить native lifecycle, placement, focus и action identity; проверять их на Windows. |
 | Transcript/work log/Markdown | Реальные bounded model/render/cache | Визуальная миграция без потери selection/anchor и без whole-history rewrite. |
 | Git digest/check/integration | Реальные backend paths и metadata UI | Показать actual commands/results и policy; не создавать IDE staging. |

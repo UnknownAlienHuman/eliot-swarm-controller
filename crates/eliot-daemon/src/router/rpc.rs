@@ -346,9 +346,7 @@ impl Router {
         {
             let control = matches!(
                 operation.handler,
-                MethodHandler::TaskGateDecide
-                    | MethodHandler::OwnerDecide
-                    | MethodHandler::OwnerDecideBulk
+                MethodHandler::TaskGateDecide | MethodHandler::OwnerDecide
             ) || operation.handler == MethodHandler::CommandSubmit
                 && params["verb"] == "stop";
             self.audit_owner_submission(method, mutation_id(), Some(process), control)

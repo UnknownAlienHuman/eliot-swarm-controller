@@ -86,9 +86,6 @@ impl Store {
             settled_at: Some(now),
         };
         insert_effect_write_tx(&tx, effect, principal, method, &digest, &result_json, now)?;
-        if principal == "owner" && method == crate::owner_decisions::BATCH_METHOD {
-            crate::owner_decisions::enqueue_batch_tx(&tx, id)?;
-        }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(WriteAdmission {
             result: result.clone(),

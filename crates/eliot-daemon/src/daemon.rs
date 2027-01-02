@@ -921,19 +921,6 @@ async fn spawn_workers(
     capacity_recheck.spawn(async move {
         scratch_router.reconcile_git_integrations(None).await;
     });
-    let owner_router = router.clone();
-    let (restart_ready, mut owner_coverage) = watch::channel(false);
-    let (owner_inventory, owner_ready) = tokio::sync::oneshot::channel();
-    capacity_recheck.spawn(async move {
-        if let Ok(order) = owner_ready.await {
-            owner_router.recover_boot_owner_batches(order).await;
-        }
-        // An incomplete inventory or a member without a proven generation
-        // needs the original post-boot pass. It rereads exact receipts.
-        if owner_coverage.wait_for(|ready| *ready).await.is_ok() {
-            owner_router.recover_owner_batches().await;
-        }
-    });
     // Supervision owns both tasks. Follow keeps processing keyed exits
     // while command recovery and the remaining boot probes run.
     let (boot_done_tx, boot_done_rx) = tokio::sync::oneshot::channel();
@@ -947,7 +934,7 @@ async fn spawn_workers(
     capacity_recheck.spawn(async move {
         let boot = capacity
             .router
-            .dispatch_rebuilt_commands(boot_commands, owner_inventory)
+            .dispatch_rebuilt_commands(boot_commands)
             .await;
         let complete = boot.is_ok();
         let retry_resume = boot.as_ref().map_or(true, Option::is_some);
@@ -978,7 +965,6 @@ async fn spawn_workers(
             return;
         }
         capacity.router.finish_update_boot(complete);
-        restart_ready.send_replace(true);
     });
     let operations_router = router.clone();
     let operations_root = data_dir.path().to_path_buf();

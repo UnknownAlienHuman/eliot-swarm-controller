@@ -314,22 +314,11 @@ async fn run_retention(
         WORK_TRUTH_GC_INTERVAL,
     );
     git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
-    let mut boot = true;
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
     // the configured cadence for subsequent passes.
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
-            Some(joined) = recovery.join_next(), if !recovery.is_empty() => {
-                if let Err(error) = joined
-                    .map_err(|error| maintenance_join_error("native custody recovery", &error))
-                    .and_then(|result| result)
-                {
-                    logging::record(&policy, "daemon.custody_recovery_failed", &[], Some(&error));
-                }
-                continue;
-            }
             _ = git_gc.tick() => {
                 if *shutdown.borrow() {
                     break;
@@ -348,17 +337,6 @@ async fn run_retention(
         }
         if *shutdown.borrow() {
             break;
-        }
-        if recovery.is_empty() {
-            // Boot runs its own pass after accepted command recovery.
-            if !boot {
-                let router = router.clone();
-                recovery.spawn(async move {
-                    router.recover_owner_batches().await;
-                    Ok(())
-                });
-            }
-            boot = false;
         }
         match config::load_daemon_config(&data_root) {
             Ok(reloaded) => {

@@ -238,12 +238,7 @@ pub(super) async fn follow(
         if boot_finished && pending && scan.is_empty() {
             pending = false;
             let context = context.clone();
-            scan.spawn(async move {
-                context
-                    .router
-                    .recover_restart_agents(HashMap::new(), None)
-                    .await
-            });
+            scan.spawn(async move { context.router.recover_restart_agents(HashMap::new()).await });
         }
     }
 }

@@ -1,97 +1,7 @@
 use super::*;
-use eliot_core::api::{OwnerInboxItemRef, OwnerInboxKind};
-use futures_util::future::{BoxFuture, select_all};
 use tokio::task::JoinSet;
 
 type ResumeOrder = HashMap<(String, i64), watch::Receiver<bool>>;
-
-pub(super) struct OwnerBoot {
-    order: ResumeOrder,
-    waits: HashMap<(String, i64), BoxFuture<'static, ()>>,
-}
-
-impl OwnerBoot {
-    // A pending probe can temporarily hide the very choice being recovered.
-    // Schedule from the bound ref, never from a fresh recommendation. Only
-    // ordinary Owner admission can authorize the action and its generation.
-    pub(super) fn scope(
-        store: &eliot_store::Store,
-        item: &OwnerInboxItemRef,
-    ) -> Result<Option<(String, i64)>> {
-        let subject = item.subject.as_str();
-        let command = |id: &str| {
-            Ok(store
-                .get_command(id)?
-                .and_then(|c| c.target.zip(c.generation.or(c.expected_generation))))
-        };
-        let key = match item.kind {
-            OwnerInboxKind::Agent => {
-                if eliot_core::parse_agent_id(subject).is_err() {
-                    return Ok(None);
-                }
-                return Ok(store.get_agent(subject)?.map(|a| (a.id, a.generation)));
-            }
-            OwnerInboxKind::HarnessRequest | OwnerInboxKind::WorkNotInGit => {
-                subject.split_once(":g")
-            }
-            OwnerInboxKind::Handoff => match subject.split_once(':') {
-                Some(("refusal" | "waiting", key)) => key.split_once(":g"),
-                _ => None,
-            },
-            OwnerInboxKind::Stuck => match subject.split_once(':') {
-                Some(("command" | "switch", id)) => return command(id),
-                Some(("restart-capacity", key)) => key.split_once(":g"),
-                Some(("handoff" | "runtime-adoption" | "runtime-journal", key)) => {
-                    key.strip_prefix("agent:").and_then(|s| s.split_once(':'))
-                }
-                _ => subject.split_once(":g"),
-            },
-            _ => None,
-        };
-        Ok(key.and_then(|(agent, tail)| {
-            eliot_core::parse_agent_id(agent).ok()?;
-            let generation = tail.split(':').next()?.parse::<i64>().ok()?;
-            (generation >= 0).then(|| (agent.to_owned(), generation))
-        }))
-    }
-
-    pub(super) fn defer(&mut self, router: &Router, scope: Option<(String, i64)>) -> bool {
-        // Only a proven generation may bypass full coverage. Shared actions
-        // (e.g. clearing a provider Hold) and unknown refs stay in the batch.
-        let Some(scope) = scope else {
-            return true;
-        };
-        // Keep later decisions behind the first deferred member even if
-        // its probe finishes in the middle of this pass.
-        if self.waits.contains_key(&scope) {
-            return true;
-        }
-        let (agent, generation) = &scope;
-        if let Some(mut probe) = router.boot_custody_probe(agent, *generation) {
-            self.waits.insert(
-                scope,
-                Box::pin(async move {
-                    let _ = probe.changed().await;
-                }),
-            );
-            return true;
-        }
-        if let Some(done) = self.order.get(&scope) {
-            if matches!(done.has_changed(), Ok(false)) {
-                let mut pending = done.clone();
-                self.waits.insert(
-                    scope,
-                    Box::pin(async move {
-                        let _ = pending.changed().await;
-                    }),
-                );
-                return true;
-            }
-            return !*done.borrow();
-        }
-        false
-    }
-}
 
 fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
     matches!(
@@ -162,77 +72,9 @@ impl Router {
             .await
     }
 
-    pub(crate) async fn recover_owner_batches(&self) {
-        // Maintenance cannot overtake startup's scoped admission checks.
-        if self.boot_health().finished {
-            self.scan_owner_batches(None).await;
-        }
-    }
-
-    pub(crate) async fn recover_boot_owner_batches(&self, order: ResumeOrder) {
-        let mut boot = OwnerBoot {
-            order,
-            waits: HashMap::new(),
-        };
-        loop {
-            self.scan_owner_batches(Some(&mut boot)).await;
-            if boot.waits.is_empty() {
-                return;
-            }
-            // No writer is held while a member is fenced.
-            select_all(boot.waits.drain().map(|(_, wait)| wait)).await;
-        }
-    }
-
-    /// Walk each unfinished ID once per pass. A failed batch stays recoverable
-    /// without preventing later batches from making progress.
-    async fn scan_owner_batches(&self, mut boot: Option<&mut OwnerBoot>) {
-        let mut after = String::new();
-        loop {
-            let id = match self
-                .read_snapshot(move |store| store.next_owner_batch(&after))
-                .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => break,
-                Err(error) => {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "daemon.owner_batch_scan_failed",
-                        &[],
-                        Some(&error),
-                    );
-                    break;
-                }
-            };
-            if !self.background_admission_open() {
-                break;
-            }
-            let request = json!({"id": id, "readback": true});
-            if let Err(error) = self
-                .apply_owner_batch(
-                    RpcParams::new(&request),
-                    &Principal::Owner,
-                    SubmissionContext::default(),
-                    boot.as_deref_mut(),
-                )
-                .await
-            {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.owner_batch_recovery_failed",
-                    &[("batch", &id)],
-                    Some(&error),
-                );
-            }
-            after = id;
-        }
-    }
-
     pub(crate) async fn dispatch_rebuilt_commands(
         &self,
         mut keys: tokio::sync::mpsc::Receiver<Vec<String>>,
-        owner_inventory: tokio::sync::oneshot::Sender<ResumeOrder>,
     ) -> Result<Option<Error>> {
         let ids = keys.recv().await.ok_or_else(|| {
             Error::new(ErrorCode::Busy, "accepted command inventory is incomplete")
@@ -268,8 +110,7 @@ impl Router {
                 self.schedule_admission(&admission);
             }
         }
-        self.recover_restart_agents(accepted, Some(owner_inventory))
-            .await
+        self.recover_restart_agents(accepted).await
     }
 
     // Accepted commands and new candidates use the same ancestry order.
@@ -277,7 +118,6 @@ impl Router {
     pub(crate) async fn recover_restart_agents(
         &self,
         mut accepted: HashMap<(String, i64), Admission>,
-        owner_inventory: Option<tokio::sync::oneshot::Sender<ResumeOrder>>,
     ) -> Result<Option<Error>> {
         let mut workers = JoinSet::new();
         let mut order = ResumeOrder::new();
@@ -341,9 +181,6 @@ impl Router {
                 done.send_replace(result.is_ok());
                 result
             });
-        }
-        if let Some(owner) = owner_inventory {
-            let _ = owner.send(order);
         }
         let mut retry = None;
         let mut failure = None;

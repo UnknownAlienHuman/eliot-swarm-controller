@@ -19,49 +19,6 @@ use std::{
 };
 
 const METHOD: &str = "owner.decide";
-pub(crate) const BATCH_METHOD: &str = "owner.decide.bulk";
-
-/// Only a new receipt creates work. Replaying a completed batch cannot reopen it.
-pub(crate) fn enqueue_batch_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
-    db!(tx.execute("INSERT INTO owner_decision_batches(id) VALUES (?1)", [id]));
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct BatchBinding {
-    decisions: Vec<OwnerDecideRequest>,
-}
-
-fn batch_decisions(value: Value) -> Result<Vec<OwnerDecideRequest>> {
-    // A stored decision whose kind this binary no longer knows was bound
-    // by an older daemon and may not have been dispatched yet. Dropping
-    // it would report an empty batch outcome and retire the batch, so
-    // fail recoverably instead: the batch stays bound (boot recovery
-    // logs `daemon.owner_batch_recovery_failed` and moves on to later
-    // batches) until a binary that knows the kind replays it.
-    if let Some(decisions) = value.get("decisions").and_then(Value::as_array) {
-        let retired = decisions.iter().any(|decision| {
-            decision
-                .get("item")
-                .and_then(|item| item.get("kind"))
-                .and_then(Value::as_str)
-                .is_some_and(|kind| {
-                    !OwnerInboxKind::ALL
-                        .iter()
-                        .any(|known| known.as_str() == kind)
-                })
-        });
-        if retired {
-            return Err(Error::new(
-                ErrorCode::Corrupt,
-                "stored owner decision batch contains a retired inbox kind",
-            ));
-        }
-    }
-    serde_json::from_value::<BatchBinding>(value)
-        .map(|binding| binding.decisions)
-        .map_err(|_| Error::new(ErrorCode::Corrupt, "invalid stored owner decision batch"))
-}
 
 /// The existing writes table binds the decision ID and its exact inner
 /// mutation ID. An admitted command replays through its own ordinary receipt.
@@ -618,57 +575,6 @@ impl Store {
     ) -> Result<Option<Value>> {
         self.ensure_committed_reads()?;
         super::tasks::owner_task_receipt(&self.connection, id, action)
-    }
-
-    /// Bind before dispatch, including on a full retry that never reached us.
-    /// The original wire payload remains the digest input for recommended refs.
-    pub fn bind_owner_decision_batch(
-        &mut self,
-        id: &str,
-        payload: &Value,
-        decisions: &[OwnerDecideRequest],
-        now: i64,
-    ) -> Result<Vec<OwnerDecideRequest>> {
-        let binding = json!({"decisions":decisions});
-        let write = self.record_write(id, "owner", BATCH_METHOD, payload, &binding, now)?;
-        batch_decisions(write.result)
-    }
-
-    pub fn owner_decision_batch(&self, id: &str, now: i64) -> Result<Vec<OwnerDecideRequest>> {
-        self.ensure_committed_reads()?;
-        let Some((principal, method, _, result)) = write_binding(&self.connection, id)? else {
-            validate_external_call_id(&self.connection, id, now)?;
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "owner decision batch not found",
-            ));
-        };
-        if principal != "owner" || method != BATCH_METHOD {
-            return Err(decision_id_conflict());
-        }
-        batch_decisions(decode_json(&result)?)
-    }
-
-    pub fn next_owner_batch(&self, after: &str) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT id FROM owner_decision_batches WHERE id>?1 ORDER BY id LIMIT 1",
-                [after],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    pub fn retire_owner_batch(&mut self, id: &str) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute("DELETE FROM owner_decision_batches WHERE id=?1", [id])
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result.map(|_| ())
     }
 
     /// Follow retained authority before checking age. None permits an automatic

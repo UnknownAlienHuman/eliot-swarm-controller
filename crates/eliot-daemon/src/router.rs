@@ -30,7 +30,6 @@ mod observations;
 mod organization;
 mod overview;
 mod owner_inbox;
-mod owner_inbox_bulk;
 mod owner_rules_doctor;
 mod patch_digest;
 mod project_assignment;

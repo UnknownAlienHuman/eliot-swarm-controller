@@ -1262,7 +1262,6 @@ pub(super) fn write_candidates(recheck: bool) -> String {
                SELECT 1 FROM commands c WHERE c.id=writes.effect_id
                  AND c.state IN ('accepted','queued','dispatched')
                UNION ALL SELECT 1 FROM writes w WHERE w.id=writes.effect_id AND w.method IN ('launch.enqueue','command.submit.launch') AND json_type(w.result,'$.queued')='object'
-               UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
                UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id
